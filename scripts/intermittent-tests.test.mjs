@@ -1277,3 +1277,27 @@ test("classify: a spec in a testDir subfolder resolves to its source and is tied
   const changed = ["process-explorer/src/Explorer.tsx", "console/src/lib/explorerSource.ts", "console/e2e/fixtures.ts"];
   assert.equal(classify(t, changed, { repoFiles, subjectDirs }).intermittent, false);
 });
+
+test("classify: the #2899 journeys spec is tied to the Explorer change that broke it", () => {
+  // #2899: journeys.spec.ts failed on the #2875 PR, whose diff changed the
+  // Explorer (console/src + the `file:../process-explorer` package) the spec
+  // drives by route — a deterministic red of the change, filed as intermittent.
+  const t = { name: "journeys.spec.ts > journey anchors resolve > explorer", framework: "playwright", file: "journeys.spec.ts" };
+  const repoFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/journeys.spec.ts", "process-explorer/package.json", "process-explorer/src/Explorer.tsx"];
+  const read = (p) =>
+    p === "console/package.json"
+      ? JSON.stringify({ dependencies: { "@nanobpm/process-explorer": "file:../process-explorer", react: "^19" } })
+      : p === "console/playwright.config.ts"
+        ? `export default defineConfig({ testDir: "./e2e" });`
+        : null;
+  const srcPath = testSourcePath(inferredIdentity(t, null), repoFiles);
+  assert.equal(srcPath, "console/e2e/journeys.spec.ts");
+  const ctx = { repoFiles, subjectDirs: e2eSubjectDirs(srcPath, repoFiles, read) };
+  const tied = classify(t, ["process-explorer/src/Explorer.tsx"], ctx);
+  assert.equal(tied.intermittent, false);
+  assert.match(tied.reason, /process-explorer/);
+  assert.equal(classify(t, ["console/src/lib/explorerSource.ts"], ctx).intermittent, false);
+  // Unrelated surfaces stay suspects.
+  assert.equal(classify(t, ["server/src/main_tests.rs"], ctx).intermittent, true);
+  assert.equal(classify(t, ["website/src/index.ts"], ctx).intermittent, true);
+});
