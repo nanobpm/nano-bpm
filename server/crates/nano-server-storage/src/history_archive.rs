@@ -457,7 +457,33 @@ pub fn in_flight_appends(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
+/// RAII registration of a prune pass's capture window as in flight against
+/// an archive directory (#2716): records captured for an append are not yet
+/// handed to the worker, so the sweep must not reclaim tombstones until the
+/// pass ends. Dropping it releases the registration; the append itself
+/// registers separately for its hand-off and worker lifetime.
+#[must_use = "the capture is only registered while the guard is held"]
+pub struct CaptureGuard {
+    key: PathBuf,
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        in_flight_adjust(&self.key, false);
+    }
+}
+
 impl BoundedArchive {
+    /// Registers a capture window (see [`CaptureGuard`]) for a tracked
+    /// archive; `None` for untracked targets. Take it **before** capturing
+    /// records and hold it until the pass's appends have returned.
+    pub fn begin_capture(&self) -> Option<CaptureGuard> {
+        self.tracked.as_ref().map(|key| {
+            in_flight_adjust(key, true);
+            CaptureGuard { key: key.clone() }
+        })
+    }
+
     /// Wraps a [`DirArchive`]; each batch is stamped with `now_ms()` when the
     /// worker appends it.
     pub fn new(

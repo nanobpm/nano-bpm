@@ -5666,6 +5666,10 @@ fn spawn_adaptive_pruner(
                     Some(a) => {
                         // Bounded (#2304): a hung target times out instead of
                         // stalling this thread, which also reclaims the WAL below.
+                        // Registered before capture (#2716): the sweep must not
+                        // reclaim tombstones between capture and the append's own
+                        // in-flight registration.
+                        let _capture = a.begin_capture();
                         let mut hook = |lines: &[String]| a.append(lines);
                         store.adaptive_prune_once(
                             &mut conn,

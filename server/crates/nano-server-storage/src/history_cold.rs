@@ -1652,4 +1652,47 @@ mod tests {
         );
         assert!(!shard.try_is_instance_history_deleted(99).unwrap());
     }
+
+    /// #2716: the window between capturing records and handing them to the
+    /// archive worker is covered too — a capture guard taken before capture
+    /// blocks the sweep until the pass releases it.
+    #[test]
+    fn tombstone_sweep_waits_for_an_open_capture_window() {
+        use nanobpmn_engine_core::Event;
+
+        use crate::history_archive::{BoundedArchive, in_flight_appends};
+        let d = tmp();
+        seeded(d.path());
+        let model = crate::readstore::ReadModel::single_in_memory();
+        let shard = model.shards().remove(0).1;
+        shard
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 99 }])
+            .unwrap();
+        let archive = BoundedArchive::spawn_tracked(
+            Box::new(|_: &[String]| Ok(())),
+            Duration::from_secs(5),
+            Some(d.path()),
+        )
+        .unwrap();
+        let capture = archive.begin_capture();
+        assert!(capture.is_some());
+        assert_eq!(in_flight_appends(d.path()), 1);
+        assert_eq!(
+            sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
+            None
+        );
+        assert!(shard.try_is_instance_history_deleted(99).unwrap());
+        drop(capture);
+        assert_eq!(in_flight_appends(d.path()), 0);
+        assert_eq!(
+            sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
+            Some(1)
+        );
+        assert!(
+            BoundedArchive::spawn(Box::new(|_: &[String]| Ok(())), Duration::from_secs(1))
+                .unwrap()
+                .begin_capture()
+                .is_none()
+        );
+    }
 }
