@@ -276,6 +276,10 @@ implementation: the `eventBasedGateway` support (`feat/event-based-gateway`).
     any payload fields, and a doc comment describing its runtime semantics.
   - Add a `ProcessBuilder` constructor method (mirror `exclusive_gateway` /
     `parallel_gateway`) so the element can be built programmatically.
+  - Classify it in `engine-core/src/model_capability.rs`
+    (`element_kind_capability`, exhaustive). An unreleased variant returns a
+    new capability string (also listed in `MODEL_CAPABILITIES`), so rolling
+    upgrades refuse to deploy or replicate it to an older peer (#2750).
   - Some model transforms match on `ElementKind` (`inline_call_activities`,
     `remap_kind_ids`, …) — only relevant if the element carries embedded ids to
     remap; the compiler flags any exhaustive match.
