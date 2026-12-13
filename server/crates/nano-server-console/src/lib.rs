@@ -1456,6 +1456,14 @@ async fn app_view_root_redirect(Path(name): Path<String>) -> Response {
     Redirect::permanent(&format!("/console/app-view/{name}/")).into_response()
 }
 
+/// The optional request extensions the app-view proxy reads: the console
+/// session (#2706), the connecting peer and the gateway-admitted principal.
+type AppViewRequestContext = (
+    Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+    Option<axum::Extension<ConnectInfo<nano_server_net::PeerAddr>>>,
+    Option<axum::Extension<nano_server_net::security::Principal>>,
+);
+
 /// Trailing-slash root (`/console/app-view/{name}/`) — proxies path `""`.
 async fn app_view_proxy_index(
     Path(name): Path<String>,
@@ -1463,10 +1471,7 @@ async fn app_view_proxy_index(
     method: axum::http::Method,
     headers: HeaderMap,
     MaybeWebSocketUpgrade(ws): MaybeWebSocketUpgrade,
-    (session, peer): (
-        Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
-        Option<axum::Extension<ConnectInfo<nano_server_net::PeerAddr>>>,
-    ),
+    (session, peer, principal): AppViewRequestContext,
     body: axum::body::Bytes,
 ) -> Response {
     app_view_proxy_inner(
@@ -1475,7 +1480,12 @@ async fn app_view_proxy_index(
         query,
         method,
         headers,
-        (ws, session, peer.map(|axum::Extension(ConnectInfo(p))| p)),
+        (
+            ws,
+            session,
+            peer.map(|axum::Extension(ConnectInfo(p))| p),
+            principal.map(|axum::Extension(p)| p),
+        ),
         body,
     )
     .await
@@ -1488,10 +1498,7 @@ async fn app_view_proxy(
     method: axum::http::Method,
     headers: HeaderMap,
     MaybeWebSocketUpgrade(ws): MaybeWebSocketUpgrade,
-    (session, peer): (
-        Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
-        Option<axum::Extension<ConnectInfo<nano_server_net::PeerAddr>>>,
-    ),
+    (session, peer, principal): AppViewRequestContext,
     body: axum::body::Bytes,
 ) -> Response {
     app_view_proxy_inner(
@@ -1500,7 +1507,12 @@ async fn app_view_proxy(
         query,
         method,
         headers,
-        (ws, session, peer.map(|axum::Extension(ConnectInfo(p))| p)),
+        (
+            ws,
+            session,
+            peer.map(|axum::Extension(ConnectInfo(p))| p),
+            principal.map(|axum::Extension(p)| p),
+        ),
         body,
     )
     .await
@@ -1545,10 +1557,12 @@ async fn app_view_proxy_inner(
     // (#2706), if any: both the WebSocket tunnel and the streamed HTTP body
     // end when the session does.
     // The connecting peer (`ConnectInfo`) is last; `None` is treated as remote.
-    (ws, session, peer): (
+    // The gateway-admitted principal (if any) follows it.
+    (ws, session, peer, principal): (
         Option<WebSocketUpgrade>,
         Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
         Option<nano_server_net::PeerAddr>,
+        Option<nano_server_net::security::Principal>,
     ),
     body: axum::body::Bytes,
 ) -> Response {
@@ -1559,18 +1573,21 @@ async fn app_view_proxy_inner(
     // Issue #2917 review: a remote peer may reach an app's `/agentic` channel
     // only when the app declares SECURE agentic mode. A LOCAL-mode app accepts
     // the well-known `nano-local` token, which must never authorise a remote
-    // connection; a missing or unreadable declaration fails closed. Only the
-    // auth exemption is gated: a peer with a live console session already
-    // authenticated to the gateway and keeps its access to any mode.
+    // connection; a missing or unreadable declaration fails closed. Valid
+    // gateway credentials (an `Authorization` the chain verified) also allow
+    // it; a console session alone does not.
     if rest == "agentic" && !peer.is_some_and(|p| request_is_loopback(&p, &headers)) {
         let mode = triggers::read_manifest(&name)
             .map(|m| local_operator::agentic_mode_of(&m))
             .unwrap_or(local_operator::AgenticMode::Undeclared);
-        if !local_operator::remote_agentic_allowed(mode, session.is_some()) {
+        if !local_operator::remote_agentic_allowed(
+            mode,
+            local_operator::has_gateway_credentials(principal.as_ref(), &headers),
+        ) {
             return (
                 StatusCode::FORBIDDEN,
                 "remote access to this app's agentic channel requires the app to \
-                 declare \"agentic\": { \"mode\": \"secure\" } in nano.app.json",
+                 declare \"agentic\": { \"mode\": \"secure\" } in nano.app.json, or valid gateway credentials",
             )
                 .into_response();
         }
@@ -6288,10 +6305,10 @@ mod app_view_ws_tests {
     }
 
     /// Issue #2917 review: a remote peer may reach `/agentic` only for an app
-    /// that declares SECURE mode. A LOCAL-mode app is refused (even with the
-    /// well-known `nano-local` token), and so is an app with no mode
-    /// declaration or no manifest at all. A loopback operator still reaches a
-    /// LOCAL-mode app.
+    /// that declares SECURE mode, or with valid gateway credentials. A
+    /// LOCAL-mode app is refused (even with the well-known `nano-local`
+    /// token), and so is an app with no mode declaration or no manifest at
+    /// all. A loopback operator still reaches a LOCAL-mode app.
     #[tokio::test]
     async fn remote_agentic_upgrade_requires_a_secure_mode_declaration() {
         let _g = glock();
@@ -6326,6 +6343,35 @@ mod app_view_ws_tests {
                         other.map(|(_, r)| r.status())
                     ),
                 }
+            }
+            // Valid gateway credentials allow it whatever the mode; a bad
+            // credential is verified by the gateway (401), never exempted.
+            for (bearer, want) in [
+                ("0123456789abcdef0123456789abcdef", 101u16),
+                ("ffffffffffffffffffffffffffffffff", 401),
+            ] {
+                let mut r = format!(
+                    "ws://127.0.0.1:{console}/console/app-view/{name}/agentic?token=nano-local"
+                )
+                .into_client_request()
+                .unwrap();
+                r.headers_mut()
+                    .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+                r.headers_mut().insert(
+                    "authorization",
+                    HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap(),
+                );
+                let got = match tokio_tungstenite::connect_async(r).await {
+                    Ok((mut ws, resp)) => {
+                        let _ = ws.close(None).await;
+                        resp.status().as_u16()
+                    }
+                    Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                        resp.status().as_u16()
+                    }
+                    Err(e) => panic!("{name} bearer: {e}"),
+                };
+                assert_eq!(got, want, "{name} bearer {bearer}");
             }
             super::projects::supervisor().test_force_stopped(name).await;
         }

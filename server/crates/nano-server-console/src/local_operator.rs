@@ -73,7 +73,11 @@ pub fn is_webhook_ingress_path(path: &str) -> bool {
 /// tests share (issue #2917).
 pub fn is_self_authenticating_request(req: &nano_server_net::security::RequestParts<'_>) -> bool {
     is_webhook_ingress_path(req.path)
-        || is_app_view_agentic_upgrade(req.method, req.headers, req.path)
+        || (is_app_view_agentic_upgrade(req.method, req.headers, req.path)
+            // A request that presents gateway credentials is not exempted: the
+            // chain verifies them (a bad one is a 401), so the proxy can trust
+            // a credentialed principal ([`has_gateway_credentials`]).
+            && !req.headers.contains_key(axum::http::header::AUTHORIZATION))
 }
 
 /// An app's agentic visibility WebSocket reached through the app-view proxy
@@ -146,13 +150,34 @@ pub fn agentic_mode_of(manifest: &serde_json::Value) -> AgenticMode {
 }
 
 /// Whether a remote (non-loopback) peer may reach an app's `/agentic`
-/// WebSocket. A peer that already authenticated to the gateway (a live
-/// console session) is allowed whatever the mode, as before the gateway
-/// exemption existed. An unauthenticated peer relies on the exemption, so it
-/// is allowed only when the app declares SECURE mode; LOCAL and undeclared
-/// are refused (fail closed).
-pub fn remote_agentic_allowed(mode: AgenticMode, gateway_authenticated: bool) -> bool {
-    gateway_authenticated || mode == AgenticMode::Secure
+/// WebSocket (issue #2917 review): only when the app declares SECURE mode, or
+/// when the request presented valid gateway credentials
+/// (`gateway_credentialed`, see [`has_gateway_credentials`]). A console session
+/// alone is not enough; LOCAL and undeclared modes are refused (fail closed).
+pub fn remote_agentic_allowed(mode: AgenticMode, gateway_credentialed: bool) -> bool {
+    gateway_credentialed || mode == AgenticMode::Secure
+}
+
+/// Whether the gateway admitted this request on an `Authorization` credential
+/// it verified: the principal is a client or user, the request carries an
+/// `Authorization` header (so [`is_self_authenticating_request`] did not exempt
+/// it and the chain checked it), and no console session cookie (so the
+/// principal cannot have come from the session provider).
+pub fn has_gateway_credentials(
+    principal: Option<&nano_server_net::security::Principal>,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    use nano_server_net::security::PrincipalKind;
+    let credentialed_kind =
+        principal.is_some_and(|p| matches!(p.kind, PrincipalKind::Client | PrincipalKind::User));
+    let has_session_cookie = nano_server_net::security::session::cookie_value(
+        headers,
+        nano_server_net::security::session::SESSION_COOKIE,
+    )
+    .is_some();
+    credentialed_kind
+        && headers.contains_key(axum::http::header::AUTHORIZATION)
+        && !has_session_cookie
 }
 
 /// An app's own webhook ingress reached through the app-view proxy:
@@ -787,9 +812,65 @@ mod tests {
                 remote_agentic_allowed(want, false),
                 want == AgenticMode::Secure
             );
-            // An authenticated remote operator is never refused by mode.
+            // A request with verified gateway credentials is never refused by mode.
             assert!(remote_agentic_allowed(want, true), "{m}");
         }
+    }
+
+    /// Issue #2917 review: only a verified `Authorization` credential counts
+    /// as gateway credentials. A console session cookie (even alongside an
+    /// `Authorization` header), an anonymous/loopback principal, or no
+    /// principal does not.
+    #[test]
+    fn gateway_credentials_exclude_sessions_and_anonymous() {
+        use nano_server_net::security::session::SESSION_COOKIE;
+        use nano_server_net::security::{Principal, PrincipalKind};
+        let auth = |cookie: bool| {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(header::AUTHORIZATION, "Bearer x".parse().unwrap());
+            if cookie {
+                h.insert(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE}=s").parse().unwrap(),
+                );
+            }
+            h
+        };
+        let client = Principal::new("t", PrincipalKind::Client, "static-tokens");
+        let user = Principal::new("u", PrincipalKind::User, "basic");
+        let anon = Principal::new("a", PrincipalKind::Anonymous, "exempt");
+        let lo = Principal::new("l", PrincipalKind::Loopback, "loopback");
+        assert!(has_gateway_credentials(Some(&client), &auth(false)));
+        assert!(has_gateway_credentials(Some(&user), &auth(false)));
+        assert!(!has_gateway_credentials(Some(&user), &auth(true)));
+        assert!(!has_gateway_credentials(Some(&anon), &auth(false)));
+        assert!(!has_gateway_credentials(Some(&lo), &auth(false)));
+        assert!(!has_gateway_credentials(None, &auth(false)));
+        let mut cookie_only = axum::http::HeaderMap::new();
+        cookie_only.insert(
+            header::COOKIE,
+            format!("{SESSION_COOKIE}=s").parse().unwrap(),
+        );
+        assert!(!has_gateway_credentials(Some(&user), &cookie_only));
+    }
+
+    /// A credentialed agentic upgrade is not exempted from gateway auth: the
+    /// chain must verify the credential.
+    #[test]
+    fn credentialed_agentic_upgrade_is_not_exempt() {
+        let mut h = ws_headers();
+        let p = "/console/app-view/acme/agentic";
+        let get = axum::http::Method::GET;
+        let exempt = |h: &axum::http::HeaderMap| {
+            is_self_authenticating_request(
+                &nano_server_net::security::RequestParts::new(h, None, p, None).with_method(&get),
+            )
+        };
+        assert!(exempt(&h));
+        h.insert(header::AUTHORIZATION, "Bearer x".parse().unwrap());
+        assert!(!exempt(&h));
+        // The path shape (used by the local-operator guard) still matches.
+        assert!(is_app_view_agentic_upgrade(Some(&get), &h, p));
     }
 
     fn ws_headers() -> axum::http::HeaderMap {
