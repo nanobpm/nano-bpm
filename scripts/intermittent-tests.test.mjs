@@ -1512,3 +1512,21 @@ test("parseCargoDeps accepts TOML literal (single-quoted) strings (#2816)", () =
   assert.equal(deps.find((d) => d.key === "b").pkg, "bee");
   assert.equal(patches.find((d) => d.key === "c").path, "../c");
 });
+
+test("parseCargoDeps accepts quoted dependency keys and sub-table names (#2816)", () => {
+  const { deps, workspaceDeps } = parseCargoDeps(
+    [
+      "[dependencies]",
+      "\"q\" = { path = '../q' }",
+      "'l' = { path = \"../l\" }",
+      "[dependencies.\"s\"]",
+      "path = '../s'",
+      "[workspace.dependencies.'w']",
+      "path = '../w'",
+    ].join("\n"),
+  );
+  assert.equal(deps.find((d) => d.key === "q")?.path, "../q");
+  assert.equal(deps.find((d) => d.key === "l")?.path, "../l");
+  assert.equal(deps.find((d) => d.key === "s")?.path, "../s");
+  assert.equal(workspaceDeps.find((d) => d.key === "w")?.path, "../w");
+});

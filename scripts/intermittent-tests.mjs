@@ -845,6 +845,9 @@ export function parseCargoDeps(text) {
     if (/\bworkspace\s*=\s*true\b/.test(body)) e.workspace = true;
   };
   const DEP = "(?:dev-|build-)?dependencies";
+  // A TOML key: bare, basic-quoted or literal-quoted.
+  const KEY = `(?:[A-Za-z0-9_-]+|"[^"]+"|'[^']+')`;
+  const unq = (k) => (/^(["']).*\1$/.test(k) ? k.slice(1, -1) : k);
   for (const raw of text.split("\n")) {
     const line = raw.replace(/\s+#.*$/, "").trim();
     if (line === "" || line.startsWith("#")) continue;
@@ -858,9 +861,9 @@ export function parseCargoDeps(text) {
       if (new RegExp(`^(?:target\\..+\\.)?${DEP}$`).test(name)) table = deps;
       else if (name === "workspace.dependencies") table = workspaceDeps;
       else if (/^patch\.[^.]+$/.test(name) || /^patch\.(?:"[^"]+"|'[^']+')$/.test(name)) table = patches;
-      else if ((m = name.match(new RegExp(`^(?:target\\..+\\.)?${DEP}\\.([A-Za-z0-9_-]+)$`)))) sub = entry(deps, m[1]);
-      else if ((m = name.match(/^workspace\.dependencies\.([A-Za-z0-9_-]+)$/))) sub = entry(workspaceDeps, m[1]);
-      else if ((m = name.match(/^patch\.(?:"[^"]+"|'[^']+'|[^.]+)\.([A-Za-z0-9_-]+)$/))) sub = entry(patches, m[1]);
+      else if ((m = name.match(new RegExp(`^(?:target\\..+\\.)?${DEP}\\.(${KEY})$`)))) sub = entry(deps, unq(m[1]));
+      else if ((m = name.match(new RegExp(`^workspace\\.dependencies\\.(${KEY})$`)))) sub = entry(workspaceDeps, unq(m[1]));
+      else if ((m = name.match(new RegExp(`^patch\\.(?:"[^"]+"|'[^']+'|[^.]+)\\.(${KEY})$`)))) sub = entry(patches, unq(m[1]));
       continue;
     }
     if (line.startsWith("[")) {
@@ -873,9 +876,9 @@ export function parseCargoDeps(text) {
       continue;
     }
     if (!table) continue;
-    const kv = line.match(/^([A-Za-z0-9_-]+)(\.workspace)?\s*=\s*(.*)$/);
+    const kv = line.match(new RegExp(`^(${KEY})(\\.workspace)?\\s*=\\s*(.*)$`));
     if (!kv) continue;
-    const e = entry(table, kv[1]);
+    const e = entry(table, unq(kv[1]));
     if (kv[2]) e.workspace = /^true\b/.test(kv[3]);
     else fill(e, kv[3]);
   }
