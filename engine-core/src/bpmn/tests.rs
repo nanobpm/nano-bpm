@@ -8351,7 +8351,15 @@ fn adhoc_script_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept() {
           <zeebe:taskDefinition type="send" />
         </bpmn:extensionElements>
       </bpmn:sendTask>
+      <bpmn:businessRuleTask id="tool_rule">
+        <bpmn:extensionElements>
+          <zeebe:calledDecision decisionId="d1" resultVariable="r" />
+        </bpmn:extensionElements>
+      </bpmn:businessRuleTask>
       <bpmn:manualTask id="tool_manual" />
+      <bpmn:boundaryEvent id="b_rule" attachedToRef="tool_rule">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
       <bpmn:boundaryEvent id="b_script" attachedToRef="tool_script">
         <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
       </bpmn:boundaryEvent>
@@ -8388,10 +8396,17 @@ fn adhoc_script_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept() {
         })
     );
     assert_eq!(
+        kind_of("tool_rule"),
+        Some(crate::model::AdHocToolKind::ServiceTask {
+            job_type: "tool_rule".to_string()
+        })
+    );
+    assert_eq!(
         kind_of("tool_manual"),
         Some(crate::model::AdHocToolKind::Other)
     );
     assert!(def.element("b_script").is_some());
     assert!(def.element("b_send").is_some());
+    assert!(def.element("b_rule").is_some());
     assert!(def.element("b_manual").is_none());
 }
