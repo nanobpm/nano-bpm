@@ -15,7 +15,8 @@ import type { InstanceTrace } from "../../node_modules/@nanobpm/process-explorer
 // hostile `<script>`. Safety is the console's job: every such value must be
 // rendered as escaped text, never as markup.
 
-const HOSTILE = '<script>alert("x")</script> java.util.List<String> at Foo.<init>';
+const HOSTILE =
+  '<script>alert("x")</script> java.util.List<String> at Foo.<init>';
 const ESCAPED = "&lt;script&gt;";
 
 const fmt: TraceTimeFmt = {
@@ -72,13 +73,17 @@ const trace: InstanceTrace = {
 } as InstanceTrace;
 
 test("incident reason renders a <script> error message as text", () => {
-  const html = renderToStaticMarkup(createElement(IncidentReason, { reason: HOSTILE }));
+  const html = renderToStaticMarkup(
+    createElement(IncidentReason, { reason: HOSTILE }),
+  );
   assert.ok(!html.includes("<script"), html);
   assert.ok(html.includes(ESCAPED), html);
 });
 
 test("trace incident and job views render <script> free text as text", () => {
-  const html = renderToStaticMarkup(createElement(TraceTimeline, { trace, fmt }));
+  const html = renderToStaticMarkup(
+    createElement(TraceTimeline, { trace, fmt }),
+  );
   assert.ok(!html.includes("<script"), html);
   assert.ok(html.includes(ESCAPED), html);
 });
@@ -86,11 +91,14 @@ test("trace incident and job views render <script> free text as text", () => {
 // Defect-class guard: raw-HTML injection is confined to the one sanitised
 // markdown renderer; no other console/explorer component may bypass React's
 // text escaping.
-const RAW_HTML_ALLOWED = new Set(["console/src/components/MarkdownPreview.tsx"]);
+const RAW_HTML_ALLOWED = new Set([
+  "console/src/components/MarkdownPreview.tsx",
+]);
 
 function sources(dir: string, out: string[] = []): string[] {
   for (const name of readdirSync(dir)) {
-    if (name === "node_modules" || name === "gen" || name === "gen-c8") continue;
+    if (name === "node_modules" || name === "gen" || name === "gen-c8")
+      continue;
     const p = join(dir, name);
     if (statSync(p).isDirectory()) sources(p, out);
     else if (/\.tsx?$/.test(name) && !/\.test\.tsx?$/.test(name)) out.push(p);
@@ -100,7 +108,10 @@ function sources(dir: string, out: string[] = []): string[] {
 
 test("dangerouslySetInnerHTML is confined to the sanitised markdown renderer", () => {
   const root = join(import.meta.dirname, "../../..");
-  const offenders = [join(root, "console/src"), join(root, "process-explorer/src")]
+  const offenders = [
+    join(root, "console/src"),
+    join(root, "process-explorer/src"),
+  ]
     .flatMap((d) => sources(d))
     .filter((p) => /dangerouslySetInnerHTML\s*=/.test(readFileSync(p, "utf8")))
     .map((p) => relative(root, p))
