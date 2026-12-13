@@ -34,6 +34,7 @@ on:
       - '.github/workflows/zeebe-fuzz-nightly.yml'
       - 'formal/traces/fuzz/**'
       - 'formal/traces/capture.sh'
+      - '.github/workflows/zeebe-traces-cache.yml'
       - 'formal/traces/capture/**'
 
 permissions:
@@ -45,7 +46,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Warms the pinned capture cache in its own job (#2693): the job below
+  # restores it offline and never builds Zeebe cold.
+  warm:
+    uses: ./.github/workflows/zeebe-traces-cache.yml
   sweep:
+    needs: warm
     name: zeebe-fuzz (nano vs pinned Zeebe, rotating seeds)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -79,7 +85,10 @@ jobs:
       # into: restoring the build stamp + `.nano-traces-classpath` without
       # ~/.m2 makes capture.sh skip Maven and hand javac missing JAR paths.
       # The `-m2` key suffix invalidates older caches that lacked ~/.m2.
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # RESTORE-ONLY (#2693): only zeebe-traces-cache.yml warms and saves this
+      # cache, and NANO_TRACES_OFFLINE=1 makes capture.sh fail with a distinct
+      # "cache miss" instead of a cold build that needs Maven Central.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cache/nano-zeebe-traces
@@ -102,6 +111,7 @@ jobs:
       - name: Sweep
         env:
           ZEEBE_TRACES_JAVA_HOME: ${{ env.JAVA_HOME }}
+          NANO_TRACES_OFFLINE: '1'
           GH_TOKEN: ${{ github.token }}
           SEEDS: ${{ steps.seeds.outputs.seeds }}
         run: |

@@ -42,6 +42,7 @@ on:
       - 'formal/tla/conformance/**'
       - 'formal/traces/conformance/**'
       - 'formal/traces/capture.sh'
+      - '.github/workflows/zeebe-traces-cache.yml'
       - 'formal/traces/capture/**'
       - 'formal/traces/normaliser.json'
       - 'formal/corpus/**'
@@ -56,7 +57,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Warms the pinned capture cache in its own job (#2693): the job below
+  # restores it offline and never builds Zeebe cold.
+  warm:
+    uses: ./.github/workflows/zeebe-traces-cache.yml
   conformance:
+    needs: warm
     name: zeebe-conformance (pinned Zeebe traces vs ZeebeTokenFlow.tla)
     runs-on: ubuntu-24.04
     timeout-minutes: 300
@@ -81,7 +87,10 @@ jobs:
       # The pinned camunda checkout + engine build, cached together with the
       # Maven repository its saved classpath points into (see
       # zeebe-fuzz-nightly.yml for why both).
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # RESTORE-ONLY (#2693): only zeebe-traces-cache.yml warms and saves this
+      # cache, and NANO_TRACES_OFFLINE=1 makes capture.sh fail with a distinct
+      # "cache miss" instead of a cold build that needs Maven Central.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cache/nano-zeebe-traces
@@ -94,6 +103,7 @@ jobs:
       - name: Validate Zeebe traces against ZeebeTokenFlow.tla
         env:
           ZEEBE_TRACES_JAVA_HOME: ${{ env.JAVA_HOME }}
+          NANO_TRACES_OFFLINE: '1'
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "::notice::bound $BOUND (each finding prints its complete repro: command)"

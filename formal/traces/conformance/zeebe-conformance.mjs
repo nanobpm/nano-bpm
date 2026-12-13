@@ -412,6 +412,9 @@ export function stage (root, cases) {
 function capture (root, log) {
   const r = run(path.join(TRACES_DIR, 'capture.sh'), [], { env: { ...process.env, NANO_TRACES_CAPTURE_DIR: root } })
   fs.writeFileSync(log, r.out)
+  // Exit 3 = capture.sh's NANO_TRACES_OFFLINE cache miss (#2693): an infra
+  // state with its own message, not a Zeebe capture failure.
+  if (r.code === 3) throw new Error(r.out.trim())
   if (r.code !== 0) throw new Error(`Zeebe capture failed — see ${log}`)
 }
 
