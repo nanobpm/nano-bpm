@@ -73,6 +73,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # @types/node tracks engines.node, moved by hand (#2696).
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types: [minor, patch]
@@ -81,6 +85,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # @types/node tracks engines.node, moved by hand (#2696).
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types: [minor, patch]
@@ -89,6 +97,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # @types/node tracks engines.node, moved by hand (#2696).
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types: [minor, patch]
@@ -97,6 +109,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # @types/node tracks engines.node, moved by hand (#2696).
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types: [minor, patch]
@@ -105,6 +121,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # @types/node tracks engines.node, moved by hand (#2696).
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types: [minor, patch]
@@ -113,6 +133,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # @types/node tracks engines.node, moved by hand (#2696).
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types: [minor, patch]
@@ -121,6 +145,10 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # @types/node tracks engines.node, moved by hand (#2696).
+    ignore:
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-and-patch:
         update-types: [minor, patch]
