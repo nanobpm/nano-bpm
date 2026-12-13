@@ -4848,6 +4848,7 @@ mod registry_tests {
                     with_lease: false,
                     credits: AtomicI64::new(5),
                     serves_tenant,
+                    caller: None,
                 }),
             );
         };
@@ -7050,6 +7051,8 @@ mod subscription_caller_tests {
                     fetch_variable: None,
                     timeout: None,
                     worker: None,
+                    tenant_ids: None,
+                    tenant_filter: None,
                 },
                 Channel::Client,
             ),
