@@ -2,7 +2,10 @@
 //! Camunda's identity processors' rejections, as one pure function of the
 //! identity state and the command.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use super::authz::AuthorizationPolicy;
+use super::permissions::AuthorizationResourceType;
 use super::policy_transition::{self, PolicyTransition};
 use super::Key;
 use super::{
@@ -204,6 +207,7 @@ fn validate_authorization(
     spec: &AuthorizationSpec,
     op: AuthorizationOp,
     local_users: bool,
+    index: Option<&AuthorizationIndex>,
 ) -> Result<(), IdentityRejection> {
     let verb = op.verb();
     require_id(
@@ -248,7 +252,10 @@ fn validate_authorization(
         )?,
     }
     if op == AuthorizationOp::Create {
-        reject_duplicate_authorization(state, spec)?;
+        match index {
+            Some(index) => reject_duplicate_authorization(spec, index.candidates(state, spec))?,
+            None => reject_duplicate_authorization(spec, state.authorizations.values())?,
+        }
     }
     if let Some(noun) =
         missing_authorization_entity(state, spec.owner_type, &spec.owner_id, local_users)
@@ -315,15 +322,97 @@ fn missing_resource_entity(
     missing_authorization_entity(state, owner, id, local_users)
 }
 
-fn reject_duplicate_authorization(
-    state: &IdentityState,
+/// The fields two duplicate authorizations share.
+type DuplicateKey = (
+    OwnerType,
+    String,
+    AuthorizationResourceType,
+    ResourceMatcher,
+);
+
+/// The authorizations of `state` grouped by owner type, owner id, resource
+/// type and resource matcher, the fields a duplicate must share (#2823). Initialization
+/// creates every configured grant in one command, so scanning the whole
+/// authorization set per grant would be quadratic; it keeps this index up to
+/// date instead. Keys are held in a [`BTreeSet`] so candidates come in key
+/// order, the order a full scan visits them (the same first duplicate wins).
+#[derive(Default)]
+struct AuthorizationIndex {
+    by_owner: BTreeMap<DuplicateKey, BTreeSet<Key>>,
+}
+
+impl AuthorizationIndex {
+    fn build(state: &IdentityState) -> Self {
+        let mut index = Self::default();
+        for a in state.authorizations.values() {
+            index.insert(a);
+        }
+        index
+    }
+
+    fn insert(&mut self, a: &Authorization) {
+        self.by_owner
+            .entry((
+                a.owner_type,
+                a.owner_id.clone(),
+                a.resource_type,
+                a.resource.clone(),
+            ))
+            .or_default()
+            .insert(a.key);
+    }
+
+    /// Folds one record. An update that moves an authorization to another
+    /// owner leaves a stale key under the old one; [`Self::candidates`]
+    /// resolves keys through the state, so a stale key is never a match.
+    fn apply(&mut self, record: &IdentityRecord) {
+        match record {
+            IdentityRecord::AuthorizationCreated(a) | IdentityRecord::AuthorizationUpdated(a) => {
+                self.insert(a)
+            }
+            IdentityRecord::AuthorizationDeleted(a) => {
+                if let Some(keys) = self.by_owner.get_mut(&(
+                    a.owner_type,
+                    a.owner_id.clone(),
+                    a.resource_type,
+                    a.resource.clone(),
+                )) {
+                    keys.remove(&a.key);
+                }
+            }
+            IdentityRecord::Synced(state) => *self = Self::build(state),
+            _ => {}
+        }
+    }
+
+    /// The authorizations of `state` that may duplicate `spec`, in key order.
+    fn candidates<'a>(
+        &'a self,
+        state: &'a IdentityState,
+        spec: &AuthorizationSpec,
+    ) -> impl Iterator<Item = &'a Authorization> + 'a {
+        self.by_owner
+            .get(&(
+                spec.owner_type,
+                spec.owner_id.clone(),
+                spec.resource_type,
+                spec.resource.clone(),
+            ))
+            .into_iter()
+            .flatten()
+            .filter_map(|k| state.authorizations.get(k))
+    }
+}
+
+fn reject_duplicate_authorization<'a>(
     spec: &AuthorizationSpec,
+    candidates: impl Iterator<Item = &'a Authorization>,
 ) -> Result<(), IdentityRejection> {
     let resource_id = match &spec.resource {
         ResourceMatcher::Any => "*",
         ResourceMatcher::Id(id) | ResourceMatcher::Property(id) => id.as_str(),
     };
-    for a in state.authorizations.values() {
+    for a in candidates {
         if a.owner_type == spec.owner_type
             && a.owner_id == spec.owner_id
             && a.resource_type == spec.resource_type
@@ -439,6 +528,18 @@ pub(super) fn decide(
     command: &IdentityCommand,
     local_users: bool,
     mint: &mut dyn FnMut() -> Key,
+) -> Result<Vec<IdentityRecord>, IdentityRejection> {
+    decide_indexed(state, command, local_users, mint, None)
+}
+
+/// [`decide`], finding duplicate authorizations through `index` (which must
+/// reflect `state`) when given, instead of scanning every authorization.
+fn decide_indexed(
+    state: &IdentityState,
+    command: &IdentityCommand,
+    local_users: bool,
+    mint: &mut dyn FnMut() -> Key,
+    index: Option<&AuthorizationIndex>,
 ) -> Result<Vec<IdentityRecord>, IdentityRejection> {
     match command {
         IdentityCommand::CreateUser {
@@ -598,7 +699,7 @@ pub(super) fn decide(
             Ok(out)
         }
         IdentityCommand::CreateAuthorization(spec) => {
-            validate_authorization(state, spec, AuthorizationOp::Create, local_users)?;
+            validate_authorization(state, spec, AuthorizationOp::Create, local_users, index)?;
             Ok(vec![IdentityRecord::AuthorizationCreated(Authorization {
                 key: mint(),
                 owner_type: spec.owner_type,
@@ -617,7 +718,7 @@ pub(super) fn decide(
                     "Expected to update authorization with key {authorization_key}, but an authorization with this key does not exist"
                 )));
             }
-            validate_authorization(state, spec, AuthorizationOp::Update, local_users)?;
+            validate_authorization(state, spec, AuthorizationOp::Update, local_users, index)?;
             Ok(vec![IdentityRecord::AuthorizationUpdated(Authorization {
                 key: *authorization_key,
                 owner_type: spec.owner_type,
@@ -866,18 +967,23 @@ fn initialize(
         commands.push(IdentityCommand::CreateAuthorization(a.clone()));
     }
     let mut scratch = state.clone();
+    let mut index = AuthorizationIndex::build(&scratch);
     let mut out = Vec::new();
     for c in &commands {
-        let records = decide(&scratch, c, local_users, mint).map_err(|r| IdentityRejection {
-            kind: r.kind,
-            message: format!(
-                "Expected to initialize identity, but {}: {}",
-                c.name(),
-                r.message
-            ),
-        })?;
+        let records =
+            decide_indexed(&scratch, c, local_users, mint, Some(&index)).map_err(|r| {
+                IdentityRejection {
+                    kind: r.kind,
+                    message: format!(
+                        "Expected to initialize identity, but {}: {}",
+                        c.name(),
+                        r.message
+                    ),
+                }
+            })?;
         for r in &records {
             scratch.apply(r);
+            index.apply(r);
         }
         out.extend(records);
     }
@@ -918,5 +1024,135 @@ mod enforcement_transition_tests {
                 );
             }
         }
+    }
+}
+
+/// The authorization index of initialization (#2823).
+#[cfg(test)]
+mod authorization_index_tests {
+    use proptest::prelude::*;
+
+    use super::super::PermissionType;
+    use super::*;
+
+    fn spec(owner: usize, rt: usize, resource: usize, perms: usize) -> AuthorizationSpec {
+        let resource_type = [
+            AuthorizationResourceType::ProcessDefinition,
+            AuthorizationResourceType::Resource,
+        ][rt % 2];
+        let supported = resource_type.supported();
+        let mut permissions = BTreeSet::new();
+        for (i, p) in supported.iter().take(3).enumerate() {
+            if perms & (1 << i) != 0 {
+                permissions.insert(*p);
+            }
+        }
+        if permissions.is_empty() {
+            permissions.insert(supported[0]);
+        }
+        AuthorizationSpec {
+            owner_type: [OwnerType::Client, OwnerType::Tenant][owner % 2],
+            owner_id: format!("o{}", owner % 3),
+            resource_type,
+            resource: if resource.is_multiple_of(2) {
+                ResourceMatcher::Any
+            } else {
+                ResourceMatcher::Id(format!("r{resource}"))
+            },
+            permissions,
+        }
+    }
+
+    /// Runs `commands` in order through either path, folding the accepted
+    /// records; returns every decision.
+    fn run(
+        commands: &[IdentityCommand],
+        indexed: bool,
+    ) -> Vec<Result<Vec<IdentityRecord>, IdentityRejection>> {
+        let mut state = IdentityState::default();
+        let mut index = AuthorizationIndex::build(&state);
+        let mut next = 0;
+        let mut out = Vec::new();
+        for c in commands {
+            let mut mint = || {
+                next += 1;
+                next
+            };
+            let r = if indexed {
+                decide_indexed(&state, c, false, &mut mint, Some(&index))
+            } else {
+                decide(&state, c, false, &mut mint)
+            };
+            if let Ok(records) = &r {
+                for rec in records {
+                    state.apply(rec);
+                    index.apply(rec);
+                }
+            }
+            out.push(r);
+        }
+        out
+    }
+
+    proptest! {
+        /// The index finds exactly the duplicates (and the same first one,
+        /// so the same rejection message) a full scan does, across creates,
+        /// owner-moving updates and deletes.
+        #[test]
+        fn indexed_duplicate_check_matches_full_scan(
+            ops in proptest::collection::vec((0usize..3, 0usize..6, 0usize..2, 0usize..4, 0usize..8, 1u64..6), 0..40)
+        ) {
+            let commands: Vec<IdentityCommand> = ops
+                .iter()
+                .map(|&(op, owner, rt, resource, perms, key)| {
+                    let s = spec(owner, rt, resource, perms);
+                    match op {
+                        0 => IdentityCommand::CreateAuthorization(s),
+                        1 => IdentityCommand::UpdateAuthorization { authorization_key: key, spec: s },
+                        _ => IdentityCommand::DeleteAuthorization { authorization_key: key },
+                    }
+                })
+                .collect();
+            prop_assert_eq!(run(&commands, true), run(&commands, false));
+        }
+    }
+
+    /// Initialization of 10k grants creates them all, plus a duplicate at
+    /// the end is still rejected (the index sees every earlier grant).
+    #[test]
+    fn initialize_ten_thousand_grants() {
+        let grant = |i: usize| AuthorizationSpec {
+            owner_type: OwnerType::Client,
+            owner_id: format!("client-{}", i % 100),
+            resource_type: AuthorizationResourceType::ProcessDefinition,
+            resource: ResourceMatcher::Id(format!("process-{i}")),
+            permissions: BTreeSet::from([PermissionType::ReadProcessDefinition]),
+        };
+        let mut init = IdentityInitialization {
+            authorizations: (0..10_000).map(grant).collect(),
+            ..Default::default()
+        };
+        let mut next = 0;
+        let mut mint = || {
+            next += 1;
+            next
+        };
+        let records = initialize(&IdentityState::default(), &init, false, &mut mint)
+            .expect("distinct grants initialize");
+        let mut state = IdentityState::default();
+        for r in &records {
+            state.apply(r);
+        }
+        let configured = state
+            .authorizations
+            .values()
+            .filter(|a| a.owner_id.starts_with("client-"))
+            .count();
+        assert_eq!(configured, 10_000);
+
+        init.authorizations.push(grant(4_242));
+        let err = initialize(&IdentityState::default(), &init, false, &mut mint)
+            .expect_err("a duplicate grant fails initialization");
+        assert_eq!(err.kind, RejectionKind::AlreadyExists);
     }
 }
