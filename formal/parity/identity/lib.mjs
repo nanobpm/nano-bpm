@@ -123,10 +123,14 @@ export function authHeader(actor, actors) {
  * No retries: a step that needs the read model to catch up says so with
  * `until` (a bounded poll on a *condition*, not a retry of a failure).
  */
-export async function playScenario(scenario, backend, { run, actors, bpmn, pollMs = 250, pollLimit = 40 }) {
+export async function playScenario(scenario, backend, { run, actors, bpmn, pollMs = 250, pollLimit = 40, requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS }) {
   const ctx = newContext(run);
   const records = [];
   const setupFailures = [];
+  // A request that errors or misses its deadline (`requestTimeoutMs`, covering
+  // the response body too) ends the scenario on this backend. It is reported,
+  // never retried, and never blocks the rest of the run.
+  const requestErrors = [];
   const resolvedActors = substitute(actors, ctx.vars);
   for (let i = 0; i < scenario.steps.length; i++) {
     const step = scenario.steps[i];
@@ -152,9 +156,20 @@ export async function playScenario(scenario, backend, { run, actors, bpmn, pollM
     let untilMet = !step.until;
     let unexpected = false;
     for (let attempt = 0; ; attempt++) {
-      const res = await backend.fetch(url, init);
-      status = res.status;
-      const text = await res.text();
+      let text;
+      try {
+        const res = await backend.fetch(url, { ...init, signal: AbortSignal.timeout(requestTimeoutMs) });
+        status = res.status;
+        text = await res.text();
+      } catch (err) {
+        const timedOut = err?.name === 'TimeoutError' || err?.cause?.name === 'TimeoutError';
+        requestErrors.push({
+          step: label,
+          problem: timedOut ? `request timed out after ${requestTimeoutMs} ms` : `request failed: ${err?.message ?? err}`,
+          timedOut,
+        });
+        return { backend: backend.name, records, setupFailures, requestErrors };
+      }
       try {
         body = text === '' ? null : JSON.parse(text);
       } catch {
@@ -202,8 +217,11 @@ export async function playScenario(scenario, backend, { run, actors, bpmn, pollM
     if (step.compare === false) continue;
     records.push({ step: label, status, body: normalise(bodyView(body, step), ctx) });
   }
-  return { backend: backend.name, records, setupFailures };
+  return { backend: backend.name, records, setupFailures, requestErrors };
 }
+
+/** Per-request deadline (ms) when the caller sets none. */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
 
 /** Statuses a bounded poll may wait through (see `playScenario`). */
 export function pollableStatus(until, status) {
