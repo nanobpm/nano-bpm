@@ -1,0 +1,71 @@
+# Warms the pinned Zeebe capture cache (#2693).
+#
+# formal/traces/capture.sh needs the pinned camunda checkout, its engine build
+# and the Maven repository its saved classpath points into. Building that cold
+# fetches from Maven Central; doing it inside a check made the check depend on
+# the network (a core-extension POM fetch failure turned
+# zeebe-conformance red, #2693 / #2286). So this workflow is the ONLY writer of
+# the `zeebe-traces-m2-<pin hash>` cache; the conformance/fuzz jobs only
+# restore it and run capture.sh with NANO_TRACES_OFFLINE=1, which fails with a
+# distinct "cache miss" message rather than building cold.
+#
+# No retries: a failed warm is a visible failure of THIS workflow, not of a check.
+
+name: Zeebe traces cache (warm)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'formal/parity/zeebe-pin.json'
+      - 'formal/traces/capture.sh'
+      - '.github/workflows/zeebe-traces-cache.yml'
+  workflow_dispatch:
+  # zeebe-conformance-nightly.yml and zeebe-fuzz-nightly.yml call this as their
+  # first job (`needs: warm`), so a pin-bump PR or an evicted cache is warmed in
+  # this separately-named job, never inside the check itself.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  warm:
+    name: warm zeebe-traces cache
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - id: restore
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/nano-zeebe-traces
+            ~/.m2/repository
+          key: zeebe-traces-m2-${{ hashFiles('formal/parity/zeebe-pin.json') }}
+      - name: Build the pinned Zeebe engine (cold path, network allowed)
+        if: steps.restore.outputs.cache-hit != 'true'
+        env:
+          ZEEBE_TRACES_JAVA_HOME: ${{ env.JAVA_HOME }}
+        # `test` compiles and unit-tests the harness against the fresh build.
+        run: formal/traces/capture.sh test
+      - name: The warmed cache satisfies an offline capture
+        if: steps.restore.outputs.cache-hit != 'true'
+        env:
+          ZEEBE_TRACES_JAVA_HOME: ${{ env.JAVA_HOME }}
+          NANO_TRACES_OFFLINE: '1'
+        run: formal/traces/capture.sh test
+      - if: steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/nano-zeebe-traces
+            ~/.m2/repository
+          key: zeebe-traces-m2-${{ hashFiles('formal/parity/zeebe-pin.json') }}

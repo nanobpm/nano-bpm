@@ -1,0 +1,77 @@
+// Guards #2693: a Zeebe capture in CI must never depend on a live Maven
+// Central fetch. capture.sh's NANO_TRACES_OFFLINE=1 turns every cold-build
+// precondition into a distinct "cache miss" (exit 3), and the consumer
+// workflows only RESTORE the cache that zeebe-traces-cache.yml alone writes.
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const repo = path.resolve(here, '../../..')
+const capture = path.join(repo, 'formal/traces/capture.sh')
+const sha = JSON.parse(fs.readFileSync(path.join(repo, 'formal/parity/zeebe-pin.json'), 'utf8')).sha
+
+function offline (setup) {
+  const cache = fs.mkdtempSync(path.join(os.tmpdir(), 'nano-traces-offline-'))
+  try {
+    const src = path.join(cache, `camunda-${sha}`)
+    setup?.(src)
+    const r = spawnSync(capture, [], {
+      encoding: 'utf8',
+      env: { ...process.env, NANO_TRACES_OFFLINE: '1', NANO_TRACES_CACHE: cache, ZEEBE_TRACES_JAVA_HOME: '/nonexistent-jdk' }
+    })
+    return r
+  } finally {
+    fs.rmSync(cache, { recursive: true, force: true })
+  }
+}
+
+test('empty cache: distinct cache miss, no clone', () => {
+  const r = offline()
+  assert.equal(r.status, 3, r.stderr)
+  assert.match(r.stderr, /cache miss — no pinned camunda checkout/)
+  assert.match(r.stderr, /zeebe-traces-cache\.yml/)
+})
+
+test('built checkout without its Maven repository: cache miss on the classpath', () => {
+  const r = offline((src) => {
+    fs.mkdirSync(path.join(src, '.git'), { recursive: true })
+    fs.writeFileSync(path.join(src, '.nano-traces-built'), '')
+    fs.writeFileSync(path.join(src, '.nano-traces-classpath'), '/nonexistent/.m2/a.jar:/nonexistent/.m2/b.jar')
+  })
+  assert.equal(r.status, 3, r.stderr)
+  assert.match(r.stderr, /classpath entry missing from the Maven repository: \/nonexistent\/\.m2\/a\.jar/)
+})
+
+test('unbuilt checkout: cache miss, not a cold Maven build', () => {
+  const r = offline((src) => fs.mkdirSync(path.join(src, '.git'), { recursive: true }))
+  assert.equal(r.status, 3, r.stderr)
+  assert.match(r.stderr, /engine build is absent/)
+})
+
+// The defect class: any workflow that runs capture.sh with the read/write
+// cache action (or without NANO_TRACES_OFFLINE) brings the network back into
+// the check. Only the warmer may save the zeebe-traces cache.
+test('only zeebe-traces-cache.yml writes the zeebe-traces cache; capture runs offline elsewhere', () => {
+  const dir = path.join(repo, '.github/workflows')
+  const warmer = 'zeebe-traces-cache.yml'
+  let consumers = 0
+  for (const f of fs.readdirSync(dir).filter((f) => f.endsWith('.yml'))) {
+    const y = fs.readFileSync(path.join(dir, f), 'utf8')
+    if (!y.includes('zeebe-traces-m2-')) continue
+    const writers = [...y.matchAll(/uses: actions\/cache(\/save)?@[^\n]*\n\s+with:\n\s+path: \|\n\s+~\/\.cache\/nano-zeebe-traces/g)]
+    if (f === warmer) {
+      assert.ok(writers.length > 0, `${f} must save the cache`)
+      continue
+    }
+    consumers++
+    assert.equal(writers.length, 0, `${f} must only restore the zeebe-traces cache (actions/cache/restore)`)
+    assert.match(y, /NANO_TRACES_OFFLINE: '1'/, `${f} must run capture.sh offline`)
+    assert.match(y, /uses: \.\/\.github\/workflows\/zeebe-traces-cache\.yml/, `${f} must warm via the warmer job`)
+  }
+  assert.ok(consumers >= 2, 'expected the conformance and fuzz workflows')
+})
