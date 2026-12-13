@@ -304,6 +304,12 @@ pub fn open_sealed_until(segment: &Path, deadline: Option<std::time::Instant>) -
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .ok()?;
+    // One read snapshot from validation through every later lookup (#2677):
+    // a row another connection deletes or moves after validation must not
+    // turn a lookup into a trusted complete miss. A deferred transaction
+    // takes its snapshot at the first read below and holds it until the
+    // connection drops (which rolls it back).
+    conn.execute_batch("BEGIN DEFERRED").ok()?;
     if let Some(deadline) = deadline {
         if std::time::Instant::now() >= deadline {
             return None;
@@ -478,6 +484,10 @@ impl Sealed {
         loop {
             let row = match rows.next() {
                 Ok(Some(row)) => row,
+                // A short indexed query can reach EOF without a progress
+                // callback after the deadline: never report a complete
+                // miss past it.
+                Ok(None) if expired() => return Err(timed_out()),
                 Ok(None) => break,
                 Err(_) if expired() => return Err(timed_out()),
                 Err(e) => return Err(sql(e)),

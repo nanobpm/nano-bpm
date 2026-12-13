@@ -1111,8 +1111,23 @@ pub(crate) fn record_text(body: &str) -> &str {
 pub fn read_segment_until(
     path: &Path,
     max_record_bytes: usize,
-    mut tick: impl FnMut(Tick) -> std::ops::ControlFlow<()>,
+    tick: impl FnMut(Tick) -> std::ops::ControlFlow<()>,
     mut on_record: impl FnMut(nanobpmn_read_model::ArchivedInstance) -> std::ops::ControlFlow<()>,
+) -> io::Result<ReadReport> {
+    read_segment_indexed(path, max_record_bytes, tick, |_, rec| on_record(rec))
+}
+
+/// [`read_segment_until`] that also hands `on_record` the record's ordinal:
+/// its 0-based position among the segment's non-blank lines, counting the
+/// corrupt and over-long ones that were skipped (#2677). That is the position
+/// the sealed sidecar stores as `ord`, and the one the manifest's per-batch
+/// counts date, so a size cap that skips a record never shifts a later
+/// record onto an earlier batch.
+pub fn read_segment_indexed(
+    path: &Path,
+    max_record_bytes: usize,
+    mut tick: impl FnMut(Tick) -> std::ops::ControlFlow<()>,
+    mut on_record: impl FnMut(u64, nanobpmn_read_model::ArchivedInstance) -> std::ops::ControlFlow<()>,
 ) -> io::Result<ReadReport> {
     use std::io::BufRead;
     let file = File::open(path)?;
@@ -1180,8 +1195,9 @@ pub fn read_segment_until(
             if !text.is_empty() {
                 match nanobpmn_read_model::decode_archive_record(text) {
                     Ok(rec) => {
+                        let ord = report.records.saturating_add(report.corrupt);
                         report.records += 1;
-                        if on_record(rec).is_break() {
+                        if on_record(ord, rec).is_break() {
                             break;
                         }
                     }
