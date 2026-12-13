@@ -1145,6 +1145,16 @@ impl<'a> Parser<'a> {
                     ));
                 }
             }
+            // #2773: a targeted compensation throw must name a declared activity,
+            // caught here rather than only after XML export.
+            if let Some(activity) = el.kind.compensation_activity_ref() {
+                if !elements.contains_key(activity) {
+                    return Err(format!(
+                        "compensation throw '{}' targets unknown activity '{activity}'",
+                        el.id
+                    ));
+                }
+            }
             if let Some(parent) = &el.parent {
                 if !elements.contains_key(parent) {
                     return Err(format!(
@@ -2027,6 +2037,15 @@ mod tests {
         let e = ir_to_definition("process \"p\" {\n start S\n startEvent S\n S -> Ghost\n}")
             .unwrap_err();
         assert!(e.contains("unknown element 'Ghost'"), "{e}");
+        // #2773: targeted compensation throw naming an undeclared activity.
+        let e = ir_to_definition(
+            "process \"p\" {\n start S\n startEvent S\n compensationActivityThrowEvent C { activityRef Ghost }\n S -> C\n}",
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("compensation throw 'C' targets unknown activity 'Ghost'"),
+            "{e}"
+        );
         // Start event not declared.
         let e = ir_to_definition("process \"p\" {\n start Missing\n endEvent E\n}").unwrap_err();
         assert!(e.contains("start event 'Missing'"), "{e}");
