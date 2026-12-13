@@ -26,6 +26,9 @@ export type Key = string;
 
 // ---------------------------------------------------------------- client → server
 
+/** Tenant-scoping strategy of a subscription (REST `TenantFilterEnum`). */
+export type TenantFilter = 'PROVIDED' | 'ASSIGNED';
+
 /** Opt into job push for a type, granting an initial credit batch. */
 export interface SubscribeFrame {
   type: 'subscribe';
@@ -46,6 +49,13 @@ export interface SubscribeFrame {
   timeout?: number | null;
   /** Worker name recorded on activation. */
   worker?: string | null;
+  /**
+   * Tenants whose jobs this subscription receives (REST `tenantIds`). Omitted
+   * or empty means the default tenant; read only under `tenantFilter: 'PROVIDED'`.
+   */
+  tenantIds?: string[] | null;
+  /** Tenant-scoping strategy (REST `tenantFilter`, default `'PROVIDED'`). */
+  tenantFilter?: TenantFilter;
 }
 
 /** Replenish job-push demand for a type. */
