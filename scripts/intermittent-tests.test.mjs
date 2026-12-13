@@ -654,6 +654,19 @@ test("classify: a guard whose source names a sibling of a changed file is the ch
   assert.deepEqual(referencedPaths('x("../formal/kani/check.sh")'), ["formal/kani/check.sh"]);
 });
 
+test("classify: a kani harness added under server/crates is the registry guard's own red", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/47987126101 (#2596): the PR added
+  // cluster_tls kani harnesses in server/crates/nano-server-net without registering them in
+  // formal/kani/check.sh. The guard scans `../server/crates`, so the change is its subject.
+  const [t] = parseNextestLog("FAIL [ 0.2s] nanobpmn-engine-core::kani_harness_registry every_kani_harness_is_registered_in_check_sh");
+  const repoFiles = ["engine-core/tests/kani_harness_registry.rs", "formal/kani/check.sh"];
+  const source = readFileSync(new URL("../engine-core/tests/kani_harness_registry.rs", import.meta.url), "utf8");
+  const changed = ["server/crates/nano-server-net/src/cluster_tls_kernel.rs"];
+  assert.equal(classify(t, changed).intermittent, true, "name-only: no tie");
+  assert.equal(classify(t, changed, { repoFiles, source }).intermittent, false);
+  assert.equal(classify(t, ["console/src/App.tsx"], { repoFiles, source }).intermittent, true);
+});
+
 test("nextest log: coloured FAIL lines keep their binary id, and the echoed libtest line is not a second test", () => {
   // https://github.com/nanobpm/nano-bpm/actions/runs/47721985518 (#2596 tracked the bare name)
   // and https://github.com/nanobpm/nano-bpm/actions/runs/47243175887 (#2543 + #2544: one failure, two issues).
