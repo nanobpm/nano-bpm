@@ -29,10 +29,11 @@ permissions:
   contents: read
 
 concurrency:
-  # PR runs are keyed by head SHA (#2768): a second run on the SAME head (e.g.
-  # `opened` then `ready_for_review`) queues instead of cancelling the first,
-  # whose CANCELLED checks would otherwise stay on the PR and block the merge.
-  group: ${{ github.event_name == 'pull_request' && format('dependency-audit-pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || format('dependency-audit-{0}', github.ref) }}
+  # PR runs get one group per run (#2768): a duplicate run on the same head
+  # (e.g. `opened` then `ready_for_review`) never cancels the first, running or
+  # pending (GitHub keeps only one pending run per group and replaces it), so no
+  # CANCELLED check stays on the PR to block the merge.
+  group: ${{ github.event_name == 'pull_request' && format('dependency-audit-pr-{0}-{1}', github.event.pull_request.number, github.run_id) || format('dependency-audit-{0}', github.ref) }}
   cancel-in-progress: ${{ github.event_name != 'pull_request' }}
 
 jobs:

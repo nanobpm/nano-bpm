@@ -56,11 +56,11 @@ on:
       - rust-toolchain.toml
 
 concurrency:
-  # Releases serialize on one group; PR dry runs get a per-PR, per-head-SHA
-  # group, so they never queue behind (or block) a release, and a duplicate run
-  # on the same head queues rather than cancelling (#2768): a CANCELLED check
-  # left on the PR blocks the merge.
-  group: ${{ github.event_name == 'pull_request' && format('publish-c8ctl-binaries-pr-{0}-{1}', github.event.pull_request.number, github.event.pull_request.head.sha) || 'publish-c8ctl-binaries' }}
+  # Releases serialize on one group; PR dry runs get a per-run group, so
+  # they never queue behind (or block) a release, and a duplicate run on the same
+  # head never cancels or replaces another, running or pending (#2768): a
+  # CANCELLED check left on the PR blocks the merge.
+  group: ${{ github.event_name == 'pull_request' && format('publish-c8ctl-binaries-pr-{0}-{1}', github.event.pull_request.number, github.run_id) || 'publish-c8ctl-binaries' }}
   cancel-in-progress: false
 
 permissions:

@@ -599,23 +599,31 @@ test('no workflow or action uses malformed ${{{{ expressions or shell eval', () 
 
 /**
  * Concurrency rule (#2768): a workflow triggered by `pull_request` must not let
- * its top-level concurrency cancel PR runs: `cancel-in-progress` must be
- * `false` or gated on non-PR events. This guard checks only that; it does not
- * check the group key (keying it on `github.event.pull_request.head.sha` keeps
- * distinct heads from queueing, but some heavy workflows queue per PR on
- * purpose). Otherwise a second run on the same head
- * (`opened` then `ready_for_review`, or a draft toggle) cancels the first, and
- * its CANCELLED checks stay on the PR and block the merge loop.
+ * its top-level concurrency cancel PR runs, running or pending.
+ * - `cancel-in-progress` must be exactly `false` or exactly the known-safe
+ *   `${{ github.event_name != 'pull_request' }}`. Anything else (e.g.
+ *   `${{ github.event_name != 'pull_request' || true }}`) fails closed.
+ * - The group must not be keyed by `github.event.pull_request.head.sha`: GitHub
+ *   keeps only one pending run per group, so a third run on the same head
+ *   replaces (cancels) the pending second one. Key per-run (`github.run_id`)
+ *   instead. Groups keyed only by PR number are a deliberate per-PR queue for
+ *   heavy workflows and are allowed.
+ * Otherwise a duplicate run on the same head (`opened` then `ready_for_review`,
+ * or a draft toggle) is cancelled, and its CANCELLED checks block the merge.
  */
+const SAFE_CANCEL = new Set(['false', "${{ github.event_name != 'pull_request' }}"]);
 export function prConcurrencyViolations(name, text) {
   if (!/^on:[\s\S]*?^\s+pull_request:/m.test(text)) return [];
   const m = text.match(/^concurrency:\n((?:[ \t]+.*\n|[ \t]*\n)*)/m);
   if (!m) return [];
   const block = m[1];
   const cancel = ((block.match(/^\s+cancel-in-progress:\s*(.+)$/m) || [])[1] || 'false').trim();
-  const cancelsPr = cancel === 'true' || (cancel !== 'false' && !/github\.event_name\s*!=\s*'pull_request'/.test(cancel));
+  const group = ((block.match(/^\s+group:\s*(.+)$/m) || [])[1] || '').trim();
   const bad = [];
-  if (cancelsPr) bad.push(`${name}: cancel-in-progress (${cancel}) can cancel pull_request runs`);
+  if (!SAFE_CANCEL.has(cancel)) bad.push(`${name}: cancel-in-progress (${cancel}) can cancel pull_request runs`);
+  if (/github\.event\.pull_request\.head\.sha/.test(group)) {
+    bad.push(`${name}: concurrency group keyed by head SHA lets a newer run replace a pending one; key PR runs by github.run_id`);
+  }
   return bad;
 }
 
@@ -634,7 +642,22 @@ test('the PR-concurrency guard flags PR-cancelling concurrency and accepts non-c
     1,
   );
   assert.deepEqual(
-    prConcurrencyViolations('c', `${on}concurrency:\n  group: x-\${{ github.event.pull_request.head.sha }}\n  cancel-in-progress: \${{ github.event_name != 'pull_request' }}\n`),
+    prConcurrencyViolations('c', `${on}concurrency:\n  group: x-\${{ github.run_id }}\n  cancel-in-progress: \${{ github.event_name != 'pull_request' }}\n`),
+    [],
+  );
+  // Fail closed on an expression that merely contains the safe clause.
+  assert.equal(
+    prConcurrencyViolations('e', `${on}concurrency:\n  group: x-\${{ github.run_id }}\n  cancel-in-progress: \${{ github.event_name != 'pull_request' || true }}\n`).length,
+    1,
+  );
+  // Head-SHA keying lets a third run replace the pending second run.
+  assert.equal(
+    prConcurrencyViolations('f', `${on}concurrency:\n  group: x-\${{ github.event.pull_request.head.sha }}\n  cancel-in-progress: false\n`).length,
+    1,
+  );
+  // A per-PR queue (heavy workflows) is allowed.
+  assert.deepEqual(
+    prConcurrencyViolations('g', `${on}concurrency:\n  group: x-\${{ github.event.pull_request.number || 'main' }}\n  cancel-in-progress: false\n`),
     [],
   );
   assert.deepEqual(prConcurrencyViolations('d', `on:\n  push:\nconcurrency:\n  group: x\n  cancel-in-progress: true\n`), []);
