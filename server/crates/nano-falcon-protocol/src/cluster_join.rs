@@ -356,6 +356,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_CALLER_ATTRIBUTION,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
+    FEATURE_LEADER_QUORUM_PROBE,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.
@@ -882,5 +883,39 @@ mod peer_publish_buffering_tests {
     fn peer_publish_buffering_is_distinct_and_advertised() {
         assert_ne!(FEATURE_PEER_PUBLISH_BUFFERING, FEATURE_MESSAGE_BUFFERING);
         assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_PEER_PUBLISH_BUFFERING));
+    }
+}
+
+#[cfg(test)]
+mod advertised_features_tests {
+    use super::*;
+
+    /// #2925 review: a `FEATURE_*` capability declared but missing from
+    /// [`LOCAL_CLUSTER_FEATURES`] is never advertised, so same-version peers
+    /// treat each other as lacking it (`leader-quorum-probe-v1` made every
+    /// follower's `/v2/status` 503). Guard the class: every `pub const
+    /// FEATURE_*` declared in this module must be advertised.
+    #[test]
+    fn every_declared_feature_is_advertised() {
+        let src = include_str!("cluster_join.rs");
+        let mut declared = 0usize;
+        for line in src.lines() {
+            let Some(rest) = line.strip_prefix("pub const FEATURE_") else {
+                continue;
+            };
+            let Some((_, value)) = rest.split_once("= \"") else {
+                continue;
+            };
+            let Some((value, _)) = value.split_once('"') else {
+                continue;
+            };
+            declared += 1;
+            assert!(
+                LOCAL_CLUSTER_FEATURES.contains(&value),
+                "feature {value} is declared but not in LOCAL_CLUSTER_FEATURES"
+            );
+        }
+        assert!(declared > 0, "no FEATURE_ consts found; scanner is broken");
+        assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_LEADER_QUORUM_PROBE));
     }
 }
