@@ -3641,6 +3641,11 @@ pub struct ReadStore {
     /// acquires it per delete chunk) that neither side is starved; reads
     /// (`page_stats`, request-handler queries) never take it.
     write_lock: Mutex<()>,
+    /// Last active-instance count read under `conn` (#2836). Republished after
+    /// every export commit and every blocking count, so `GET /metrics` can
+    /// report it via [`Self::active_instance_count_nonblocking`] without
+    /// queueing behind an export batch that holds `conn`.
+    active_count_snapshot: std::sync::atomic::AtomicUsize,
     /// The shard's on-disk path (None for `:memory:`). Retained so the decoupled
     /// adaptive pruner can open its own second connection to the same WAL file and
     /// evict on an independent schedule, rather than competing for CPU with
@@ -3718,6 +3723,7 @@ impl ReadStore {
         let store = Self {
             conn: Mutex::new(conn),
             write_lock: Mutex::new(()),
+            active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             path: path.map(|p| p.to_path_buf()),
             archive_path,
         };
@@ -4165,6 +4171,12 @@ impl ReadStore {
             let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
         }
         let (terminal_keys, inflight_delta) = result?;
+        // #2836: publish the post-commit count (an O(1) trigger-maintained
+        // read) so a metrics scrape never has to wait on `conn` for it.
+        if let Ok((n, _)) = active_count_on(&conn) {
+            self.active_count_snapshot
+                .store(n, std::sync::atomic::Ordering::Relaxed);
+        }
         if has_deletion
             && let Err(e) = drain_archive_retractions(&conn, self.archive_path.as_deref())
         {
@@ -4917,11 +4929,32 @@ impl ReadStore {
     /// change and self-heals if a rebuild dropped the table and its triggers.
     pub fn active_instance_count(&self) -> usize {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        active_count_on(&conn).map(|(n, _)| n).unwrap_or_else(|_| {
+        self.count_active_on(&conn)
+    }
+
+    fn count_active_on(&self, conn: &Connection) -> usize {
+        let n = active_count_on(conn).map(|(n, _)| n).unwrap_or_else(|_| {
             conn.query_row(ACTIVE_COUNT_SCAN, [], |r| r.get::<_, i64>(0))
                 .map(|n| n.max(0) as usize)
                 .unwrap_or(0)
-        })
+        });
+        self.active_count_snapshot
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+        n
+    }
+
+    /// [`Self::active_instance_count`] for scrape paths that must never block
+    /// (#2836): reads the live count when `conn` is free, otherwise returns
+    /// the count published by the last export commit. An export batch holding
+    /// `conn` during a job-completion burst therefore never stalls `/metrics`.
+    pub fn active_instance_count_nonblocking(&self) -> usize {
+        match self.conn.try_lock() {
+            Ok(conn) => self.count_active_on(&conn),
+            Err(std::sync::TryLockError::Poisoned(e)) => self.count_active_on(&e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => self
+                .active_count_snapshot
+                .load(std::sync::atomic::Ordering::Relaxed),
+        }
     }
 
     /// The SQLite VM steps one [`Self::active_instance_count`] costs: the
@@ -25969,5 +26002,27 @@ mod active_counter_tests {
         let live: std::collections::BTreeSet<u64> = (4..=10).collect();
         store.reconcile_orphaned_active(&live);
         assert_eq!(store.active_count_pair(), (7, 7));
+    }
+
+    /// #2836: a metrics scrape must not wait for an export batch holding the
+    /// store connection; it reports the count the last commit published.
+    #[test]
+    fn nonblocking_count_never_waits_on_a_held_connection() {
+        let store = ReadStore::open(None).unwrap();
+        for k in 1..=12u64 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        assert_eq!(store.active_instance_count_nonblocking(), 12);
+        let held = store.conn.lock().unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(store.active_instance_count_nonblocking(), 12);
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        drop(held);
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 1 }])
+            .unwrap();
+        let _held = store.conn.lock().unwrap();
+        // Republished by the export commit, not only by a blocking read.
+        assert_eq!(store.active_instance_count_nonblocking(), 11);
     }
 }
