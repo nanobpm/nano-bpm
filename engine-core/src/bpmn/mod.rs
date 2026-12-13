@@ -13,7 +13,9 @@
 //!
 //! ## Supported subset
 //!
-//! * `process` (one or more per file) with its `id`.
+//! * `process` (one or more per file) with its `id`; a process marked
+//!   `isExecutable="false"` is skipped, and a file with no executable process
+//!   is rejected (Zeebe parity, #2771).
 //! * Flow nodes: `startEvent`, `endEvent` (plain none end; with a nested
 //!   `terminateEventDefinition` — a terminate end that kills the remaining
 //!   tokens in its enclosing scope; or with a nested `errorEventDefinition`
@@ -272,7 +274,10 @@ fn is_ignorable_tag(tag: &str) -> bool {
 
 /// Parses BPMN 2.0 XML into the executable [`ProcessDefinition`]s it contains.
 ///
-/// Returns one definition per `<process>` element, in document order.
+/// Returns one definition per executable `<process>` element, in document
+/// order. A process marked `isExecutable="false"` is skipped (Zeebe parity,
+/// #2771); a document with no executable process is rejected with
+/// [`ParseError::NoProcess`].
 ///
 /// ```
 /// use nanobpmn_engine_core::bpmn::parse_bpmn;

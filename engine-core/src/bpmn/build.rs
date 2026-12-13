@@ -401,6 +401,11 @@ pub(super) struct ProcessAcc {
     pub(super) id: String,
     /// The `<bpmn:process>` `name` attribute (modeller label), if present.
     pub(super) name: Option<String>,
+    /// `false` only when the `<bpmn:process>` says `isExecutable="false"`.
+    /// Such a process is documentation (e.g. an external collaboration
+    /// participant) and is skipped at deploy, as Zeebe does (#2771). An absent
+    /// attribute counts as executable.
+    pub(super) executable: bool,
     pub(super) nodes: Vec<NodeAcc>,
     pub(super) flows: Vec<FlowAcc>,
     pub(super) boundaries: Vec<PendingBoundary>,
@@ -447,6 +452,7 @@ impl ProcessAcc {
         Self {
             id,
             name: None,
+            executable: true,
             nodes: Vec::new(),
             flows: Vec::new(),
             boundaries: Vec::new(),

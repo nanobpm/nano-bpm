@@ -275,6 +275,8 @@ pub(crate) fn parse_with_captures(
                         let id = attr(attrs, "id").ok_or(ParseError::ProcessWithoutId)?;
                         let mut acc = ProcessAcc::new(id.to_string());
                         acc.name = attr(attrs, "name").map(str::to_string);
+                        acc.executable = !attr(attrs, "isExecutable")
+                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
                         current = Some(acc);
                     }
                     // Definitions-level error declarations live outside <process>.
@@ -1968,7 +1970,10 @@ pub(crate) fn parse_with_captures(
             }
             Token::End { name } => match local_name(name) {
                 "process" => {
-                    if let Some(acc) = current.take() {
+                    // A non-executable process is skipped, not built or
+                    // validated (Zeebe parity, #2771); a resource left with no
+                    // executable process is then rejected as `NoProcess`.
+                    if let Some(acc) = current.take().filter(|acc| acc.executable) {
                         processes.push(acc);
                     }
                     cur_service_task = None;

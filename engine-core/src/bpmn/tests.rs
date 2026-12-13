@@ -8323,6 +8323,45 @@ fn should_resolve_namespaces_under_a_shared_ancestor_with_many_bindings() {
             duration_millis: 1_000
         }
     );
+#[test]
+fn should_skip_a_non_executable_process() {
+    // given: a collaboration-style model whose second process is documentation
+    // only (`isExecutable="false"`) and would not even build (#2771)
+    let xml = r#"<definitions xmlns="x">
+      <process id="a" isExecutable="true">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+      <process id="b" isExecutable="false"><task id="t" /></process>
+      <process id="c">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+    </definitions>"#;
+
+    // when
+    let defs = parse_bpmn(xml).expect("executable processes deploy");
+
+    // then: only the executable (and unmarked) processes are returned
+    assert_eq!(
+        defs.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["a", "c"]
+    );
+}
+
+#[test]
+fn should_reject_a_file_whose_processes_are_all_non_executable() {
+    // given
+    let xml = r#"<definitions xmlns="x">
+      <process id="b" isExecutable="false">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+      <process id="d" isExecutable=" FALSE " />
+    </definitions>"#;
+
+    // when / then
+    assert_eq!(parse_bpmn(xml), Err(ParseError::NoProcess));
 }
 
 /// Pins the ad-hoc tool claims in `docs/camunda-compatibility.md` (#2759):

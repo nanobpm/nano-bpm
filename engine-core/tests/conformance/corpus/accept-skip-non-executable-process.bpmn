@@ -1,0 +1,12 @@
+<!-- verdict: accept -->
+<!-- oracle: a collaboration with one executable and one isExecutable="false" process; Zeebe deploys the executable one and skips the other (#2771). -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="accept_executable" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f0</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:endEvent id="end"><bpmn:incoming>f0</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f0" sourceRef="start" targetRef="end" />
+  </bpmn:process>
+  <bpmn:process id="external_participant" isExecutable="false">
+    <bpmn:task id="unconnected" />
+  </bpmn:process>
+</bpmn:definitions>

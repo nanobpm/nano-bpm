@@ -1,0 +1,10 @@
+<!-- verdict: reject | category: NoProcess -->
+<!-- zeebe-cells: validation:DefinitionsValidator:must-contain-at-least-one-executable-process -->
+<!-- oracle: every process is isExecutable="false"; Zeebe rejects a resource with no executable process (#2771). -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="reject_non_executable" isExecutable="false">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f0</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:endEvent id="end"><bpmn:incoming>f0</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f0" sourceRef="start" targetRef="end" />
+  </bpmn:process>
+</bpmn:definitions>
