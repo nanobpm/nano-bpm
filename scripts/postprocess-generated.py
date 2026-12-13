@@ -199,55 +199,65 @@ def allow_infallible_query_parse(models: str) -> tuple[str, int]:
     return "".join(out), count
 
 
-def fix_default_tenant_xss_false_positive(models: str) -> tuple[str, int]:
-    """Allow the `<default>` tenant sentinel past the generated XSS guard.
+XSS_GUARD_SIGNATURE = (
+    "pub fn check_xss_string(v: &str) "
+    "-> std::result::Result<(), validator::ValidationError> {\n"
+)
+XSS_GUARD_BODY = (
+    "    if ammonia::is_html(v) {\n"
+    "        std::result::Result::Err(validator::ValidationError::new(\"xss detected\"))\n"
+    "    } else {\n"
+    "        std::result::Result::Ok(())\n"
+    "    }\n"
+)
+XSS_GUARD_NOOP = (
+    "    // No input-side HTML sniffing (#2918): Camunda accepts free text such\n"
+    "    // as `<default>`, `GITHUB_TOKEN=<pat>` or `java.util.List<String>`, so\n"
+    "    // we do too. Output escaping is the console's job.\n"
+    "    let _ = v;\n"
+    "    std::result::Result::Ok(())\n"
+)
 
-    rust-axum decorates string fields with a custom validator,
-    `check_xss_string`, whose body is `if ammonia::is_html(v) { Err } else
-    { Ok }`. Camunda uses the literal alias `<default>` as the default tenant
-    id, and `ammonia::is_html("<default>")` is `true` (it parses as a stray
-    HTML tag). Every request carrying `tenantId: "<default>"` — the common
-    case — therefore fails XSS validation with a 400.
 
-    Inject an early `Ok` for the exact `<default>` sentinel so the otherwise
-    desirable XSS guard still applies to all real input. The match is anchored
-    on the unique function signature, so it patches the one definition only.
+def remove_xss_input_guard(models: str) -> tuple[str, int]:
+    """Disable the generator's input-side XSS guard on every request field.
+
+    rust-axum decorates every string field (626 sites) with a custom
+    validator, `check_xss_string`, whose body is `if ammonia::is_html(v)
+    { Err("xss detected") }`. That rejects legitimate free text with a 400 —
+    the `<default>` tenant sentinel (#1946), a `failJob` `errorMessage` such
+    as `GITHUB_TOKEN=<pat>`, Java generics in stack traces (#2918). Camunda
+    performs no HTML/XSS input validation on any REST field, so the guard
+    serves no field Camunda also rejects: it is removed from codegen
+    altogether rather than allowlisting values or fields (a drift surface).
+
+    Every list/map validator is first routed through `check_xss_string`, so
+    the one neutralised function is the single source of truth; the result
+    fails closed if any `ammonia::is_html` call survives.
     """
-    needle = (
-        "pub fn check_xss_string(v: &str) "
-        "-> std::result::Result<(), validator::ValidationError> {\n"
-    )
-    guard = (
-        '    if v == "<default>" {\n'
-        "        return std::result::Result::Ok(());\n"
-        "    }\n"
-    )
     count = 0
-    if needle in models and guard not in models:
-        models = models.replace(needle, needle + guard, 1)
-        count += 1
-    # The list/map validators (`$in` / `$notIn` operands, string maps and
-    # their keys) call `ammonia::is_html` directly, bypassing the sentinel
-    # exemption above, so `tenantId: {"$in": ["<default>"]}` was rejected with
-    # a 400 (#1946). Route every call outside `check_xss_string` through it,
-    # so the one exemption is the single source of truth for every validator.
-    own = "    if ammonia::is_html(v) {\n        std::result::Result::Err"
-    head, sep, rest = models.partition(own)
+    # The list/map validators call `ammonia::is_html` directly; route them
+    # through `check_xss_string` so neutralising it covers every validator.
+    head, sep, rest = models.partition(XSS_GUARD_SIGNATURE + XSS_GUARD_BODY)
     if sep:
-        rest, n = re.subn(
-            r"ammonia::is_html\((\w+)\)", r"check_xss_string(\1).is_err()", rest
-        )
-        head, m = re.subn(
+        head, n = re.subn(
             r"ammonia::is_html\((\w+)\)", r"check_xss_string(\1).is_err()", head
         )
-        models = head + sep + rest
-        count += n + m
-    # Fail closed: a validator still calling `is_html` directly (e.g. a new
-    # generator shape the regex misses) would reintroduce the false positive.
-    if needle in models and models.count("ammonia::is_html(") != 1:
+        rest, m = re.subn(
+            r"ammonia::is_html\((\w+)\)", r"check_xss_string(\1).is_err()", rest
+        )
+        models = head + XSS_GUARD_SIGNATURE + XSS_GUARD_NOOP + rest
+        count = 1 + n + m
+    elif XSS_GUARD_SIGNATURE in models and XSS_GUARD_NOOP not in models:
         raise SystemExit(
-            "postprocess: an XSS validator calls ammonia::is_html directly, "
-            "bypassing the <default> tenant exemption in check_xss_string"
+            "postprocess: check_xss_string has an unexpected body; cannot "
+            "remove the input XSS guard (#2918)"
+        )
+    # Fail closed: any surviving HTML sniff would reintroduce the defect.
+    if "ammonia::is_html(" in models:
+        raise SystemExit(
+            "postprocess: an XSS validator still calls ammonia::is_html; "
+            "request free text must not be HTML-sniffed (#2918)"
         )
     return models, count
 
@@ -735,7 +745,7 @@ def main(argv: list[str]) -> int:
     models, creation_reordered = fix_untagged_creation_instruction_order(models)
     models, creation_strict = fix_creation_instruction_strict_decode(models)
     models, regex_count = fix_html_escaped_regex_patterns(models)
-    models, xss_count = fix_default_tenant_xss_false_positive(models)
+    models, xss_count = remove_xss_input_guard(models)
     models, infallible_count = allow_infallible_query_parse(models)
 
     models_path.write_text(models, encoding="utf-8")
@@ -775,7 +785,7 @@ def main(argv: list[str]) -> int:
     print(f"  creation instruction by-version-tag tried before by-id: {'yes' if creation_reordered else 'no'}")
     print(f"  creation instruction strict version-tag decode: {'yes' if creation_strict else 'no'}")
     print(f"  HTML-escaped regex patterns unescaped: {regex_count}")
-    print(f"  default-tenant XSS false positive fixed: {xss_count}")
+    print(f"  input XSS guard removed (validators rerouted): {xss_count}")
     print(f"  FromStr impls scoped-allowed for Infallible (= !) errors: {infallible_count}")
     print(f"  optional JSON bodies made bodyless-tolerant: {optional_json_count}")
     print(f"  strictly-decoded request bodies: {strict_count}")
