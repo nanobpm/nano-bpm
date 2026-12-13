@@ -335,3 +335,101 @@ test('every compared job activation compares job identity, not the 200 status al
     assert.ok(!st.fields.some((f) => f.endsWith('deadline')), st.name);
   }
 });
+
+test('a stalled request times out: its scenario is a reported failure and the run continues', async () => {
+  // https://github.com/nanobpm/nano-bpm/issues/2843: a hung backend request
+  // must not block the run (and lose its report) until the job timeout.
+  const stalled = createServer((req) => {
+    if (req.url === '/v2/topology') return req.socket.end('HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}');
+    if (req.url.startsWith('/v2/stall')) return; // never answers
+    req.socket.end('HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}');
+  });
+  await new Promise((r) => stalled.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${stalled.address().port}`;
+  try {
+    const scenarios = [
+      { name: 'hangs', covers: COVERAGE[0], steps: [{ method: 'GET', path: '/v2/stall', as: 'anonymous' }] },
+      { name: 'after', covers: COVERAGE[1], steps: [{ method: 'GET', path: '/v2/ok', as: 'anonymous' }] },
+      ...COVERAGE.slice(2).map((c) => ({ name: c, covers: c, steps: [{ method: 'GET', path: '/v2/ok', as: 'anonymous' }] })),
+    ];
+    const lines = [];
+    const started = Date.now();
+    const res = await main({
+      argv: ['--backend', 'camunda', '--request-timeout-ms', '200', '--scenario', 'hangs', '--scenario', 'after'],
+      env: { CAMUNDA_REST_ADDRESS: url },
+      scenarios,
+      log: (l) => lines.push(l),
+      runId: 't',
+    });
+    assert.ok(Date.now() - started < 5000, 'the stall is bounded by the request deadline');
+    assert.equal(res.exitCode, 1);
+    const [hangs, after] = res.report.scenarios;
+    assert.equal(hangs.verdict, 'request-timeout');
+    assert.match(hangs.requestErrors[0].problem, /timed out after 200 ms/);
+    assert.equal(after.verdict, 'single-backend', 'the next scenario still ran');
+    assert.ok(lines.some((l) => l.startsWith('FAIL hangs: request-timeout')));
+  } finally {
+    stalled.closeAllConnections();
+    await new Promise((r) => stalled.close(r));
+  }
+});
+
+test('a pending scenario whose request times out on Nano is still a failure', async () => {
+  // Through main: the timeout must override the pending scenario's non-failing verdict.
+  const stalled = createServer((req) => {
+    if (req.url === '/v2/topology') return req.socket.end('HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}');
+    if (req.url.startsWith('/v2/stall')) return; // never answers
+    req.socket.end('HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}');
+  });
+  await new Promise((r) => stalled.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${stalled.address().port}`;
+  try {
+    const scenarios = [
+      {
+        name: 'hangs',
+        covers: COVERAGE[0],
+        pending: { issues: [2843], reason: 'test' },
+        steps: [{ method: 'GET', path: '/v2/stall', as: 'anonymous' }],
+      },
+      { name: 'after', covers: COVERAGE[1], steps: [{ method: 'GET', path: '/v2/ok', as: 'anonymous' }] },
+      ...COVERAGE.slice(2).map((c) => ({ name: c, covers: c, steps: [{ method: 'GET', path: '/v2/ok', as: 'anonymous' }] })),
+    ];
+    const lines = [];
+    const res = await main({
+      argv: ['--backend', 'nano', '--include-pending', '--request-timeout-ms', '200', '--scenario', 'hangs', '--scenario', 'after'],
+      env: { NANO_REST_ADDRESS: url },
+      scenarios,
+      log: (l) => lines.push(l),
+      runId: 't',
+    });
+    assert.equal(res.exitCode, 1);
+    const [hangs, after] = res.report.scenarios;
+    assert.equal(hangs.verdict, 'request-timeout');
+    assert.ok(hangs.pending, 'the scenario was pending');
+    assert.equal(after.verdict, 'single-backend', 'the next scenario still ran');
+  } finally {
+    stalled.closeAllConnections();
+    await new Promise((r) => stalled.close(r));
+  }
+});
+
+test('--request-timeout-ms rejects a non-positive value', async () => {
+  await assert.rejects(main({ argv: ['--request-timeout-ms', '0'], env: {}, log: () => {} }), /bad --request-timeout-ms/);
+});
+
+test('the task-worker probe activates and completes a job, with a negative probe for a principal without the role', () => {
+  const s = SCENARIOS.find((x) => x.name === 'task-worker-activates-and-completes-a-job');
+  assert.ok(s);
+  const roleAssign = s.steps.findIndex((st) => st.method === 'PUT' && st.path === '/v2/roles/task-worker/users/alice-${run}');
+  assert.ok(roleAssign >= 0, 'alice gets the task-worker role');
+  assert.ok(!s.steps.some((st) => st.path.includes('bob-${run}') && st.path.startsWith('/v2/roles/')), 'bob has no role');
+  const compared = s.steps.filter((st) => st.compare !== false);
+  const byActor = (as, suffix) => compared.find((st) => st.as === as && st.path.endsWith(suffix));
+  for (const as of ['alice', 'bob']) {
+    assert.ok(byActor(as, '/v2/jobs/activation'), `${as} activation is compared`);
+    assert.ok(byActor(as, '/completion'), `${as} completion is compared`);
+  }
+  // bob tries first, so a wrongly allowed activation would take the job and mismatch.
+  assert.ok(s.steps.indexOf(byActor('bob', '/v2/jobs/activation')) < s.steps.indexOf(byActor('alice', '/v2/jobs/activation')));
+  assert.ok(s.steps.indexOf(byActor('bob', '/completion')) < s.steps.indexOf(byActor('alice', '/completion')));
+});

@@ -22,6 +22,12 @@ A difference is a Nano defect, or a deviation that must be documented in
 are no retries: a step that waits for Camunda's eventually consistent read model
 says so with `until` (a bounded poll on a condition).
 
+Every request has a deadline (`--request-timeout-ms`, default 30000, covering
+the response body). A request that misses it, or fails at the network level,
+ends that scenario with verdict `request-timeout` / `request-failed` — a
+failure even for a pending scenario — and the run continues with the next
+scenario, so one stalled backend request never costs the whole run's report.
+
 ## Layout
 
 ```
@@ -48,6 +54,11 @@ if an area has no scenario.
 Mapping rules apply to token claims, which Basic authentication does not carry,
 so the mapping-rule scenario checks the entity wiring (rule, role assignment,
 grant) rather than its effect on an OIDC caller.
+
+`task-worker-activates-and-completes-a-job` proves the task-worker role's
+permissions work end to end: a principal with only that role activates and
+completes a job (and the instance reaches the next element), while a principal
+without any role gets no job and cannot complete it.
 
 ## Pending scenarios
 
