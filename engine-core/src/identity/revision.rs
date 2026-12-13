@@ -11,7 +11,8 @@
 //! never restores a deleted user, a revoked membership or an old password.
 //!
 //! Revision 0 is "unstamped" (a record written before #2803, or a seed from an
-//! older binary): it is admitted as before, so old journals replay unchanged.
+//! older binary): it is admitted as before, so old journals replay unchanged,
+//! except an unstamped delta for an entity that already has stamped history.
 
 /// How a record relates to the partition's current revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +41,12 @@ pub enum RecordShape {
 /// revision `current`. Total: no panics, no arithmetic.
 pub fn admit(current: u64, incoming: u64, shape: RecordShape) -> Admission {
     if incoming == 0 {
+        // An unstamped delta for an entity with stamped history predates
+        // that history (stamping only moves forward), so a delayed delivery
+        // must not resurrect a stamped deletion or an old password.
+        if matches!(shape, RecordShape::Delta) && current != 0 {
+            return Admission::Stale;
+        }
         // Unstamped (pre-#2803): applied as before, revision unchanged.
         return Admission::Apply(current);
     }
@@ -103,14 +110,18 @@ mod tests {
     }
 
     #[test]
-    fn unstamped_records_always_apply_and_keep_the_revision() {
-        for shape in [
-            RecordShape::Delta,
-            RecordShape::Sync,
-            RecordShape::Monotonic,
-        ] {
+    fn unstamped_records_apply_and_keep_the_revision() {
+        assert_eq!(admit(0, 0, RecordShape::Delta), Admission::Apply(0));
+        for shape in [RecordShape::Sync, RecordShape::Monotonic] {
             assert_eq!(admit(7, 0, shape), Admission::Apply(7));
         }
+    }
+
+    /// A pre-activation delta delivered after a stamped change to the same
+    /// entity (e.g. UserCreated after a stamped UserDeleted) is stale.
+    #[test]
+    fn unstamped_delta_after_stamped_history_is_stale() {
+        assert_eq!(admit(7, 0, RecordShape::Delta), Admission::Stale);
     }
 
     #[test]
