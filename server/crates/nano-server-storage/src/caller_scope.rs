@@ -116,12 +116,14 @@ mod tests {
         )
         .await;
         assert_eq!(shadowed, None, "a `None` scope shadows an outer caller");
-        let cleared = scope(
-            Some(CallerClaims::client("x")),
-            spawn(internal(async { current() })),
-        )
-        .await
-        .unwrap();
+        let x = CallerClaims::client("x");
+        let (inherited, cleared) = scope(Some(x.clone()), async {
+            let inherited = spawn(async { current() }).await.unwrap();
+            let cleared = spawn(internal(async { current() })).await.unwrap();
+            (inherited, cleared)
+        })
+        .await;
+        assert_eq!(inherited, Some(x), "the spawn inherits the outer caller");
         assert_eq!(
             cleared, None,
             "internal work inside a spawned scope has no caller"
