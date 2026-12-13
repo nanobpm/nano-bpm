@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use nanobpmn_read_model::ArchivedInstance;
 
-use crate::history_archive::{MAX_RECORD_BYTES, Tick, read_segment_until};
+use crate::history_archive::{MAX_RECORD_BYTES, Tick};
 
 /// Whether this node can read the history archive itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -658,7 +658,7 @@ fn read_segments(
             over_retained = false;
             stop = None;
             index = 0;
-            read_segment_until(
+            crate::history_archive::read_segment_until(
                 &path,
                 record_cap,
                 |tick| {
@@ -2467,20 +2467,64 @@ mod tests {
         }
     }
 
-    /// Damage that lands after a sidecar was opened is caught per row: the
-    /// stream errors (gzip fallback), it does not skip or misattribute.
+    /// A sidecar's validation and every later read share one snapshot
+    /// (#2677): another connection cannot delete or move a row between
+    /// validation and a lookup, so a lookup never trusts a complete miss for
+    /// a record the gzip segment still holds.
     #[test]
-    fn a_row_key_mismatch_seen_while_streaming_is_an_error() {
-        let (_d, seg) = sealed_dir(&[&[1, 2]]);
-        let sealed = crate::history_seal::open_sealed(&seg).unwrap();
-        sidecar_exec(
-            &seg,
+    fn rows_changed_after_open_never_make_a_lookup_miss() {
+        for sql in [
+            "DELETE FROM records WHERE instance_key = 2;",
+            "UPDATE records SET instance_key = 9 WHERE instance_key = 2;",
             "UPDATE records SET instance_key = 1 WHERE instance_key = 2;",
-        );
-        let r = sealed.by_key(1, MAX_RECORD_BYTES, |_, _| ControlFlow::Continue(()));
-        assert!(r.is_err(), "by_key must refuse a misfiled row");
-        let r = sealed.each(MAX_RECORD_BYTES, |_, _| ControlFlow::Continue(()));
-        assert!(r.is_err(), "each must refuse a misfiled row");
+        ] {
+            let (_d, seg) = sealed_dir(&[&[1, 2]]);
+            let sealed = crate::history_seal::open_sealed(&seg).unwrap();
+            let c = rusqlite::Connection::open(crate::history_seal::sidecar_path(&seg)).unwrap();
+            c.busy_timeout(Duration::ZERO).unwrap();
+            let _ = c.execute_batch(sql);
+            let mut keys = Vec::new();
+            sealed
+                .by_key(2, MAX_RECORD_BYTES, |_, row| {
+                    if let crate::history_seal::Row::Record(r) = row {
+                        keys.push(r.instance_key);
+                    }
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            assert_eq!(keys, vec![2], "{sql}");
+            let mut n = 0;
+            sealed
+                .each(MAX_RECORD_BYTES, |_, _| {
+                    n += 1;
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            assert_eq!(n, 2, "{sql}");
+        }
+    }
+
+    /// A record the size cap skips keeps its place (#2677): the gzip reader
+    /// dates every later record by its own ordinal, as the sidecar does, so
+    /// archive times never depend on whether the sidecar is available.
+    #[test]
+    fn size_capped_records_do_not_shift_archive_times() {
+        // Record 100 is longer than record 2; the cap admits only record 2.
+        let (d, seg) = sealed_dir(&[&[100], &[2], &[3]]);
+        let budget = ColdBudget {
+            max_record_bytes: record(2).len(),
+            ..ColdBudget::default()
+        };
+        // Completeness is not compared: the gzip lookup cannot know the
+        // skipped record's key, the index can. The times must agree.
+        type Times = (Vec<(u64, u64)>, Vec<Option<(u64, u64)>>);
+        let times = |o: Observed| -> Times { (o.0, o.3.into_iter().map(|h| h.0).collect()) };
+        let sealed = times(observe(d.path(), &[2, 3], &budget));
+        std::fs::remove_file(crate::history_seal::sidecar_path(&seg)).unwrap();
+        let gz = times(observe(d.path(), &[2, 3], &budget));
+        assert_eq!(sealed, gz, "sidecar and gzip archive times differ");
+        let want = (1_700_000_000_001, 1_700_000_000_002);
+        assert_eq!(gz.1, vec![Some((2, want.0)), Some((3, want.1))], "{gz:?}");
     }
 
     /// CRLF-terminated records whose size lands on either side of the cap
