@@ -24420,6 +24420,15 @@ async fn rest_job_time_series_rejects_a_bad_resolution() {
 /// window `[from, to]` must not spawn a spurious extra bucket, and an event
 /// recorded at exactly `to` must be counted in the (inclusive) final bucket
 /// rather than spilling into a new bucket starting at `to`.
+///
+/// Deterministic by construction (#2564): every instant is a fixed epoch
+/// constant, never a clock read, and the handler's bucketing reads no clock
+/// either, so there is no boundary computed at two different instants. Its
+/// one full-suite failure was a nextest LEAK report on a pure in-memory test:
+/// the victim of a sibling test process inheriting its stdout pipe (the
+/// #2618 class), fixed for this binary by the pre-`main` inherited-pipe
+/// sanitiser (`tests/common/inherited_pipes.rs`, guarded by
+/// `inherited_pipe_fds_are_closed_before_tests_run`). Keep it clock-free.
 #[tokio::test]
 async fn rest_job_time_series_boundary_to_stays_in_last_bucket() {
     let server = ServerImpl::default();
