@@ -2165,6 +2165,7 @@ async fn handle_client_frame(
                 instance,
                 deadline: message_deadline,
                 failed: local_failed,
+                rejected,
                 ..
             } = match server
                 .correlate_message_local_tracked(
@@ -2197,6 +2198,17 @@ async fn handle_client_frame(
                     return;
                 }
             };
+            // A definite refusal that applied nothing here (#2609): answer its
+            // own 4xx so the originator reports the rejection, not an
+            // ambiguous (possibly committed) outcome.
+            if let Some((status, detail)) = rejected {
+                conn.send(ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(detail)),
+                });
+                return;
+            }
             // Correlation may have advanced a token onto a service task on one of
             // this peer's partitions, creating an activatable job: wake pollers.
             server.signal_jobs_available();
@@ -2247,7 +2259,12 @@ async fn handle_client_frame(
             let server = server.clone();
             let conn = conn.clone();
             nano_server_raft::caller::spawn(async move {
-                let (events, applied, local_failed) = server
+                let crate::KeyedApply {
+                    events,
+                    applied,
+                    failed: local_failed,
+                    rejected,
+                } = server
                     .broadcast_signal_local(
                         signal_name,
                         to_engine_vars(variables),
@@ -2262,8 +2279,12 @@ async fn handle_client_frame(
                 conn.send(ServerFrame::CommandResult {
                     corr,
                     // A failed local apply is ambiguous: never a 200 (see
-                    // `publish_peer_reply_status`).
-                    status: crate::publish_peer_reply_status(!local_failed.is_empty()),
+                    // `publish_peer_reply_status`); a definite rejection
+                    // answers its own 4xx (#2609).
+                    status: crate::signal_peer_reply_status(
+                        !local_failed.is_empty(),
+                        rejected.as_ref().map(|(status, _)| *status),
+                    ),
                     body: Some(serde_json::json!({
                         "signalKey": signal_key
                             .filter(|_| !applied.is_empty())
@@ -2271,6 +2292,7 @@ async fn handle_client_frame(
                         "appliedPartitions": applied,
                         // Itemised so the originator marks only these indeterminate.
                         "failedPartitions": local_failed,
+                        (crate::SIGNAL_REJECTION_FIELD): rejected.map(|(_, detail)| detail),
                     })),
                 });
             });
