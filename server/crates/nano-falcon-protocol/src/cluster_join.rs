@@ -899,16 +899,22 @@ mod advertised_features_tests {
     fn every_declared_feature_is_advertised() {
         let src = include_str!("cluster_join.rs");
         let mut declared = 0usize;
-        for line in src.lines() {
-            let Some(rest) = line.strip_prefix("pub const FEATURE_") else {
-                continue;
-            };
-            let Some((_, value)) = rest.split_once("= \"") else {
-                continue;
-            };
-            let Some((value, _)) = value.split_once('"') else {
-                continue;
-            };
+        // Scan whole declarations (up to the terminating `;`), not lines:
+        // rustfmt wraps a long one so its value sits on the next line.
+        let mut rest = src;
+        // Anchor at a line start so this test's own string literal is skipped.
+        while let Some(at) = rest.find("\npub const FEATURE_") {
+            let decl_start = &rest[at..];
+            let end = decl_start
+                .find(';')
+                .expect("FEATURE_ declaration without `;`");
+            let decl = &decl_start[..end];
+            rest = &decl_start[end..];
+            let value = decl
+                .split_once('"')
+                .and_then(|(_, v)| v.split_once('"'))
+                .map(|(v, _)| v)
+                .unwrap_or_else(|| panic!("FEATURE_ declaration without a string value: {decl}"));
             declared += 1;
             assert!(
                 LOCAL_CLUSTER_FEATURES.contains(&value),

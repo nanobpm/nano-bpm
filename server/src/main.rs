@@ -36832,7 +36832,7 @@ fn build_security_gate_or_exit(
                         .as_deref(),
                 ),
             },
-            exempt: remote_auth_exempt,
+            exempt: crate::security_gate::remote_auth_exempt,
             cluster_secrets: nano_falcon_protocol::cluster_secrets(),
             cluster_header: falcon::CLUSTER_SECRET_HEADER,
         },
@@ -36849,28 +36849,6 @@ fn build_security_gate_or_exit(
             std::process::exit(2);
         }
     }
-}
-
-/// Paths the remote-peer bearer layer exempts (issue #2299): the liveness
-/// probe, and the webhook ingresses, which authenticate producers with their
-/// own per-trigger secret.
-fn remote_auth_exempt(path: &str) -> bool {
-    // A signed document link carries its own credential (#2905).
-    path == "/health" || is_webhook_ingress_path(path) || path.starts_with(documents::LINK_PREFIX)
-}
-
-/// Webhook ingresses exist only with the `console` feature. Gating a helper
-/// (rather than a statement inside `remote_auth_exempt`) keeps both feature
-/// builds a single boolean expression, which `clippy::needless_bool` (Rust
-/// 1.100, #2540) otherwise flags in the default build.
-#[cfg(feature = "console")]
-fn is_webhook_ingress_path(path: &str) -> bool {
-    nano_server_console::local_operator::is_webhook_ingress_path(path)
-}
-
-#[cfg(not(feature = "console"))]
-fn is_webhook_ingress_path(_path: &str) -> bool {
-    false
 }
 
 /// Help text. The gateway is a long-running server configured entirely through
