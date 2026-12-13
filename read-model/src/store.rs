@@ -3768,6 +3768,9 @@ impl ReadStore {
             // [`Self::establish_correlation_gc_floor`] once catch-up is done,
             // and the GC deletes nothing until then (fail closed).
         }
+        // #2836: seed the scrape snapshot so a reopened store with active
+        // instances never reports 0 while the first export holds `conn`.
+        store.active_instance_count();
         Ok(store)
     }
 
@@ -5043,6 +5046,8 @@ impl ReadStore {
         if tx.commit().is_err() {
             return 0;
         }
+        // #2836: republish the scrape snapshot after retiring orphans.
+        self.count_active_on(&conn);
         reconciled
     }
 
@@ -26024,5 +26029,37 @@ mod active_counter_tests {
         let _held = store.conn.lock().unwrap();
         // Republished by the export commit, not only by a blocking read.
         assert_eq!(store.active_instance_count_nonblocking(), 11);
+    }
+
+    /// #2836: a reopened store seeds the snapshot at open, and orphan
+    /// reconciliation republishes it, so a contended scrape is never stale.
+    #[test]
+    fn nonblocking_snapshot_is_seeded_at_open_and_after_reconcile() {
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-2836-snapshot-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            for k in 1..=5u64 {
+                store.export(&[&created(k)]).unwrap();
+            }
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        {
+            let _held = store.conn.lock().unwrap();
+            assert_eq!(store.active_instance_count_nonblocking(), 5);
+        }
+        let live: std::collections::BTreeSet<u64> = [1, 2].into_iter().collect();
+        assert_eq!(store.reconcile_orphaned_active(&live), 3);
+        let _held = store.conn.lock().unwrap();
+        assert_eq!(store.active_instance_count_nonblocking(), 2);
+        drop(_held);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
     }
 }
