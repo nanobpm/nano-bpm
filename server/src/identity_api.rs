@@ -137,6 +137,29 @@ impl ServerImpl {
             .await
     }
 
+    /// The tenants assigned to a job subscriber, for an `ASSIGNED` tenant
+    /// filter (#2620): `None` when tenant checks are not enforced for it (the
+    /// policy is off, or there is no principal — mirroring `authz::check`),
+    /// otherwise its resolved memberships (empty when the principal is
+    /// unknown, so it is admitted to no tenant).
+    pub(crate) async fn subscriber_assigned_tenants(
+        &self,
+        caller: Option<nanobpmn_engine_core::CallerClaims>,
+    ) -> Option<Vec<String>> {
+        self.identity_read(move |state| {
+            let claims = caller?;
+            if !state.enforcement.multi_tenancy_checks_enabled || claims.authorized_anonymous_user {
+                return None;
+            }
+            Some(
+                nanobpmn_engine_core::identity::authz::resolve_caller(state, &claims)
+                    .map(|r| r.tenants.into_iter().collect())
+                    .unwrap_or_default(),
+            )
+        })
+        .await
+    }
+
     async fn membership(
         &self,
         add: bool,

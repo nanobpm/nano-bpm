@@ -463,7 +463,8 @@ components:
           description: >
             Tenant-scoping strategy (REST `activateJobs` `tenantFilter`, default
             `PROVIDED`): `PROVIDED` uses `tenantIds`; `ASSIGNED` uses the
-            principal's assigned tenants (the default tenant). An unknown value
+            principal's tenant memberships when tenant checks are enforced (only
+            the default tenant otherwise, or with no principal). An unknown value
             does not decode, so the frame is rejected with a `corr: 0` `400`.
 
     JobCredits:

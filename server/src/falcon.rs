@@ -1403,10 +1403,20 @@ async fn handle_client_frame(
             tenant_ids,
             tenant_filter,
         } => {
+            let caller = nano_server_raft::caller::current();
+            // `ASSIGNED` admits the subscriber's tenant memberships when tenant
+            // checks are enforced (#2620), resolved from replicated identity.
+            let assigned = match tenant_filter {
+                Some(nano_falcon_protocol::TenantFilter::Assigned) => {
+                    server.subscriber_assigned_tenants(caller.clone()).await
+                }
+                _ => None,
+            };
             let sub = Arc::new(Subscription {
                 serves_tenant: nano_falcon_protocol::tenant_scope_admits(
                     tenant_ids.as_deref(),
                     tenant_filter,
+                    assigned.as_deref(),
                     nanobpmn_engine_core::DEFAULT_TENANT,
                     nanobpmn_engine_core::DEFAULT_TENANT,
                 ),
@@ -1421,7 +1431,7 @@ async fn handle_client_frame(
                 timeout: timeout.filter(|&t| t > 0).unwrap_or(DEFAULT_JOB_LOCK_MS),
                 fetch_variable: fetch_variable.filter(|names| !names.is_empty()),
                 credits: AtomicI64::new(job_credits.max(0)),
-                caller: nano_server_raft::caller::current(),
+                caller,
             });
             {
                 let mut subs = conn.subs.lock().unwrap_or_else(|e| e.into_inner());
@@ -6635,6 +6645,69 @@ mod limits_tests {
                 .map(String::from)
                 .collect(),
             "only subscriptions whose tenant scope admits the engine's tenant are served"
+        );
+    }
+
+    #[tokio::test]
+    async fn assigned_tenant_scope_requires_membership_when_checks_are_enforced() {
+        // #2620: with tenant checks enforced, `ASSIGNED` admits the subscriber's
+        // resolved tenant memberships only — a principal not assigned to the
+        // default tenant must not receive default-tenant jobs.
+        use nano_falcon_protocol::TenantFilter;
+        use nanobpmn_engine_core::identity::IdentityCommand;
+        use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+        let server = ServerImpl::default();
+        server
+            .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+                authorizations_enabled: false,
+                multi_tenancy_checks_enabled: true,
+            }))
+            .await
+            .expect("policy applies");
+        let registry = Registry::new();
+        let (conn, _rx) = conn_with(limits(8), 1);
+        registry.register(conn.clone());
+        let assigned = |job: &str| ClientFrame::Subscribe {
+            job_type: job.into(),
+            with_lease: false,
+            job_credits: 1,
+            fetch_variable: None,
+            timeout: None,
+            worker: None,
+            tenant_ids: None,
+            tenant_filter: Some(TenantFilter::Assigned),
+        };
+        nano_server_storage::caller_scope::scope(
+            Some(nanobpmn_engine_core::CallerClaims::user("alice")),
+            handle_client_frame(
+                &server,
+                &registry,
+                &conn,
+                "w",
+                assigned("alice"),
+                Channel::Client,
+            ),
+        )
+        .await;
+        // No principal: tenant checks do not apply, so the default tenant stands.
+        handle_client_frame(
+            &server,
+            &registry,
+            &conn,
+            "w",
+            assigned("nobody"),
+            Channel::Client,
+        )
+        .await;
+        let planned: std::collections::BTreeSet<String> = registry
+            .dispatch_plan(0)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(
+            planned,
+            std::iter::once("nobody".to_string()).collect(),
+            "an ASSIGNED subscriber without default-tenant membership is never served"
         );
     }
 

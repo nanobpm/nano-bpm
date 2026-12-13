@@ -739,17 +739,26 @@ pub enum TenantFilter {
 /// owned by `job_tenant` (#2620), with REST `activateJobs` semantics:
 /// `PROVIDED` (the default) admits the listed tenants, or only `default_tenant`
 /// when the list is absent or empty; `ASSIGNED` admits the principal's assigned
-/// tenants, which without multi-tenancy is exactly `default_tenant`.
+/// tenants. `assigned` is that membership set when tenant checks are enforced
+/// for the subscriber (`Some`, possibly empty: no membership admits nothing),
+/// or `None` when they are not, in which case `ASSIGNED` is exactly
+/// `default_tenant`.
 pub fn tenant_scope_admits(
     tenant_ids: Option<&[String]>,
     filter: Option<TenantFilter>,
+    assigned: Option<&[String]>,
     default_tenant: &str,
     job_tenant: &str,
 ) -> bool {
-    match (filter.unwrap_or(TenantFilter::Provided), tenant_ids) {
-        (TenantFilter::Provided, Some(ids)) if !ids.is_empty() => {
+    match (
+        filter.unwrap_or(TenantFilter::Provided),
+        tenant_ids,
+        assigned,
+    ) {
+        (TenantFilter::Provided, Some(ids), _) if !ids.is_empty() => {
             ids.iter().any(|t| t == job_tenant)
         }
+        (TenantFilter::Assigned, _, Some(members)) => members.iter().any(|t| t == job_tenant),
         _ => job_tenant == default_tenant,
     }
 }
@@ -2095,22 +2104,24 @@ mod caller_member_tests {
         let d = "<default>";
         let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         // Absent / empty list: the default tenant only.
-        assert!(tenant_scope_admits(None, None, d, d));
-        assert!(!tenant_scope_admits(None, None, d, "acme"));
+        assert!(tenant_scope_admits(None, None, None, d, d));
+        assert!(!tenant_scope_admits(None, None, None, d, "acme"));
         assert!(tenant_scope_admits(
             Some(&[]),
             Some(TenantFilter::Provided),
+            None,
             d,
             d
         ));
         // Provided list: exactly the listed tenants.
         let acme = ids(&["acme"]);
-        assert!(tenant_scope_admits(Some(&acme), None, d, "acme"));
-        assert!(!tenant_scope_admits(Some(&acme), None, d, d));
+        assert!(tenant_scope_admits(Some(&acme), None, None, d, "acme"));
+        assert!(!tenant_scope_admits(Some(&acme), None, None, d, d));
         let both = ids(&["acme", d]);
         assert!(tenant_scope_admits(
             Some(&both),
             Some(TenantFilter::Provided),
+            None,
             d,
             d
         ));
@@ -2118,15 +2129,48 @@ mod caller_member_tests {
         assert!(tenant_scope_admits(
             Some(&acme),
             Some(TenantFilter::Assigned),
+            None,
             d,
             d
         ));
         assert!(!tenant_scope_admits(
             Some(&acme),
             Some(TenantFilter::Assigned),
+            None,
             d,
             "acme"
         ));
+        // Assigned with tenant checks enforced: exactly the memberships (#2620).
+        assert!(!tenant_scope_admits(
+            None,
+            Some(TenantFilter::Assigned),
+            Some(&acme),
+            d,
+            d
+        ));
+        assert!(tenant_scope_admits(
+            None,
+            Some(TenantFilter::Assigned),
+            Some(&acme),
+            d,
+            "acme"
+        ));
+        assert!(!tenant_scope_admits(
+            None,
+            Some(TenantFilter::Assigned),
+            Some(&[]),
+            d,
+            d
+        ));
+        assert!(tenant_scope_admits(
+            None,
+            Some(TenantFilter::Assigned),
+            Some(&both),
+            d,
+            d
+        ));
+        // The membership set never widens a PROVIDED scope.
+        assert!(!tenant_scope_admits(Some(&acme), None, Some(&both), d, d));
     }
 }
 
