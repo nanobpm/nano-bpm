@@ -632,7 +632,11 @@ export function prConcurrencyViolations(name, text, exempt = PR_QUEUE_EXEMPT) {
   const group = ((block.match(/^\s+group:\s*(.+)$/m) || [])[1] || '').trim();
   const bad = [];
   if (!SAFE_CANCEL.has(cancel)) bad.push(`${name}: cancel-in-progress (${cancel}) can cancel pull_request runs`);
-  if (!/github\.run_id\b/.test(group) && !exempt.has(name)) {
+  // For `event_name == 'pull_request' && A || B`, run_id must be in the PR branch A:
+  // run_id only in the non-PR fallback B still gives PRs a shared group.
+  const ternary = group.match(/github\.event_name\s*==\s*'pull_request'\s*&&([\s\S]*?)\|\|/);
+  const prBranch = ternary ? ternary[1] : group;
+  if (!/github\.run_id\b/.test(prBranch) && !exempt.has(name)) {
     bad.push(`${name}: concurrency group (${group}) is shared across runs, so a newer run replaces a pending one; key PR runs by github.run_id`);
   }
   return bad;
@@ -670,6 +674,15 @@ test('the PR-concurrency guard flags PR-cancelling concurrency and accepts non-c
   assert.equal(
     prConcurrencyViolations('h', `${on}concurrency:\n  group: ci-\${{ github.ref }}\n  cancel-in-progress: false\n`).length,
     1,
+  );
+  // run_id only in the non-PR fallback branch still shares a per-PR group.
+  assert.equal(
+    prConcurrencyViolations('i', `${on}concurrency:\n  group: \${{ github.event_name == 'pull_request' && format('x-{0}', github.event.pull_request.number) || format('x-{0}', github.run_id) }}\n  cancel-in-progress: false\n`).length,
+    1,
+  );
+  assert.deepEqual(
+    prConcurrencyViolations('j', `${on}concurrency:\n  group: \${{ github.event_name == 'pull_request' && format('x-{0}-{1}', github.event.pull_request.number, github.run_id) || format('x-{0}', github.ref) }}\n  cancel-in-progress: false\n`),
+    [],
   );
   // A per-PR queue fails unless the workflow is explicitly exempt.
   const queue = `${on}concurrency:\n  group: x-\${{ github.event.pull_request.number || 'main' }}\n  cancel-in-progress: false\n`;
