@@ -99,9 +99,9 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "camunda-orchestration-api-client"
-version = "10.1.0"
+version = "10.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed5864ba129a908a759f02a50cd6f14919143790574ba2479463a7204422d42f"
+checksum = "0f1f7eaf91549c0aff5b7d078306ca83b0a52b3f872a7ad2698c6bce5021c289"
 dependencies = [
  "chrono",
  "regex",
@@ -117,9 +117,9 @@ dependencies = [
 
 [[package]]
 name = "camunda-orchestration-sdk"
-version = "10.1.0"
+version = "10.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7cbb66b439f14dc0c8ae3c7cba1d0f11839d35390b1d03780c4c31416b99c841"
+checksum = "196c8512e8996372c77a7d1522bab4331abad84e96c6fade8544a427213f8559"
 dependencies = [
  "async-trait",
  "camunda-orchestration-api-client",
