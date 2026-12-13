@@ -5011,7 +5011,9 @@ fn redeliver_boot_tail_windowed(
         let n = window.min(tail.len());
         // Take the next window in log order and release it from the tail.
         let batch: Vec<Event> = tail.drain(..n).collect();
-        tail.shrink_to(tail.len().saturating_mul(2));
+        if let Some(target) = boot_tail_shrink_target(tail.len(), tail.capacity()) {
+            tail.shrink_to(target);
+        }
         let refs: Vec<&Event> = batch.iter().collect();
         let outcome = retry_until_ok(
             || sink.export(&refs),
@@ -5032,6 +5034,23 @@ fn redeliver_boot_tail_windowed(
         total.terminal_keys.extend(outcome.terminal_keys);
     }
     total
+}
+
+/// Shrink policy for the draining boot tail (#2756). Shrinking to `2 * len`
+/// on every window reallocated and copied the whole remaining suffix each
+/// time (capacity `2 * old_len` always exceeds `2 * new_len`), making
+/// redelivery of a large tail quadratic in copies. Instead shrink only once
+/// the live length falls to a quarter of the capacity, halving it: each
+/// shrink copies at most a quarter of the previous buffer, so the total copy
+/// work over the whole drain is bounded by the tail length while freed
+/// memory is still returned geometrically.
+fn boot_tail_shrink_target(len: usize, capacity: usize) -> Option<usize> {
+    if len <= capacity / 4 {
+        let target = len.saturating_mul(2);
+        (target < capacity).then_some(target)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
