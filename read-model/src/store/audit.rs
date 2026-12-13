@@ -688,6 +688,28 @@ mod tests {
     }
 
     #[test]
+    fn only_a_standalone_failed_evaluation_fails_its_command() {
+        // A business-rule task failing inside an instance (create/resolve)
+        // raises an incident; the command itself succeeds and must not FAIL.
+        let mut engine = Engine::new();
+        engine
+            .apply_command(Command::DeployDecisionRequirements(vec![
+                nanobpmn_engine_core::dmn::parse_dmn(FAILING_DMN).unwrap(),
+            ]))
+            .unwrap();
+        let failed = evaluate(&mut engine, "xx", &CallerClaims::user("u"));
+        let mut ev = failed
+            .into_iter()
+            .find(|e| matches!(e, Event::DecisionEvaluated { .. }))
+            .unwrap();
+        assert!(crate::audit_log::AuditFacts::fails_command(&ev));
+        if let Event::DecisionEvaluated { instance_key, .. } = &mut ev {
+            *instance_key = 42;
+        }
+        assert!(!crate::audit_log::AuditFacts::fails_command(&ev));
+    }
+
+    #[test]
     fn a_failed_decision_evaluation_is_an_evaluate_fail_entry() {
         // #2815, Camunda 8.9 `DecisionEvaluationAuditLogTransformer`: a
         // `DecisionEvaluation:FAILED` event is audited as EVALUATE / DECISION

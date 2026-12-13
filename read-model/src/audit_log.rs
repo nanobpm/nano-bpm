@@ -343,11 +343,15 @@ impl AuditFacts {
     /// audits a failed decision evaluation (`DecisionEvaluation:FAILED`, an
     /// event, not a rejection) as `EVALUATE` / `DECISION` / `FAIL`
     /// (`DecisionEvaluationAuditLogTransformer`); Nano journals it as a
-    /// `DecisionEvaluated` carrying its `failure`.
+    /// `DecisionEvaluated` carrying its `failure`. Only a *standalone*
+    /// evaluation (`instance_key == 0`) fails its command: a business-rule
+    /// task failing inside an instance (create/resolve) raises an incident
+    /// while the command itself succeeds.
     pub fn fails_command(event: &Event) -> bool {
         matches!(
             event,
             Event::DecisionEvaluated {
+                instance_key: 0,
                 failure: Some(_),
                 ..
             }
