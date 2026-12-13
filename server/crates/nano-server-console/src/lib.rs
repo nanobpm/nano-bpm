@@ -1463,7 +1463,10 @@ async fn app_view_proxy_index(
     method: axum::http::Method,
     headers: HeaderMap,
     MaybeWebSocketUpgrade(ws): MaybeWebSocketUpgrade,
-    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+    (session, peer): (
+        Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+        Option<axum::Extension<ConnectInfo<nano_server_net::PeerAddr>>>,
+    ),
     body: axum::body::Bytes,
 ) -> Response {
     app_view_proxy_inner(
@@ -1472,7 +1475,7 @@ async fn app_view_proxy_index(
         query,
         method,
         headers,
-        (ws, session),
+        (ws, session, peer.map(|axum::Extension(ConnectInfo(p))| p)),
         body,
     )
     .await
@@ -1485,10 +1488,22 @@ async fn app_view_proxy(
     method: axum::http::Method,
     headers: HeaderMap,
     MaybeWebSocketUpgrade(ws): MaybeWebSocketUpgrade,
-    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+    (session, peer): (
+        Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+        Option<axum::Extension<ConnectInfo<nano_server_net::PeerAddr>>>,
+    ),
     body: axum::body::Bytes,
 ) -> Response {
-    app_view_proxy_inner(name, rest, query, method, headers, (ws, session), body).await
+    app_view_proxy_inner(
+        name,
+        rest,
+        query,
+        method,
+        headers,
+        (ws, session, peer.map(|axum::Extension(ConnectInfo(p))| p)),
+        body,
+    )
+    .await
 }
 
 /// An optional [`WebSocketUpgrade`] extractor: `Some` for a well-formed
@@ -1529,14 +1544,34 @@ async fn app_view_proxy_inner(
     // The upgrade (if any) and the console session the request rides on
     // (#2706), if any: both the WebSocket tunnel and the streamed HTTP body
     // end when the session does.
-    (ws, session): (
+    // The connecting peer (`ConnectInfo`) is last; `None` is treated as remote.
+    (ws, session, peer): (
         Option<WebSocketUpgrade>,
         Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+        Option<nano_server_net::PeerAddr>,
     ),
     body: axum::body::Bytes,
 ) -> Response {
     if !workspace::is_safe_name(&name) {
         return (StatusCode::BAD_REQUEST, "invalid project name").into_response();
+    }
+
+    // Issue #2917 review: a remote peer may reach an app's `/agentic` channel
+    // only when the app declares SECURE agentic mode. A LOCAL-mode app accepts
+    // the well-known `nano-local` token, which must never authorise a remote
+    // connection; a missing or unreadable declaration fails closed.
+    if rest == "agentic" && !peer.is_some_and(|p| request_is_loopback(&p, &headers)) {
+        let mode = triggers::read_manifest(&name)
+            .map(|m| local_operator::agentic_mode_of(&m))
+            .unwrap_or(local_operator::AgenticMode::Undeclared);
+        if !local_operator::remote_agentic_allowed(mode) {
+            return (
+                StatusCode::FORBIDDEN,
+                "remote access to this app's agentic channel requires the app to \
+                 declare \"agentic\": { \"mode\": \"secure\" } in nano.app.json",
+            )
+                .into_response();
+        }
     }
 
     // Upgrade streams. Transparent WebSocket tunneling (ADR 0057 §3, issue
@@ -5995,7 +6030,12 @@ mod app_view_ws_tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            axum::serve(
+                nano_server_net::NoDelayListener(listener),
+                app.into_make_service_with_connect_info::<nano_server_net::PeerAddr>(),
+            )
+            .await
+            .unwrap();
         });
         port
     }
@@ -6220,6 +6260,86 @@ mod app_view_ws_tests {
         port
     }
 
+    /// Point the projects root at a fresh temp dir holding one project per
+    /// entry, with the given `nano.app.json` (or none). Caller holds
+    /// `projects::env_lock()`.
+    fn agentic_projects_root(projects: &[(&str, Option<&str>)]) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering as AOrd};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "nano-agentic-mode-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, AOrd::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for (name, manifest) in projects {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(m) = manifest {
+                std::fs::write(dir.join("nano.app.json"), m).unwrap();
+            }
+        }
+        unsafe {
+            std::env::set_var("NANOBPMN_PROJECTS_DIR", &root);
+        }
+        root
+    }
+
+    /// Issue #2917 review: a remote peer may reach `/agentic` only for an app
+    /// that declares SECURE mode. A LOCAL-mode app is refused (even with the
+    /// well-known `nano-local` token), and so is an app with no mode
+    /// declaration or no manifest at all. A loopback operator still reaches a
+    /// LOCAL-mode app.
+    #[tokio::test]
+    async fn remote_agentic_upgrade_requires_a_secure_mode_declaration() {
+        let _g = glock();
+        let _env = super::projects::env_lock();
+        let cases = [
+            ("ws_agentic_local", Some(r#"{"agentic":{"mode":"local"}}"#)),
+            ("ws_agentic_undeclared", Some(r#"{"name":"x"}"#)),
+            ("ws_agentic_bogus", Some(r#"{"agentic":{"mode":"SECURE"}}"#)),
+            ("ws_agentic_nomanifest", None),
+        ];
+        let root = agentic_projects_root(&cases);
+        let console = start_gated_console().await;
+        for (name, _) in cases {
+            let upstream = start_echo_upstream(None).await;
+            super::projects::supervisor()
+                .test_force_running(name, upstream)
+                .await;
+            for token in ["nano-local", "app-secret"] {
+                let mut r = format!(
+                    "ws://127.0.0.1:{console}/console/app-view/{name}/agentic?token={token}"
+                )
+                .into_client_request()
+                .unwrap();
+                r.headers_mut()
+                    .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+                match tokio_tungstenite::connect_async(r).await {
+                    Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                        assert_eq!(resp.status(), 403, "{name} {token}")
+                    }
+                    other => panic!(
+                        "{name} {token}: expected 403, got {:?}",
+                        other.map(|(_, r)| r.status())
+                    ),
+                }
+            }
+            super::projects::supervisor().test_force_stopped(name).await;
+        }
+        // The loopback operator is unaffected by the remote-only rule.
+        let name = "ws_agentic_local";
+        let upstream = start_echo_upstream(None).await;
+        super::projects::supervisor()
+            .test_force_running(name, upstream)
+            .await;
+        let (mut ws, resp) = connect(console, name, "agentic", &[]).await.unwrap();
+        assert_eq!(resp.status(), 101);
+        let _ = ws.close(None).await;
+        super::projects::supervisor().test_force_stopped(name).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Issue #2917 end to end: a remote peer (marked by a forwarding header,
     /// as through a reverse proxy) reaches an app's `/agentic` WebSocket
     /// without gateway credentials, and the app authenticates it: the right
@@ -6228,7 +6348,9 @@ mod app_view_ws_tests {
     #[tokio::test]
     async fn remote_agentic_upgrade_is_authenticated_by_the_app_not_the_gateway() {
         let _g = glock();
+        let _env = super::projects::env_lock();
         let name = "ws_remote_agentic";
+        let _root = agentic_projects_root(&[(name, Some(r#"{"agentic":{"mode":"secure"}}"#))]);
         let upstream = start_secure_agentic_upstream().await;
         super::projects::supervisor()
             .test_force_running(name, upstream)
@@ -6287,6 +6409,7 @@ mod app_view_ws_tests {
             }
         }
         super::projects::supervisor().test_force_stopped(name).await;
+        let _ = std::fs::remove_dir_all(_root);
     }
 
     #[tokio::test]
@@ -6352,7 +6475,12 @@ mod app_view_ws_tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let console = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            axum::serve(
+                nano_server_net::NoDelayListener(listener),
+                app.into_make_service_with_connect_info::<nano_server_net::PeerAddr>(),
+            )
+            .await
+            .unwrap();
         });
 
         let (mut ws, _) = connect(console, name, "agentic", &[]).await.unwrap();

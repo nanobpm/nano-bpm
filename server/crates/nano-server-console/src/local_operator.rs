@@ -84,6 +84,10 @@ pub fn is_self_authenticating_request(req: &nano_server_net::security::RequestPa
 /// [`PROXIED_HEADER`] so the app never sees it as local. A plain GET, another
 /// method, or any other app-view path still needs gateway auth. `method`
 /// `None` (unknown) fails closed.
+///
+/// Passing these gateway layers is necessary but not sufficient: the app-view
+/// proxy then refuses a remote peer unless the app declares SECURE agentic
+/// mode ([`agentic_mode_of`], [`remote_agentic_allowed`]).
 pub fn is_app_view_agentic_upgrade(
     method: Option<&axum::http::Method>,
     headers: &axum::http::HeaderMap,
@@ -109,6 +113,43 @@ pub fn is_app_view_agentic_upgrade(
         && !segs[0].is_empty()
         && segs[1] == "agentic"
         && !segs.iter().any(|s| is_ambiguous_segment(s))
+}
+
+/// An app's declared agentic-channel security mode (issue #2917 review), read
+/// from `nano.app.json` as `"agentic": { "mode": "secure" | "local" }`. It is
+/// the per-app signal the gateway uses to decide whether a **remote** peer may
+/// reach the app's `/agentic` WebSocket: only [`AgenticMode::Secure`] may. A
+/// LOCAL-mode app accepts the well-known `nano-local` token, so exposing it
+/// remotely would let that public token authorise a remote connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgenticMode {
+    /// The app checks its own `NANO_AGENTIC_SECRET`.
+    Secure,
+    /// The app accepts the well-known `nano-local` token.
+    Local,
+    /// No (or an unrecognised) declaration.
+    Undeclared,
+}
+
+/// Read [`AgenticMode`] from a parsed manifest. Exact, case-sensitive values
+/// only; anything else is [`AgenticMode::Undeclared`] (fail closed).
+pub fn agentic_mode_of(manifest: &serde_json::Value) -> AgenticMode {
+    match manifest
+        .get("agentic")
+        .and_then(|a| a.get("mode"))
+        .and_then(|m| m.as_str())
+    {
+        Some("secure") => AgenticMode::Secure,
+        Some("local") => AgenticMode::Local,
+        _ => AgenticMode::Undeclared,
+    }
+}
+
+/// Whether a remote (non-loopback) peer may reach an app's `/agentic`
+/// WebSocket: only when the app declares SECURE mode. LOCAL and undeclared
+/// are refused (fail closed).
+pub fn remote_agentic_allowed(mode: AgenticMode) -> bool {
+    mode == AgenticMode::Secure
 }
 
 /// An app's own webhook ingress reached through the app-view proxy:
@@ -719,6 +760,28 @@ mod tests {
             "/console/app-view/acme/api/hooks/x\\..\\..\\admin"
         ));
         assert!(requires_local_operator("/console/app-view-icon/acme"));
+    }
+
+    /// Issue #2917 review: only an exact `"secure"` declaration allows remote
+    /// `/agentic`; LOCAL, missing and unrecognised values fail closed.
+    #[test]
+    fn agentic_mode_signal_fails_closed() {
+        use serde_json::json;
+        let cases = [
+            (json!({"agentic": {"mode": "secure"}}), AgenticMode::Secure),
+            (json!({"agentic": {"mode": "local"}}), AgenticMode::Local),
+            (
+                json!({"agentic": {"mode": "Secure"}}),
+                AgenticMode::Undeclared,
+            ),
+            (json!({"agentic": {"mode": true}}), AgenticMode::Undeclared),
+            (json!({"agentic": "secure"}), AgenticMode::Undeclared),
+            (json!({}), AgenticMode::Undeclared),
+        ];
+        for (m, want) in cases {
+            assert_eq!(agentic_mode_of(&m), want, "{m}");
+            assert_eq!(remote_agentic_allowed(want), want == AgenticMode::Secure);
+        }
     }
 
     fn ws_headers() -> axum::http::HeaderMap {
