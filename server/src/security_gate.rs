@@ -56,8 +56,9 @@ pub struct GateInputs {
     pub api_token_env: Option<String>,
     /// Loopback allow lists.
     pub loopback: LoopbackProvider,
-    /// Paths served without authentication (`/health`, webhook ingress).
-    pub exempt: fn(&str) -> bool,
+    /// Requests served without authentication (`/health`, webhook ingress,
+    /// an app's agentic WebSocket upgrade).
+    pub exempt: fn(&RequestParts<'_>) -> bool,
     /// The cluster secret set admitting peers on `/cluster`.
     pub cluster_secrets: Option<Arc<SharedClusterSecrets>>,
     /// The cluster secret header name.
@@ -103,8 +104,8 @@ impl SecurityGate {
         let exempt = inputs.exempt;
         let login = built.console_login.is_some();
         let mut providers: Vec<Arc<dyn AuthProvider>> = vec![Arc::new(ExemptPaths {
-            exempt: Box::new(move |path: &str| {
-                exempt(path) || (login && console_login::is_auth_path(path))
+            exempt: Box::new(move |req: &RequestParts<'_>| {
+                exempt(req) || (login && console_login::is_auth_path(req.path))
             }),
         })];
         if let Some(secrets) = inputs.cluster_secrets {
@@ -419,7 +420,7 @@ mod tests {
         GateInputs {
             api_token_env: token.map(str::to_string),
             loopback: LoopbackProvider::default(),
-            exempt: |p| p == "/health",
+            exempt: |r| r.path == "/health",
             cluster_secrets: None,
             cluster_header: "x-nano-cluster-secret",
         }
