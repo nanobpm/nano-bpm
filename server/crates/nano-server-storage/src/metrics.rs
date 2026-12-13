@@ -303,11 +303,12 @@ struct Metrics {
     /// partition.
     actor_lo_depth: prometheus::IntGaugeVec,
     /// Per-partition cumulative seconds the engine actor spent running jobs
-    /// (#2882). `rate()` of it is the actor's busy fraction ρ: ~1 means creates
+    /// (#2882). A gauge (no `_total`, like `nanobpm_journal_writer_busy_seconds`);
+    /// it only grows, so `rate()` of it is the actor's busy fraction ρ: ~1 means creates
     /// queue behind a saturated single writer (apply, fsync, or an on-actor
     /// snapshot capture — see `nanobpm_snapshot_capture_seconds`), ≪1 means the
     /// bottleneck is upstream. Labelled by partition.
-    actor_busy_seconds_total: prometheus::GaugeVec,
+    actor_busy_seconds: prometheus::GaugeVec,
 
     /// Cumulative count of admission sheds — one per `createProcessInstance`
     /// rejected by [`admission_shed`](crate::AppServer::admission_shed), labelled
@@ -1032,9 +1033,9 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         &["partition"],
     )
     .expect("valid gauge vec");
-    let actor_busy_seconds_total = prometheus::GaugeVec::new(
+    let actor_busy_seconds = prometheus::GaugeVec::new(
         Opts::new(
-            "nanobpm_actor_busy_seconds_total",
+            "nanobpm_actor_busy_seconds",
             "Cumulative seconds the engine actor spent running jobs per partition; rate() is the single writer's busy fraction (1.0 = saturated) (#2882).",
         ),
         &["partition"],
@@ -1248,7 +1249,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(raft_partition_shutdown.clone())))
         .and(registry.register(Box::new(actor_alive.clone())))
         .and(registry.register(Box::new(actor_jobs_total.clone())))
-        .and(registry.register(Box::new(actor_busy_seconds_total.clone())))
+        .and(registry.register(Box::new(actor_busy_seconds.clone())))
         .and(registry.register(Box::new(actor_current_job_ms.clone())))
         .and(registry.register(Box::new(actor_hi_depth.clone())))
         .and(registry.register(Box::new(actor_lo_depth.clone())))
@@ -1345,7 +1346,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         raft_partition_shutdown,
         actor_alive,
         actor_jobs_total,
-        actor_busy_seconds_total,
+        actor_busy_seconds,
         actor_current_job_ms,
         actor_hi_depth,
         actor_lo_depth,
@@ -1835,7 +1836,7 @@ pub fn set_actor_stats(
 ) {
     let p = partition.to_string();
     METRICS
-        .actor_busy_seconds_total
+        .actor_busy_seconds
         .with_label_values(&[&p])
         .set(busy_nanos as f64 / 1e9);
     METRICS
@@ -2476,7 +2477,7 @@ mod tests {
         super::set_actor_stats(4_242, true, 7, 0, 0, 0, 2_500_000_000);
         let out = super::gather();
         assert!(
-            out.contains("nanobpm_actor_busy_seconds_total{partition=\"4242\"} 2.5"),
+            out.contains("nanobpm_actor_busy_seconds{partition=\"4242\"} 2.5"),
             "{out}"
         );
     }
