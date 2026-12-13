@@ -473,9 +473,16 @@ export function failureExcerpt(log, t, others = []) {
   // node:test prints only the leaf name: when another failure of this run
   // shares the leaf, a line cannot be attributed to either, so no excerpt
   // (an excerpt only adds ties; a misattributed one hides a real suspect).
+  // Distinctness is keyed by reporter plus fully qualified test (#2776): within
+  // one reporter any other name or file is another test; across reporters (a
+  // JUnit failure and a log-only one) only an alias that can name the same
+  // test may share the lines, never a different test that shares the leaf.
   if (t.framework !== "nextest" && t.framework !== "cargo") {
     const lf = String(t.name).split(" > ").pop();
-    if (others.some((o) => o !== t && (o.name !== t.name || (o.file ?? null) !== (t.file ?? null)) && o.framework === t.framework && String(o.name).split(" > ").pop() === lf)) return "";
+    const kt = identityKeys(t);
+    const distinct = (o) =>
+      o.framework === t.framework ? o.name !== t.name || (o.file ?? null) !== (t.file ?? null) : o.framework !== "nextest" && o.framework !== "cargo" && !compatible(identityKeys(o), kt);
+    if (others.some((o) => o !== t && String(o.name).split(" > ").pop() === lf && distinct(o))) return "";
   }
   const raw = log.split("\n");
   const lines = raw.map((l) => stripAnsi(stripLogPrefix(l)));
