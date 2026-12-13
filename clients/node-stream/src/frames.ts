@@ -55,7 +55,7 @@ export interface SubscribeFrame {
    */
   tenantIds?: string[] | null;
   /** Tenant-scoping strategy (REST `tenantFilter`, default `'PROVIDED'`). */
-  tenantFilter?: TenantFilter;
+  tenantFilter?: TenantFilter | null;
 }
 
 /** Replenish job-push demand for a type. */
