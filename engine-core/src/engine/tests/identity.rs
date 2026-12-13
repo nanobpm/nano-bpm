@@ -1816,7 +1816,7 @@ mod enforcement_policy {
         assert!(staged.enforcement_policy_required());
         assert_eq!(
             staged.state().snapshot_format_version(),
-            crate::SNAPSHOT_FORMAT_VERSION
+            crate::PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
         );
         #[cfg(feature = "serde")]
         {
@@ -1824,7 +1824,7 @@ mod enforcement_policy {
             assert!(restored.enforcement_policy_required());
             assert_eq!(
                 restored.state().snapshot_format_version(),
-                crate::SNAPSHOT_FORMAT_VERSION
+                crate::PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
             );
         }
     }
@@ -2109,4 +2109,86 @@ fn an_older_seed_does_not_rewind_unstamped_entities_behind_a_newer_full_sync() {
 /// The replicated identity content of `engine` (#2803).
 fn replicated(engine: &Engine) -> crate::identity::IdentityState {
     engine.state().identity.replicated()
+}
+
+/// #2803 review: merging an older full sync repairs unstamped entities, so it
+/// must advance the baseline watermark too. Otherwise, after a revision-2
+/// delta, then a revision-1 sync without an unstamped-deleted user, a retried
+/// revision-0 seed holding that user would resurrect them.
+#[test]
+fn a_merged_older_sync_advances_the_unstamped_baseline() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    install_on(
+        &mut p1,
+        unstamped(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    install_on(&mut p1, unstamped(&mut p0, user("bob")));
+    let seed0 = sync_of(&p0);
+    unstamped(
+        &mut p0,
+        IdentityCommand::DeleteUser {
+            username: "bob".into(),
+        },
+    );
+    ok(&mut p0, group("eng"));
+    let sync1 = sync_of(&p0);
+    let delta2 = ok(&mut p0, group("ops"));
+    assert_eq!(p0.state().identity.revision, 2);
+    install_on(&mut p1, delta2);
+    install_on(&mut p1, sync1);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    install_on(&mut p1, seed0);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
+/// #2803 review: identity revisions are a one-way snapshot fence. Once a
+/// stamped change lands, the snapshot is written at the current format, which
+/// a pre-#2803 reader refuses as `FormatMismatch` instead of silently
+/// dropping `revision` / `entity_revisions` (the only copy once the stamped
+/// log entries are compacted). An unstamped state keeps the earlier format,
+/// and the fence survives a snapshot-only restore.
+#[test]
+fn identity_revisions_fence_the_snapshot_format() {
+    let mut unstamped = Engine::new();
+    unstamped
+        .apply_command(Command::Identity {
+            command: IdentityCommand::Initialize(init_config()),
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted");
+    assert!(!unstamped.state().identity_revision_required());
+    assert!(unstamped.state().snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+
+    let mut stamped = Engine::new();
+    ok(&mut stamped, IdentityCommand::Initialize(init_config()));
+    ok(&mut stamped, group("eng"));
+    assert!(stamped.state().identity_revision_required());
+    assert_eq!(
+        stamped.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+    const {
+        assert!(
+            crate::SNAPSHOT_FORMAT_VERSION > crate::PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
+        )
+    };
+    #[cfg(feature = "serde")]
+    {
+        let restored = Engine::from_snapshot(stamped.snapshot());
+        assert_eq!(
+            restored.state().snapshot_format_version(),
+            crate::SNAPSHOT_FORMAT_VERSION
+        );
+    }
 }

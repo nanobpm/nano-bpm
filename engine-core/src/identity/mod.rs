@@ -1057,7 +1057,13 @@ impl IdentityState {
                 }
             }
         }
-        merged.sync_baseline = self.sync_baseline.max(sync.sync_baseline);
+        // The merge just made every unstamped entity at least as new as this
+        // sync, so the watermark advances to it: a later, even older seed must
+        // not rewind them either.
+        merged.sync_baseline = self
+            .sync_baseline
+            .max(sync.sync_baseline)
+            .max(sync.revision);
         merged.initialized |= self.initialized;
         merged.enforcement = self.enforcement.join(sync.enforcement);
         merged.revision = self.revision;

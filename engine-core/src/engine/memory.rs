@@ -1300,7 +1300,21 @@ impl Engine {
 /// `FormatMismatch` and fall back to replay, which rejects the unknown
 /// `EnforcementPolicySet` record (fail closed). Before the policy the
 /// snapshot keeps the version the earlier latches pick.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 8;
+///
+/// Version `9` is written once the state depends on identity revisions
+/// (`State::identity_revision_required`, #2803). A pre-#2803 build would
+/// silently drop `IdentityState::revision` / `entity_revisions` (unknown
+/// fields) and so lose the stale-sync and tombstone guards; this matters
+/// most after the stamped log entries were compacted away, when only the
+/// snapshot remains. Writing v9 makes such a build refuse the snapshot as
+/// `FormatMismatch` and fall back to replay, which fails closed. Before
+/// revisions the snapshot keeps the version the earlier latches pick.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 9;
+
+/// The snapshot format version written once the enforcement policy was
+/// applied or staged but identity revisions never were (#2803): the newest
+/// format a pre-#2803 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION: u32 = 8;
 
 /// The snapshot format version written once a fan-out continuation was
 /// recorded but the enforcement policy never was (#2827): the newest format
@@ -1318,7 +1332,9 @@ pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// The snapshot format version to WRITE for a snapshot whose state has the
-/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once the enforcement
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once the state depends
+/// on identity revisions (#2803), else
+/// [`PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION`] once the enforcement
 /// policy was ever applied or staged (#2827), else
 /// [`PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION`] once a fan-out
 /// continuation was ever recorded (#2660), else
@@ -1333,9 +1349,12 @@ pub const fn snapshot_format_version(
     start_dispatch_ack_latched: bool,
     fanout_continuations_latched: bool,
     enforcement_policy_latched: bool,
+    identity_revision_latched: bool,
 ) -> u32 {
-    if enforcement_policy_latched {
+    if identity_revision_latched {
         SNAPSHOT_FORMAT_VERSION
+    } else if enforcement_policy_latched {
+        PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
     } else if fanout_continuations_latched {
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION
     } else if start_dispatch_ack_latched {
@@ -1354,6 +1373,7 @@ impl State {
             self.start_dispatch_ack_latched,
             self.fanout_continuations_latched,
             self.enforcement_policy_required(),
+            self.identity_revision_required(),
         )
     }
 
