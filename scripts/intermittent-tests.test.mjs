@@ -197,6 +197,26 @@ test("upsert: a recurrence on a closed issue reopens it (the fix did not hold)",
   assert.equal(p.reopen, true);
 });
 
+test("upsert: closed-as-fixed reopens; closed-as-not-planned/duplicate records the run but stays closed (#2537)", () => {
+  const closed = (stateReason) => [{ number: 9, state: "CLOSED", stateReason, body: issueBody(T, [run(1)]) }];
+  for (const reason of ["COMPLETED", "completed", null, undefined]) {
+    const p = planUpsert(closed(reason), T, run(2));
+    assert.equal(p.action, "update");
+    assert.equal(p.reopen, true, `stateReason ${reason} reopens: the fix did not hold`);
+  }
+  for (const reason of ["NOT_PLANNED", "not_planned", "DUPLICATE"]) {
+    const p = planUpsert(closed(reason), T, run(2));
+    assert.equal(p.action, "update", "the recurrence is still recorded");
+    assert.ok(p.body.includes(run(2).url));
+    assert.equal(p.reopen, false, `stateReason ${reason} is a deliberate dismissal; never reopened`);
+  }
+});
+
+test("upsert: the tracked-issue list fetches stateReason so the reopen policy can see it (#2537)", () => {
+  const src = readFileSync(join(root, "scripts/intermittent-tests.mjs"), "utf8");
+  assert.match(src, /--json", "number,state,stateReason,body,title"/);
+});
+
 test("CLI argument parsing", () => {
   assert.deepEqual(parseArgs(["run", "--repo", "o/r", "--run-id", "5", "--dry-run"]), { cmd: "run", repo: "o/r", runId: "5", dryRun: true });
   assert.throws(() => parseArgs(["run", "stray"]));
