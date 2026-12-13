@@ -209,11 +209,13 @@ const USER_TASK_PATHS = [
 const crossProcessSearches = (label) => {
   const out = [];
   const other = ['other process', { processDefinitionId: OTHER_PROCESS_ID }];
-  // Only the process-instance filter takes an advanced (`$in`) string filter.
-  // `$in` matches one instance per process: wait for both, so a granted
-  // instance still being indexed cannot pass as filtered out.
+  // Both searches take an advanced (`$in`) string filter
+  // (spec/process-definitions.yaml, spec/process-instances.yaml). `$in`
+  // matches one instance/definition per process: wait for both, so a granted
+  // one still being indexed cannot pass as filtered out, and the probe checks
+  // that filtering keeps (and counts) the authorized result.
   const both = ['both processes', { processDefinitionId: { $in: [PROCESS_ID, OTHER_PROCESS_ID] } }, 2];
-  for (const [what, path, scopes] of [['instances', '/v2/process-instances/search', [other, both]], ['definitions', '/v2/process-definitions/search', [other]]]) {
+  for (const [what, path, scopes] of [['instances', '/v2/process-instances/search', [other, both]], ['definitions', '/v2/process-definitions/search', [other, both]]]) {
     for (const [scope, filter, minItems = 1] of scopes) {
       const body = { filter };
       out.push(indexed(path, body, minItems), { name: `${label}: ${what} of the ${scope}`, method: 'POST', path, as: 'alice', body, fields: PAGE });
