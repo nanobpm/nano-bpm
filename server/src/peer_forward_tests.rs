@@ -1565,3 +1565,66 @@ async fn identity_write_on_a_non_owner_is_forwarded_to_partition_0() {
         serde_json::json!("ALREADY_EXISTS")
     );
 }
+
+/// #2750: deployment admission refuses (retryable) a definition carrying a
+/// model shape a peer's release predates — modelled by a peer that does
+/// not advertise the shape's capability — and admits it once every peer
+/// does; a baseline definition is admitted regardless.
+#[tokio::test]
+async fn deploy_admission_waits_for_every_peer_to_support_a_new_model_shape() {
+    use nanobpmn_engine_core::{ElementKind, ProcessBuilder};
+    const CAP: &str = "model-test-v1";
+    fn fake(kind: &ElementKind) -> Option<&'static str> {
+        matches!(kind, ElementKind::Task).then_some(CAP)
+    }
+    let def = |new_shape: bool| {
+        let b = ProcessBuilder::new("p").start_event("s");
+        let b = if new_shape {
+            b.task("a")
+        } else {
+            b.exclusive_gateway("a")
+        };
+        b.end_event("e")
+            .connect("s", "a")
+            .connect("a", "e")
+            .build()
+            .expect("valid")
+    };
+    let (_base, owner) = serve_cluster_node(
+        cluster_topology(vec!["http://n0".into(), "http://n1".into()]),
+        0,
+    )
+    .await;
+    // A previous-release peer: every current feature but the new shape's.
+    let old: Vec<&str> = nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES.to_vec();
+    owner.peers.seed_link_with_features(1, &old).await;
+    let err = owner
+        .model_capabilities_ready(&[def(false), def(true)], fake)
+        .await
+        .expect_err("refused while a peer lacks the shape");
+    assert!(err.contains(CAP), "{err}");
+    assert_eq!(
+        crate::deploy_error_status(crate::DEPLOY_MODEL_CAPABILITY_UNAVAILABLE),
+        503
+    );
+    owner
+        .model_capabilities_ready(&[def(false)], fake)
+        .await
+        .expect("a baseline definition needs nothing");
+    // The production table admits every current shape.
+    owner
+        .model_capabilities_ready(
+            &[def(true)],
+            nanobpmn_engine_core::model_capability::element_kind_capability,
+        )
+        .await
+        .expect("every current shape is released baseline");
+    // Once the peer is upgraded the shape is admitted.
+    let mut upgraded = old.clone();
+    upgraded.push(CAP);
+    owner.peers.seed_link_with_features(1, &upgraded).await;
+    owner
+        .model_capabilities_ready(&[def(true)], fake)
+        .await
+        .expect("admitted once every peer supports the shape");
+}

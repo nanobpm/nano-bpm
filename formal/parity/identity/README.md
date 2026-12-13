@@ -22,6 +22,12 @@ A difference is a Nano defect, or a deviation that must be documented in
 are no retries: a step that waits for Camunda's eventually consistent read model
 says so with `until` (a bounded poll on a condition).
 
+Every request has a deadline (`--request-timeout-ms`, default 30000, covering
+the response body). A request that misses it, or fails at the network level,
+ends that scenario with verdict `request-timeout` / `request-failed` — a
+failure even for a pending scenario — and the run continues with the next
+scenario, so one stalled backend request never costs the whole run's report.
+
 ## Layout
 
 ```
@@ -53,6 +59,11 @@ Mapping rules apply to token claims, which Basic authentication does not carry,
 so the mapping-rule scenario checks the entity wiring (rule, role assignment,
 grant) rather than its effect on an OIDC caller.
 
+`task-worker-activates-and-completes-a-job` proves the task-worker role's
+permissions work end to end: a principal with only that role activates and
+completes a job (and the instance reaches the next element), while a principal
+without any role gets no job and cannot complete it.
+
 ## Pending scenarios
 
 A scenario whose Nano side has not landed carries
@@ -61,15 +72,6 @@ step failing there is a scenario defect and fails the run), but Nano is not
 compared. With `--include-pending` the runner also plays it on Nano and prints
 `READY <name>` when it already matches: then delete its `pending` marker in the
 PR that lands the issue, so it is enforced from then on.
-
-## Transport errors
-
-A transport error (the request never got an HTTP answer: connection refused or
-reset, DNS) is reported for that scenario only, and the run goes on with the
-next scenario. On the Nano side of a pending scenario it is informational
-(`PENDING <name>: transport error on Nano`, verdict `pending-transport-error`);
-anywhere else it is `FAIL <name>: transport error on …` (verdict
-`transport-error`) and the run exits 1 at the end.
 
 ## Running it
 

@@ -223,3 +223,33 @@ fn boot_redelivery_exports_bounded_windows_in_order() {
     assert_eq!(outcome.terminal_keys, (0..7).collect::<Vec<u64>>());
     assert_eq!(outcome.inflight_delta, 3);
 }
+
+/// #2756: draining a large recovered tail must not reallocate (and copy the
+/// remaining suffix) on every window. Simulates the drain loop against the
+/// shrink policy and bounds both the number of shrinks and the total elements
+/// copied by them, so redelivery stays linear in the tail length.
+#[test]
+fn boot_tail_shrink_is_geometric_not_per_window() {
+    let len0: usize = 1_000_000;
+    let window: usize = 1024;
+    let mut len = len0;
+    let mut cap = len0;
+    let mut shrinks = 0usize;
+    let mut copied = 0usize;
+    while len > 0 {
+        len -= window.min(len);
+        if let Some(target) = boot_tail_shrink_target(len, cap) {
+            assert!(target >= len && target < cap);
+            shrinks += 1;
+            copied += len;
+            cap = target;
+        }
+    }
+    // Geometric halving: O(log n) shrinks, total copy bounded by the tail.
+    assert!(shrinks <= 32, "shrank {shrinks} times");
+    assert!(copied <= len0, "copied {copied} elements for a {len0} tail");
+    // Memory is still released: an emptied tail holds no large buffer.
+    assert_eq!(boot_tail_shrink_target(0, 4096), Some(0));
+    assert_eq!(boot_tail_shrink_target(100, 4096), Some(200));
+    assert_eq!(boot_tail_shrink_target(1500, 4096), None);
+}

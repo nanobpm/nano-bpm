@@ -241,6 +241,10 @@ struct Subscription {
     fetch_variable: Option<Vec<String>>,
     /// Outstanding job-delivery demand: push only while > 0.
     credits: AtomicI64,
+    /// The caller the `Subscribe` frame was admitted under (#2800). The
+    /// dispatcher activates jobs outside that frame's caller scope, so each
+    /// activation (local or peer-pulled) runs scoped to this caller.
+    caller: Option<nanobpmn_engine_core::CallerClaims>,
 }
 
 /// One connected client.
@@ -1375,6 +1379,7 @@ async fn handle_client_frame(
                 timeout: timeout.filter(|&t| t > 0).unwrap_or(DEFAULT_JOB_LOCK_MS),
                 fetch_variable: fetch_variable.filter(|names| !names.is_empty()),
                 credits: AtomicI64::new(job_credits.max(0)),
+                caller: nano_server_raft::caller::current(),
             });
             {
                 let mut subs = conn.subs.lock().unwrap_or_else(|e| e.into_inner());
@@ -2165,6 +2170,7 @@ async fn handle_client_frame(
                 instance,
                 deadline: message_deadline,
                 failed: local_failed,
+                rejected,
                 ..
             } = match server
                 .correlate_message_local_tracked(
@@ -2197,6 +2203,17 @@ async fn handle_client_frame(
                     return;
                 }
             };
+            // A definite refusal that applied nothing here (#2609): answer its
+            // own 4xx so the originator reports the rejection, not an
+            // ambiguous (possibly committed) outcome.
+            if let Some((status, detail)) = rejected {
+                conn.send(ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(detail)),
+                });
+                return;
+            }
             // Correlation may have advanced a token onto a service task on one of
             // this peer's partitions, creating an activatable job: wake pollers.
             server.signal_jobs_available();
@@ -2247,7 +2264,12 @@ async fn handle_client_frame(
             let server = server.clone();
             let conn = conn.clone();
             nano_server_raft::caller::spawn(async move {
-                let (events, applied, local_failed) = server
+                let crate::KeyedApply {
+                    events,
+                    applied,
+                    failed: local_failed,
+                    rejected,
+                } = server
                     .broadcast_signal_local(
                         signal_name,
                         to_engine_vars(variables),
@@ -2262,8 +2284,12 @@ async fn handle_client_frame(
                 conn.send(ServerFrame::CommandResult {
                     corr,
                     // A failed local apply is ambiguous: never a 200 (see
-                    // `publish_peer_reply_status`).
-                    status: crate::publish_peer_reply_status(!local_failed.is_empty()),
+                    // `publish_peer_reply_status`); a definite rejection
+                    // answers its own 4xx (#2609).
+                    status: crate::signal_peer_reply_status(
+                        !local_failed.is_empty(),
+                        rejected.as_ref().map(|(status, _)| *status),
+                    ),
                     body: Some(serde_json::json!({
                         "signalKey": signal_key
                             .filter(|_| !applied.is_empty())
@@ -2271,6 +2297,7 @@ async fn handle_client_frame(
                         "appliedPartitions": applied,
                         // Itemised so the originator marks only these indeterminate.
                         "failedPartitions": local_failed,
+                        (crate::SIGNAL_REJECTION_FIELD): rejected.map(|(_, detail)| detail),
                     })),
                 });
             });
@@ -3457,138 +3484,74 @@ async fn dispatch_to_connection(
     // runs and this pass is byte-identical to the pre-cluster dispatcher.
     let peers = server.peer_nodes();
     for (job_type, sub) in work {
-        let credits = sub.credits.load(Ordering::Relaxed);
-        if credits <= 0 {
-            continue;
-        }
-        // Never lease more than we can immediately enqueue to this socket.
-        let room = conn.tx.capacity() as i64;
-        if room <= 0 {
-            // Credited demand we cannot satisfy because the outbound buffer is
-            // full: arm a redispatch so the writer wakes us the moment a slot
-            // frees, instead of relying on the backstop tick.
-            conn.wants_redispatch.store(true, Ordering::Relaxed);
-            continue;
-        }
-        let want = credits.min(room).min(PER_STREAM_BATCH as i64) as usize;
-        if want == 0 {
-            continue;
-        }
-        let mut pushed = 0i64;
+        // #2800: activate as the subscriber, not as no one.
+        nano_server_raft::caller::scope(
+            sub.caller.clone(),
+            dispatch_job_type(server, &conn, &peers, job_type, sub),
+        )
+        .await;
+    }
+}
 
-        let mode = activation_mode();
-        if mode == FairnessMode::Off || peers.is_empty() {
-            // Historical local-first dispatch (and the only path on a single
-            // node, where `peers` is empty): drain local, then pull the
-            // shortfall from peers in fixed id order.
+/// Services one subscribed job type of a connection for a dispatch pass (see
+/// [`dispatch_to_connection`]).
+async fn dispatch_job_type(
+    server: &ServerImpl,
+    conn: &Arc<Connection>,
+    peers: &[u32],
+    job_type: String,
+    sub: Arc<Subscription>,
+) {
+    let credits = sub.credits.load(Ordering::Relaxed);
+    if credits <= 0 {
+        return;
+    }
+    // Never lease more than we can immediately enqueue to this socket.
+    let room = conn.tx.capacity() as i64;
+    if room <= 0 {
+        // Credited demand we cannot satisfy because the outbound buffer is
+        // full: arm a redispatch so the writer wakes us the moment a slot
+        // frees, instead of relying on the backstop tick.
+        conn.wants_redispatch.store(true, Ordering::Relaxed);
+        return;
+    }
+    let want = credits.min(room).min(PER_STREAM_BATCH as i64) as usize;
+    if want == 0 {
+        return;
+    }
+    let mut pushed = 0i64;
 
-            // 1. Local partitions first — the hot path, no network hop.
-            let local = server
-                .activate_for_stream_with_lease(
-                    &job_type,
-                    &sub.worker,
-                    want,
-                    sub.timeout,
-                    sub.fetch_variable.as_deref(),
-                    sub.with_lease,
-                )
-                .await;
-            for job in local {
-                if send_job(&conn, &job) {
-                    pushed += 1;
-                }
+    let mode = activation_mode();
+    if mode == FairnessMode::Off || peers.is_empty() {
+        // Historical local-first dispatch (and the only path on a single
+        // node, where `peers` is empty): drain local, then pull the
+        // shortfall from peers in fixed id order.
+
+        // 1. Local partitions first — the hot path, no network hop.
+        let local = server
+            .activate_for_stream_with_lease(
+                &job_type,
+                &sub.worker,
+                want,
+                sub.timeout,
+                sub.fetch_variable.as_deref(),
+                sub.with_lease,
+            )
+            .await;
+        for job in local {
+            if send_job(conn, &job) {
+                pushed += 1;
             }
+        }
 
-            // 2. Cluster: pull the shortfall from peers' partitions so a worker
-            //    attached to this gateway is fed by the whole cluster. The peer
-            //    leases each job under `sub.timeout`, preserving at-least-once if
-            //    this gateway dies before the worker completes (the lease expires
-            //    on the owner).
-            let mut remaining = want.saturating_sub(pushed as usize);
-            if remaining > 0 && !peers.is_empty() {
-                for &node in &peers {
-                    if remaining == 0 {
-                        break;
-                    }
-                    let room_now = conn.tx.capacity() as i64;
-                    if room_now <= 0 {
-                        conn.wants_redispatch.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    let ask = remaining.min(room_now as usize);
-                    let jobs = server
-                        .activate_from_peer(
-                            node,
-                            &job_type,
-                            &sub.worker,
-                            ask,
-                            sub.timeout,
-                            sub.fetch_variable.as_deref(),
-                            sub.with_lease,
-                        )
-                        .await;
-                    for job in jobs {
-                        if send_job(&conn, &job) {
-                            pushed += 1;
-                            remaining = remaining.saturating_sub(1);
-                        }
-                    }
-                }
-            }
-        } else {
-            // Fairness-aware dispatch (multi-node). Sources are the local engine
-            // (index 0) and each peer (1..=peers.len()). The plan is an ordered list
-            // of `(source, cap)` probes that the loop walks until `want` is met.
-            //   * Stage 1 (`=1`): `fair_plan` rotates the source order and quota-caps
-            //     each source equally so a fat backlog on one node cannot consume the
-            //     whole budget — purely stateless.
-            //   * Stage 2 (`=2`): `fair_plan_weighted` caps each source proportional
-            //     to its current backlog (local read live, peers piggybacked on their
-            //     activation responses — no extra round-trip), so budget is steered
-            //     toward where the jobs actually are — fewer wasted probes on
-            //     shallow/empty sources and faster drain of the deepest. Collapses to
-            //     Stage 1 when backlogs are balanced.
-            // Leases remain exclusive on each owner's single-writer actor, so this
-            // only redistributes *where* a worker draws from, never correctness.
-            let num_sources = peers.len() + 1;
-            let start = (DISPATCH_ROTATION.fetch_add(1, Ordering::Relaxed) as usize) % num_sources;
-            let plan = if mode == FairnessMode::Stage2 {
-                // Source backlogs: local is read live (cheap atomic); peers come
-                // from the value each piggybacked on its last activation response,
-                // but only while that sample is still fresh (see
-                // `read_peer_backlog`). A peer with a stale or absent hint — the
-                // signature of a node that was down and has just rejoined, whose
-                // reclaimed backlog postdates its last sample — is seeded to the
-                // deepest currently-known source so `fair_plan_weighted` gives it a
-                // real probe share this lap. That re-probe discovers its true depth
-                // (refreshing the hint) so the next lap weights it accurately and
-                // drains it; a genuinely-empty peer records 0 and stops being
-                // over-probed until its hint next goes stale. This is what re-engages
-                // a recovered node's stranded backlog without any client signal.
-                let local = server.active_backlog();
-                let fresh: Vec<Option<i64>> = (0..num_sources)
-                    .map(|s| {
-                        if s == 0 {
-                            Some(local)
-                        } else {
-                            read_peer_backlog(source_node(s, &peers))
-                        }
-                    })
-                    .collect();
-                let probe_seed = fresh
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .max()
-                    .unwrap_or(local)
-                    .max(1);
-                let hints: Vec<i64> = fresh.iter().map(|h| h.unwrap_or(probe_seed)).collect();
-                fair_plan_weighted(want, &hints, start)
-            } else {
-                fair_plan(want, num_sources, start)
-            };
-            for (src, cap) in plan {
-                let remaining = want.saturating_sub(pushed as usize);
+        // 2. Cluster: pull the shortfall from peers' partitions so a worker
+        //    attached to this gateway is fed by the whole cluster. The peer
+        //    leases each job under `sub.timeout`, preserving at-least-once if
+        //    this gateway dies before the worker completes (the lease expires
+        //    on the owner).
+        let mut remaining = want.saturating_sub(pushed as usize);
+        if remaining > 0 && !peers.is_empty() {
+            for &node in peers {
                 if remaining == 0 {
                     break;
                 }
@@ -3597,48 +3560,129 @@ async fn dispatch_to_connection(
                     conn.wants_redispatch.store(true, Ordering::Relaxed);
                     break;
                 }
-                let ask = cap.min(remaining).min(room_now as usize);
-                if ask == 0 {
-                    continue;
-                }
-                let jobs = if src == 0 {
-                    server
-                        .activate_for_stream_with_lease(
-                            &job_type,
-                            &sub.worker,
-                            ask,
-                            sub.timeout,
-                            sub.fetch_variable.as_deref(),
-                            sub.with_lease,
-                        )
-                        .await
-                } else {
-                    // `activate_from_peer` records the peer's piggybacked backlog
-                    // into the cache, refreshing this source's hint for free.
-                    server
-                        .activate_from_peer(
-                            peers[src - 1],
-                            &job_type,
-                            &sub.worker,
-                            ask,
-                            sub.timeout,
-                            sub.fetch_variable.as_deref(),
-                            sub.with_lease,
-                        )
-                        .await
-                };
+                let ask = remaining.min(room_now as usize);
+                let jobs = server
+                    .activate_from_peer(
+                        node,
+                        &job_type,
+                        &sub.worker,
+                        ask,
+                        sub.timeout,
+                        sub.fetch_variable.as_deref(),
+                        sub.with_lease,
+                    )
+                    .await;
                 for job in jobs {
-                    if send_job(&conn, &job) {
+                    if send_job(conn, &job) {
                         pushed += 1;
+                        remaining = remaining.saturating_sub(1);
                     }
                 }
             }
         }
-
-        if pushed > 0 {
-            saturating_credit_sub(&sub.credits, pushed);
-            crate::metrics::record_jobs_dispatched(&job_type, pushed as u64);
+    } else {
+        // Fairness-aware dispatch (multi-node). Sources are the local engine
+        // (index 0) and each peer (1..=peers.len()). The plan is an ordered list
+        // of `(source, cap)` probes that the loop walks until `want` is met.
+        //   * Stage 1 (`=1`): `fair_plan` rotates the source order and quota-caps
+        //     each source equally so a fat backlog on one node cannot consume the
+        //     whole budget — purely stateless.
+        //   * Stage 2 (`=2`): `fair_plan_weighted` caps each source proportional
+        //     to its current backlog (local read live, peers piggybacked on their
+        //     activation responses — no extra round-trip), so budget is steered
+        //     toward where the jobs actually are — fewer wasted probes on
+        //     shallow/empty sources and faster drain of the deepest. Collapses to
+        //     Stage 1 when backlogs are balanced.
+        // Leases remain exclusive on each owner's single-writer actor, so this
+        // only redistributes *where* a worker draws from, never correctness.
+        let num_sources = peers.len() + 1;
+        let start = (DISPATCH_ROTATION.fetch_add(1, Ordering::Relaxed) as usize) % num_sources;
+        let plan = if mode == FairnessMode::Stage2 {
+            // Source backlogs: local is read live (cheap atomic); peers come
+            // from the value each piggybacked on its last activation response,
+            // but only while that sample is still fresh (see
+            // `read_peer_backlog`). A peer with a stale or absent hint — the
+            // signature of a node that was down and has just rejoined, whose
+            // reclaimed backlog postdates its last sample — is seeded to the
+            // deepest currently-known source so `fair_plan_weighted` gives it a
+            // real probe share this lap. That re-probe discovers its true depth
+            // (refreshing the hint) so the next lap weights it accurately and
+            // drains it; a genuinely-empty peer records 0 and stops being
+            // over-probed until its hint next goes stale. This is what re-engages
+            // a recovered node's stranded backlog without any client signal.
+            let local = server.active_backlog();
+            let fresh: Vec<Option<i64>> = (0..num_sources)
+                .map(|s| {
+                    if s == 0 {
+                        Some(local)
+                    } else {
+                        read_peer_backlog(source_node(s, peers))
+                    }
+                })
+                .collect();
+            let probe_seed = fresh
+                .iter()
+                .flatten()
+                .copied()
+                .max()
+                .unwrap_or(local)
+                .max(1);
+            let hints: Vec<i64> = fresh.iter().map(|h| h.unwrap_or(probe_seed)).collect();
+            fair_plan_weighted(want, &hints, start)
+        } else {
+            fair_plan(want, num_sources, start)
+        };
+        for (src, cap) in plan {
+            let remaining = want.saturating_sub(pushed as usize);
+            if remaining == 0 {
+                break;
+            }
+            let room_now = conn.tx.capacity() as i64;
+            if room_now <= 0 {
+                conn.wants_redispatch.store(true, Ordering::Relaxed);
+                break;
+            }
+            let ask = cap.min(remaining).min(room_now as usize);
+            if ask == 0 {
+                continue;
+            }
+            let jobs = if src == 0 {
+                server
+                    .activate_for_stream_with_lease(
+                        &job_type,
+                        &sub.worker,
+                        ask,
+                        sub.timeout,
+                        sub.fetch_variable.as_deref(),
+                        sub.with_lease,
+                    )
+                    .await
+            } else {
+                // `activate_from_peer` records the peer's piggybacked backlog
+                // into the cache, refreshing this source's hint for free.
+                server
+                    .activate_from_peer(
+                        peers[src - 1],
+                        &job_type,
+                        &sub.worker,
+                        ask,
+                        sub.timeout,
+                        sub.fetch_variable.as_deref(),
+                        sub.with_lease,
+                    )
+                    .await
+            };
+            for job in jobs {
+                if send_job(conn, &job) {
+                    pushed += 1;
+                }
+            }
         }
+    }
+
+    if pushed > 0 {
+        saturating_credit_sub(&sub.credits, pushed);
+        crate::metrics::record_jobs_dispatched(&job_type, pushed as u64);
     }
 }
 
@@ -4361,6 +4405,7 @@ mod registry_tests {
                 fetch_variable: None,
                 with_lease: false,
                 credits: AtomicI64::new(0),
+                caller: None,
             }),
         );
         registry.register(conn);
@@ -4734,6 +4779,7 @@ mod registry_tests {
                 fetch_variable: None,
                 with_lease: false,
                 credits: AtomicI64::new(credits),
+                caller: None,
             }),
         );
         registry.register(conn.clone());
@@ -4861,6 +4907,7 @@ mod registry_tests {
                 timeout: 0,
                 fetch_variable: None,
                 credits: AtomicI64::new(5),
+                caller: None,
             }),
         );
 
@@ -6245,6 +6292,7 @@ mod asyncapi_spec_guard {
             bytes: "{".to_string(),
             last: false,
             identity: false,
+            model_capabilities: Vec::new(),
         };
         let stage = nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 1, seq: 1 };
         assert_eq!(
@@ -6789,5 +6837,143 @@ mod reject_frame_tests {
             ServerFrame::CommandResult { corr, .. } => assert_eq!(corr, 0),
             other => panic!("unexpected frame {other:?}"),
         }
+    }
+}
+
+/// #2800: a subscription's job activations run on the global dispatcher,
+/// outside the `Subscribe` frame's caller scope, so they must carry the
+/// caller the subscription was admitted under.
+#[cfg(test)]
+mod subscription_caller_tests {
+    use nano_server_storage::caller_scope;
+    use nanobpm_gateway_rest::models;
+    use nanobpmn_engine_core::{CallerClaims, Event};
+
+    use super::*;
+    use crate::Journal;
+
+    const SERVICE_TASK_BPMN: &str = r#"
+  <bpmn:definitions
+      xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+      xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+      xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+      xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+      xmlns:di="http://www.omg.org/spec/DD/20100524/DI">
+    <bpmn:process id="sub-caller">
+      <bpmn:startEvent id="s" />
+      <bpmn:serviceTask id="t">
+        <bpmn:extensionElements><zeebe:taskDefinition type="sub-caller-work" /></bpmn:extensionElements>
+      </bpmn:serviceTask>
+      <bpmn:endEvent id="e" />
+      <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="t" />
+      <bpmn:sequenceFlow id="f1" sourceRef="t" targetRef="e" />
+    </bpmn:process>
+    <bpmndi:BPMNDiagram id="d">
+      <bpmndi:BPMNPlane id="p" bpmnElement="sub-caller">
+        <bpmndi:BPMNShape id="s_di" bpmnElement="s"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNShape id="t_di" bpmnElement="t"><dc:Bounds x="190" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNShape id="e_di" bpmnElement="e"><dc:Bounds x="350" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNEdge id="f0_di" bpmnElement="f0"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+        <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="290" y="118" /><di:waypoint x="350" y="118" /></bpmndi:BPMNEdge>
+      </bpmndi:BPMNPlane>
+    </bpmndi:BPMNDiagram>
+  </bpmn:definitions>"#;
+
+    #[tokio::test]
+    async fn subscription_driven_activation_journals_the_subscribers_caller() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("p1.journal");
+        let journal = Journal::open(&path).expect("journal");
+        let server =
+            crate::build_server_in_memory(vec![journal], crate::cluster::Topology::single(1));
+        server
+            .deploy_centralized(
+                vec![("sub-caller.bpmn".into(), SERVICE_TASK_BPMN.into())],
+                "<default>".into(),
+            )
+            .await
+            .expect("deploy");
+        let body =
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
+                models::ProcessInstanceCreationInstructionById::new("sub-caller".to_string()),
+            );
+        let _created = server
+            .create_process_instance_impl(&body)
+            .await
+            .expect("create");
+
+        let registry = Registry::new();
+        let (conn, mut rx) = test_connection(9);
+        registry.register(conn.clone());
+        let alice = CallerClaims::user("alice");
+        // The frame is handled in the caller's scope, as the reader loop does.
+        caller_scope::scope(
+            Some(alice.clone()),
+            handle_client_frame(
+                &server,
+                &registry,
+                &conn,
+                "w",
+                ClientFrame::Subscribe {
+                    job_type: "sub-caller-work".into(),
+                    // A leased activation is durable (journaled).
+                    with_lease: true,
+                    job_credits: 1,
+                    fetch_variable: None,
+                    timeout: None,
+                    worker: None,
+                },
+                Channel::Client,
+            ),
+        )
+        .await;
+        // The dispatcher runs later, in no caller scope.
+        let mut delivered = false;
+        for _ in 0..200 {
+            dispatch_jobs(&server, &registry).await;
+            if matches!(rx.try_recv(), Ok(ServerFrame::Job { .. })) {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(delivered, "the job is pushed to the subscriber");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let callers = loop {
+            let events = Journal::read_events(&path).expect("read journal");
+            let callers: Vec<CallerClaims> = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::CallerAttributed { caller, .. } => Some(caller.clone()),
+                    _ => None,
+                })
+                .collect();
+            if !callers.is_empty() || std::time::Instant::now() > deadline {
+                break callers;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(callers, vec![alice], "the activation is attributed");
+    }
+
+    fn test_connection(id: ConnId) -> (Arc<Connection>, mpsc::Receiver<ServerFrame>) {
+        let (tx, rx) = mpsc::channel::<ServerFrame>(8);
+        let conn = Arc::new(Connection {
+            id,
+            tx,
+            subs: Mutex::new(HashMap::new()),
+            submission_outstanding: AtomicI64::new(0),
+            submission_window: 0,
+            create_slots: Arc::new(tokio::sync::Semaphore::new(0)),
+            await_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            limits: FalconLimits::client_from_env(),
+            closed: AtomicBool::new(false),
+            disconnected: tokio::sync::watch::channel(false).0,
+            wants_redispatch: Arc::new(AtomicBool::new(false)),
+            last_seen_ms: AtomicU64::new(0),
+            shutdown: Notify::new(),
+        });
+        (conn, rx)
     }
 }

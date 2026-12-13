@@ -379,6 +379,46 @@ function ghHeaders(env) {
 }
 
 /**
+ * Describe a non-2xx GitHub API response (#3035): the status, whether a token
+ * was sent, the rate-limit headers and GitHub's own `message`, so a CI failure
+ * (e.g. a 403) names its cause — rate limit vs. token scope vs. anything else —
+ * instead of a bare status code.
+ */
+export async function describeGhError(what, res, { authenticated = false } = {}) {
+  const h = res.headers;
+  const get = (k) => (h && typeof h.get === "function" ? h.get(k) : null);
+  const parts = [`${what}: HTTP ${res.status}`, `token: ${authenticated ? "yes" : "no"}`];
+  const remaining = get("x-ratelimit-remaining");
+  if (remaining !== null) {
+    parts.push(`x-ratelimit-remaining: ${remaining}/${get("x-ratelimit-limit") ?? "?"}`);
+    const reset = get("x-ratelimit-reset");
+    if (reset !== null && /^\d+$/.test(reset)) parts.push(`reset: ${new Date(Number(reset) * 1000).toISOString()}`);
+    const resource = get("x-ratelimit-resource");
+    if (resource !== null) parts.push(`resource: ${resource}`);
+  }
+  const retryAfter = get("retry-after");
+  if (retryAfter !== null) parts.push(`retry-after: ${retryAfter}`);
+  const accepted = get("x-accepted-github-permissions");
+  if (accepted !== null) parts.push(`x-accepted-github-permissions: ${accepted}`);
+  let body = "";
+  try {
+    body = await res.text();
+  } catch {
+    body = "";
+  }
+  let message = body;
+  try {
+    const j = JSON.parse(body);
+    if (j && typeof j.message === "string") message = j.message;
+  } catch {
+    // non-JSON body: report it verbatim (truncated)
+  }
+  message = message.trim().slice(0, 500);
+  if (message) parts.push(`message: ${JSON.stringify(message)}`);
+  return parts.join("; ");
+}
+
+/**
  * Fetch `docs/` of nano-coder's latest release into a fresh temp dir.
  * Resolves `{ version, docsDir }` (`docsDir` null when the tag has no docs/);
  * rejects on any network/API failure.
@@ -387,13 +427,14 @@ export async function fetchLatestDocs({ env = process.env, fetchImpl = fetch } =
   const rel = await fetchImpl(`https://api.github.com/repos/${NANO_CODER_REPO}/releases/latest`, {
     headers: ghHeaders(env),
   });
-  if (!rel.ok) throw new Error(`releases/latest: HTTP ${rel.status}`);
+  const authenticated = Boolean(env.GITHUB_TOKEN);
+  if (!rel.ok) throw new Error(await describeGhError("releases/latest", rel, { authenticated }));
   const { tag_name: version } = await rel.json();
   if (!/^v\d/.test(version ?? "")) throw new Error(`unexpected latest release tag ${JSON.stringify(version)}`);
   const tar = await fetchImpl(`https://api.github.com/repos/${NANO_CODER_REPO}/tarball/${version}`, {
     headers: ghHeaders(env),
   });
-  if (!tar.ok) throw new Error(`tarball ${version}: HTTP ${tar.status}`);
+  if (!tar.ok) throw new Error(await describeGhError(`tarball ${version}`, tar, { authenticated }));
   const work = mkdtempSync(join(tmpdir(), "nano-coder-docs-"));
   const src = join(work, "src");
   try {

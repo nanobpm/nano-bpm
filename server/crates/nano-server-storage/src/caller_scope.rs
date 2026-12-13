@@ -60,6 +60,13 @@ where
     tokio::spawn(CALLER.scope(caller, fut))
 }
 
+/// Runs `fut` with no caller: internal work a request triggers but that is
+/// not the requester's own command (routing, distribution, partition copies,
+/// ADR 0071 rule 1) — even when it runs inside a caller-carrying [`spawn`].
+pub async fn internal<F: Future>(fut: F) -> F::Output {
+    CALLER.scope(None, fut).await
+}
+
 /// Runs the synchronous engine job `f` as `caller` on this (engine) thread,
 /// restoring the previous ambient caller afterwards, even on unwind.
 pub fn run_as<R>(caller: Option<Arc<CallerClaims>>, f: impl FnOnce() -> R) -> R {
@@ -109,6 +116,18 @@ mod tests {
         )
         .await;
         assert_eq!(shadowed, None, "a `None` scope shadows an outer caller");
+        let x = CallerClaims::client("x");
+        let (inherited, cleared) = scope(Some(x.clone()), async {
+            let inherited = spawn(async { current() }).await.unwrap();
+            let cleared = spawn(internal(async { current() })).await.unwrap();
+            (inherited, cleared)
+        })
+        .await;
+        assert_eq!(inherited, Some(x), "the spawn inherits the outer caller");
+        assert_eq!(
+            cleared, None,
+            "internal work inside a spawned scope has no caller"
+        );
     }
 
     #[test]

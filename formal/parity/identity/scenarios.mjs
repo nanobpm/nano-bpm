@@ -89,6 +89,17 @@ const createAlice = setup('POST', '/v2/users', {
   email: 'alice-${run}@example.com',
 });
 
+/** Creates `bob-${run}` (password `bob-pw-${run}`), a principal with no role. */
+const createBob = setup('POST', '/v2/users', {
+  username: 'bob-${run}',
+  password: 'bob-pw-${run}',
+  name: 'Bob',
+  email: 'bob-${run}@example.com',
+});
+
+/** Activates at most one job of the scenario's job type. */
+const activation = { type: 'identity-parity-${run}', timeout: 60000, maxJobsToActivate: 1, worker: 'parity' };
+
 const grant = (ownerType, ownerId, resourceType, permissionTypes, resource = { resourceId: '*' }) =>
   setup('POST', '/v2/authorizations', { ownerType, ownerId, resourceType, permissionTypes, ...resource });
 
@@ -360,6 +371,29 @@ export const SCENARIOS = [
         save: { jobKey: 'jobs.0.jobKey' },
       }),
       { name: 'complete with a grant', method: 'POST', path: '/v2/jobs/${jobKey}/completion', as: 'alice', body: {} },
+    ],
+  },
+  {
+    // The built-in role probes only show that a task-worker can ACTIVATE a job;
+    // this one proves the role's permissions actually work end to end: a
+    // task-worker principal activates and completes a job, and a principal
+    // without the role can neither activate it nor complete it.
+    name: 'task-worker-activates-and-completes-a-job',
+    covers: 'job-operations',
+    pending: pending([ENTITIES, ENDPOINTS, ENFORCED], 'the task-worker role grants on job activation and completion'),
+    steps: [
+      createAlice,
+      createBob,
+      deploy,
+      startInstance,
+      setup('PUT', '/v2/roles/task-worker/users/alice-${run}', undefined, { expect: 204 }),
+      { name: 'no role: activate jobs', method: 'POST', path: '/v2/jobs/activation', as: 'bob', body: activation, fields: JOB },
+      { name: 'task-worker: activate jobs', method: 'POST', path: '/v2/jobs/activation', as: 'alice', body: activation, fields: JOB, save: { jobKey: 'jobs.0.jobKey' } },
+      { name: 'no role: complete the activated job', method: 'POST', path: '/v2/jobs/${jobKey}/completion', as: 'bob', body: {}, fields: [] },
+      { name: 'task-worker: complete the activated job', method: 'POST', path: '/v2/jobs/${jobKey}/completion', as: 'alice', body: {}, fields: [] },
+      // The completion took effect: the instance moved on to the user task.
+      indexed('/v2/user-tasks/search', { filter: { processInstanceKey: '${instanceKey}' } }),
+      { name: 'the instance reached the user task', method: 'POST', path: '/v2/user-tasks/search', body: { filter: { processInstanceKey: '${instanceKey}' } }, fields: ['items.0.elementId', 'page.totalItems', 'page.hasMoreTotalItems'] },
     ],
   },
   {

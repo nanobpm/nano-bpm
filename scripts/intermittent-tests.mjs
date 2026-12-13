@@ -473,9 +473,16 @@ export function failureExcerpt(log, t, others = []) {
   // node:test prints only the leaf name: when another failure of this run
   // shares the leaf, a line cannot be attributed to either, so no excerpt
   // (an excerpt only adds ties; a misattributed one hides a real suspect).
+  // Distinctness is keyed by reporter plus fully qualified test (#2776): within
+  // one reporter any other name or file is another test; across reporters (a
+  // JUnit failure and a log-only one) only an alias that can name the same
+  // test may share the lines, never a different test that shares the leaf.
   if (t.framework !== "nextest" && t.framework !== "cargo") {
     const lf = String(t.name).split(" > ").pop();
-    if (others.some((o) => o !== t && (o.name !== t.name || (o.file ?? null) !== (t.file ?? null)) && o.framework === t.framework && String(o.name).split(" > ").pop() === lf)) return "";
+    const kt = identityKeys(t);
+    const distinct = (o) =>
+      o.framework === t.framework ? o.name !== t.name || (o.file ?? null) !== (t.file ?? null) : o.framework !== "nextest" && o.framework !== "cargo" && !compatible(identityKeys(o), kt);
+    if (others.some((o) => o !== t && String(o.name).split(" > ").pop() === lf && distinct(o))) return "";
   }
   const raw = log.split("\n");
   const lines = raw.map((l) => stripAnsi(stripLogPrefix(l)));
@@ -855,6 +862,18 @@ export function trackedFile(issue) {
 }
 
 /**
+ * Whether a recurrence reopens this issue (#2537). Closed as fixed
+ * (`COMPLETED`, or a legacy/unknown reason) means the fix did not hold:
+ * reopen. Closed as `NOT_PLANNED` or `DUPLICATE` is a deliberate human
+ * dismissal: the run is still recorded, but the issue stays closed.
+ */
+export function reopensOnRecurrence(issue) {
+  if (String(issue.state).toUpperCase() !== "CLOSED") return false;
+  const reason = String(issue.stateReason ?? "").toUpperCase();
+  return reason !== "NOT_PLANNED" && reason !== "DUPLICATE";
+}
+
+/**
  * Pure upsert decision for one failure. `issues` are the existing
  * `intermittent-test` issues (any state) as { number, state, body }.
  * Returns one of:
@@ -862,7 +881,8 @@ export function trackedFile(issue) {
  *   { action: "update", number, body }   — the run is appended, or (for a
  *     run already listed) only the Test file line is adopted
  *   { action: "noop", number, reason }   — the run is already listed
- * A closed issue for the same test is reopened (`reopen: true`) only when a
+ * A closed issue for the same test is reopened (`reopen: true`) only when it
+ * was closed as fixed (see reopensOnRecurrence) and a
  * new run is appended: the fix did not hold. Adopting the file alone does
  * not reopen.
  */
@@ -894,7 +914,7 @@ export function planUpsert(issues, t, run) {
   const next = listed ? body : body.includes(RUNS_END) ? body.replace(RUNS_END, `${line}\n${RUNS_END}`) : `${body}\n${line}`;
   // Only a NEW failing run reopens a closed issue: drain/backfill revisits
   // historical runs, and recording a file must not resurrect a resolved issue.
-  return { action: "update", number: existing.number, body: next, reopen: !listed && String(existing.state).toUpperCase() === "CLOSED" };
+  return { action: "update", number: existing.number, body: next, reopen: !listed && reopensOnRecurrence(existing) };
 }
 
 // ---------------------------------------------------------------------------
@@ -1003,7 +1023,7 @@ function fileAt(repo, path, sha) {
 }
 
 function trackedIssues(repo) {
-  return ghJson(["issue", "list", "-R", repo, "--label", LABEL, "--state", "all", "--limit", "1000", "--json", "number,state,body,title"]);
+  return ghJson(["issue", "list", "-R", repo, "--label", LABEL, "--state", "all", "--limit", "1000", "--json", "number,state,stateReason,body,title"]);
 }
 
 function ensureLabel(repo) {

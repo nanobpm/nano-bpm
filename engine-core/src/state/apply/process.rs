@@ -21,6 +21,8 @@ pub(super) fn apply_process(state: &mut State, event: &Event) {
             process,
             ..
         } => {
+            // #2750: latch the definition's model-shape requirement.
+            state.latch_model_capabilities(event);
             let mut definition = process.clone();
             definition.normalize_legacy_agent_tasks();
             let deployed = DeployedProcess {

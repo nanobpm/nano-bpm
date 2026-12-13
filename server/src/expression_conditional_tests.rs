@@ -506,6 +506,68 @@ async fn signal_broadcast_rejects_a_too_deep_payload_with_400() {
     }
 }
 
+/// #2609: the signal FAN-OUT itself (behind the gateway pre-check) reads a
+/// partition's definite refusal as a rejection, not an unknown outcome:
+/// the too-deep payload applied nowhere, so it answers `Rejected`, never
+/// `Unknown` (the 500 "Signal outcome unknown").
+#[tokio::test]
+async fn signal_fanout_reports_a_definite_rejection_not_unknown() {
+    let srv = server();
+    let mut v = serde_json::json!(1);
+    for _ in 0..nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH {
+        v = serde_json::json!([v]);
+    }
+    let vars = serde_json::Map::from_iter([("v".to_string(), v)]);
+    let outcome = srv
+        .broadcast_signal_cluster("go".into(), Some(vars), None)
+        .await;
+    assert!(
+        !outcome.indeterminate,
+        "a definite refusal is not ambiguous"
+    );
+    match outcome.reply() {
+        crate::SignalBroadcastReply::Rejected(detail) => assert!(!detail.is_empty()),
+        other => panic!("expected Rejected, got {other:?}"),
+    }
+}
+
+/// #2609: likewise for the message publish / correlate fan-out: a
+/// deterministic refusal by the target partition is answered as a
+/// rejection (400), not as an ambiguous failure.
+#[tokio::test]
+async fn message_fanout_reports_a_definite_rejection() {
+    use apis::message::{CorrelateMessageResponse as C, PublishMessageResponse as P};
+    let srv = server();
+    let mut v = serde_json::json!(1);
+    for _ in 0..nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH {
+        v = serde_json::json!([v]);
+    }
+    let vars = serde_json::Map::from_iter([("v".to_string(), v.clone())]);
+    let res = srv
+        .correlate_message_cluster("m".into(), "k".into(), Some(vars), None, None)
+        .await;
+    assert!(
+        matches!(res, Err(crate::CorrelateError::Rejected(400, _))),
+        "expected a definite 400 rejection"
+    );
+    let publish: models::MessagePublicationRequest = serde_json::from_value(
+        serde_json::json!({ "name": "m", "correlationKey": "k", "variables": { "v": v } }),
+    )
+    .unwrap();
+    match srv.publish_message_impl(&publish).await.unwrap() {
+        P::Status400_TheProvidedDataIsNotValid(p) => assert_eq!(p.status, 400),
+        other => panic!("expected 400, got {other:?}"),
+    }
+    let correlate: models::MessageCorrelationRequest = serde_json::from_value(
+        serde_json::json!({ "name": "m", "correlationKey": "k", "variables": { "v": v } }),
+    )
+    .unwrap();
+    match srv.correlate_message_impl(&correlate).await.unwrap() {
+        C::Status400_TheProvidedDataIsNotValid(p) => assert_eq!(p.status, 400),
+        other => panic!("expected 400, got {other:?}"),
+    }
+}
+
 /// #2614 review: failure variables nested past the stored-depth bound are
 /// invalid input, answered `400` before routing — never the `500` the
 /// direct / Raft / peer-forward error mappings would give the engine's

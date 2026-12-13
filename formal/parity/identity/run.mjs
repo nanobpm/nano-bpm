@@ -12,25 +12,29 @@
 //                                 which already match (never fails on them)
 //   --scenario NAME               only this scenario (repeatable)
 //   --out FILE                    write the full JSON report to FILE
+//   --request-timeout-ms N        deadline for each HTTP request (default 30000);
+//                                 a request past it fails its scenario, and the
+//                                 run continues with the next one
 // Env: CAMUNDA_REST_ADDRESS, NANO_REST_ADDRESS, IDENTITY_ADMIN_USER (demo),
 //      IDENTITY_ADMIN_PASSWORD (demo).
 import { writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 
-import { compareResults, isEntryPoint, playScenario, TransportError, validateScenarios } from './lib.mjs';
+import { compareResults, DEFAULT_REQUEST_TIMEOUT_MS, isEntryPoint, playScenario, validateScenarios } from './lib.mjs';
 import { BPMN, COVERAGE, SCENARIOS } from './scenarios.mjs';
 
 export function actorsFor(env) {
   return {
     admin: { username: env.IDENTITY_ADMIN_USER ?? 'demo', password: env.IDENTITY_ADMIN_PASSWORD ?? 'demo' },
     alice: { username: 'alice-${run}', password: 'alice-pw-${run}' },
+    bob: { username: 'bob-${run}', password: 'bob-pw-${run}' },
   };
 }
 
-async function reachable(baseUrl, fetchImpl) {
+async function reachable(baseUrl, fetchImpl, timeoutMs) {
   try {
     // Any HTTP answer (even 401) proves the backend is up.
-    await fetchImpl(`${baseUrl.replace(/\/$/, '')}/v2/topology`, { method: 'GET' });
+    await fetchImpl(`${baseUrl.replace(/\/$/, '')}/v2/topology`, { method: 'GET', signal: AbortSignal.timeout(timeoutMs) });
     return true;
   } catch {
     return false;
@@ -51,8 +55,11 @@ export async function main({ argv, env, fetchImpl = fetch, log = console.log, sc
       'include-pending': { type: 'boolean', default: false },
       scenario: { type: 'string', multiple: true },
       out: { type: 'string' },
+      'request-timeout-ms': { type: 'string', default: String(DEFAULT_REQUEST_TIMEOUT_MS) },
     },
   });
+  const requestTimeoutMs = Number(values['request-timeout-ms']);
+  if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs <= 0) throw new Error(`bad --request-timeout-ms ${values['request-timeout-ms']}`);
   if (!['both', 'camunda', 'nano'].includes(values.backend)) throw new Error(`bad --backend ${values.backend}`);
 
   const problems = validateScenarios(scenarios, { coverage: COVERAGE });
@@ -67,7 +74,7 @@ export async function main({ argv, env, fetchImpl = fetch, log = console.log, sc
   for (const [name, envVar] of [['camunda', 'CAMUNDA_REST_ADDRESS'], ['nano', 'NANO_REST_ADDRESS']]) {
     if (!want(name)) continue;
     const baseUrl = env[envVar];
-    if (baseUrl && (await reachable(baseUrl, fetchImpl))) {
+    if (baseUrl && (await reachable(baseUrl, fetchImpl, requestTimeoutMs))) {
       backends[name] = { name, baseUrl, fetch: fetchImpl };
     } else if (values.require) {
       log(`FAIL ${name}: ${envVar} ${baseUrl ? `(${baseUrl}) unreachable` : 'unset'}`);
@@ -90,40 +97,34 @@ export async function main({ argv, env, fetchImpl = fetch, log = console.log, sc
   for (const [i, scenario] of selected.entries()) {
     // A fresh suffix per scenario keeps their entities apart on a shared backend.
     const run = `${base}${i}`;
-    const opts = { run, actors, bpmn: BPMN };
+    const opts = { run, actors, bpmn: BPMN, requestTimeoutMs };
     const entry = { name: scenario.name, pending: scenario.pending ?? null };
     const playNano = backends.nano && (!scenario.pending || values['include-pending']);
-    const camunda = backends.camunda ? await playIsolated(scenario, backends.camunda, opts) : null;
-    const nano = playNano ? await playIsolated(scenario, backends.nano, opts) : null;
+    const camunda = backends.camunda ? await playScenario(scenario, backends.camunda, opts) : null;
+    const nano = playNano ? await playScenario(scenario, backends.nano, opts) : null;
     entry.camunda = camunda;
     entry.nano = nano;
     const pendingNote = scenario.pending
       ? ` (pending on ${scenario.pending.issues.map((n) => `https://github.com/nanobpm/nano-bpm/issues/${n}`).join(', ')})`
       : '';
 
-    // A transport error (connection refused/reset, DNS, …) belongs to this
-    // scenario on that backend only: report it and go on with the next one.
-    // On a pending scenario's Nano side it is informational, like any other
-    // pending difference; anywhere else it fails the run (after the run ends).
-    const transport = [camunda, nano].filter((r) => r?.transportError);
-    if (camunda?.setupFailures.length) {
+    // A request that timed out or errored on either backend is a failure,
+    // pending or not: a stalled backend is a defect, not a parity verdict.
+    const requestErrors = [
+      ...(camunda?.requestErrors ?? []).map((e) => ({ backend: 'camunda', ...e })),
+      ...(nano?.requestErrors ?? []).map((e) => ({ backend: 'nano', ...e })),
+    ];
+    if (requestErrors.length) {
+      exitCode = 1;
+      entry.verdict = requestErrors.some((e) => e.timedOut) ? 'request-timeout' : 'request-failed';
+      entry.requestErrors = requestErrors;
+      log(`FAIL ${scenario.name}: ${entry.verdict}: ${JSON.stringify(requestErrors)}`);
+    } else if (camunda?.setupFailures.length) {
       // A setup step failing on Camunda means the scenario is wrong about the
-      // reference: always a failure, pending or not, and it takes precedence
-      // over a Nano transport error in the same scenario.
+      // reference: always a failure, pending or not.
       exitCode = 1;
       entry.verdict = 'scenario-invalid-on-camunda';
       log(`FAIL ${scenario.name}: setup failed on Camunda: ${JSON.stringify(camunda.setupFailures)}`);
-    } else if (transport.length) {
-      const nanoOnlyPending = scenario.pending && transport.every((r) => r === nano);
-      const where = transport.map((r) => `${r === nano ? 'Nano' : 'Camunda'} (${r.transportError})`).join(', ');
-      if (nanoOnlyPending) {
-        entry.verdict = 'pending-transport-error';
-        log(`PENDING ${scenario.name}: transport error on ${where}${pendingNote}`);
-      } else {
-        exitCode = 1;
-        entry.verdict = 'transport-error';
-        log(`FAIL ${scenario.name}: transport error on ${where}`);
-      }
     } else if (camunda && nano) {
       const cmp = compareResults(nano, camunda);
       entry.comparison = cmp;
@@ -152,21 +153,6 @@ export async function main({ argv, env, fetchImpl = fetch, log = console.log, sc
   return { exitCode, report };
 }
 
-/**
- * Plays a scenario, turning a thrown transport error (fetch rejected) into a
- * `transportError` on the result instead of aborting the whole run. Any other
- * throw is a runner defect and is rethrown, so it can never pass as transport.
- */
-async function playIsolated(scenario, backend, opts) {
-  try {
-    return await playScenario(scenario, backend, opts);
-  } catch (err) {
-    if (!(err instanceof TransportError)) throw err;
-    const fetchErr = err.cause;
-    const cause = fetchErr?.cause?.code ?? fetchErr?.cause?.message;
-    return { backend: backend.name, records: [], setupFailures: [], transportError: `${err.message}${cause ? ` (${cause})` : ''}` };
-  }
-}
 
 if (isEntryPoint(import.meta.url)) {
   const { exitCode } = await main({ argv: process.argv.slice(2), env: process.env });

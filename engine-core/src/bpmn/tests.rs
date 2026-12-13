@@ -8260,3 +8260,153 @@ fn should_prefer_the_unprefixed_bpmn_attribute_over_a_prefixed_one() {
         }
     }
 }
+
+/// #2794: a large, wide document — thousands of sibling foreign event
+/// definitions, each redeclaring prefixes, under ancestors that declare many
+/// namespaces — still resolves namespaces correctly: shadowed bindings are
+/// restored on close, and the real BPMN timer wins.
+#[test]
+fn should_resolve_namespaces_in_a_large_wide_document() {
+    let timer = r#"<bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>"#;
+    let mut body = String::new();
+    for i in 0..5_000 {
+        // Rebinds `bpmn` locally to a foreign URI: must be ignored, and must
+        // not leak to the following siblings.
+        body.push_str(&format!(
+            r#"<bpmn:extensionElements xmlns:n{i}="urn:n{i}"><n{i}:messageEventDefinition /></bpmn:extensionElements><bpmn:timerEventDefinition xmlns:bpmn="urn:foreign{i}"><bpmn:timeDuration>PT99S</bpmn:timeDuration></bpmn:timerEventDefinition>"#
+        ));
+    }
+    body.push_str(timer);
+    let defs = parse_bpmn(&timer_catch_xml(&body)).expect("wide document must deploy");
+    assert_eq!(
+        defs[0].element("Wait").unwrap().kind,
+        ElementKind::TimerIntermediateCatchEvent {
+            duration_millis: 1_000
+        }
+    );
+}
+
+/// #2794: many bindings on a *shared ancestor* (the shape the old
+/// per-ancestor scanner was quadratic on), with the queried `bpmn` prefix
+/// declared last in that list, under a wide run of prefixed elements. The
+/// resolver must still find `bpmn` for every element, and a late-declared
+/// shadowing default namespace must not hide it.
+#[test]
+fn should_resolve_namespaces_under_a_shared_ancestor_with_many_bindings() {
+    let mut decls = String::new();
+    for i in 0..2_000 {
+        decls.push_str(&format!(r#" xmlns:a{i}="urn:a{i}""#));
+    }
+    let mut body = String::new();
+    for i in 0..2_000 {
+        body.push_str(&format!(
+            r#"<bpmn:extensionElements><a{i}:messageEventDefinition /></bpmn:extensionElements>"#
+        ));
+    }
+    body.push_str(r#"<bpmn:timerEventDefinition><bpmn:timeDuration>PT1S</bpmn:timeDuration></bpmn:timerEventDefinition>"#);
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions{decls} xmlns="urn:not-bpmn" xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="d" targetNamespace="t">
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:intermediateCatchEvent id="Wait">{body}</bpmn:intermediateCatchEvent>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Wait" />
+    <bpmn:sequenceFlow id="f2" sourceRef="Wait" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#
+    );
+    let defs = parse_bpmn(&xml).expect("shared-ancestor document must deploy");
+    assert_eq!(
+        defs[0].element("Wait").unwrap().kind,
+        ElementKind::TimerIntermediateCatchEvent {
+            duration_millis: 1_000
+        }
+    );
+}
+
+/// Pins the ad-hoc tool claims in `docs/camunda-compatibility.md` (#2759):
+/// script, business-rule and send-task tools are all classified as job-based
+/// `ServiceTask` tools (an inline `zeebe:script` is NOT evaluated in-engine
+/// inside an ad-hoc sub-process), so a boundary on them is retained and armed;
+/// only a boundary on an `Other` leaf tool (e.g. a `manualTask`) is dropped.
+#[test]
+fn adhoc_script_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:adHocSubProcess id="agent">
+      <bpmn:extensionElements>
+        <zeebe:adHoc activeElementsCollection="=tools" />
+      </bpmn:extensionElements>
+      <bpmn:scriptTask id="tool_script">
+        <bpmn:extensionElements>
+          <zeebe:script expression="=1 + 1" resultVariable="two" />
+        </bpmn:extensionElements>
+      </bpmn:scriptTask>
+      <bpmn:sendTask id="tool_send">
+        <bpmn:extensionElements>
+          <zeebe:taskDefinition type="send" />
+        </bpmn:extensionElements>
+      </bpmn:sendTask>
+      <bpmn:businessRuleTask id="tool_rule">
+        <bpmn:extensionElements>
+          <zeebe:calledDecision decisionId="d1" resultVariable="r" />
+        </bpmn:extensionElements>
+      </bpmn:businessRuleTask>
+      <bpmn:manualTask id="tool_manual" />
+      <bpmn:boundaryEvent id="b_rule" attachedToRef="tool_rule">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+      <bpmn:boundaryEvent id="b_script" attachedToRef="tool_script">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+      <bpmn:boundaryEvent id="b_send" attachedToRef="tool_send">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+      <bpmn:boundaryEvent id="b_manual" attachedToRef="tool_manual">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+    </bpmn:adHocSubProcess>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+    <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#;
+    let def = &parse_bpmn(xml).unwrap()[0];
+    let kind_of = |id: &str| {
+        def.adhoc[0]
+            .tools
+            .iter()
+            .find(|t| t.element_id == id)
+            .map(|t| t.kind.clone())
+    };
+    assert_eq!(
+        kind_of("tool_script"),
+        Some(crate::model::AdHocToolKind::ServiceTask {
+            job_type: "tool_script".to_string()
+        })
+    );
+    assert_eq!(
+        kind_of("tool_send"),
+        Some(crate::model::AdHocToolKind::ServiceTask {
+            job_type: "send".to_string()
+        })
+    );
+    assert_eq!(
+        kind_of("tool_rule"),
+        Some(crate::model::AdHocToolKind::ServiceTask {
+            job_type: "tool_rule".to_string()
+        })
+    );
+    assert_eq!(
+        kind_of("tool_manual"),
+        Some(crate::model::AdHocToolKind::Other)
+    );
+    assert!(def.element("b_script").is_some());
+    assert!(def.element("b_send").is_some());
+    assert!(def.element("b_rule").is_some());
+    assert!(def.element("b_manual").is_none());
+}
