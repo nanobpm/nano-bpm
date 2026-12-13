@@ -1222,6 +1222,9 @@ permissions = ["READ", "UPDATE"]
                 fragment: None,
             })
             .unwrap();
-        assert_eq!(replica.state().identity, engine.state().identity);
+        assert_eq!(
+            replica.state().identity.replicated(),
+            engine.state().identity.replicated()
+        );
     }
 }

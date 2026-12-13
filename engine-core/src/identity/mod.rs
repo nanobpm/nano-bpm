@@ -816,6 +816,17 @@ pub struct IdentityState {
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
     pub entity_revisions: BTreeMap<String, u64>,
+    /// The highest revision of a whole-state sync this state installed as
+    /// newer than itself (#2803): the full-sync baseline watermark. Unstamped
+    /// entities carry no entity revision, so a sync older than this baseline
+    /// never rewinds them (a deletion before stamping began has no
+    /// tombstone). 0 (none) is omitted, so states written before it keep
+    /// their encoding.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "revision_is_unstamped")
+    )]
+    pub sync_baseline: u64,
 }
 
 #[cfg(feature = "serde")]
@@ -827,6 +838,17 @@ impl IdentityState {
     /// Whether nothing was ever folded (snapshot elision).
     pub fn is_unused(&self) -> bool {
         self == &IdentityState::default()
+    }
+
+    /// This state's replicated content: without the node-local
+    /// [`Self::sync_baseline`] (#2803), which records which syncs THIS
+    /// partition installed and so legitimately differs between replicas of
+    /// the same identity state. Compare replicas through it.
+    pub fn replicated(&self) -> IdentityState {
+        IdentityState {
+            sync_baseline: 0,
+            ..self.clone()
+        }
     }
 
     /// The highest entity key held.
@@ -1014,6 +1036,28 @@ impl IdentityState {
             }
             merged.entity_revisions.insert(key.clone(), local_rev);
         }
+        // Unstamped entities (no revision on either side) keep the local
+        // version when this state installed a full sync newer than this one:
+        // that sync was authoritative for them, so an older seed must not
+        // resurrect an unstamped deletion nor revert an unstamped change.
+        if revision::unstamped_local_wins(self.sync_baseline, sync.revision) {
+            let unstamped = |k: &String| {
+                !self.entity_revisions.contains_key(k) && !sync.entity_revisions.contains_key(k)
+            };
+            for (key, r) in &incoming {
+                if unstamped(key) && !local.contains_key(key) {
+                    if let Some(removal) = r.removal() {
+                        merged.fold(&removal);
+                    }
+                }
+            }
+            for (key, r) in &local {
+                if unstamped(key) {
+                    merged.fold(r);
+                }
+            }
+        }
+        merged.sync_baseline = self.sync_baseline.max(sync.sync_baseline);
         merged.initialized |= self.initialized;
         merged.enforcement = self.enforcement.join(sync.enforcement);
         merged.revision = self.revision;
@@ -1072,8 +1116,10 @@ impl IdentityState {
             // replacing it (#2827).
             IdentityRecord::Synced(state) => {
                 let enforcement = self.enforcement.join(state.enforcement);
+                let baseline = self.sync_baseline.max(state.revision);
                 *self = (**state).clone();
                 self.enforcement = enforcement;
+                self.sync_baseline = self.sync_baseline.max(baseline);
             }
             IdentityRecord::EnforcementPolicySet(p) => {
                 self.enforcement = self.enforcement.join(*p);

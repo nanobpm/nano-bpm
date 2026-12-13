@@ -21581,6 +21581,10 @@ impl ServerImpl {
         let feature = nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION;
         let supported = self.peers.all_peers_support(feature).await;
         if supported {
+            // Latch the requirement BEFORE stamping (#2803 review): from now
+            // on every redial (the non-Raft broadcast included) is refused
+            // by a peer restarted on a binary that would discard revisions.
+            self.peers.require_feature(feature).await;
             return Ok(true);
         }
         // A newly elected partition-0 leader may not yet have applied a
@@ -21594,11 +21598,16 @@ impl ServerImpl {
                 barrier_ok = self.partition0_read_barrier().await;
             }
             match self.engine_handle_for(0) {
-                Some(handle) => {
-                    handle
-                        .try_with(|journal| journal.engine().identity_revision_required())
-                        .await
-                }
+                // Bounded: a live but wedged actor must not hold
+                // `deploy_pipeline` forever; a timeout is unknown, so the
+                // kernel refuses 503 and the lock is released.
+                Some(handle) => tokio::time::timeout(
+                    ENGINE_HEALTH_PROBE_BOUND,
+                    handle.try_with(|journal| journal.engine().identity_revision_required()),
+                )
+                .await
+                .ok()
+                .flatten(),
                 None => None,
             }
         };

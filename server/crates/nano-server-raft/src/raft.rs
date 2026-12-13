@@ -17515,11 +17515,11 @@ mod install_fragment_identity_tests {
         for (event, want) in [(record(5), true), (record(0), false)] {
             let mut pieces = None;
             for limit in 300..4096u64 {
-                if let Some(p) = install_fragments(&event, limit) {
-                    if p.len() > 1 {
-                        pieces = Some(p);
-                        break;
-                    }
+                if let Some(p) = install_fragments(&event, limit)
+                    && p.len() > 1
+                {
+                    pieces = Some(p);
+                    break;
                 }
             }
             let pieces = pieces.expect("some limit fragments the record");

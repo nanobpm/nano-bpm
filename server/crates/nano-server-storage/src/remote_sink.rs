@@ -1776,6 +1776,7 @@ mod tests {
             bytes: format!("{{\"password_hash\":\"{secret}"),
             identity: true,
             model_capabilities: Vec::new(),
+            revision: false,
         };
         let events = [&user, &staged, &fragment];
         let chunks = serialize_chunks(&events, 4 * 1024 * 1024).unwrap();

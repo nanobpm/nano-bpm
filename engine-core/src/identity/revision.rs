@@ -75,9 +75,24 @@ pub fn local_entity_wins(local: u64, sync: u64) -> bool {
     local > sync
 }
 
+/// Whether, merging a whole-state sync older than the partition's state,
+/// an UNSTAMPED entity (no revision on either side) keeps the partition's
+/// version: only when the partition installed a full sync (its `baseline`)
+/// strictly newer than the merged one. Total.
+pub fn unstamped_local_wins(baseline: u64, sync: u64) -> bool {
+    baseline > sync
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unstamped_entities_keep_local_only_behind_a_newer_baseline() {
+        assert!(unstamped_local_wins(1, 0));
+        assert!(!unstamped_local_wins(1, 1));
+        assert!(!unstamped_local_wins(0, 0));
+    }
 
     #[test]
     fn older_sync_merge_keeps_only_strictly_newer_local_entities() {
