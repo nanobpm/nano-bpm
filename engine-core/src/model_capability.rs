@@ -225,6 +225,27 @@ impl crate::Command {
 }
 
 impl crate::state::State {
+    /// Latches `record`'s model-shape capabilities (production table) into
+    /// the sticky [`crate::state::State::model_capabilities_ever_used`].
+    pub(crate) fn latch_model_capabilities(&mut self, record: &crate::Event) {
+        for cap in event_model_capabilities(record, element_kind_capability) {
+            if !self.model_capabilities_ever_used.contains(cap) {
+                self.model_capabilities_ever_used.insert(cap.to_string());
+            }
+        }
+    }
+
+    /// The production requirement of the retained state, read from the
+    /// sticky latch: O(latched capabilities), never a scan of the retained
+    /// definitions, so it is cheap enough for every Raft tick.
+    pub fn latched_model_capabilities(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for name in &self.model_capabilities_ever_used {
+            push_unique(&mut out, resolve_model_capability(name));
+        }
+        out
+    }
+
     /// The model-shape capabilities this partition's RETAINED state needs
     /// (#2750): every definition a snapshot carries (latest, retained
     /// versions and the deleted-resource archive), every staged install
@@ -248,7 +269,7 @@ impl crate::state::State {
         for record in &self.staged_deployment_install {
             collect_event_capabilities(record, capability_of, &mut out);
         }
-        for name in &self.staged_model_capabilities {
+        for name in &self.model_capabilities_ever_used {
             push_unique(&mut out, resolve_model_capability(name));
         }
         out
@@ -422,6 +443,60 @@ mod tests {
                 s.required_model_capabilities_with(fake)
             );
             assert!(!restored.required_model_capabilities_with(fake).is_empty());
+        }
+    }
+
+    /// r4903764533 / r4903764576: the production requirement is the sticky
+    /// latch, so a whole staged record keeps its requirement after a
+    /// replacement unit (or a clear) empties the buffer, across a snapshot
+    /// round trip — and the latch always covers the full retained-state scan.
+    #[test]
+    fn the_latch_survives_a_cleared_buffer_and_covers_the_scan() {
+        let stamped = Event::DeploymentInstallStaged {
+            records: vec![fragment_event(&["model-test-v1"])],
+            unit: 1,
+            seq: 0,
+            marked: true,
+        };
+        let mut state = crate::state::State::default();
+        crate::state::apply(&mut state, &stamped);
+        assert_eq!(
+            state.latched_model_capabilities(),
+            vec![MODEL_CAPABILITY_UNKNOWN]
+        );
+        crate::state::apply(&mut state, &Event::DeploymentInstallStagingCleared {});
+        assert!(state.staged_deployment_install.is_empty());
+        assert_eq!(
+            state.latched_model_capabilities(),
+            vec![MODEL_CAPABILITY_UNKNOWN]
+        );
+        #[cfg(feature = "serde")]
+        {
+            let json = serde_json::to_string(&state).unwrap();
+            let restored: crate::state::State = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                restored.latched_model_capabilities(),
+                vec![MODEL_CAPABILITY_UNKNOWN]
+            );
+        }
+
+        // Equivalence: the latch is a superset of the full scan.
+        let mut s2 = crate::state::State::default();
+        for e in [
+            Event::ProcessDeployed {
+                deployment_key: 1,
+                process_definition_key: 2,
+                version: 1,
+                process: def(true),
+            },
+            stamped.clone(),
+            fragment_event(&["model-x"]),
+        ] {
+            crate::state::apply(&mut s2, &e);
+            let latched = s2.latched_model_capabilities();
+            for cap in s2.required_model_capabilities_with(element_kind_capability) {
+                assert!(latched.contains(&cap), "{cap}");
+            }
         }
     }
 }

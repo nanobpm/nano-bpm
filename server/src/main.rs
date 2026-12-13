@@ -26674,7 +26674,17 @@ impl ServerImpl {
         // model-shape capabilities of the retained state (definitions a
         // snapshot holds after their deploy entry is compacted, staged
         // records and fragment stamps) must still be probed and required.
-        let mut models: Vec<&'static str> = Vec::new();
+        // Seeded from every model capability ALREADY latched in the peer set
+        // (e.g. by the transport for a not-yet-applied deployment, or the
+        // fail-closed unknown sentinel), so `/cluster` admission never
+        // accepts a peer the outbound transport already rejects.
+        let mut models: Vec<&'static str> =
+            nanobpmn_engine_core::model_capability::MODEL_CAPABILITIES
+                .iter()
+                .copied()
+                .chain([nanobpmn_engine_core::model_capability::MODEL_CAPABILITY_UNKNOWN])
+                .filter(|cap| self.peers.requires_feature(cap))
+                .collect();
         let mut unknown = false;
         for p in 0..self.engine.topology().num_partitions {
             let Some(handle) = self.engine_handle_for(p) else {

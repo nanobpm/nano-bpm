@@ -562,10 +562,10 @@ impl Engine {
 
     /// The model-shape capabilities (#2750) this partition's retained state
     /// (and so every snapshot it ships) needs a peer to advertise; see
-    /// [`crate::state::State::required_model_capabilities_with`].
+    /// [`crate::state::State::latched_model_capabilities`] (a superset of
+    /// the full retained-state scan, without its per-call cost).
     pub fn model_capabilities_required(&self) -> Vec<&'static str> {
-        self.state
-            .required_model_capabilities_with(crate::model_capability::element_kind_capability)
+        self.state.latched_model_capabilities()
     }
 
     /// Whether this partition's retained state may hold identity records

@@ -125,6 +125,10 @@ pub fn apply(state: &mut State, event: &Event) {
             state.enforcement_policy_latched |=
                 records.iter().any(Event::carries_enforcement_policy);
             for record in records {
+                // #2750: sticky, so a replacement unit clearing the buffer
+                // never drops a whole record's model-shape requirement from
+                // a snapshot that captured it.
+                state.latch_model_capabilities(record);
                 state.staged_deployment_install_bytes = state
                     .staged_deployment_install_bytes
                     .saturating_add(record.install_record_frame_bytes());
@@ -146,7 +150,7 @@ pub fn apply(state: &mut State, event: &Event) {
             // #2750: sticky, so a restart mid-fragment (or a snapshot
             // retained across it) keeps the model-shape peer requirement.
             state
-                .staged_model_capabilities
+                .model_capabilities_ever_used
                 .extend(model_capabilities.iter().cloned());
             state.staged_deployment_install_unit = *unit;
             state.staged_deployment_install_marked = true;
