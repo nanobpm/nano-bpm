@@ -645,7 +645,10 @@ jobs:
       - name: Intermittent-test watcher parsing, classification and upsert (#2528)
         # Every test failure on any branch is tracked as an `intermittent-test`
         # issue unless the change touches the test or its subject.
-        run: node --test scripts/intermittent-tests.test.mjs
+        # Playwright configs are parsed with the pinned `@typescript/typescript6` API (scripts/package.json, #2888).
+        run: |
+          npm ci --prefix scripts --no-audit --no-fund
+          node --test scripts/intermittent-tests.test.mjs
       - name: No workflow is rejected at startup (#2505)
         # pull_request_target is restricted on public repos and ends in a
         # silent startup_failure; the scheduled guard's logic is tested here.

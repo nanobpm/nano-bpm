@@ -39,6 +39,7 @@
 //   node scripts/intermittent-tests.mjs gate --repo OWNER/NAME [--pr N] [--event NAME] [--head-ref REF] [--max-age-days 3] [--enforce true|false]
 // `gh` must be authenticated (GH_TOKEN) with actions:read and issues:write.
 import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -686,6 +687,184 @@ function resolveRel(d, rel) {
   return parts.join("/");
 }
 const inDir = (d, name) => (d === "" ? name : `${d}/${name}`);
+let tsModule;
+/** The TypeScript 6 compiler API (`@typescript/typescript6`, pinned in scripts/package.json; TypeScript 7 ships no JS API), or null when not installed. */
+function typescript() {
+  if (tsModule === undefined) {
+    try {
+      tsModule = createRequire(import.meta.url)("@typescript/typescript6");
+    } catch {
+      tsModule = null;
+    }
+  }
+  return tsModule;
+}
+
+/** Packages whose exports never carry a Playwright `testDir` (e.g. `devices`). */
+const TRUSTED_CONFIG_IMPORTS = new Set(["@playwright/test", "playwright/test", "node:path", "path", "node:url", "url", "node:process", "process"]);
+
+/**
+ * Every `testDir` a Playwright config can select specs from (paths relative to
+ * the config's directory; "." when the top level sets none), or null when that
+ * cannot be determined with certainty. The config is parsed with the
+ * TypeScript compiler API, never scanned as text: a regex literal, string or
+ * comment that merely mentions `testDir` must not be read as the setting. Only
+ * plain literals are trusted; a computed value, a spread of an imported
+ * binding, a non-object export or a parse error yields null (unknown).
+ */
+export function playwrightTestDirs(text) {
+  if (typeof text !== "string") return null;
+  const ts = typescript();
+  if (!ts) return null;
+  const sf = ts.createSourceFile("playwright.config.ts", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  if ((sf.parseDiagnostics ?? []).length > 0) return null;
+  const UNKNOWN = Symbol("unknown");
+  // Top-level bindings: local `const`/`let`/`var`/function initializers, and imports by source.
+  const locals = new Map();
+  const imports = new Map();
+  let exported;
+  for (const st of sf.statements) {
+    if (ts.isImportDeclaration(st)) {
+      const from = ts.isStringLiteral(st.moduleSpecifier) ? st.moduleSpecifier.text : "";
+      const c = st.importClause;
+      if (c?.name) imports.set(c.name.text, from);
+      const nb = c?.namedBindings;
+      if (nb && ts.isNamespaceImport(nb)) imports.set(nb.name.text, from);
+      if (nb && ts.isNamedImports(nb)) for (const e of nb.elements) imports.set(e.name.text, from);
+    } else if (ts.isImportEqualsDeclaration(st)) {
+      imports.set(st.name.text, "");
+    } else if (ts.isVariableStatement(st)) {
+      for (const decl of st.declarationList.declarations) {
+        if (!ts.isIdentifier(decl.name)) {
+          // A destructured binding (`const { a } = require("x")`) is opaque.
+          for (const el of decl.name.elements ?? []) if (ts.isBindingElement(el) && ts.isIdentifier(el.name)) imports.set(el.name.text, "");
+          continue;
+        }
+        locals.set(decl.name.text, decl.initializer ?? null);
+      }
+    } else if (ts.isFunctionDeclaration(st) && st.name) {
+      locals.set(st.name.text, st);
+    } else if (ts.isExportAssignment(st)) {
+      exported = st.expression;
+    } else if (ts.isExpressionStatement(st) && ts.isBinaryExpression(st.expression) && st.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      const l = st.expression.left;
+      if (ts.isPropertyAccessExpression(l) && ts.isIdentifier(l.expression) && l.expression.text === "module" && l.name.text === "exports") exported = st.expression.right;
+    } else if (ts.isExportDeclaration(st) && !st.isTypeOnly) {
+      // `export { x as default }` / re-exports: provenance unknown.
+      return null;
+    }
+  }
+  if (!exported) return null;
+  const unwrap = (e) => {
+    while (e && (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e) || ts.isNonNullExpression(e))) e = e.expression;
+    return e;
+  };
+  const isRequire = (e) => ts.isCallExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "require";
+  // Resolve an expression to the object literal it denotes, following local
+  // consts and `defineConfig(obj)`; UNKNOWN otherwise.
+  const toObject = (e, seen) => {
+    e = unwrap(e);
+    if (!e) return UNKNOWN;
+    if (ts.isObjectLiteralExpression(e)) return e;
+    if (ts.isIdentifier(e)) {
+      if (!locals.has(e.text) || seen.has(e.text)) return UNKNOWN;
+      return toObject(locals.get(e.text), new Set([...seen, e.text]));
+    }
+    if (ts.isCallExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "defineConfig" && imports.get("defineConfig")?.endsWith("playwright/test") && e.arguments.length === 1)
+      return toObject(e.arguments[0], seen);
+    return UNKNOWN;
+  };
+  const propName = (p) => {
+    const n = p.name;
+    if (!n) return undefined;
+    if (ts.isIdentifier(n) || ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) || ts.isNumericLiteral(n)) return n.text;
+    if (ts.isComputedPropertyName(n)) {
+      const x = unwrap(n.expression);
+      return ts.isStringLiteral(x) || ts.isNoSubstitutionTemplateLiteral(x) ? x.text : UNKNOWN;
+    }
+    return undefined;
+  };
+  const literal = (e, seen = new Set()) => {
+    e = unwrap(e);
+    if (e && (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e))) return e.text;
+    if (e && ts.isIdentifier(e) && locals.has(e.text) && !seen.has(e.text)) return literal(locals.get(e.text), new Set([...seen, e.text]));
+    return UNKNOWN;
+  };
+  // The effective top-level `testDir` of an object literal, in property order
+  // (a later property or spread overrides an earlier one).
+  const topTestDir = (obj, seen) => {
+    let v = undefined;
+    for (const p of obj.properties) {
+      if (ts.isSpreadAssignment(p)) {
+        const o = toObject(p.expression, seen);
+        if (o === UNKNOWN) {
+          v = UNKNOWN;
+          continue;
+        }
+        const inner = topTestDir(o, seen);
+        if (inner !== undefined) v = inner;
+        continue;
+      }
+      const name = propName(p);
+      if (name === UNKNOWN) v = UNKNOWN;
+      if (name !== "testDir") continue;
+      if (ts.isPropertyAssignment(p)) v = literal(p.initializer);
+      else if (ts.isShorthandPropertyAssignment(p)) v = literal(p.name);
+      else v = UNKNOWN; // getter / method
+    }
+    return v;
+  };
+  const root = toObject(exported, new Set());
+  if (root === UNKNOWN) return null;
+  const top = topTestDir(root, new Set());
+  if (top === UNKNOWN) return null;
+  const dirs = [top ?? "."];
+  // Per-project `testDir`s anywhere under `projects`: every one found counts;
+  // an expression that reaches an untrusted import, or a non-literal testDir,
+  // is unknown. Local bindings are followed (bounded by `seen`).
+  let unknown = false;
+  const visit = (node, seen) => {
+    if (unknown || !node) return;
+    if (isRequire(node)) {
+      unknown = true;
+      return;
+    }
+    if (ts.isIdentifier(node)) {
+      const parent = node.parent;
+      // Property names and member names are not references.
+      if (parent && ((ts.isPropertyAccessExpression(parent) && parent.name === node) || ((ts.isPropertyAssignment(parent) || ts.isMethodDeclaration(parent)) && parent.name === node))) return;
+      if (imports.has(node.text)) {
+        if (!TRUSTED_CONFIG_IMPORTS.has(imports.get(node.text))) unknown = true;
+        return;
+      }
+      if (locals.has(node.text) && !seen.has(node.text)) visit(locals.get(node.text), new Set([...seen, node.text]));
+      return;
+    }
+    if (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node) || ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node)) {
+      const name = propName(node);
+      if (name === UNKNOWN) unknown = true;
+      else if (name === "testDir") {
+        const v = ts.isPropertyAssignment(node) ? literal(node.initializer) : ts.isShorthandPropertyAssignment(node) ? literal(node.name) : UNKNOWN;
+        if (v === UNKNOWN) unknown = true;
+        else dirs.push(v);
+      }
+    }
+    ts.forEachChild(node, (c) => visit(c, seen));
+  };
+  // Spreads at the top level were resolved to local object literals above
+  // (an unresolvable one already made the result unknown); follow them too.
+  const visitProjects = (obj, seen) => {
+    for (const p of obj.properties) {
+      if (ts.isSpreadAssignment(p)) {
+        const o = toObject(p.expression, seen);
+        if (o === UNKNOWN) unknown = true;
+        else visitProjects(o, seen);
+      } else if (propName(p) === "projects") visit(ts.isPropertyAssignment(p) ? p.initializer : p, new Set());
+    }
+  };
+  visitProjects(root, new Set());
+  return unknown ? null : dirs;
+}
 export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   if (!srcPath) return [];
   const files = new Set(repoFiles ?? []);
@@ -696,16 +875,20 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   if (!config) return [];
   // Only a spec Playwright selects is a browser test: a package's node:test or
   // vitest junit failures share it but are not (review of PR 2919). The spec
-  // must lie under the config's `testDir` (default: the config's directory).
-  // An unreadable config or a non-literal testDir fails closed to [].
-  const cfgText = readFile(config);
-  if (typeof cfgText !== "string") return [];
-  const td = cfgText.match(/\btestDir\s*:\s*(?:(["'`])([^"'`$]*)\1(?=\s*(?:[,}\n]|\/\/|$))|(\S))/);
-  // A literal followed by anything but `,`/`}`/EOL (e.g. `"./a" + x`) is an
-  // expression we cannot evaluate: fail closed.
-  if (td && td[3] !== undefined) return [];
-  const testDir = resolveRel(d, td ? td[2] : ".");
-  if (testDir === null || !(testDir === "" || srcPath.startsWith(`${testDir}/`))) return [];
+  // must lie under one of the config's `testDir`s (default: the config's
+  // directory). The config is read with a real parser (playwrightTestDirs);
+  // when its testDirs cannot be determined with certainty (unreadable,
+  // unparseable, computed, or possibly overridden by an imported spread) we
+  // fail SAFE: the spec is not tied, so its failure stays reported as a
+  // suspect instead of being skipped (never suppress a failure; #2888, #2889,
+  // #2991).
+  const testDirs = playwrightTestDirs(readFile(config));
+  if (testDirs === null) return [];
+  const under = testDirs.some((rel) => {
+    const td = resolveRel(d, rel);
+    return td !== null && (td === "" || srcPath.startsWith(`${td}/`));
+  });
+  if (!under) return [];
   const dirs = [d];
   let manifest = null;
   try {

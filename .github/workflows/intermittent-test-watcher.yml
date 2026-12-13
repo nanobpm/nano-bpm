@@ -105,12 +105,17 @@ jobs:
           ref: ${{ inputs.watcher-ref || 'main' }}
           sparse-checkout: |
             scripts/intermittent-tests.mjs
+            scripts/package.json
+            scripts/package-lock.json
             .github/workflows/intermittent-test-watcher.yml
           sparse-checkout-cone-mode: false
           persist-credentials: false
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
+      # The pinned TypeScript parser reads Playwright configs (#2888).
+      - name: Install the watcher's pinned parser
+        run: npm ci --prefix scripts --no-audit --no-fund --ignore-scripts
       - name: Open or update intermittent-test issues
         env:
           GH_TOKEN: ${{ github.token }}
