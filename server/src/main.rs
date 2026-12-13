@@ -11765,7 +11765,9 @@ impl ServerImpl {
     /// FOLLOWS counts once its leader answers the same check over the
     /// `ConfirmLeaderQuorum` peer probe. All probes run concurrently under ONE
     /// shared [`write_forward_timeout`] deadline, so a call is bounded by one
-    /// forward timeout however many partitions are hosted.
+    /// forward timeout however many partitions are hosted, and the call returns
+    /// 204 at the first confirmed probe (Camunda `StatusController`: UP once any
+    /// partition has a healthy leader) instead of waiting for the slow ones.
     pub(crate) async fn get_status_impl(&self) -> Result<apis::cluster::GetStatusResponse, ()> {
         use apis::cluster::GetStatusResponse as Resp;
         let n = self.engine.topology().num_partitions;
@@ -11802,11 +11804,14 @@ impl ServerImpl {
                 );
                 (idx, ok)
             });
-            let confirmed = futures_util::future::join_all(probes).await;
-            for (idx, _) in confirmed.into_iter().filter(|(_, ok)| *ok) {
-                if let Some(h) = hosted.get_mut(idx) {
-                    *h = PartitionLeaderHealth::LeaderQuorumConfirmed;
-                }
+            // Camunda's StatusController answers UP as soon as ONE partition
+            // has a healthy leader, so stop at the first confirmed probe
+            // rather than wait out every (possibly timing-out) probe during a
+            // partial outage (#2925 review).
+            if let Some(idx) = first_confirmed_probe(probes).await
+                && let Some(h) = hosted.get_mut(idx)
+            {
+                *h = PartitionLeaderHealth::LeaderQuorumConfirmed;
             }
         }
         if cluster_status_up_decision(&hosted, replicated) {
@@ -34428,6 +34433,23 @@ fn live_current_leader(m: &openraft::RaftMetrics<u64, openraft::BasicNode>) -> O
         return None;
     }
     m.current_leader
+}
+
+/// Races `getStatus`'s quorum probes, each yielding `(index, confirmed)`,
+/// and returns the index of the FIRST confirmed one without waiting for the
+/// rest (Camunda `StatusController`: UP once any partition has a healthy
+/// leader, #2925 review); `None` once every probe has answered unconfirmed.
+pub(crate) async fn first_confirmed_probe<F>(probes: impl IntoIterator<Item = F>) -> Option<usize>
+where
+    F: std::future::Future<Output = (usize, bool)>,
+{
+    let mut pending: futures_util::stream::FuturesUnordered<F> = probes.into_iter().collect();
+    while let Some((idx, ok)) = futures_util::StreamExt::next(&mut pending).await {
+        if ok {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 /// How one partition's locally hosted Raft group vouches for a leader, as

@@ -211,23 +211,32 @@ impl RequestGate for SecurityGate {
 }
 
 /// Paths the remote-peer bearer layer exempts (issue #2299): the liveness
-/// probe, the public `/v2/status` health check (#2925), and the webhook
-/// ingresses, which authenticate producers with their own per-trigger secret.
+/// probe, the public `/v2/status` and `/v2/license` endpoints (#2925), and the
+/// webhook ingresses, which authenticate producers with their own per-trigger
+/// secret.
 pub(crate) fn remote_auth_exempt(path: &str) -> bool {
     // A signed document link carries its own credential (#2905).
     path == "/health"
-        || is_public_status_path(path)
+        || is_public_api_path(path)
         || is_webhook_ingress_path(path)
         || path.starts_with(crate::documents::LINK_PREFIX)
 }
 
-/// `GET /v2/status` is public (`spec/cluster.yaml`: `security: []`, no
-/// required permissions): a health check that probes and load balancers call
-/// without a credential. It is served unprefixed and under the default
-/// physical tenant only (`/physical-tenants/{other}/v2/status` is a 404, which
-/// stays authenticated).
-fn is_public_status_path(path: &str) -> bool {
-    path == "/v2/status" || path == "/physical-tenants/default/v2/status"
+/// The v2 routes Camunda serves unauthenticated (`SecurityPaths`
+/// `UNPROTECTED_API_PATHS`; the spec declares both `security: []`):
+/// `GET /v2/status` (`spec/cluster.yaml`) and `GET /v2/license`
+/// (`spec/licenses.yaml`). Relative to `/v2`.
+const PUBLIC_API_ROUTES: &[&str] = &["/status", "/license"];
+
+/// Whether `path` is a [`PUBLIC_API_ROUTES`] entry, served unprefixed or under
+/// the default physical tenant only (`/physical-tenants/{other}/v2/...` is a
+/// 404, which stays authenticated).
+fn is_public_api_path(path: &str) -> bool {
+    let rest = path
+        .strip_prefix("/physical-tenants/default")
+        .unwrap_or(path)
+        .strip_prefix("/v2");
+    rest.is_some_and(|r| PUBLIC_API_ROUTES.contains(&r))
 }
 
 /// Webhook ingresses exist only with the `console` feature. Gating a helper
@@ -477,7 +486,7 @@ mod tests {
     const JOB_WORK: &str = "[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"static:default\"\nresource-type = \"JOB\"\nresource-ids = [\"*\"]\npermissions = [\"WORK\"]\n";
 
     #[test]
-    fn public_status_is_neither_authenticated_nor_authorized() {
+    fn public_status_and_license_are_neither_authenticated_nor_authorized() {
         // #2925 review: `/v2/status` is declared public (`security: []`); with
         // grants enabled, a remote caller without a credential (and without a
         // System read grant) must still be served, not 401/403.
@@ -486,7 +495,12 @@ mod tests {
         let remote: IpAddr = [203, 0, 113, 7].into();
         for grants in ["", SYSTEM_READ, JOB_WORK] {
             let gate = grants_gate(grants);
-            for path in ["/v2/status", "/physical-tenants/default/v2/status"] {
+            for path in [
+                "/v2/status",
+                "/physical-tenants/default/v2/status",
+                "/v2/license",
+                "/physical-tenants/default/v2/license",
+            ] {
                 let req = RequestParts::new(&headers, Some(remote), path, None);
                 assert!(
                     matches!(gate.check(&Method::GET, &req), GateVerdict::Allow(_)),
@@ -498,6 +512,10 @@ mod tests {
                 "/physical-tenants/other/v2/status",
                 "/v2/status/x",
                 "/v2/statusx",
+                "/physical-tenants/other/v2/license",
+                "/v2/license/x",
+                "/license",
+                "/physical-tenants/default/license",
             ] {
                 let req = RequestParts::new(&headers, Some(remote), path, None);
                 assert!(

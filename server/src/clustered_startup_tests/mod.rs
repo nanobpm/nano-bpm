@@ -24967,6 +24967,29 @@ fn live_current_leader_ignores_shut_down_and_failed_cores() {
     assert_eq!(crate::live_current_leader(&failed), None);
 }
 
+/// #2925 review (Camunda `StatusController` parity): status is UP as soon
+/// as one probe confirms; a probe that never answers (a partial outage) must
+/// not hold the response until it times out.
+#[tokio::test]
+async fn status_probe_race_returns_at_first_confirmation() {
+    use futures_util::FutureExt;
+    let hang = std::future::pending::<(usize, bool)>().boxed();
+    let unconfirmed = std::future::ready((0, false)).boxed();
+    let confirmed = std::future::ready((2, true)).boxed();
+    let got = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::first_confirmed_probe([unconfirmed, hang, confirmed]),
+    )
+    .await;
+    assert_eq!(got, Ok(Some(2)), "UP without waiting on the hung probe");
+    let none = crate::first_confirmed_probe([
+        std::future::ready((0, false)).boxed(),
+        std::future::ready((1, false)).boxed(),
+    ])
+    .await;
+    assert_eq!(none, None, "no confirmed probe: not UP");
+}
+
 /// #2863: `getStatus` and `getLicense` were 501 stubs, which kept the Camunda
 /// connectors runtime's actuator health DOWN.
 #[tokio::test]
