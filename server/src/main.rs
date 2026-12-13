@@ -11752,6 +11752,30 @@ impl ServerImpl {
         }
     }
 
+    /// Health of the default physical tenant (Zeebe `getStatus`, #2863): 204
+    /// when at least one partition has a leader, else 503. Every Nano
+    /// partition is led by a replica of the configured topology, so a node that
+    /// answers HTTP reports UP whenever it has a partition.
+    pub(crate) async fn get_status_impl(&self) -> Result<apis::cluster::GetStatusResponse, ()> {
+        use apis::cluster::GetStatusResponse as Resp;
+        if self.engine.topology().num_partitions > 0 {
+            Ok(Resp::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader)
+        } else {
+            Ok(Resp::Status503_TheDefaultPhysicalTenantIsDOWNAndDoesNotHaveAnyPartitionWithAHealthyLeader)
+        }
+    }
+
+    /// License status (Zeebe `getLicense`, #2863). Nano carries no Camunda
+    /// license, so it answers as a Camunda cluster started without a license
+    /// key does: not valid, type `unknown`, not commercial, no expiry.
+    pub(crate) async fn get_license_impl(&self) -> Result<apis::license::GetLicenseResponse, ()> {
+        Ok(
+            apis::license::GetLicenseResponse::Status200_ObtainsTheCurrentStatusOfTheCamundaLicense(
+                unlicensed_license_response(),
+            ),
+        )
+    }
+
     /// Reports the real cluster topology: one broker per node, each advertising
     /// every partition it is a replica of (deterministic `replicas_of` placement).
     /// Partition ids are surfaced 1-based (Camunda convention) over nano's 0-based
@@ -17909,31 +17933,80 @@ impl ServerImpl {
         ))
     }
 
-    /// Searches open message subscriptions (Zeebe `searchMessageSubscriptions`).
+    /// Message subscription statistics grouped by process definition (Zeebe
+    /// `getProcessDefinitionMessageSubscriptionStatistics`, #2863).
     ///
-    /// Backed by two read-model tables:
-    /// * `message_subscriptions` retains only *open*, instance-scoped
-    ///   subscriptions (a running element instance parked on a message catch),
-    ///   dropped on correlate/cancel/terminate. Every retained row surfaces with
-    ///   `state = CREATED` and `type = PROCESS_EVENT`; settled subscriptions are
-    ///   not materialised and so are not returned. Process-definition attributes
-    ///   are resolved by joining each subscription's instance to
-    ///   `process_instances`.
-    /// * `message_start_subscriptions` (#1499) retains the definition-scoped
-    ///   message *start event* subscriptions, one per deployed start message.
-    ///   These surface with `type = START_EVENT`, a null `processInstanceKey` /
-    ///   `elementInstanceKey` / `correlationKey` (they are not bound to an
-    ///   instance), and the MCP tool metadata (`toolName` / `toolProperties`)
-    ///   the start event declared via `zeebe:properties` (`io.camunda.tool:*`).
-    async fn search_message_subscriptions_impl(
+    /// Aggregates the same rows `searchMessageSubscriptions` returns for the
+    /// filter ([`Self::matched_message_subscriptions`]): one item per process
+    /// definition key with the count of active subscriptions and of distinct
+    /// process instances holding one (definition-scoped start subscriptions
+    /// count as subscriptions but belong to no instance). Items are ordered by
+    /// process definition key and paged with the forward cursor.
+    async fn get_process_definition_message_subscription_statistics_impl(
         &self,
-        body: &Option<models::MessageSubscriptionSearchQuery>,
-    ) -> Result<apis::message_subscription::SearchMessageSubscriptionsResponse, ()> {
-        use apis::message_subscription::SearchMessageSubscriptionsResponse as Resp;
-
-        let state_str = models::MessageSubscriptionStateEnum::Created.to_string();
+        body: &Option<models::ProcessDefinitionMessageSubscriptionStatisticsQuery>,
+    ) -> Result<
+        apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse,
+        (),
+    > {
+        use apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse as Resp;
 
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+        let rows: Vec<(u64, String, Option<u64>)> = self
+            .matched_message_subscriptions(filter)
+            .into_iter()
+            .filter_map(|e| {
+                let key = e.process_definition_key.as_deref()?.parse::<u64>().ok()?;
+                Some((key, e.process_definition_id, e.process_instance_key))
+            })
+            .collect();
+        let sorted: Vec<(
+            u64,
+            models::ProcessDefinitionMessageSubscriptionStatisticsResult,
+        )> = message_subscription_statistics(rows)
+            .into_iter()
+            .map(|g| {
+                (
+                    g.process_definition_key,
+                    models::ProcessDefinitionMessageSubscriptionStatisticsResult {
+                        process_definition_id: g.process_definition_id,
+                        tenant_id: "<default>".to_string(),
+                        process_definition_key: models::ProcessDefinitionKey(
+                            g.process_definition_key.to_string(),
+                        ),
+                        process_instances_with_active_subscriptions: g.instances,
+                        active_subscriptions: g.subscriptions,
+                    },
+                )
+            })
+            .collect();
+        let page_request = body
+            .as_ref()
+            .and_then(|q| q.page.clone())
+            .map(models::SearchQueryPageRequest::CursorForwardPagination);
+        let page = query::paginate(sorted, page_request.as_ref());
+        Ok(
+            Resp::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult(
+                models::ProcessDefinitionMessageSubscriptionStatisticsQueryResult::new(
+                    page.response,
+                    page.items,
+                ),
+            ),
+        )
+    }
+
+    /// The retained message subscriptions (instance-scoped `PROCESS_EVENT` and
+    /// definition-scoped `START_EVENT` rows) matching a Zeebe
+    /// `MessageSubscriptionFilter`. The single source for
+    /// `searchMessageSubscriptions` and
+    /// `getProcessDefinitionMessageSubscriptionStatistics`, so both always see
+    /// the same rows for the same filter.
+    fn matched_message_subscriptions(
+        &self,
+        filter: Option<&models::MessageSubscriptionFilter>,
+    ) -> Vec<MsgSubEntry> {
+        let state_str = models::MessageSubscriptionStateEnum::Created.to_string();
+
         let subs = self.store.message_subscriptions();
         let start_subs = self.store.message_start_subscriptions();
 
@@ -17947,45 +18020,7 @@ impl ServerImpl {
         let by_definition_key: std::collections::HashMap<u64, &readstore::ProcessDefinitionRow> =
             definitions.iter().map(|d| (d.key, d)).collect();
 
-        struct MsgSubEntry {
-            subscription_key: u64,
-            process_definition_id: String,
-            process_definition_key: Option<String>,
-            /// `Some` for instance-scoped (`PROCESS_EVENT`) subscriptions; `None`
-            /// for definition-scoped (`START_EVENT`) ones.
-            process_instance_key: Option<u64>,
-            element_id: String,
-            /// `Some` for `PROCESS_EVENT`; `None` for `START_EVENT`.
-            element_instance_key: Option<u64>,
-            last_updated_ms: u64,
-            message_name: String,
-            /// `Some` for `PROCESS_EVENT`; `None` for `START_EVENT` (a start
-            /// subscription correlates by message name only).
-            correlation_key: Option<String>,
-            process_definition_version: Option<i32>,
-            /// The owning instance's business id (joined, like the definition
-            /// attributes): the single source for both filter and result.
-            /// `None` for `START_EVENT` rows (not bound to an instance).
-            business_id: Option<String>,
-            /// The MCP tool name from the start event's `io.camunda.tool:name`
-            /// zeebe:property (#1499). `None` when the property is absent and on
-            /// `PROCESS_EVENT` rows.
-            tool_name: Option<String>,
-            /// The start event's `io.camunda.tool:*` zeebe:properties subset.
-            /// Empty when none and on `PROCESS_EVENT` rows.
-            tool_properties: std::collections::HashMap<String, String>,
-            /// The Zeebe `messageSubscriptionType` of this row.
-            is_start_event: bool,
-        }
-        // The Zeebe `messageSubscriptionType` string of a row: the single
-        // source for the filter and the sort.
-        let type_str = |e: &MsgSubEntry| {
-            if e.is_start_event {
-                models::MessageSubscriptionTypeEnum::StartEvent.to_string()
-            } else {
-                models::MessageSubscriptionTypeEnum::ProcessEvent.to_string()
-            }
-        };
+        let type_str = msg_sub_type_str;
 
         let mut entries: Vec<MsgSubEntry> = subs
             .into_iter()
@@ -18050,7 +18085,7 @@ impl ServerImpl {
         // `inboundConnectorType`) are matched against an absent value, so an
         // equality/`$like` filter on them correctly yields no rows (rather than
         // being silently ignored) while `$exists: false` still matches.
-        let mut matched: Vec<MsgSubEntry> = entries
+        entries
             .into_iter()
             .filter(|e| match filter {
                 None => true,
@@ -18097,7 +18132,35 @@ impl ServerImpl {
                         && query::match_string_opt(&f.business_id, e.business_id.as_deref())
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    /// Searches open message subscriptions (Zeebe `searchMessageSubscriptions`).
+    ///
+    /// Backed by two read-model tables:
+    /// * `message_subscriptions` retains only *open*, instance-scoped
+    ///   subscriptions (a running element instance parked on a message catch),
+    ///   dropped on correlate/cancel/terminate. Every retained row surfaces with
+    ///   `state = CREATED` and `type = PROCESS_EVENT`; settled subscriptions are
+    ///   not materialised and so are not returned. Process-definition attributes
+    ///   are resolved by joining each subscription's instance to
+    ///   `process_instances`.
+    /// * `message_start_subscriptions` (#1499) retains the definition-scoped
+    ///   message *start event* subscriptions, one per deployed start message.
+    ///   These surface with `type = START_EVENT`, a null `processInstanceKey` /
+    ///   `elementInstanceKey` / `correlationKey` (they are not bound to an
+    ///   instance), and the MCP tool metadata (`toolName` / `toolProperties`)
+    ///   the start event declared via `zeebe:properties` (`io.camunda.tool:*`).
+    async fn search_message_subscriptions_impl(
+        &self,
+        body: &Option<models::MessageSubscriptionSearchQuery>,
+    ) -> Result<apis::message_subscription::SearchMessageSubscriptionsResponse, ()> {
+        use apis::message_subscription::SearchMessageSubscriptionsResponse as Resp;
+
+        let state_str = models::MessageSubscriptionStateEnum::Created.to_string();
+        let type_str = msg_sub_type_str;
+        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+        let mut matched = self.matched_message_subscriptions(filter);
 
         let sort = query::sort_keys(
             body.as_ref().and_then(|q| q.sort.as_ref()),
@@ -40900,3 +40963,96 @@ mod shared_shutdown_tests {
 #[cfg(test)]
 #[path = "audit_log_tests.rs"]
 mod audit_log_tests;
+
+/// One message subscription row as seen by the message-subscription reads.
+struct MsgSubEntry {
+    subscription_key: u64,
+    process_definition_id: String,
+    process_definition_key: Option<String>,
+    /// `Some` for instance-scoped (`PROCESS_EVENT`) subscriptions; `None`
+    /// for definition-scoped (`START_EVENT`) ones.
+    process_instance_key: Option<u64>,
+    element_id: String,
+    /// `Some` for `PROCESS_EVENT`; `None` for `START_EVENT`.
+    element_instance_key: Option<u64>,
+    last_updated_ms: u64,
+    message_name: String,
+    /// `Some` for `PROCESS_EVENT`; `None` for `START_EVENT` (a start
+    /// subscription correlates by message name only).
+    correlation_key: Option<String>,
+    process_definition_version: Option<i32>,
+    /// The owning instance's business id (joined, like the definition
+    /// attributes): the single source for both filter and result.
+    /// `None` for `START_EVENT` rows (not bound to an instance).
+    business_id: Option<String>,
+    /// The MCP tool name from the start event's `io.camunda.tool:name`
+    /// zeebe:property (#1499). `None` when the property is absent and on
+    /// `PROCESS_EVENT` rows.
+    tool_name: Option<String>,
+    /// The start event's `io.camunda.tool:*` zeebe:properties subset.
+    /// Empty when none and on `PROCESS_EVENT` rows.
+    tool_properties: std::collections::HashMap<String, String>,
+    /// The Zeebe `messageSubscriptionType` of this row.
+    is_start_event: bool,
+}
+
+/// The Zeebe `messageSubscriptionType` string of a row: the single source for
+/// the filter and the sort.
+fn msg_sub_type_str(e: &MsgSubEntry) -> String {
+    if e.is_start_event {
+        models::MessageSubscriptionTypeEnum::StartEvent.to_string()
+    } else {
+        models::MessageSubscriptionTypeEnum::ProcessEvent.to_string()
+    }
+}
+
+/// The license Nano reports: a Camunda cluster without a license key.
+fn unlicensed_license_response() -> models::LicenseResponse {
+    models::LicenseResponse {
+        valid_license: false,
+        license_type: "unknown".to_string(),
+        is_commercial: false,
+        expires_at: types::Nullable::Null,
+    }
+}
+
+/// Per-definition aggregate of message subscriptions.
+#[derive(Debug, PartialEq, Eq)]
+struct MessageSubscriptionStatistics {
+    process_definition_key: u64,
+    process_definition_id: String,
+    subscriptions: i64,
+    instances: i64,
+}
+
+/// Groups `(process definition key, process definition id, process instance
+/// key)` subscription rows by definition key, ordered by key: the count of rows
+/// and of distinct non-null instance keys per definition.
+fn message_subscription_statistics(
+    rows: Vec<(u64, String, Option<u64>)>,
+) -> Vec<MessageSubscriptionStatistics> {
+    let mut groups: std::collections::BTreeMap<
+        u64,
+        (String, i64, std::collections::BTreeSet<u64>),
+    > = std::collections::BTreeMap::new();
+    for (key, id, instance) in rows {
+        let group = groups
+            .entry(key)
+            .or_insert_with(|| (id, 0, std::collections::BTreeSet::new()));
+        group.1 = group.1.saturating_add(1);
+        if let Some(instance) = instance {
+            group.2.insert(instance);
+        }
+    }
+    groups
+        .into_iter()
+        .map(
+            |(key, (id, subscriptions, instances))| MessageSubscriptionStatistics {
+                process_definition_key: key,
+                process_definition_id: id,
+                subscriptions,
+                instances: i64::try_from(instances.len()).unwrap_or(i64::MAX),
+            },
+        )
+        .collect()
+}

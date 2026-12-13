@@ -24608,3 +24608,116 @@ async fn rest_job_time_series_distributes_events_across_buckets() {
     assert_eq!(completed, vec![2, 0, 2], "completed per bucket");
     assert_eq!(failed, vec![0, 0, 1], "failed per bucket");
 }
+
+/// #2863: `getProcessDefinitionMessageSubscriptionStatistics` was a 501 stub,
+/// which made the Camunda connectors inbound importer fail on every poll. It
+/// aggregates the same rows `searchMessageSubscriptions` sees, per definition.
+#[tokio::test]
+async fn message_subscription_statistics_group_open_subscriptions_by_definition() {
+    use apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse as Resp;
+    let server = ServerImpl::default();
+
+    let waiter = ProcessBuilder::new("waiter")
+        .start_event("s")
+        .message_intermediate_catch_event("await", "OrderPlaced", "orderId")
+        .end_event("e")
+        .connect("s", "await")
+        .connect("await", "e")
+        .build()
+        .expect("valid message-catch process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("waiter".to_string(), "waiter.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![waiter],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    for order in ["A1", "A2"] {
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("orderId".to_string(), Value::Str(order.to_string()));
+        server
+            .create_for_stream(Some("waiter".into()), None, vars)
+            .await
+            .expect("create waiter");
+    }
+
+    let stats = |filter: Option<models::MessageSubscriptionFilter>| {
+        let server = &server;
+        async move {
+            let resp = server
+                .get_process_definition_message_subscription_statistics_impl(&Some(
+                    models::ProcessDefinitionMessageSubscriptionStatisticsQuery {
+                        page: None,
+                        filter,
+                    },
+                ))
+                .await
+                .expect("statistics return");
+            let Resp::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult(result) =
+                resp
+            else {
+                panic!("expected a 200 result, got {resp:?}");
+            };
+            result
+        }
+    };
+
+    let mut result = stats(None).await;
+    for _ in 0..200 {
+        if result.items.first().map(|i| i.active_subscriptions) == Some(2) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        result = stats(None).await;
+    }
+    assert_eq!(result.items.len(), 1, "one definition holds subscriptions");
+    let item = &result.items[0];
+    assert_eq!(item.process_definition_id, "waiter");
+    assert_eq!(item.tenant_id, "<default>");
+    assert_eq!(item.active_subscriptions, 2);
+    assert_eq!(item.process_instances_with_active_subscriptions, 2);
+    assert_eq!(result.page.total_items, 1);
+
+    // The filter is the searchMessageSubscriptions filter.
+    let miss = models::MessageSubscriptionFilter {
+        message_name: Some(models::StringFilterProperty::String("Nope".to_string())),
+        ..models::MessageSubscriptionFilter::new()
+    };
+    assert!(stats(Some(miss)).await.items.is_empty());
+
+    // Bodyless request is accepted.
+    let resp = server
+        .get_process_definition_message_subscription_statistics_impl(&None)
+        .await
+        .expect("statistics return");
+    assert!(matches!(
+        resp,
+        Resp::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult(_)
+    ));
+}
+
+/// #2863: `getStatus` and `getLicense` were 501 stubs, which kept the Camunda
+/// connectors runtime's actuator health DOWN.
+#[tokio::test]
+async fn status_is_up_and_license_reports_unlicensed() {
+    let server = ServerImpl::default();
+    assert_eq!(
+        server.get_status_impl().await,
+        Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader)
+    );
+    let apis::license::GetLicenseResponse::Status200_ObtainsTheCurrentStatusOfTheCamundaLicense(
+        license,
+    ) = server.get_license_impl().await.expect("license returns")
+    else {
+        panic!("expected a 200 license");
+    };
+    assert!(!license.valid_license);
+    assert_eq!(license.license_type, "unknown");
+    assert!(!license.is_commercial);
+    assert_eq!(license.expires_at, types::Nullable::Null);
+}
