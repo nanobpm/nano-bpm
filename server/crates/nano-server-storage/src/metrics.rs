@@ -94,6 +94,12 @@ struct Metrics {
     /// with the retention pruner / WAL checkpoint; sustained growth is the signal
     /// to widen `busy_timeout` or the exporter-queue budget.
     read_model_export_retries_total: IntCounter,
+    /// Job activations whose lock timed out before the worker settled them
+    /// (`JobLockExpired`), making the job activatable again (#2847). A late
+    /// complete from the first worker after a re-activation was settled by
+    /// another worker answers 404 "No job with key": this counter is how an
+    /// operator ties those 404s to activation timeouts.
+    job_lock_expirations_total: IntCounter,
     /// How long a committed resource-deletion fence release (#2486) stayed
     /// owed to a target partition after partition 0 had durably committed it
     /// (i.e. after quorum returned), until it was delivered and acknowledged.
@@ -619,6 +625,14 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
          owed to a target partition; 0 when the release outbox is drained (#2486).",
     )
     .expect("valid gauge");
+
+    let job_lock_expirations_total = IntCounter::new(
+        "nanobpm_job_lock_expirations_total",
+        "Job activations whose lock timed out before the worker completed or \
+         failed them, returning the job to activatable (it may be re-activated; \
+         a late complete for an already-settled job then answers 404).",
+    )
+    .expect("valid counter");
 
     let read_model_export_retries_total = IntCounter::new(
         "nanobpm_read_model_export_retries_total",
@@ -1199,6 +1213,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(stream_frames_total.clone())))
         .and(registry.register(Box::new(stream_credit_stalls_total.clone())))
         .and(registry.register(Box::new(read_model_export_retries_total.clone())))
+        .and(registry.register(Box::new(job_lock_expirations_total.clone())))
         .and(registry.register(Box::new(resource_deletion_release_delay_seconds.clone())))
         .and(registry.register(Box::new(
             resource_deletion_release_oldest_owed_seconds.clone(),
@@ -1298,6 +1313,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         stream_frames_total,
         stream_credit_stalls_total,
         read_model_export_retries_total,
+        job_lock_expirations_total,
         resource_deletion_release_delay_seconds,
         resource_deletion_release_oldest_owed_seconds,
         read_model_export_drops_total,
@@ -2095,6 +2111,27 @@ pub fn record_stream_credit_stall() {
 /// work, not just the number of contended batches.
 pub fn record_read_model_export_retry() {
     METRICS.read_model_export_retries_total.inc();
+}
+
+/// Counts the [`Event::JobLockExpired`](nanobpmn_engine_core::Event::JobLockExpired)
+/// records in one applied batch into `nanobpm_job_lock_expirations_total`
+/// (#2847). The single call site is the journal, for both the durable
+/// (journaled) and the leader-local (soft) expiry sweep.
+/// Returns how many it counted.
+pub fn record_job_lock_expirations(events: &[nanobpmn_engine_core::Event]) -> u64 {
+    let n = events
+        .iter()
+        .filter(|e| matches!(e, nanobpmn_engine_core::Event::JobLockExpired { .. }))
+        .count() as u64;
+    if n > 0 {
+        METRICS.job_lock_expirations_total.inc_by(n);
+    }
+    n
+}
+
+/// Current value of `nanobpm_job_lock_expirations_total` (#2847).
+pub fn job_lock_expirations_total() -> u64 {
+    METRICS.job_lock_expirations_total.get()
 }
 
 /// Records one read-model export batch permanently dropped by the remote
