@@ -724,7 +724,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Stages via `stage` at `tmp`, then renames onto `path`. On ANY failure
 /// (a partial staging write as much as the rename) the staging file is
-/// removed: the sweeper only looks at `.json` entries, so a leaked `.tmp-*`
+/// removed: the sweeper only looks at `.json`/`.bin` entries, so a leaked `.tmp-*`
 /// would hold disk forever.
 fn stage_and_publish(
     tmp: &Path,
