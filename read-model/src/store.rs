@@ -3557,6 +3557,7 @@ fn prune_oldest_terminal_gated(
     write_lock: &Mutex<()>,
     archive_max_bytes: usize,
     terminal_archive: Option<&Path>,
+    counter_conn: Option<&Mutex<Connection>>,
 ) -> Result<EvictionSummary, PruneError> {
     if batch == 0 {
         return Ok(EvictionSummary::default());
@@ -3583,7 +3584,7 @@ fn prune_oldest_terminal_gated(
         )?;
         retain_archived_evictions(&tx, terminal_archive, recaptured)?;
         let summary = evict_marked_instances(&tx)?;
-        tx.commit()?;
+        commit_reconciling_counter(tx, summary.count, counter_conn)?;
         return Ok(summary);
     };
     // Phase 1 — archive, WITHOUT the write lock (#1781): the archive's gzip +
@@ -3628,8 +3629,44 @@ fn prune_oldest_terminal_gated(
     }
     retain_archived_evictions(&tx, terminal_archive, recaptured)?;
     let summary = evict_marked_instances(&tx)?;
-    tx.commit()?;
+    commit_reconciling_counter(tx, summary.count, counter_conn)?;
     Ok(summary)
+}
+
+/// Commits a prune chunk and, atomically with respect to readers of the main
+/// connection's `TEMP` instance counter (#2921), applies its delta. The
+/// pruner's connection does not fire the main connection's `TEMP` triggers,
+/// so the delta is applied here: `t -= evicted`. `n` (active) is unchanged
+/// because eviction only selects terminal rows ([`terminal_state_predicate`]).
+/// `counter_conn`'s lock is held across commit + update, so a concurrent
+/// count never observes the committed delete with the stale counter. Lock
+/// order is write lock → `conn`, as everywhere else. If the counter is not
+/// installed the update fails harmlessly and the triggers are dropped, so the
+/// next count re-seeds from a scan.
+#[cfg(feature = "native")]
+fn commit_reconciling_counter(
+    tx: rusqlite::Transaction<'_>,
+    evicted: usize,
+    counter_conn: Option<&Mutex<Connection>>,
+) -> rusqlite::Result<()> {
+    let guard = counter_conn.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+    tx.commit()?;
+    if let Some(conn) = guard.as_deref()
+        && evicted > 0
+        && conn
+            .execute(
+                "UPDATE temp.nano_active_count SET t = t - ?1",
+                params![evicted as i64],
+            )
+            .is_err()
+    {
+        let _ = conn.execute_batch(
+            "DROP TRIGGER IF EXISTS temp.nano_active_ins;
+             DROP TRIGGER IF EXISTS temp.nano_active_del;
+             DROP TRIGGER IF EXISTS temp.nano_active_upd;",
+        );
+    }
+    Ok(())
 }
 
 /// Re-captures the current `select` eviction candidates into the terminal
@@ -3668,7 +3705,15 @@ fn prune_oldest_terminal(
     write_lock: &Mutex<()>,
     archive_max_bytes: usize,
 ) -> Result<EvictionSummary, PruneError> {
-    prune_oldest_terminal_gated(conn, batch, archive, write_lock, archive_max_bytes, None)
+    prune_oldest_terminal_gated(
+        conn,
+        batch,
+        archive,
+        write_lock,
+        archive_max_bytes,
+        None,
+        None,
+    )
 }
 
 /// The read model. Wraps a single SQLite connection behind a mutex: SQLite
@@ -4897,14 +4942,12 @@ impl ReadStore {
                     &self.write_lock,
                     ARCHIVE_HOOK_MAX_BYTES,
                     self.archive_path.as_deref(),
+                    Some(&self.conn),
                 ) {
                     Ok(evicted) => evicted,
                     // Earlier chunks of this pass are committed: report them
                     // with the error so the caller still records them.
                     Err(error) => {
-                        if total.count > 0 {
-                            self.invalidate_instance_counters();
-                        }
                         return Err(PrunePassError {
                             committed: total,
                             error,
@@ -4921,25 +4964,7 @@ impl ReadStore {
         // (called every pruner wake): TRUNCATE-ing the whole WAL back into the
         // random-access main DB after *every* delete sweep was a dominant source
         // of read-model write amplification.
-        if total.count > 0 {
-            self.invalidate_instance_counters();
-        }
         Ok(total)
-    }
-
-    /// Drops the main connection's `TEMP` instance-counter triggers (#2921) so
-    /// the next count re-seeds them with one scan. Required after any write to
-    /// `process_instances` through a connection other than `conn` (the
-    /// pruner's): `TEMP` triggers fire only for their own connection, so a
-    /// foreign delete would otherwise leave the counters stale forever.
-    #[cfg(feature = "native")]
-    fn invalidate_instance_counters(&self) {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = conn.execute_batch(
-            "DROP TRIGGER IF EXISTS temp.nano_active_ins;
-             DROP TRIGGER IF EXISTS temp.nano_active_del;
-             DROP TRIGGER IF EXISTS temp.nano_active_upd;",
-        );
     }
 
     /// Size of this shard's `-wal` sidecar file in bytes (0 if absent / in-memory).
@@ -24992,6 +25017,7 @@ mod history_deletion_tests {
                 &store.write_lock,
                 1,
                 Some(&archive),
+                None,
             )
             .unwrap();
             assert!(
@@ -25051,6 +25077,7 @@ mod history_deletion_tests {
                 &store.write_lock,
                 1,
                 Some(&archive),
+                None,
             )
             .unwrap();
             assert!(store.process_instance(10).is_some(), "pruner evicted 10");
@@ -25094,6 +25121,7 @@ mod history_deletion_tests {
                 &store.write_lock,
                 super::ARCHIVE_HOOK_MAX_BYTES,
                 Some(&archive),
+                None,
             )
             .unwrap();
             let a = rusqlite::Connection::open(&archive).unwrap();
@@ -26437,5 +26465,69 @@ mod active_counter_tests {
         drop(_held);
         drop(store);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// #2921: a prune on the pruner's connection reconciles the main
+    /// connection's counters per committed chunk (a count read during the
+    /// next chunk's archive I/O matches the table) and never drops them
+    /// (no O(backlog) re-seed after a prune wake).
+    #[test]
+    fn prune_reconciles_counters_per_chunk_without_reseed() {
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-counter-prune-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ReadStore::open(Some(&path)).unwrap();
+        for k in 1..=6u64 {
+            store
+                .export(&[
+                    &created(k),
+                    &Event::ProcessInstanceCompleted { instance_key: k },
+                ])
+                .unwrap();
+        }
+        for k in 7..=9u64 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        assert_eq!(store.total_count_pair(), (9, 9));
+        assert_eq!(store.active_count_pair(), (3, 3));
+        let mut conn = store.prune_connection().unwrap().expect("file-backed");
+        let mut seen = Vec::new();
+        let mut hook = |_: &[String]| -> std::io::Result<()> {
+            let installed = {
+                let c = store.conn.lock().unwrap_or_else(|e| e.into_inner());
+                super::active_counter_installed(&c).unwrap().0
+            };
+            seen.push((installed, store.total_count_pair()));
+            Ok(())
+        };
+        let summary = store
+            .adaptive_prune_once(&mut conn, 1, 1, 2, 4096, Some(&mut hook))
+            .unwrap();
+        assert_eq!(summary.count, 6);
+        assert_eq!(
+            seen,
+            vec![(true, (9, 9)), (true, (7, 7)), (true, (5, 5))],
+            "count during a later chunk's archive I/O must include its committed deletes"
+        );
+        let still_installed = {
+            let c = store.conn.lock().unwrap_or_else(|e| e.into_inner());
+            super::active_counter_installed(&c).unwrap().0
+        };
+        assert!(
+            still_installed,
+            "prune must not drop the counter (O(backlog) re-seed)"
+        );
+        assert_eq!(store.total_count_pair(), (3, 3));
+        assert_eq!(store.active_count_pair(), (3, 3));
+        drop(conn);
+        drop(store);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+        std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
     }
 }
