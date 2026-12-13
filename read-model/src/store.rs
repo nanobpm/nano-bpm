@@ -12100,13 +12100,6 @@ mod writability_tests {
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
     }
 
-    /// #1494 review: a terminal row projected BEFORE the single backward-clock
-    /// policy can carry `created_at_ms > end_ms` (creation 900, end 600), and a
-    /// normal restart never reseeds — so without a versioned normalization the
-    /// row keeps the pre-policy pair forever while a clean reseed of the same
-    /// job resolves it to `(600, 600)`. The v14 migration bounds every such
-    /// row in place (`MIN(created_at_ms, end_ms)`), preserving the terminal
-    /// instant and the replay floors.
     /// #2906 upgrade: a pre-v35 read DB holds an ad-hoc container's
     /// definition row and instances (one live, one completed) typed
     /// `SERVICE_TASK`. Opening it under this build retypes them to
@@ -12169,6 +12162,13 @@ mod writability_tests {
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
     }
 
+    /// #1494 review: a terminal row projected BEFORE the single backward-clock
+    /// policy can carry `created_at_ms > end_ms` (creation 900, end 600), and a
+    /// normal restart never reseeds — so without a versioned normalization the
+    /// row keeps the pre-policy pair forever while a clean reseed of the same
+    /// job resolves it to `(600, 600)`. The v14 migration bounds every such
+    /// row in place (`MIN(created_at_ms, end_ms)`), preserving the terminal
+    /// instant and the replay floors.
     #[test]
     fn migration_normalizes_a_pre_policy_terminal_creation() {
         let path = scratch_db();
