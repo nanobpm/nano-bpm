@@ -1394,6 +1394,17 @@ impl State {
             || self.identity.revision != 0
             || !self.identity.entity_revisions.is_empty()
     }
+
+    /// Whether this state depends on `receive-task-v1` (#2751): the sticky
+    /// latch, or a deployed definition holding a receive task (covers a state
+    /// restored from a snapshot written before the latch existed). One-way.
+    pub fn receive_task_required(&self) -> bool {
+        self.receive_task_latched
+            || self
+                .processes
+                .values()
+                .any(|p| p.definition.carries_receive_task())
+    }
 }
 
 /// A compact, serializable capture of an [`Engine`]: its materialized [`State`]

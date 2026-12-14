@@ -874,6 +874,22 @@ pub enum ElementKind {
         /// correlate to (the subscription's correlation key).
         correlation_key: String,
     },
+    /// A `receiveTask` with a `messageRef` (#2751). An *activity* that waits for
+    /// a message, Zeebe parity: on activation it opens a message subscription
+    /// keyed by `message_name` and the correlation value resolved from
+    /// `correlation_key` (exactly like [`Self::MessageIntermediateCatchEvent`]),
+    /// and the token rests on it until a matching
+    /// [`crate::Command::CorrelateMessage`] arrives. Unlike the catch event it is
+    /// an activity, so boundary events may attach to it and it may be
+    /// multi-instance. A `receiveTask` without a `messageRef` is still parsed as
+    /// an inert pass-through.
+    ReceiveTask {
+        /// The BPMN message name this task subscribes to.
+        message_name: String,
+        /// The correlation-key expression (see
+        /// [`Self::MessageIntermediateCatchEvent`]).
+        correlation_key: String,
+    },
     /// A message boundary event attached to an activity (here, a service task).
     /// It has no incoming sequence flow; instead a message subscription is opened
     /// when the activity activates. An `interrupting` boundary, when a matching
@@ -1302,6 +1318,7 @@ impl ElementKind {
             | ElementKind::LinkIntermediateThrowEvent { .. }
             | ElementKind::LinkIntermediateCatchEvent { .. }
             | ElementKind::Task
+            | ElementKind::ReceiveTask { .. }
             | ElementKind::ScriptTask { .. }
             | ElementKind::CallActivity { .. }
             | ElementKind::SignalBoundaryEvent { .. }
@@ -1393,6 +1410,7 @@ impl ElementKind {
             | ElementKind::CompensationThrowEvent
             | ElementKind::CompensationActivityThrowEvent { .. }
             | ElementKind::Task
+            | ElementKind::ReceiveTask { .. }
             | ElementKind::ScriptTask { .. }
             | ElementKind::CallActivity { .. }
             | ElementKind::SignalIntermediateCatchEvent { .. }
@@ -1431,6 +1449,7 @@ impl ElementKind {
             | ElementKind::UserTask(_)
             | ElementKind::ScriptTask { .. }
             | ElementKind::Task
+            | ElementKind::ReceiveTask { .. }
             | ElementKind::AgentTask { .. }
             | ElementKind::SubProcess { .. }
             | ElementKind::EventSubProcess { .. }
@@ -1487,6 +1506,7 @@ impl ElementKind {
             ElementKind::CompensationActivityThrowEvent { .. } => "INTERMEDIATE_THROW_EVENT",
             ElementKind::EscalationThrowEvent { .. } => "INTERMEDIATE_THROW_EVENT",
             ElementKind::Task => "TASK",
+            ElementKind::ReceiveTask { .. } => "RECEIVE_TASK",
             ElementKind::TimerIntermediateCatchEvent { .. }
             | ElementKind::MessageIntermediateCatchEvent { .. }
             | ElementKind::SignalIntermediateCatchEvent { .. }
@@ -1990,6 +2010,17 @@ pub fn tool_properties_of(properties: &BTreeMap<String, String>) -> BTreeMap<Str
 }
 
 impl ProcessDefinition {
+    /// Whether this definition holds an [`ElementKind::ReceiveTask`] (#2751).
+    /// A binary predating it cannot deserialize the variant, so the single
+    /// derivation behind [`crate::Command::carries_receive_task`], the
+    /// `receive_task_latched` state latch and the host's
+    /// `receive-task-v1` rolling-upgrade gate.
+    pub fn carries_receive_task(&self) -> bool {
+        self.elements
+            .values()
+            .any(|element| matches!(element.kind, ElementKind::ReceiveTask { .. }))
+    }
+
     /// Validates every [`ElementKind::EventSubProcess`] structurally (no
     /// sequence flow in or out, `start_event` is a start event directly
     /// contained in it, error trigger interrupting). [`ProcessBuilder::build`]
@@ -3128,6 +3159,24 @@ impl ProcessBuilder {
                 duration_millis: interval_millis,
                 interrupting: false,
                 repeating: true,
+            },
+        )
+    }
+
+    /// Adds a message receive task (#2751) subscribing to `message_name`,
+    /// correlating on `correlation_key`. Like a message catch event, but an
+    /// activity: boundary events may attach and it may be multi-instance.
+    pub fn receive_task(
+        self,
+        id: impl Into<String>,
+        message_name: impl Into<String>,
+        correlation_key: impl Into<String>,
+    ) -> Self {
+        self.add(
+            id,
+            ElementKind::ReceiveTask {
+                message_name: message_name.into(),
+                correlation_key: correlation_key.into(),
             },
         )
     }

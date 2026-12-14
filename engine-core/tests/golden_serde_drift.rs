@@ -242,6 +242,26 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
             .expect("deploy review"),
     );
 
+    // A receive-task witness process (#2751). Deployed but never instantiated:
+    // it embeds `ElementKind::ReceiveTask` (with its `message_name` and
+    // `correlation_key` fields) in the snapshot's persisted process definitions
+    // and in the journal's `ProcessDeployed` event, so the drift guard pins the
+    // variant's serialized tag and fields.
+    let receive: ProcessDefinition = ProcessBuilder::new("await-payment")
+        .start_event("s")
+        .receive_task("wait", "payment-received", "= orderId")
+        .end_event("e")
+        .connect("s", "wait")
+        .connect("wait", "e")
+        .build()
+        .expect("build receive-task process");
+
+    journal.extend(
+        engine
+            .apply_command_at(Command::DeployProcess(receive), T0)
+            .expect("deploy receive-task process"),
+    );
+
     // An escalation witness process. Deployed but never instantiated: its only
     // purpose is to embed `ElementKind::EscalationThrowEvent` and BOTH flavours
     // of `ElementKind::EscalationBoundaryEvent` — interrupting (`true`) and the

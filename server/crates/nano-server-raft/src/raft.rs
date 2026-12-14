@@ -345,6 +345,7 @@ impl Serialize for ReplicatedCommand {
                 self.command.carries_enforcement_policy(),
                 self.adhoc_tool_boundaries,
                 self.command.carries_identity_revision(),
+                self.command.carries_receive_task(),
             ),
             entry_version: self.entry_version,
         }
@@ -538,20 +539,35 @@ pub const CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES: u32 = 8;
 /// The cluster version of an entry carrying identity revisions (#2803): a
 /// stamped `Command::Identity`, or an install whose records (or fragment)
 /// carry them (derived by `Command::carries_identity_revision`). A binary
-/// supporting at most [`CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES`] would drop
+/// supporting at most [`CLUSTER_VERSION_RECEIVE_TASK`] would drop
 /// the unknown revision fields when reloading a committed-but-unapplied
 /// entry and emit different events and digest inputs; the stamp makes it
 /// fail closed on log reload instead (the peer capability gate protects only
 /// replication).
-pub const CLUSTER_VERSION_IDENTITY_REVISION: u32 = 9;
-/// Serialized size of `,"cluster_version":9` (#2803): charged whenever an
+pub const CLUSTER_VERSION_IDENTITY_REVISION: u32 = 10;
+/// Serialized size of `,"cluster_version":10` (#2803): charged whenever an
 /// entry carries identity revisions, an upper bound whatever other latch is
 /// set.
-const IDENTITY_REVISION_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
+const IDENTITY_REVISION_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
 /// Serialized size of `,"adhoc_tool_boundaries":true,"cluster_version":8`
 /// (#632): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
 const ADHOC_TOOL_BOUNDARIES_FIELD_BYTES: u64 = 49;
+/// The cluster version of an entry carrying a process definition with an
+/// `ElementKind::ReceiveTask` (#2751, derived by
+/// `Command::carries_receive_task`): a deploy command or an install whose
+/// records hold one. A binary supporting at most
+/// [`CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES`] cannot deserialize the variant,
+/// so it fails closed on log reload either way: those releases decode the
+/// command before checking the version and refuse with an unknown-variant
+/// decode error. From this release on the version is checked first, so a
+/// later stamp is refused with the operator-readable cluster-version error.
+/// Content-derived like the enforcement-policy cutover, so it cannot drift
+/// from what the entry carries.
+pub const CLUSTER_VERSION_RECEIVE_TASK: u32 = 9;
+/// Serialized size of `,"cluster_version":9` (#2751): charged whenever an
+/// entry carries a receive task, an upper bound whatever other latch is set.
+const RECEIVE_TASK_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
 /// Serialized size of `,"cluster_version":7` (#2827): charged whenever an
 /// entry carries the policy, an upper bound whatever other latch is set.
 const AUTHZ_ENFORCEMENT_POLICY_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
@@ -580,9 +596,12 @@ pub fn cluster_version_for(
     enforcement_policy: bool,
     adhoc_tool_boundaries: bool,
     identity_revision: bool,
+    receive_task: bool,
 ) -> u32 {
     if identity_revision {
         CLUSTER_VERSION_IDENTITY_REVISION
+    } else if receive_task {
+        CLUSTER_VERSION_RECEIVE_TASK
     } else if adhoc_tool_boundaries {
         CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES
     } else if enforcement_policy {
@@ -700,8 +719,14 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let receive_task = if self.command.carries_receive_task() {
+            RECEIVE_TASK_CLUSTER_VERSION_FIELD_BYTES
+        } else {
+            0
+        };
         self.command.approx_bytes()
             + identity_revision
+            + receive_task
             + adhoc_boundaries
             + caller
             + policy
@@ -850,12 +875,15 @@ impl ReplicatedCommand {
 /// `operation_reference` out of the command body (see the type docs).
 #[derive(Deserialize)]
 struct ReplicatedCommandWire {
-    /// A per-instance-budget entry's command (#2370).
+    /// A per-instance-budget entry's command (#2370). Held raw and decoded
+    /// only after the cluster-version check (#2751), so an entry from a newer
+    /// cluster carrying a command variant this build does not know is refused
+    /// with the cluster-version error, not an unknown-variant decode error.
     #[serde(default)]
-    command: Option<LegacyCommand>,
+    command: Option<serde_json::Value>,
     /// A call-tree-budget entry's command (#2370, [`CALL_TREE_COMMAND_KEY`]).
     #[serde(default)]
-    call_tree_command: Option<LegacyCommand>,
+    call_tree_command: Option<serde_json::Value>,
     now: u64,
     #[serde(default)]
     operation_reference: Option<i64>,
@@ -925,7 +953,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
     /// version disagrees with its command (#2284).
     fn try_from(wire: ReplicatedCommandWire) -> Result<Self, String> {
         // #2370: the command's key IS the budget stamp; exactly one is legal.
-        let (legacy_command, budget_semantics) = match (wire.command, wire.call_tree_command) {
+        let (raw_command, budget_semantics) = match (wire.command, wire.call_tree_command) {
             (Some(c), None) => (c, BUDGET_SEMANTICS_PER_INSTANCE),
             (None, Some(c)) => (c, BUDGET_SEMANTICS_CALL_TREE),
             (None, None) => {
@@ -945,6 +973,8 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
         if wire.cluster_version > SUPPORTED_CLUSTER_VERSION {
             return Err(cluster_version_error(wire.cluster_version));
         }
+        let legacy_command: LegacyCommand =
+            serde_json::from_value(raw_command).map_err(|e| e.to_string())?;
         // #2608: the v2 bounds extend v1; a v2 mark without v1 is a shape
         // no leader writes, so refuse it rather than guess its semantics.
         if wire.stored_value_bounds_v2 && !wire.stored_value_bounds {
@@ -962,6 +992,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             legacy_command.command.carries_enforcement_policy(),
             wire.adhoc_tool_boundaries,
             legacy_command.command.carries_identity_revision(),
+            legacy_command.command.carries_receive_task(),
         );
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
@@ -4914,6 +4945,11 @@ fn install_record_bytes(event: &nanobpmn_engine_core::Event) -> (u64, u64) {
     // passes chunk sizing also passes Raft admission.
     let stamp = if event.carries_enforcement_policy() {
         AUTHZ_ENFORCEMENT_POLICY_CLUSTER_VERSION_FIELD_BYTES
+    } else {
+        0
+    } + if event.carries_receive_task() {
+        // #2751: likewise the receive-task cluster version.
+        RECEIVE_TASK_CLUSTER_VERSION_FIELD_BYTES
     } else {
         0
     };
@@ -17086,6 +17122,10 @@ mod tests {
         assert_eq!(SUPPORTED_CLUSTER_VERSION, CLUSTER_VERSION_IDENTITY_REVISION);
         assert_eq!(
             CLUSTER_VERSION_IDENTITY_REVISION,
+            CLUSTER_VERSION_RECEIVE_TASK + 1
+        );
+        assert_eq!(
+            CLUSTER_VERSION_RECEIVE_TASK,
             CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES + 1
         );
         assert_eq!(
@@ -17112,7 +17152,7 @@ mod tests {
     }
 
     /// #2803 previous-release decoder regression: a release supporting at
-    /// most `CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES` drops identity revisions,
+    /// most `CLUSTER_VERSION_RECEIVE_TASK` drops identity revisions,
     /// so a stamped identity command or a revision-carrying install must be
     /// stamped `CLUSTER_VERSION_IDENTITY_REVISION` (the old decoder refuses it
     /// on log reload), its charge covers the stamp, and a stripped stamp is
@@ -17120,7 +17160,7 @@ mod tests {
     #[test]
     fn identity_revision_entry_is_rejected_by_previous_release_decoder() {
         use nanobpmn_engine_core::identity::{IdentityCommand, IdentityRecord};
-        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES;
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_RECEIVE_TASK;
         let cluster_version = |json: &str| -> u32 {
             serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
                 .as_u64()
@@ -17252,6 +17292,170 @@ mod tests {
                 assert_eq!(back.command, entry.command);
                 let forged = marked.replace(
                     &format!(r#","cluster_version":{CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES}"#),
+                    "",
+                );
+                assert!(
+                    serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                    "{forged}"
+                );
+            }
+        }
+    }
+
+    /// #2751 review: a decoder without the `ReceiveTask` variant refuses a
+    /// receive-task entry. The previous release decodes the command first, so
+    /// it fails closed with the unknown-variant error (simulated by renaming
+    /// the variant this build knows); this build checks the version first, so
+    /// a future variant past its supported version gets the cluster-version
+    /// diagnostic rather than an unknown-variant error.
+    #[test]
+    fn receive_task_entry_fails_closed_on_a_decoder_without_the_variant() {
+        let model = nanobpmn_engine_core::bpmn::parse_bpmn(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:message id="M" name="go"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>
+            <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:receiveTask id="r" messageRef="M" />
+            <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="r" /></bpmn:process></bpmn:definitions>"#,
+        )
+        .unwrap()
+        .remove(0);
+        let entry = ReplicatedCommand::new(Command::DeployProcess(model), 1);
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(json.contains(r#""ReceiveTask""#), "{json}");
+        let unknown = json.replace(r#""ReceiveTask""#, r#""FutureTask""#);
+        let err = serde_json::from_str::<ReplicatedCommand>(&unknown)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("FutureTask"), "{err}");
+        let future_version = SUPPORTED_CLUSTER_VERSION + 1;
+        let future = unknown.replace(
+            &format!(r#""cluster_version":{CLUSTER_VERSION_RECEIVE_TASK}"#),
+            &format!(r#""cluster_version":{future_version}"#),
+        );
+        assert_ne!(future, unknown);
+        let err = serde_json::from_str::<ReplicatedCommand>(&future)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains(&format!("committed cluster version {future_version}"))
+                && err.contains("downgrading is not supported"),
+            "{err}"
+        );
+    }
+
+    /// #2751 previous-release decoder regression: an entry carrying a
+    /// receive-task definition (a deploy command, or an install whose records
+    /// hold one, staged ones included) is stamped
+    /// `CLUSTER_VERSION_RECEIVE_TASK` whatever other latch or mark is set, so
+    /// a release supporting at most `CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES`
+    /// refuses it on log reload (fail closed; see
+    /// `receive_task_entry_fails_closed_on_a_decoder_without_the_variant`
+    /// for the actual rejection). An entry
+    /// without one keeps its previous stamp, a stripped stamp is refused,
+    /// and the entry's size charge covers the stamp it adds.
+    #[test]
+    fn receive_task_entry_is_rejected_by_previous_release_decoder() {
+        use nanobpmn_engine_core::{Event, InstallStage};
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        let model = |message_ref: &str| {
+            nanobpmn_engine_core::bpmn::parse_bpmn(&format!(
+                r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+                <bpmn:message id="M" name="go"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>
+                <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:receiveTask id="r" {message_ref}/>
+                <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="r" /></bpmn:process></bpmn:definitions>"#
+            ))
+            .unwrap()
+            .remove(0)
+        };
+        let waiting = model(r#"messageRef="M" "#);
+        let inert = model("");
+        let deployed = |process| Event::ProcessDeployed {
+            deployment_key: 1,
+            process_definition_key: 2,
+            version: 1,
+            process,
+        };
+        let install = |events| Command::InstallDeployment {
+            events,
+            stage: InstallStage::Publish,
+            fragment: None,
+        };
+        let staged = |record| Event::DeploymentInstallStaged {
+            records: vec![record],
+            unit: 1,
+            seq: 0,
+            marked: false,
+        };
+        let commands = [
+            (Command::DeployProcess(waiting.clone()), true),
+            (Command::DeployProcess(inert.clone()), false),
+            (
+                Command::DeployResources(vec![inert.clone(), waiting.clone()]),
+                true,
+            ),
+            (
+                Command::DeployBundle(nanobpmn_engine_core::DeploymentBundle {
+                    processes: vec![waiting.clone()],
+                    ..Default::default()
+                }),
+                true,
+            ),
+            (install(vec![deployed(waiting.clone())]), true),
+            (install(vec![deployed(inert.clone())]), false),
+            (install(vec![staged(deployed(waiting.clone()))]), true),
+        ];
+        for (command, carries) in commands {
+            assert_eq!(command.carries_receive_task(), carries, "{command:?}");
+            for mask in 0u8..4 {
+                let mut entry = ReplicatedCommand::new(command.clone(), 1);
+                if mask & 1 != 0 {
+                    entry.enable_adhoc_tool_boundaries();
+                }
+                if mask & 2 != 0 {
+                    entry.caller =
+                        Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice"));
+                }
+                let json = serde_json::to_string(&entry).unwrap();
+                let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+                assert_eq!(back.command, entry.command);
+                if !carries {
+                    assert!(
+                        cluster_version(&json) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION,
+                        "{json}"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    cluster_version(&json),
+                    CLUSTER_VERSION_RECEIVE_TASK,
+                    "{json}"
+                );
+                assert!(cluster_version(&json) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+                // The envelope's charge (beyond the command's own estimate)
+                // grows by at least the bytes the stamp adds over the same
+                // envelope around a command without a receive task.
+                let mut bare = entry.clone();
+                bare.command = Command::TriggerTimers { now: 1 };
+                let len = |c: &Command| serde_json::to_vec(c).unwrap().len() as i64;
+                let envelope_json = |e: &ReplicatedCommand| {
+                    serde_json::to_string(e).unwrap().len() as i64 - len(&e.command)
+                };
+                let envelope_charge = |e: &ReplicatedCommand| {
+                    e.approx_bytes() as i64 - e.command.approx_bytes() as i64
+                };
+                assert!(
+                    envelope_charge(&entry) - envelope_charge(&bare)
+                        >= envelope_json(&entry) - envelope_json(&bare),
+                    "{json}"
+                );
+                let forged = json.replace(
+                    &format!(r#","cluster_version":{CLUSTER_VERSION_RECEIVE_TASK}"#),
                     "",
                 );
                 assert!(

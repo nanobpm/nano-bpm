@@ -487,6 +487,14 @@ impl Engine {
     }
 
     /// Whether this partition's retained log/snapshot depends on
+    /// `receive-task-v1` (#2751): a process definition holding a receive task
+    /// was ever applied or staged here, so the log and snapshot carry an
+    /// element kind a pre-#2751 peer cannot decode. One-way.
+    pub fn receive_task_required(&self) -> bool {
+        self.state.receive_task_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
     /// `message-correlation-ack-v2` (#2037): the v2 latch is recorded. One-way.
     pub fn message_correlation_ack_v2_required(&self) -> bool {
         self.state.message_correlation_ack_v2_latched

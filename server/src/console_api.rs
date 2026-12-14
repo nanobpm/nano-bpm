@@ -2126,7 +2126,10 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("nano-1783-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let key: u64 = (1u64 << 52) | 77;
+        // Minted on partition 1, which this node owns (its journal below), so
+        // the instance's deletion state is known here; cold reads of a
+        // partition whose deletion state is unknown are refused (#2717).
+        let key: u64 = nanobpmn_engine_core::compose_key(1, 77);
         let line = serde_json::json!({
             "format": 1,
             "instanceKey": key,
@@ -2152,7 +2155,7 @@ mod tests {
             .unwrap();
 
         let mut srv = crate::build_server_in_memory(
-            vec![crate::Journal::in_memory()],
+            vec![crate::Journal::in_memory_partition(1)],
             crate::cluster::Topology::single(1),
         );
         let host = Host::from(http::uri::Authority::from_static("localhost"));
