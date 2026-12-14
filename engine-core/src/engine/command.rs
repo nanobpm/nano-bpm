@@ -273,6 +273,8 @@ impl Engine {
         self.boundary_payloads.clear();
         self.gateway_trigger_payloads.clear();
         self.pending_timer_fires.clear();
+        self.pending_signal_delivery = None;
+        self.conditional_index = None;
         self.buffer_scan_from = 0;
         self.pending_lock_releases.clear();
         self.buffer_requeue.clear();
@@ -5834,7 +5836,12 @@ impl Engine {
             }
             // Quiescent: fire the next due timer of a `TriggerTimers` batch, if
             // any, and drain it to completion before the one after (#1712).
-            if !self.pending_timer_fires.is_empty() {
+            //
+            // The same guard covers a byte-bounded signal chunk (#2584): its
+            // recipients are also drained one at a time, so an earlier
+            // recipient's drain may have ended an instance whose children hold
+            // a later recipient's subscription.
+            if !self.pending_timer_fires.is_empty() || self.signal_delivery_pending() {
                 // An earlier fire may have ended an instance (a top-level
                 // terminate end, an interrupted call activity's child): tear its
                 // call-activity descendants down NOW, transitively, so a later
@@ -5849,6 +5856,25 @@ impl Engine {
                         return Some(Paused { queue, cursor });
                     }
                 }
+            }
+            // Quiescent with a byte-bounded broadcast chunk pending (#2584):
+            // measure what the command has emitted, then admit the next
+            // recipient (drained to completion before the one after) or
+            // record the continuation.
+            if self.signal_delivery_pending() {
+                let delivered_from = log.len();
+                // Everything before this point is at a fixpoint (the cascade
+                // above swept the previous recipient's window): later sweeps
+                // need only consider what this recipient touches, as for a
+                // timer fire, so a large broadcast never rescans the log.
+                self.sweep_from = delivered_from;
+                self.deliver_next_signal_recipient(log, &mut queue);
+                if log.len() > delivered_from {
+                    if let Drive::Pause = driver.after_step(&log[delivered_from..]) {
+                        return Some(Paused { queue, cursor });
+                    }
+                }
+                continue;
             }
             if let Some(fire) = self.pending_timer_fires.pop_front() {
                 let fired_from = log.len();
