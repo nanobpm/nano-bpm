@@ -1125,6 +1125,24 @@ pub fn process_instance_key_candidates(
     }
 }
 
+/// Equality candidates (wire spellings) for a
+/// `ProcessInstanceStateFilterProperty` (#3103).
+pub fn process_instance_state_candidates(
+    filter: &Option<models::ProcessInstanceStateFilterProperty>,
+) -> Option<Vec<String>> {
+    match filter.as_ref()? {
+        models::ProcessInstanceStateFilterProperty::ProcessInstanceStateEnum(e) => {
+            Some(vec![e.to_string()])
+        }
+        models::ProcessInstanceStateFilterProperty::AdvancedProcessInstanceStateFilter(a) => ops!(
+            a,
+            |e: &models::ProcessInstanceStateEnum| e.to_string(),
+            like_no_notin
+        )
+        .equality_candidates(),
+    }
+}
+
 /// Equality candidates for a `ScopeKeyFilterProperty`.
 pub fn scope_key_candidates(
     filter: &Option<models::ScopeKeyFilterProperty>,
@@ -1385,41 +1403,23 @@ pub fn paginate<T, K: CursorKey>(
     page: Option<&models::SearchQueryPageRequest>,
 ) -> Page<T> {
     let total = sorted.len() as i64;
-
-    // Per the search spec every `limit` defaults to 100 when absent and is
-    // bounded to [0, 10000]: an explicit 0 is a count-only query (empty page,
-    // `totalItems` retained); clamp so an oversized limit can never
-    // materialize an unbounded page. The generated `limit` fields differ in
-    // width across pagination variants, so accept anything convertible to u64.
-    let default_limit = 100usize;
-    const MAX_LIMIT: u64 = 10_000;
-    fn clamp_limit<T: Into<u64>>(limit: Option<T>, default: usize) -> usize {
-        match limit {
-            Some(l) => (l.into().min(MAX_LIMIT)) as usize,
-            None => default,
-        }
-    }
     let (start, limit, backward_before) = match page {
-        Some(models::SearchQueryPageRequest::LimitPagination(p)) => {
-            (0usize, clamp_limit(p.limit, default_limit), None)
-        }
-        Some(models::SearchQueryPageRequest::OffsetPagination(p)) => (
-            p.from.map(|f| f as usize).unwrap_or(0),
-            clamp_limit(p.limit, default_limit),
-            None,
-        ),
         Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) => {
             let after = p.after.as_deref().and_then(K::decode);
             let start = after
                 .and_then(|k| sorted.iter().position(|(key, _)| *key == k).map(|i| i + 1))
                 .unwrap_or(0);
-            (start, clamp_limit(p.limit, default_limit), None)
+            (start, clamp_page_limit(p.limit), None)
         }
         Some(models::SearchQueryPageRequest::CursorBackwardPagination(p)) => {
             let before = p.before.as_deref().and_then(K::decode);
-            (0usize, clamp_limit(p.limit, default_limit), before)
+            (0usize, clamp_page_limit(p.limit), before)
         }
-        None => (0usize, default_limit, None),
+        // Limit / offset / absent: the shared positional window.
+        _ => match positional_window(page) {
+            Some((start, limit)) => (start, limit, None),
+            None => (0usize, DEFAULT_PAGE_LIMIT, None),
+        },
     };
 
     let window: Vec<(K, T)> = if let Some(before_key) = backward_before {
@@ -1435,23 +1435,69 @@ pub fn paginate<T, K: CursorKey>(
         sorted.into_iter().skip(start).take(limit).collect()
     };
 
-    let start_cursor = window
-        .first()
-        .map(|(k, _)| types::Nullable::Present(k.encode()))
-        .unwrap_or(types::Nullable::Null);
-    let end_cursor = window
-        .last()
-        .map(|(k, _)| types::Nullable::Present(k.encode()))
-        .unwrap_or(types::Nullable::Null);
-
+    let response = page_response(
+        total,
+        window.first().map(|(k, _)| *k),
+        window.last().map(|(k, _)| *k),
+    );
     Page {
         items: window.into_iter().map(|(_, item)| item).collect(),
-        response: models::SearchQueryPageResponse {
-            total_items: total,
-            has_more_total_items: false,
-            start_cursor,
-            end_cursor,
-        },
+        response,
+    }
+}
+
+/// Per the search spec every `limit` defaults to 100 when absent.
+const DEFAULT_PAGE_LIMIT: usize = 100;
+
+/// Clamps a requested `limit` to the spec's `[0, 10000]` (an explicit 0 is a
+/// count-only query; an oversized limit can never materialize an unbounded
+/// page). The generated `limit` fields differ in width across pagination
+/// variants, so accept anything convertible to u64.
+fn clamp_page_limit<T: Into<u64>>(limit: Option<T>) -> usize {
+    const MAX_LIMIT: u64 = 10_000;
+    match limit {
+        Some(l) => (l.into().min(MAX_LIMIT)) as usize,
+        None => DEFAULT_PAGE_LIMIT,
+    }
+}
+
+/// The `(offset, limit)` window of a positional page request (absent, limit
+/// or offset pagination); `None` for a cursor page, whose start depends on the
+/// sorted rows. The single source [`paginate`] and the store-paged fast paths
+/// (#3103) share, so the two cannot disagree on defaults or clamping.
+pub fn positional_window(page: Option<&models::SearchQueryPageRequest>) -> Option<(usize, usize)> {
+    match page {
+        None => Some((0, DEFAULT_PAGE_LIMIT)),
+        Some(models::SearchQueryPageRequest::LimitPagination(p)) => {
+            Some((0, clamp_page_limit(p.limit)))
+        }
+        Some(models::SearchQueryPageRequest::OffsetPagination(p)) => Some((
+            p.from.map(|f| f as usize).unwrap_or(0),
+            clamp_page_limit(p.limit),
+        )),
+        Some(
+            models::SearchQueryPageRequest::CursorForwardPagination(_)
+            | models::SearchQueryPageRequest::CursorBackwardPagination(_),
+        ) => None,
+    }
+}
+
+/// The page envelope for a window of `total` matches whose first / last row
+/// keys are `first` / `last` (cursors are the encoded keys).
+pub fn page_response<K: CursorKey>(
+    total: i64,
+    first: Option<K>,
+    last: Option<K>,
+) -> models::SearchQueryPageResponse {
+    let cursor = |k: Option<K>| {
+        k.map(|k| types::Nullable::Present(k.encode()))
+            .unwrap_or(types::Nullable::Null)
+    };
+    models::SearchQueryPageResponse {
+        total_items: total,
+        has_more_total_items: false,
+        start_cursor: cursor(first),
+        end_cursor: cursor(last),
     }
 }
 

@@ -958,6 +958,24 @@ impl ReadModel {
         all.into_iter().skip(offset).take(limit).collect()
     }
 
+    /// Routes [`ReadStore::oldest_process_instances`] (#3103): each shard
+    /// contributes its first `offset + limit` rows by ascending key, and the
+    /// merge keeps the global window — the ascending twin of
+    /// [`Self::newest_process_instances`].
+    pub fn oldest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
+        if let [only] = self.shards.as_slice() {
+            return only.oldest_process_instances(offset, limit);
+        }
+        let window = offset.saturating_add(limit);
+        let mut all: Vec<ProcessInstanceRow> = self
+            .shards
+            .iter()
+            .flat_map(|s| s.oldest_process_instances(0, window))
+            .collect();
+        all.sort_by_key(|r| r.key);
+        all.into_iter().skip(offset).take(limit).collect()
+    }
+
     pub fn active_instance_count(&self) -> usize {
         self.shards.iter().map(|s| s.active_instance_count()).sum()
     }
@@ -1480,6 +1498,13 @@ mod tests {
                     .collect();
                 let want: Vec<u64> = all.iter().copied().skip(offset).take(limit).collect();
                 assert_eq!(got, want, "offset {offset} limit {limit}");
+                let got: Vec<u64> = model
+                    .oldest_process_instances(offset, limit)
+                    .iter()
+                    .map(|r| r.key)
+                    .collect();
+                let want: Vec<u64> = all.iter().rev().copied().skip(offset).take(limit).collect();
+                assert_eq!(got, want, "oldest: offset {offset} limit {limit}");
             }
         }
     }

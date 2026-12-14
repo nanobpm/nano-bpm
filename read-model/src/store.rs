@@ -5255,6 +5255,23 @@ impl ReadStore {
         rows.filter_map(Result::ok).collect()
     }
 
+    /// One page of process instances, oldest first (`key ASC`), the
+    /// ascending twin of [`Self::newest_process_instances`]: the unfiltered
+    /// `searchProcessInstances` default page rides the primary-key index
+    /// instead of loading every row (#3103).
+    pub fn oldest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(OLDEST_PROCESS_INSTANCES_SQL)
+            .or_corrupt("prepare oldest_process_instances");
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let rows = stmt
+            .query_map(params![limit, offset], map_instance)
+            .or_corrupt("query oldest_process_instances");
+        rows.filter_map(Result::ok).collect()
+    }
+
     pub fn process_instances(&self) -> Vec<ProcessInstanceRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
@@ -6480,6 +6497,11 @@ pub struct RowPushdown {
     /// `processDefinitionKey` (decimal strings, as stored). Only pushed where
     /// the table indexes it.
     pub definition_keys: Option<Vec<String>>,
+    /// Process-instance states (#3103). Only pushed for
+    /// [`PushdownTable::ProcessInstances`] (its `state` column); `Suspended`
+    /// maps to its stored `Active` base code, so the candidate set is a
+    /// superset the matcher still narrows.
+    pub states: Option<Vec<ProcessInstanceState>>,
 }
 
 impl RowPushdown {
@@ -6491,6 +6513,7 @@ impl RowPushdown {
         self.keys.as_ref().is_some_and(Vec::is_empty)
             || self.instance_keys.as_ref().is_some_and(Vec::is_empty)
             || self.definition_keys.as_ref().is_some_and(Vec::is_empty)
+            || self.states.as_ref().is_some_and(Vec::is_empty)
     }
 
     /// The single canonical SELECT (and bound arguments) for `table`.
@@ -6505,6 +6528,18 @@ impl RowPushdown {
         }
         if let Some(col) = definition_col {
             push_text_predicate(&mut clauses, &mut args, col, &self.definition_keys);
+        }
+        if table == PushdownTable::ProcessInstances {
+            let codes: Option<Vec<Key>> = self.states.as_ref().map(|states| {
+                let mut codes: Vec<Key> = states
+                    .iter()
+                    .map(|s| instance_state_code(*s) as Key)
+                    .collect();
+                codes.sort_unstable();
+                codes.dedup();
+                codes
+            });
+            push_key_predicate(&mut clauses, &mut args, "state", &codes);
         }
         finish_pushdown_sql(&mut sql, &clauses, key_col);
         (sql, args)
@@ -6571,6 +6606,11 @@ const PROCESS_INSTANCES_SQL: &str = process_instances_select!();
 const NEWEST_PROCESS_INSTANCES_SQL: &str = concat!(
     process_instances_select!(),
     " ORDER BY key DESC LIMIT ?1 OFFSET ?2"
+);
+/// Oldest-first bounded page (`?1` = LIMIT, `?2` = OFFSET).
+const OLDEST_PROCESS_INSTANCES_SQL: &str = concat!(
+    process_instances_select!(),
+    " ORDER BY key ASC LIMIT ?1 OFFSET ?2"
 );
 /// Point lookup of one process instance by key, shared by the live-store and
 /// archive lookups.
@@ -27000,5 +27040,84 @@ mod correlation_gc_seek_tests {
             )
             .unwrap();
         assert!(plan.contains("USING COVERING INDEX"), "{plan}");
+    }
+}
+
+/// #3103: the `state` pushdown and the ascending key page.
+#[cfg(test)]
+mod instance_state_pushdown_tests {
+    #![allow(clippy::unwrap_used, reason = "test")]
+    use nanobpmn_engine_core::{Event, Key, ProcessInstanceState as S};
+
+    use super::{ReadStore, RowPushdown};
+
+    fn created(instance_key: Key) -> Event {
+        Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "p".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        }
+    }
+
+    fn store() -> ReadStore {
+        let store = ReadStore::open(None).unwrap();
+        for k in 1..=6 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 2 }])
+            .unwrap();
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 5 }])
+            .unwrap();
+        store
+    }
+
+    fn keys(store: &ReadStore, states: Option<Vec<S>>) -> Vec<Key> {
+        store
+            .process_instances_matching(&RowPushdown {
+                states,
+                ..Default::default()
+            })
+            .iter()
+            .map(|r| r.key)
+            .collect()
+    }
+
+    #[test]
+    fn state_pushdown_selects_by_stored_state() {
+        let store = store();
+        assert_eq!(keys(&store, Some(vec![S::Completed])), vec![2, 5]);
+        assert_eq!(keys(&store, Some(vec![S::Active])), vec![1, 3, 4, 6]);
+        // Suspended shares the Active base code: a superset the matcher narrows.
+        assert_eq!(keys(&store, Some(vec![S::Suspended])), vec![1, 3, 4, 6]);
+        assert_eq!(
+            keys(&store, Some(vec![S::Completed, S::Active])),
+            vec![1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!(keys(&store, Some(vec![])), Vec::<Key>::new());
+        assert_eq!(keys(&store, None), vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn oldest_page_is_the_ascending_twin_of_newest() {
+        let store = store();
+        let page = |o, l| -> Vec<Key> {
+            store
+                .oldest_process_instances(o, l)
+                .iter()
+                .map(|r| r.key)
+                .collect()
+        };
+        assert_eq!(page(0, 2), vec![1, 2]);
+        assert_eq!(page(4, 5), vec![5, 6]);
+        assert_eq!(page(9, 5), Vec::<Key>::new());
     }
 }
