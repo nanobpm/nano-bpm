@@ -1138,8 +1138,8 @@ jobs:
         # The tests above build offline (NANO_CODER_DOCS_OFFLINE=1, fixture
         # docs). This is the same live fetch pages.yml deploys with: CI=true
         # makes a failed fetch of nano-coder's latest release docs/ fatal.
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # No GITHUB_TOKEN: the fetch uses no REST API (web redirect + codeload),
+        # so it never draws on the installation's shared core quota (#3035).
         run: node website/build.mjs
       - name: Fail if the console landscape/videos artifacts are stale
         # website/build.mjs also renders the shared landscape table into
