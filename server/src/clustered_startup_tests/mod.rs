@@ -8623,6 +8623,132 @@ async fn wait_state_cursor_pages_each_wait_of_one_element_instance_once() {
     );
 }
 
+/// #3107 (Zeebe parity, #2006): a token parked at an event-based gateway
+/// rests on the GATEWAY, which owns one subscription per target catch. The
+/// wait-state API reports each of them — one MESSAGE wait per open catch
+/// subscription (message name + correlation key) and one TIMER wait — keyed
+/// to the gateway's element instance, and every one clears once a message
+/// fires the gateway.
+#[tokio::test]
+async fn wait_states_surface_event_based_gateway_owned_waits() {
+    use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+    let server = ServerImpl::default();
+    let proc = ProcessBuilder::new("triage")
+        .start_event("s")
+        .event_based_gateway("gw")
+        .message_intermediate_catch_event("onReply", "reply", "=key")
+        .message_intermediate_catch_event("onClose", "close", "=key")
+        .timer_intermediate_catch_event("onTimeout", 3_600_000)
+        // Park after the winning catch so the instance stays active: its
+        // completion would wipe every wait and mask a missing cleanup.
+        .service_task("work", "w")
+        .end_event("e")
+        .connect("s", "gw")
+        .connect("gw", "onReply")
+        .connect("gw", "onClose")
+        .connect("gw", "onTimeout")
+        .connect("onReply", "work")
+        .connect("onClose", "work")
+        .connect("onTimeout", "work")
+        .connect("work", "e")
+        .build()
+        .expect("valid event-based gateway process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("triage".to_string(), "triage.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![proc],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    let mut vars = std::collections::BTreeMap::new();
+    vars.insert("key".to_string(), Value::Str("k1".to_string()));
+    let (instance, _) = server
+        .create_for_stream(Some("triage".into()), None, vars)
+        .await
+        .expect("create instance");
+
+    let of_type = |t: models::WaitStateTypeEnum| models::ElementInstanceWaitStateFilter {
+        process_instance_key: Some(
+            models::ProcessInstanceKeyFilterProperty::ProcessInstanceKey(
+                models::ProcessInstanceKey(instance.to_string()),
+            ),
+        ),
+        wait_state_type: Some(models::WaitStateTypeFilterProperty::WaitStateTypeEnum(t)),
+        ..models::ElementInstanceWaitStateFilter::new()
+    };
+    let msgs = loop_until_wait_states(
+        &server,
+        Some(of_type(models::WaitStateTypeEnum::Message)),
+        2,
+    )
+    .await;
+    assert_eq!(msgs.len(), 2, "one MESSAGE wait per catch: {msgs:?}");
+    let gw = msgs[0].element_instance_key.clone();
+    let mut names: Vec<(String, String)> = msgs
+        .iter()
+        .map(|w| {
+            assert_eq!(w.element_instance_key, gw, "gateway-owned: {w:?}");
+            assert_eq!(w.element_id, "gw");
+            assert_eq!(
+                w.element_type,
+                models::WaitStateElementTypeEnum::EventBasedGateway
+            );
+            let models::WaitStateDetails::MessageWaitStateDetails(d) = &w.details else {
+                panic!("MESSAGE details, got {:?}", w.details);
+            };
+            let types::Nullable::Present(ck) = &d.correlation_key else {
+                panic!("correlation key present, got {:?}", d.correlation_key);
+            };
+            (d.message_name.clone(), ck.clone())
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            ("close".to_string(), "k1".to_string()),
+            ("reply".to_string(), "k1".to_string())
+        ]
+    );
+    let timers =
+        loop_until_wait_states(&server, Some(of_type(models::WaitStateTypeEnum::Timer)), 1).await;
+    assert_eq!(timers.len(), 1, "{timers:?}");
+    assert_eq!(timers[0].element_instance_key, gw, "gateway-owned timer");
+
+    server
+        .correlate_message_cluster("reply".into(), "k1".into(), None, None, None)
+        .await
+        .expect("correlate reply");
+    // The gateway fired: its message and timer waits all clear, and the only
+    // wait left is the JOB parked on `work`.
+    for _ in 0..200 {
+        let Resp::Status200_TheElementInstanceWaitStateSearchResult(r) = server
+            .search_element_instance_wait_states_impl(&Some(
+                models::ElementInstanceWaitStateQuery {
+                    sort: None,
+                    page: None,
+                    filter: None,
+                },
+            ))
+            .await
+            .expect("wait-state search returns")
+        else {
+            panic!("expected 200");
+        };
+        if r.items.len() == 1 && ws_type(&r.items[0]) == models::WaitStateTypeEnum::Job {
+            assert_eq!(r.items[0].element_id, "work");
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("gateway-owned waits never cleared after correlation");
+}
+
 #[tokio::test]
 async fn wait_states_surface_timer_signal_and_condition_waits() {
     // The TIMER / SIGNAL / CONDITION variants of the wait-state API: an
