@@ -1435,6 +1435,26 @@ impl PeerLink {
         .await
     }
 
+    /// Leader-quorum probe (#2863, #2925 review): asks this peer whether it
+    /// leads Raft `partition` with a quorum round-trip confirmed within
+    /// `deadline`. The request is bounded by `deadline` plus the fast
+    /// write-forward margin. Answered 200 (confirmed) or 503.
+    pub async fn confirm_leader_quorum(
+        &self,
+        partition: u64,
+        deadline: Duration,
+    ) -> Result<PeerResult, PeerError> {
+        let deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
+        self.request_within(await_pending_opens_budget(deadline), |corr| {
+            ClientFrame::ConfirmLeaderQuorum {
+                corr,
+                partition,
+                deadline_ms,
+            }
+        })
+        .await
+    }
+
     /// Forwards a job-retries update to the peer that owns the job's partition.
     pub async fn update_job_retries(
         &self,
