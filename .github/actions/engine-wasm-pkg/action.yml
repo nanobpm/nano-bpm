@@ -33,6 +33,9 @@ runs:
     - if: inputs.cache-scope == 'ci' && inputs.rust-cache == 'true'
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
+        # Save only on main (#3087): PR-branch caches are restorable only by
+        # that PR and evict main's shared caches; PRs restore main's.
+        save-if: ${{ github.ref == 'refs/heads/main' }}
         workspaces: engine-wasm
         key: engine-wasm-pkg
     - name: Install LLVM clang (wasm backend) + mold
