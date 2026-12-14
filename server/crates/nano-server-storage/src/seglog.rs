@@ -4439,6 +4439,16 @@ pub fn restore_pending_reseeds_before_tail(
         // set on rows it does hold.
         let from = cursor.max(floor);
         let to = marker.fence.min(end);
+        if cursor < floor {
+            // #2589 review: the shard sits below the compaction floor (it was
+            // reset), and planting the cursor at this fence bypasses the
+            // `CompactedGap` path that would restore completed history from
+            // the durable terminal archive. Restore it here, exactly as that
+            // path does, then retract every deletion in the skipped interval
+            // so the archive never resurrects history deleted there.
+            restore_terminal_archive_below_floor(shard, &surviving[..span(floor, to)?])
+                .map_err(io::Error::other)?;
+        }
         if from == cursor && from < to {
             // #2589 review: an event in the interval may reference a
             // deployment only an earlier adoption supplied (a migration to
@@ -4460,6 +4470,38 @@ pub fn restore_pending_reseeds_before_tail(
         shard.advance_exported(skip).map_err(io::Error::other)?;
     }
     Ok(())
+}
+
+/// Offset of absolute position `to` into a surviving tail starting at `floor`.
+fn span(floor: u64, to: u64) -> io::Result<usize> {
+    usize::try_from(to.saturating_sub(floor)).map_err(io::Error::other)
+}
+
+/// Restores completed history from the durable terminal-audit archive into a
+/// shard recovering from below the compaction floor, then retracts the
+/// deletions in `skipped` (events the cursor will be planted past without
+/// exporting). Shared by the engine-state reprojection and the pending-adoption
+/// boot path so neither drops archived history (#831, #1948, #2589).
+fn restore_terminal_archive_below_floor(
+    shard: &crate::readstore::ReadStore,
+    skipped: &[&Event],
+) -> rusqlite::Result<()> {
+    // Best-effort: an archive read failure must not abort boot recovery of
+    // the live state.
+    match shard.replay_terminal_archive() {
+        Ok(restored) if restored > 0 => tracing::info!(
+            restored,
+            "restored {restored} terminal/completed process instances from the durable \
+             terminal-audit archive during below-floor recovery (issue #831)"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(
+            error = %e,
+            "could not replay the durable terminal-audit archive during below-floor \
+             recovery (issue #831); live instances are still recovered"
+        ),
+    }
+    shard.retract_deleted_history(skipped.iter().copied())
 }
 
 /// Boot half of the #2589 adoption reconcile, run after [`catch_up_shard`]
@@ -4524,32 +4566,10 @@ fn reseed_from_engine_state(
     shard.reset_for_reseed()?;
     shard.seed_from_engine_state(state)?;
     // Replay the durable terminal-audit archive on top of the live snapshot
-    // (issue #831): the snapshot only carries live instances, so completed/
-    // terminal history — which lived only in the read model — is restored here
-    // from its durable home. Best-effort: an archive read failure must not abort
-    // boot recovery of the (already reprojected) live state.
-    match shard.replay_terminal_archive() {
-        Ok(restored) if restored > 0 => tracing::info!(
-            restored,
-            "restored {restored} terminal/completed process instances from the durable \
-             terminal-audit archive on top of the engine-snapshot reprojection (issue #831)"
-        ),
-        Ok(_) => {}
-        Err(e) => tracing::warn!(
-            error = %e,
-            "could not replay the durable terminal-audit archive during reprojection \
-             (issue #831); live instances are still recovered from the engine snapshot"
-        ),
-    }
-    // #1948: the cursor is planted past the surviving tail WITHOUT exporting it,
-    // so a history deletion committed in that tail but never exported would
-    // otherwise leave the just-restored archive history searchable. Retract
-    // every surviving deletion from both the live store and the archive before
-    // advancing. Deletions already compacted below the floor are not visible
-    // here; the normal export path retracts the archive before the cursor
-    // advances, so those were retracted unless the read model lagged behind
-    // compaction itself.
-    shard.retract_deleted_history(surviving.iter().copied())?;
+    // (issue #831): the snapshot only carries live instances. #1948: the
+    // cursor is planted past the surviving tail WITHOUT exporting it, so every
+    // surviving deletion is retracted from the live store and the archive.
+    restore_terminal_archive_below_floor(shard, surviving)?;
     if total > 0 {
         shard.advance_exported(total as usize)?;
     }
@@ -8772,6 +8792,50 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir0);
+    }
+
+    /// #2589 review: a shard reset below a nonzero compaction floor, with a
+    /// pending adoption whose fence reaches the floor, has its cursor planted
+    /// by the marker and so never takes the `CompactedGap` archive restore.
+    /// Completed history absent from the marker must still come back from the
+    /// durable terminal archive.
+    #[test]
+    fn pending_adoption_below_floor_restores_terminal_archive() {
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-archive-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap();
+        let created = Event::ProcessInstanceCreated {
+            instance_key: 999,
+            process_id: "demo".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let done = Event::ProcessInstanceCompleted { instance_key: 999 };
+        store.export(&[&created, &done]).unwrap();
+        store.reset().unwrap();
+        assert!(store.process_instance(999).is_none());
+
+        let engine_dir = temp_dir("pending-reseed-archive-2589-engine");
+        let (engine, _) = crate::journal::Journal::open_segmented(&engine_dir).unwrap();
+        let marker = mark_reseed_pending(&dir, 0, 100, engine.engine_state()).unwrap();
+        confirm_reseed_based(&marker).unwrap();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 100, &[], TailRoute::Local).unwrap();
+        assert_eq!(store.exported_position(), 100);
+        assert_eq!(
+            store.process_instance(999).map(|r| r.state),
+            Some(nanobpmn_engine_core::ProcessInstanceState::Completed),
+            "archived completed history survives a below-floor pending adoption"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&engine_dir);
     }
 
     #[test]
