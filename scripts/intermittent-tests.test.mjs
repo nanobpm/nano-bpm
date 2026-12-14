@@ -1282,8 +1282,8 @@ test("classify: a change to the app or a bundled file: package ties its Playwrig
   assert.equal(classify({ ...t, framework: "vitest" }, ["process-explorer/src/Explorer.tsx"], ctx).intermittent, true);
   // An unreadable manifest still ties the spec's own package.
   assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, (p) => (p.endsWith("playwright.config.ts") ? cfg : null)), ["console"]);
-  // An unreadable config fails safe: nothing is tied, the failure stays reported.
-  assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, () => null), []);
+  // An unreadable config fails safe: the lookup throws (to failSafe: a real red).
+  assert.throws(() => e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, () => null), /cannot determine/);
   // A same-package non-browser junit test (node:test outside testDir) is not tied.
   assert.deepEqual(e2eSubjectDirs("console/src/lib/chunkReload.test.ts", repoFiles, read), []);
   const unit = { name: "chunkReload.test.ts > x", framework: "junit", file: "console/src/lib/chunkReload.test.ts" };
@@ -1391,8 +1391,8 @@ export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
   ];
   for (const c of unknown) {
     assert.equal(playwrightTestDirs(c), null, c);
-    assert.deepEqual(e2eSubjectDirs(spec, repoFiles, withCfg(c)), [], c);
-    assert.deepEqual(e2eSubjectDirs(unitF, repoFiles, withCfg(c)), [], c);
+    assert.throws(() => e2eSubjectDirs(spec, repoFiles, withCfg(c)), /cannot determine/, c);
+    assert.throws(() => e2eSubjectDirs(unitF, repoFiles, withCfg(c)), /cannot determine/, c);
   }
   // Repeated spreads are memoized, not re-expanded exponentially.
   {
@@ -1413,7 +1413,15 @@ export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
   assert.deepEqual(playwrightTestDirs(`export default { projects: [{ name: "x", use: { testDir: "./src" } }] };`), ["."]);
   assert.deepEqual(playwrightTestDirs(`const base = { projects: [{ testDir: "./src" }] };\nexport default { ...base, projects: [{ testDir: "./e2e" }] };`), ["./e2e"]);
   assert.deepEqual(playwrightTestDirs(`const base = { testDir: "./e2e" };\nexport default { ...base };`), ["./e2e"]);
+  // A filter resolves only when a project provably survives ("a" here); one
+  // that may drop every project is unresolved, never the unfiltered dirs (review of PR 3062).
   assert.deepEqual(playwrightTestDirs(`const ps = [{ name: "a" }, { name: "b" }];\nexport default { testDir: "./e2e", projects: ps.filter((p) => p.name !== "b") };`), ["./e2e"]);
+  assert.equal(playwrightTestDirs(`export default { projects: [{ testDir: "./src" }].filter(() => false) };`), null);
+  assert.throws(() => e2eSubjectDirs(unitF, repoFiles, withCfg(`export default { projects: [{ testDir: "./src" }].filter(() => false) };`)), /cannot determine/);
+  assert.equal(playwrightTestDirs(`export default { projects: [{ name: "a", testDir: "./src" }].filter((p) => FLAG && p.name !== "b") };`), null); // all may be dropped
+  assert.equal(playwrightTestDirs(`export default { projects: [{ name: "a", testDir: "./src" }].filter((p) => p.name === "b") };`), null); // provably none survive
+  // A project that provably survives resolves (the real console config's shape).
+  assert.deepEqual(playwrightTestDirs(`export default { testDir: "./e2e", projects: [{ name: "a" }, { name: "o" }].filter((p) => FLAG || p.name !== "o") };`), ["./e2e"]);
   // The real console config resolves to its testDir.
   assert.deepEqual(playwrightTestDirs(readFileSync(new URL("../console/playwright.config.ts", import.meta.url), "utf8")), ["./e2e"]);
   assert.deepEqual(e2eSubjectDirs(null, repoFiles, read), []);
@@ -1915,4 +1923,30 @@ test("test diagnostics quoting cargo-like `error:` text are never build failures
   assert.deepEqual(parseBuildFailures(log), []);
   const v = runVerdicts(log, parseLog(log), () => ({ intermittent: true, reason: "suspect" }));
   assert.equal(v.filter((x) => !x.c.intermittent).length, 0);
+});
+
+// Review of https://github.com/nanobpm/nano-bpm/pull/3062 (#2991): an
+// unresolved Playwright config must never collapse to "ties nothing" and let
+// an unrelated change file the failure as intermittent — uncertainty is red.
+test("fail-safe: an unresolved Playwright config keeps an e2e failure a real red (#2991)", () => {
+  const repoFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/scrubber.spec.ts", "process-explorer/package.json", "process-explorer/src/Explorer.tsx"];
+  const t = { name: "scrubber.spec.ts > scrubs", framework: "junit", file: "console/e2e/scrubber.spec.ts" };
+  const verdict = (cfg) =>
+    failSafe(
+      suspectClassifier({
+        changed: ["process-explorer/src/Explorer.tsx"],
+        ctxFor: () => ({}),
+        repoFiles: () => repoFiles,
+        fileAt: (p) => (p === "console/playwright.config.ts" ? cfg : p === "console/package.json" ? "{}" : null),
+      }),
+    )(t);
+  for (const cfg of [
+    `import shared from "./shared.config";\nexport default { testDir: "./e2e", ...shared };`,
+    `export default { projects: [{ testDir: "./e2e" }].filter(() => false) };`,
+    `export default makeConfig();`,
+  ]) {
+    const c = verdict(cfg);
+    assert.equal(c.intermittent, false, cfg);
+    assert.match(c.reason, /cannot determine/, cfg);
+  }
 });

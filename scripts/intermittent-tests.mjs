@@ -952,15 +952,26 @@ export function playwrightTestDirs(text) {
       return dirs;
     };
     let pv = unwrap(top.get("projects"));
-    let filtered = false;
+    let predicate = null;
     if (pv && ts.isCallExpression(pv) && ts.isPropertyAccessExpression(pv.expression) && pv.expression.name.text === "filter" && pv.arguments.length === 1 && pureArrow(pv.arguments[0])) {
       visited.add(pv);
+      predicate = pv.arguments[0];
       pv = pv.expression.expression;
-      filtered = true;
     }
-    const dirs = projectDirs(toElements(pv));
-    // A filter keeps an unknown subset: only certain when every project agrees.
-    if (filtered && dirs.size > 1) fail();
+    const elements = toElements(pv);
+    const dirs = projectDirs(elements);
+    if (predicate) {
+      // A filter keeps an unknown subset — possibly none, in which case no
+      // project selects any spec and the unfiltered dirs would tie an
+      // unrelated failure to the change. So it is resolved only when every
+      // project agrees on one dir AND at least one project provably survives
+      // the predicate; otherwise unresolved (fail safe; review of
+      // https://github.com/nanobpm/nano-bpm/pull/3062).
+      if (dirs.size !== 1) fail();
+      let survivor = false;
+      for (const el of elements) if (predicateTruth(predicate, effective(toObject(el)), str) === true) survivor = true;
+      if (!survivor) fail();
+    }
     checkFollowed();
     return [...dirs];
   }
@@ -984,6 +995,68 @@ export function playwrightTestDirs(text) {
     };
     walk(sf);
     return c;
+  }
+  /**
+   * Three-valued truth of a pure filter predicate for one project (its
+   * effective literal properties): true / false when provable, undefined when
+   * not. Only literals, `param.key` reads of a literal string property, `!`,
+   * `===`/`!==`/`==`/`!=` and `&&`/`||` are understood; anything else (free
+   * identifiers such as env flags, calls) is unknown.
+   */
+  function predicateTruth(f, project, str) {
+    if (f.parameters.length !== 1 || !ts.isIdentifier(f.parameters[0].name)) return undefined;
+    const param = f.parameters[0].name.text;
+    let body = f.body;
+    if (ts.isBlock(body)) {
+      if (body.statements.length !== 1 || !ts.isReturnStatement(body.statements[0]) || !body.statements[0].expression) return undefined;
+      body = body.statements[0].expression;
+    }
+    const UNKNOWN = Symbol("unknown");
+    const val = (e) => {
+      while (ts.isParenthesizedExpression(e)) e = e.expression;
+      if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text;
+      if (e.kind === ts.SyntaxKind.TrueKeyword) return true;
+      if (e.kind === ts.SyntaxKind.FalseKeyword) return false;
+      if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === param) {
+        const k = e.name.text;
+        if (!project.has(k)) return undefined; // provably absent on a literal project
+        const v = project.get(k);
+        if (v === null) return UNKNOWN;
+        try {
+          return str(v);
+        } catch (err) {
+          if (err instanceof Unknown) return UNKNOWN;
+          throw err;
+        }
+      }
+      if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
+        const v = val(e.operand);
+        return v === UNKNOWN ? UNKNOWN : !v;
+      }
+      if (ts.isBinaryExpression(e)) {
+        const op = e.operatorToken.kind;
+        if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.AmpersandAmpersandToken) {
+          const or = op === ts.SyntaxKind.BarBarToken;
+          const a = val(e.left);
+          const b = val(e.right);
+          const ta = a === UNKNOWN ? UNKNOWN : Boolean(a);
+          const tb = b === UNKNOWN ? UNKNOWN : Boolean(b);
+          if (or) return ta === true || tb === true ? true : ta === false && tb === false ? false : UNKNOWN;
+          return ta === false || tb === false ? false : ta === true && tb === true ? true : UNKNOWN;
+        }
+        const eq = op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken;
+        const ne = op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken;
+        if (eq || ne) {
+          const a = val(e.left);
+          const b = val(e.right);
+          if (a === UNKNOWN || b === UNKNOWN) return UNKNOWN;
+          return eq ? a === b : a !== b;
+        }
+      }
+      return UNKNOWN;
+    };
+    const v = val(body);
+    return v === UNKNOWN ? undefined : Boolean(v);
   }
   /** An arrow/function whose body assigns, deletes, updates and calls nothing (cannot mutate a project). */
   function pureArrow(f) {
@@ -1013,11 +1086,12 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   // directory). The config is read with a real parser (playwrightTestDirs);
   // when its testDirs cannot be determined with certainty (unreadable,
   // unparseable, computed, or possibly overridden by an imported spread) we
-  // fail SAFE: the spec is not tied, so its failure stays reported as a
-  // suspect instead of being skipped (never suppress a failure; #2888, #2889,
-  // #2991).
+  // fail SAFE: we THROW (to failSafe: a real red). Collapsing the unknown to
+  // `[]` would be a known non-match, and classify would then still call the
+  // failure intermittent when the change touches nothing else — uncertainty
+  // must stay a real red (never suppress a failure; #2888, #2889, #2991).
   const testDirs = playwrightTestDirs(readFile(config));
-  if (testDirs === null) return [];
+  if (testDirs === null) throw new Error(`cannot determine the Playwright testDirs of ${config}: classification is uncertain`);
   const under = testDirs.some((rel) => {
     const td = resolveRel(d, rel);
     return td !== null && (td === "" || srcPath.startsWith(`${td}/`));
