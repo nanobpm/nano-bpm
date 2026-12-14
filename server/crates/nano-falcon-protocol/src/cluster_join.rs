@@ -313,6 +313,17 @@ pub const FEATURE_IDENTITY: &str = "identity-v1";
 /// previous release refuses on log reload (roll forward only).
 pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v1";
 
+/// Receive tasks (#2751): this binary decodes `ElementKind::ReceiveTask` in a
+/// deployed process definition (deploy commands, `ProcessDeployed` install
+/// records, snapshots). A previous release cannot deserialize the variant,
+/// so a receive-task deployment is refused until every peer advertises this,
+/// an entry or install carrying one never ships to a peer that does not,
+/// such an entry carries `CLUSTER_VERSION` 9 (refused by a previous release
+/// on log reload), and once a partition has applied or staged one a peer
+/// without it can no longer join.
+pub const FEATURE_RECEIVE_TASK: &str =
+    nanobpmn_engine_core::model_capability::RECEIVE_TASK_CAPABILITY;
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -349,6 +360,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_CALLER_ATTRIBUTION,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
+    FEATURE_RECEIVE_TASK,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

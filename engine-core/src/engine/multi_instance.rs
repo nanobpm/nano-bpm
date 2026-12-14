@@ -872,6 +872,25 @@ impl Engine {
                     },
                 )?;
             }
+            // A multi-instance child that is a message RECEIVE TASK (#2751)
+            // opens its own message subscription — the correlation key resolved
+            // against the child's scope (so `inputElement` can key each item) —
+            // and parks; correlating it completes this child back through
+            // `complete_mi_child`. Boundaries live on the body.
+            Some(ElementKind::ReceiveTask { .. }) => {
+                if let Some(element) = self
+                    .process_of_instance(instance_key)
+                    .and_then(|p| p.element(&element_id))
+                    .cloned()
+                {
+                    events.extend(self.arm_catch_event(
+                        instance_key,
+                        child_key,
+                        child_vars,
+                        &element,
+                    )?);
+                }
+            }
             _ => {
                 followups.push(Step::Complete {
                     instance_key,
