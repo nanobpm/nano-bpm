@@ -6999,7 +6999,7 @@ impl Engine {
                 container_key,
                 element_id,
                 variables,
-            } => self.activate_adhoc_tool(instance_key, container_key, element_id, variables),
+            } => self.activate_adhoc_tool(instance_key, container_key, element_id, variables, &[]),
             Step::ReleaseAdHocTool {
                 instance_key,
                 container_key,

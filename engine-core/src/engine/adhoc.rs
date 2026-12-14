@@ -547,27 +547,7 @@ impl Engine {
         };
         let io = self.adhoc_tool_io(instance_key, container_element_id, tool_element_id);
         if let Some(outputs) = outputs {
-            // Apply ONLY the explicitly mapped target paths onto the original
-            // seed: a dotted target (`toolCall.result`) projects a whole root
-            // object composed from the tool-local view, whose unmapped
-            // siblings (e.g. an input-mapped `toolCall.a`) are task-local and
-            // must die with the task.
-            for mapping in &io.outputs {
-                let segments = crate::engine::resolve::io_target_segments(&mapping.target);
-                let Some((root, rest)) = segments.split_first() else {
-                    continue;
-                };
-                let Some(seeded) = carried.get_mut(*root) else {
-                    continue;
-                };
-                let Some(projected) = outputs
-                    .get(*root)
-                    .and_then(|v| crate::engine::resolve::value_at_io_path(v, rest))
-                else {
-                    continue;
-                };
-                Self::set_io_path(seeded, rest, projected.clone());
-            }
+            Self::overlay_mapped_output_paths(&mut carried, &io.outputs, outputs);
             return carried;
         }
         let input_roots: BTreeSet<String> = io
@@ -591,6 +571,37 @@ impl Engine {
             }
         }
         carried
+    }
+
+    /// Applies ONLY the explicitly mapped output target paths of `outputs`
+    /// (a tool's single-pass output projection) onto the roots already in
+    /// `carried` (#2906). A dotted target (`toolCall.result`) projects a whole
+    /// root object composed from the tool-local view, whose unmapped siblings
+    /// (e.g. an input-mapped `toolCall.a`) are task-local and must die with the
+    /// task, so only the mapped path is written. Roots absent from `carried`
+    /// are left alone. The single implementation shared by the mid-chain
+    /// hand-off and the leaf `outputElement` view, so they cannot disagree.
+    fn overlay_mapped_output_paths(
+        carried: &mut BTreeMap<String, Value>,
+        mappings: &[crate::model::Mapping],
+        outputs: &BTreeMap<String, Value>,
+    ) {
+        for mapping in mappings {
+            let segments = crate::engine::resolve::io_target_segments(&mapping.target);
+            let Some((root, rest)) = segments.split_first() else {
+                continue;
+            };
+            let Some(seeded) = carried.get_mut(*root) else {
+                continue;
+            };
+            let Some(projected) = outputs
+                .get(*root)
+                .and_then(|v| crate::engine::resolve::value_at_io_path(v, rest))
+            else {
+                continue;
+            };
+            Self::set_io_path(seeded, rest, projected.clone());
+        }
     }
 
     /// Evaluates an ad-hoc tool's own `zeebe:ioMapping` INPUT mappings (sourced
@@ -829,6 +840,11 @@ impl Engine {
         container_key: Key,
         element_id: String,
         variables: BTreeMap<String, Value>,
+        // Events an enclosing inline fan-out has buffered but not yet applied
+        // (earlier siblings' writes): propagation must see them, or a later
+        // sibling's restoring write is wrongly suppressed against the stale
+        // committed value (#2906 review).
+        pending: &[Event],
     ) -> (Vec<Event>, Vec<Step>) {
         let key_mark = self.next_local;
         let child_key = self.mint_key();
@@ -1131,8 +1147,9 @@ impl Engine {
             });
         }
         if let Some(update) = script_propagation {
-            let writes =
-                self.propagated_updates(instance_key, container_key, update, false, &events);
+            let mut seen: Vec<Event> = pending.to_vec();
+            seen.extend(events.iter().cloned());
+            let writes = self.propagated_updates(instance_key, container_key, update, false, &seen);
             events.extend(writes);
         }
         let mut followups = Vec::new();
@@ -1775,8 +1792,13 @@ impl Engine {
                 from: element_id.to_string(),
                 to: target.clone(),
             });
-            let (more, steps) =
-                self.activate_adhoc_tool(instance_key, container_key, target, path_locals.clone());
+            let (more, steps) = self.activate_adhoc_tool(
+                instance_key,
+                container_key,
+                target,
+                path_locals.clone(),
+                &events,
+            );
             events.extend(more);
             followups.extend(steps);
         }
@@ -2037,7 +2059,35 @@ impl Engine {
                 // single-pass projection, not the pre-mapping tool scope (#2906).
                 let mut vars = (*self.variables_for_element(instance_key, child_eik)).clone();
                 if let Some(updates) = &early_updates {
-                    vars.extend(updates.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    // A path-seeded root reads exactly what the hand-off would
+                    // carry: its seed with ONLY the mapped target paths applied
+                    // (task-local input siblings never reach the inner
+                    // instance). Any other projected root overlays whole.
+                    let seed = self
+                        .state
+                        .instances
+                        .get(&instance_key)
+                        .and_then(|i| i.adhoc_instances.get(&container_key))
+                        .and_then(|a| a.path_seeds.get(&inner_key))
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut seeded = seed.clone();
+                    if !updates.is_empty() {
+                        let io = self.adhoc_tool_io(
+                            instance_key,
+                            &container_element_id,
+                            &tool_element_id,
+                        );
+                        Self::overlay_mapped_output_paths(&mut seeded, &io.outputs, updates);
+                    }
+                    for (k, v) in updates {
+                        if !seed.contains_key(k) {
+                            vars.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if !updates.is_empty() {
+                        vars.extend(seeded);
+                    }
                 }
                 match expression::evaluate_collection_element(expr, &vars) {
                     Ok(evaluated) => Some(evaluated.value),
