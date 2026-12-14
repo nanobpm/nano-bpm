@@ -5246,16 +5246,7 @@ impl ReadStore {
     /// the unfiltered console instance list must never load and sort every row
     /// in memory (that made the console hang on large datasets, #2169).
     pub fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn
-            .prepare(NEWEST_PROCESS_INSTANCES_SQL)
-            .or_corrupt("prepare newest_process_instances");
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
-        let rows = stmt
-            .query_map(params![limit, offset], map_instance)
-            .or_corrupt("query newest_process_instances");
-        rows.filter_map(Result::ok).collect()
+        self.key_ordered_page(true, offset, limit)
     }
 
     /// One page of process instances, oldest first (`key ASC`), the
@@ -5263,16 +5254,79 @@ impl ReadStore {
     /// `searchProcessInstances` default page rides the primary-key index
     /// instead of loading every row (#3103).
     pub fn oldest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
+        self.key_ordered_page(false, offset, limit)
+    }
+
+    /// A key-ordered page in **unsigned** (`u64`) key order. Keys are stored as
+    /// `i64`, so a high-partition key (bit 63 set) is negative in SQLite and a
+    /// plain `ORDER BY key` would misplace it relative to every in-memory
+    /// `u64` sort (#3103 review). The table is read as two index-range
+    /// segments — `key >= 0` then `key < 0` ascending (reversed for DESC) —
+    /// each of which rides the primary-key index, so the page stays
+    /// `O(offset + limit)` and matches the general pipeline's order exactly.
+    fn key_ordered_page(
+        &self,
+        descending: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Vec<ProcessInstanceRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn
-            .prepare(OLDEST_PROCESS_INSTANCES_SQL)
-            .or_corrupt("prepare oldest_process_instances");
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
-        let rows = stmt
-            .query_map(params![limit, offset], map_instance)
-            .or_corrupt("query oldest_process_instances");
-        rows.filter_map(Result::ok).collect()
+        let segments: [(&str, &str); 2] = if descending {
+            [
+                (
+                    NEWEST_NEGATIVE_KEY_INSTANCES_SQL,
+                    COUNT_NEGATIVE_KEY_INSTANCES_SQL,
+                ),
+                (
+                    NEWEST_NON_NEGATIVE_KEY_INSTANCES_SQL,
+                    COUNT_NON_NEGATIVE_KEY_INSTANCES_SQL,
+                ),
+            ]
+        } else {
+            [
+                (
+                    OLDEST_NON_NEGATIVE_KEY_INSTANCES_SQL,
+                    COUNT_NON_NEGATIVE_KEY_INSTANCES_SQL,
+                ),
+                (
+                    OLDEST_NEGATIVE_KEY_INSTANCES_SQL,
+                    COUNT_NEGATIVE_KEY_INSTANCES_SQL,
+                ),
+            ]
+        };
+        let mut out: Vec<ProcessInstanceRow> = Vec::new();
+        let mut offset = offset;
+        for (page_sql, count_sql) in segments {
+            let remaining = limit.saturating_sub(out.len());
+            if remaining == 0 {
+                break;
+            }
+            let mut stmt = conn
+                .prepare_cached(page_sql)
+                .or_corrupt("prepare key_ordered_page");
+            let rows: Vec<ProcessInstanceRow> = stmt
+                .query_map(
+                    params![
+                        i64::try_from(remaining).unwrap_or(i64::MAX),
+                        i64::try_from(offset).unwrap_or(i64::MAX)
+                    ],
+                    map_instance,
+                )
+                .or_corrupt("query key_ordered_page")
+                .filter_map(Result::ok)
+                .collect();
+            if rows.is_empty() {
+                // The offset lies past this segment: skip it whole.
+                let seg: i64 = conn
+                    .query_row(count_sql, [], |r| r.get(0))
+                    .or_corrupt("count key_ordered_page segment");
+                offset = offset.saturating_sub(usize::try_from(seg).unwrap_or(0));
+            } else {
+                offset = 0;
+                out.extend(rows);
+            }
+        }
+        out
     }
 
     pub fn process_instances(&self) -> Vec<ProcessInstanceRow> {
@@ -6606,15 +6660,28 @@ fn map_process_definition(r: &rusqlite::Row) -> rusqlite::Result<ProcessDefiniti
 
 const PROCESS_INSTANCES_SQL: &str = process_instances_select!();
 /// Newest-first bounded page (`?1` = LIMIT, `?2` = OFFSET).
-const NEWEST_PROCESS_INSTANCES_SQL: &str = concat!(
+const NEWEST_NEGATIVE_KEY_INSTANCES_SQL: &str = concat!(
     process_instances_select!(),
-    " ORDER BY key DESC LIMIT ?1 OFFSET ?2"
+    " WHERE key < 0 ORDER BY key DESC LIMIT ?1 OFFSET ?2"
 );
-/// Oldest-first bounded page (`?1` = LIMIT, `?2` = OFFSET).
-const OLDEST_PROCESS_INSTANCES_SQL: &str = concat!(
+const NEWEST_NON_NEGATIVE_KEY_INSTANCES_SQL: &str = concat!(
     process_instances_select!(),
-    " ORDER BY key ASC LIMIT ?1 OFFSET ?2"
+    " WHERE key >= 0 ORDER BY key DESC LIMIT ?1 OFFSET ?2"
 );
+/// Oldest-first bounded page segments (`?1` = LIMIT, `?2` = OFFSET); see
+/// `ReadStore::key_ordered_page` for the unsigned-order split.
+const OLDEST_NON_NEGATIVE_KEY_INSTANCES_SQL: &str = concat!(
+    process_instances_select!(),
+    " WHERE key >= 0 ORDER BY key ASC LIMIT ?1 OFFSET ?2"
+);
+const OLDEST_NEGATIVE_KEY_INSTANCES_SQL: &str = concat!(
+    process_instances_select!(),
+    " WHERE key < 0 ORDER BY key ASC LIMIT ?1 OFFSET ?2"
+);
+const COUNT_NEGATIVE_KEY_INSTANCES_SQL: &str =
+    "SELECT COUNT(*) FROM process_instances WHERE key < 0";
+const COUNT_NON_NEGATIVE_KEY_INSTANCES_SQL: &str =
+    "SELECT COUNT(*) FROM process_instances WHERE key >= 0";
 /// Point lookup of one process instance by key, shared by the live-store and
 /// archive lookups.
 const PROCESS_INSTANCE_BY_KEY_SQL: &str = concat!(process_instances_select!(), " WHERE key = ?1");
@@ -27126,5 +27193,46 @@ mod instance_state_pushdown_tests {
         assert_eq!(page(0, 2), vec![1, 2]);
         assert_eq!(page(4, 5), vec![5, 6]);
         assert_eq!(page(9, 5), Vec::<Key>::new());
+    }
+
+    /// High-partition keys (bit 63 set) are negative `i64`s in SQLite; both
+    /// paging directions must still follow unsigned key order, across the
+    /// segment boundary (#3103 review).
+    #[test]
+    fn key_pages_follow_unsigned_order_for_high_partition_keys() {
+        let store = ReadStore::open(None).unwrap();
+        let hi_a: Key = (1u64 << 63) | 42;
+        let hi_b: Key = u64::MAX - 1;
+        for k in [hi_b, 3, hi_a, 1] {
+            store.export(&[&created(k)]).unwrap();
+        }
+        let mut sorted = [1, 3, hi_a, hi_b];
+        let asc = |o, l| -> Vec<Key> {
+            store
+                .oldest_process_instances(o, l)
+                .iter()
+                .map(|r| r.key)
+                .collect()
+        };
+        let desc = |o, l| -> Vec<Key> {
+            store
+                .newest_process_instances(o, l)
+                .iter()
+                .map(|r| r.key)
+                .collect()
+        };
+        for o in 0..=5 {
+            for l in 0..=5 {
+                let want: Vec<Key> = sorted.iter().copied().skip(o).take(l).collect();
+                assert_eq!(asc(o, l), want, "asc offset {o} limit {l}");
+            }
+        }
+        sorted.reverse();
+        for o in 0..=5 {
+            for l in 0..=5 {
+                let want: Vec<Key> = sorted.iter().copied().skip(o).take(l).collect();
+                assert_eq!(desc(o, l), want, "desc offset {o} limit {l}");
+            }
+        }
     }
 }
