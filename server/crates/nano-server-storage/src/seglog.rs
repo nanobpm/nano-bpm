@@ -8395,6 +8395,75 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// #2589 review: as above, but the migrated instance then completes and
+    /// the target version is deleted before the adoption, so the marker's
+    /// state holds it only in the deletion archive. The interval must still
+    /// replay (the archived version is restored as a prerequisite), and the
+    /// deleted version must not survive the adoption boundary.
+    #[test]
+    fn boot_replays_a_migration_to_a_definition_deleted_in_the_interval() {
+        use nanobpmn_engine_core::{Command, ProcessInstanceState};
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-migrate-deleted-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let mut tail = journal_events(&mut leader, vec![Command::DeployProcess(demo())]);
+        let mut target_def = demo();
+        target_def.id = "demo-v2".into();
+        let _snapshot_only = journal_events(&mut leader, vec![Command::DeployProcess(target_def)]);
+        let target = leader.engine_state().processes["demo-v2"].key;
+        tail.extend(journal_events(
+            &mut leader,
+            vec![Command::create_instance("demo")],
+        ));
+        let instance = *leader.engine_state().instances.keys().next().unwrap();
+        tail.extend(journal_events(
+            &mut leader,
+            vec![
+                Command::migrate_instance(instance, target, vec![("work".into(), "work".into())]),
+                activate_demo_work(),
+            ],
+        ));
+        let job = activated_job_key(&tail);
+        tail.extend(journal_events(
+            &mut leader,
+            vec![
+                Command::complete_job(job),
+                Command::DeleteResource {
+                    resource_key: target,
+                    distributed: None,
+                    attempt: 0,
+                    delete_history: false,
+                },
+            ],
+        ));
+        let adopted = leader.engine_state().clone();
+        assert!(
+            adopted
+                .deleted_resource_archive
+                .processes
+                .contains_key(&target),
+            "the target survives only in the deletion archive"
+        );
+        let marker = mark_reseed_pending(&dir, 0, tail.len() as u64, &adopted).unwrap();
+        confirm_reseed_based(&marker).unwrap();
+
+        let store = ReadStore::open(None).expect("read store");
+        let surviving: Vec<&Event> = tail.iter().collect();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+            .expect("the interval replays over the restored archived definition");
+        assert_eq!(store.exported_position(), tail.len());
+        let row = store.process_instance(instance).expect("migrated instance");
+        assert_eq!(row.state, ProcessInstanceState::Completed);
+        assert!(
+            store.process_definition_by_key(target).is_none(),
+            "the deleted version does not outlive the adoption"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// #2589 review: a crash between removing a marker and its `.based`
     /// sidecar leaves an orphaned confirmation. A later adoption at the same
     /// fence must not reuse that pathname, or it would look checkpointed

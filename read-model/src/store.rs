@@ -4637,6 +4637,16 @@ impl ReadStore {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         project_process_definitions(&tx, state)?;
+        // #2589 review: a version deleted later in the replayed interval
+        // survives only in the deletion archive, yet a migration earlier in
+        // that interval still targets it. Restore it too -- unless this shard
+        // already projected its deletion -- and let the interval's own
+        // `ResourceDeleted` (or the adoption's reconcile) remove it again.
+        for deployed in state.deleted_resource_archive.processes.values() {
+            if !is_resource_tombstoned(&tx, deployed.key)? {
+                project_process_definition(&tx, state, deployed)?;
+            }
+        }
         tx.commit()
     }
 
@@ -7788,6 +7798,20 @@ fn project_process_definitions(
             state.process_versions.values().collect()
         };
     for deployed in deployed_defs {
+        project_process_definition(tx, state, deployed)?;
+    }
+    Ok(())
+}
+
+/// Upserts one deployed process version and its element metadata. Shared by
+/// the full seed ([`project_process_definitions`]) and the #2589 replay
+/// prerequisites, so both project a definition row identically.
+fn project_process_definition(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    deployed: &nanobpmn_engine_core::DeployedProcess,
+) -> rusqlite::Result<()> {
+    {
         let def = &deployed.definition;
         tx.cexecute(
             "INSERT INTO process_definitions (process_id, key, version, name, xml, start_form_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
