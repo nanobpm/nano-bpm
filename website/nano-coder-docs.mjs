@@ -373,11 +373,10 @@ export function renderNanoCoderDocs({ MarkdownIt, docsDir, version, siteOut }) {
 
 // --- Source resolution -----------------------------------------------------------
 
-
 /**
- * Describe a non-2xx GitHub API response (#3035): the status, whether a token
- * was sent, the rate-limit headers and GitHub's own `message`, so a CI failure
- * (e.g. a 403) names its cause — rate limit vs. token scope vs. anything else —
+ * Describe an unexpected GitHub response (#3035): the status, whether a token
+ * was sent (the docs fetch never sends one), any rate-limit headers and
+ * GitHub's own `message`, so a CI failure (e.g. a 403) names its cause
  * instead of a bare status code.
  */
 export async function describeGhError(what, res, { authenticated = false } = {}) {
@@ -416,7 +415,7 @@ export async function describeGhError(what, res, { authenticated = false } = {})
 
 /** The web (non-API) hosts the docs fetch uses — never the REST API host (#3035). */
 export const RELEASES_LATEST_URL = `https://github.com/${NANO_CODER_REPO}/releases/latest`;
-export const tarballUrl = (tag) => `https://codeload.github.com/${NANO_CODER_REPO}/tar.gz/refs/tags/${tag}`;
+export const tarballUrl = (tag) => `https://codeload.github.com/${NANO_CODER_REPO}/tar.gz/refs/tags/${encodeURIComponent(tag)}`;
 
 /**
  * Resolve the latest release tag from the web redirect
@@ -437,7 +436,7 @@ export function tagFromLocation(location) {
 export async function fetchLatestDocs({ fetchImpl = fetch } = {}) {
   const headers = { "User-Agent": "nanobpm-website-build" };
   const rel = await fetchImpl(RELEASES_LATEST_URL, { headers, redirect: "manual" });
-  if (rel.status < 300 || rel.status >= 400) {
+  if (![301, 302, 303, 307, 308].includes(rel.status)) {
     throw new Error(await describeGhError("releases/latest", rel, { authenticated: false }));
   }
   const location = rel.headers && typeof rel.headers.get === "function" ? rel.headers.get("location") : null;

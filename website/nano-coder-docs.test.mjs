@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { buildSite } from "./test-build.mjs";
-import { describeGhError, fetchLatestDocs, parseFrontMatter, resolveNanoCoderDocs, rewriteDocsTarget, routeFor } from "./nano-coder-docs.mjs";
+import { describeGhError, fetchLatestDocs, tarballUrl, parseFrontMatter, resolveNanoCoderDocs, rewriteDocsTarget, routeFor } from "./nano-coder-docs.mjs";
 
 const FIXTURE = fileURLToPath(new URL("./test-fixtures/nano-coder-docs/", import.meta.url));
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -219,25 +219,17 @@ test("HTML comments are stripped from prose but kept in code (generated-block ma
   assert.match(content, /<code>&lt;!-- keep-\swrapped --&gt;<\/code>/);
 });
 
-test("a non-2xx release response reports its cause: status, token, rate limit, message (#3035)", async () => {
+test("a non-redirect releases/latest response fails with its status and message, no token sent (#3035)", async () => {
   const fetchImpl = async () =>
-    new Response(JSON.stringify({ message: "API rate limit exceeded for installation ID 1." }), {
+    new Response(JSON.stringify({ message: "rate limited" }), {
       status: 403,
-      headers: {
-        "x-ratelimit-limit": "1000",
-        "x-ratelimit-remaining": "0",
-        "x-ratelimit-reset": "1765000000",
-        "x-ratelimit-resource": "core",
-      },
     });
   await assert.rejects(
-    resolveNanoCoderDocs({ env: { CI: "true", GITHUB_TOKEN: "t" }, fetchImpl, warn: () => {} }),
+    resolveNanoCoderDocs({ env: { CI: "true" }, fetchImpl, warn: () => {} }),
     (e) => {
       assert.match(e.message, /releases\/latest: HTTP 403/);
       assert.match(e.message, /token: no/);
-      assert.match(e.message, /x-ratelimit-remaining: 0\/1000/);
-      assert.match(e.message, /resource: core/);
-      assert.match(e.message, /API rate limit exceeded/);
+      assert.match(e.message, /rate limited/);
       return true;
     },
   );
@@ -288,4 +280,13 @@ test("no website build source calls api.github.com (defect class: shared REST qu
 test("an unexpected release redirect is rejected with its location", async () => {
   const fetchImpl = async () => new Response(null, { status: 302, headers: { location: "https://github.com/login" } });
   await assert.rejects(fetchLatestDocs({ fetchImpl }), /unexpected latest release redirect "https:\/\/github.com\/login"/);
+});
+
+test("a 304 from releases/latest is not treated as a redirect (#3035)", async () => {
+  const fetchImpl = async () => new Response(null, { status: 304, headers: { location: "/x/releases/tag/v1.0.0" } });
+  await assert.rejects(fetchLatestDocs({ fetchImpl }), /releases\/latest: HTTP 304/);
+});
+
+test("tarballUrl encodes the tag (#3035)", () => {
+  assert.match(tarballUrl("v1.0.0+a/b"), /refs\/tags\/v1\.0\.0%2Ba%2Fb$/);
 });
