@@ -1,0 +1,700 @@
+//! #2584: a signal broadcast's journal output is bounded in BYTES, measured on
+//! the records each recipient ACTUALLY emits (its trigger and everything
+//! downstream of it), never estimated. A chunk admits recipients while the
+//! command's measured output is below the budget, so it emits at most the
+//! budget plus its last recipient's output plus the continuation record.
+#![cfg(feature = "serde")]
+
+use super::*;
+use crate::engine::fanout::journal_bytes;
+use crate::engine::install_stage::STAGED_INSTALL_RECORD_OVERHEAD_BYTES;
+
+/// The test's own measure of the journal bytes `events` occupy (independent
+/// of the engine's `journal_bytes`, which it pins).
+fn measured_bytes(events: &[Event]) -> u64 {
+    events
+        .iter()
+        .map(|e| serde_json::to_vec(e).unwrap().len() as u64 + STAGED_INSTALL_RECORD_OVERHEAD_BYTES)
+        .sum()
+}
+
+fn catch() -> ProcessDefinition {
+    process_with_signal_catch()
+}
+
+fn boundary(interrupting: bool) -> ProcessDefinition {
+    let b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .user_task("work")
+        .end_event("end")
+        .end_event("after")
+        .connect("start", "work")
+        .connect("work", "end")
+        .connect("sig", "after");
+    let b = if interrupting {
+        b.signal_boundary_event("sig", "work", "all-clear")
+    } else {
+        b.non_interrupting_signal_boundary_event("sig", "work", "all-clear")
+    };
+    b.build().unwrap()
+}
+
+fn event_subprocess(interrupting: bool) -> ProcessDefinition {
+    ProcessBuilder::new("await-signal")
+        .start_event("s")
+        .user_task("work")
+        .end_event("e")
+        .connect("s", "work")
+        .connect("work", "e")
+        .event_sub_process(
+            "esp",
+            "esp_start",
+            crate::model::EventSubProcessTrigger::Signal {
+                signal_name: "all-clear".into(),
+            },
+            interrupting,
+        )
+        .start_event("esp_start")
+        .end_event("esp_end")
+        .connect("esp_start", "esp_end")
+        .contained_in("esp_start", "esp")
+        .contained_in("esp_end", "esp")
+        .build()
+        .unwrap()
+}
+
+fn event_gateway() -> ProcessDefinition {
+    ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .event_based_gateway("gw")
+        .signal_intermediate_catch_event("sig", "all-clear")
+        .signal_intermediate_catch_event("sig2", "all-clear")
+        .end_event("end")
+        .end_event("end2")
+        .connect("start", "gw")
+        .connect("gw", "sig")
+        .connect("gw", "sig2")
+        .connect("sig", "end")
+        .connect("sig2", "end2")
+        .build()
+        .unwrap()
+}
+
+fn shapes() -> Vec<(&'static str, ProcessDefinition)> {
+    vec![
+        ("intermediate catch", catch()),
+        ("interrupting boundary", boundary(true)),
+        ("non-interrupting boundary", boundary(false)),
+        ("interrupting event sub-process", event_subprocess(true)),
+        (
+            "non-interrupting event sub-process",
+            event_subprocess(false),
+        ),
+        ("event-based gateway", event_gateway()),
+    ]
+}
+
+/// Payloads that stress JSON size: plain text, and control characters that
+/// serialize as 6-byte `\u00XX` escapes.
+fn payloads() -> Vec<BTreeMap<String, Value>> {
+    let plain = "x".repeat(8 * 1024);
+    let escaped = "\u{1}".repeat(8 * 1024);
+    vec![
+        BTreeMap::new(),
+        vars(&[("blob", Value::Str(plain.clone()))]),
+        vars(&[("blob", Value::Str(escaped.clone()))]),
+        vars(&[
+            ("a", Value::Str(plain)),
+            (
+                "b",
+                Value::List(vec![
+                    Value::Str(escaped),
+                    Value::Double(-1.234_567_890_123e300),
+                ]),
+            ),
+        ]),
+    ]
+}
+
+fn broadcast(variables: &BTreeMap<String, Value>) -> Command {
+    Command::BroadcastSignal {
+        signal_name: "all-clear".into(),
+        variables: variables.clone(),
+        signal_key: None,
+    }
+}
+
+fn engine_with(def: &ProcessDefinition, n: usize, budget: u64) -> Engine {
+    engine_with_vars(def, n, budget, &BTreeMap::new())
+}
+
+/// Like [`engine_with`], each instance created with `instance_vars`.
+fn engine_with_vars(
+    def: &ProcessDefinition,
+    n: usize,
+    budget: u64,
+    instance_vars: &BTreeMap<String, Value>,
+) -> Engine {
+    let mut engine = Engine::new();
+    engine.set_fanout_byte_budget(budget);
+    engine
+        .apply_command(Command::DeployProcess(child()))
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(def.clone()))
+        .unwrap();
+    for _ in 0..n {
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                instance_vars.clone(),
+            ))
+            .unwrap();
+    }
+    engine
+}
+
+/// Drives a broadcast and its continuation chain; returns each command's
+/// output.
+fn drive(engine: &mut Engine, variables: &BTreeMap<String, Value>) -> Vec<Vec<Event>> {
+    let mut commands = vec![engine.apply_command(broadcast(variables)).unwrap()];
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        commands.push(
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap(),
+        );
+        assert!(commands.len() < 1_000, "the chain terminates");
+    }
+    commands
+}
+
+fn correlated(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::SignalCorrelated { .. }))
+        .count()
+}
+
+/// The bytes of `out` excluding the chunk's continuation record (which
+/// carries the payload once to the next chunk).
+fn bytes_without_continuation(out: &[Event]) -> u64 {
+    let kept: Vec<Event> = out
+        .iter()
+        .filter(|e| !matches!(e, Event::FanoutContinuationRecorded { .. }))
+        .cloned()
+        .collect();
+    measured_bytes(&kept)
+}
+
+/// The engine measures exactly what the journal stores.
+#[test]
+fn engine_measure_matches_the_journal_encoding() {
+    for (_, def) in shapes() {
+        for variables in payloads() {
+            let mut engine = engine_with(&def, 3, u64::MAX);
+            let out = &drive(&mut engine, &variables)[0];
+            assert_eq!(journal_bytes(out), measured_bytes(out));
+        }
+    }
+}
+
+/// A child process a call activity starts: it waits on a user task, so the
+/// copied variables stay in the journal of the triggering command.
+fn child() -> ProcessDefinition {
+    ProcessBuilder::new("child")
+        .start_event("cs")
+        .user_task("ct")
+        .end_event("ce")
+        .connect("cs", "ct")
+        .connect("ct", "ce")
+        .build()
+        .unwrap()
+}
+
+/// #2584 review: an unmapped catch followed by a call activity copies every
+/// existing parent variable into the child, downstream of the recipient's
+/// own records.
+fn catch_then_call_activity() -> ProcessDefinition {
+    ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .signal_intermediate_catch_event("await", "all-clear")
+        .call_activity("call", "child")
+        .end_event("end")
+        .connect("start", "await")
+        .connect("await", "call")
+        .connect("call", "end")
+        .build()
+        .unwrap()
+}
+
+/// #2584 review: the waiting event-based gateway's OWN output mappings, run
+/// when its catch triggers, copying an existing variable `MAPPINGS` times.
+fn gateway_with_outputs() -> ProcessDefinition {
+    let outputs = (0..MAPPINGS)
+        .map(|i| crate::model::Mapping {
+            source: "=blob".into(),
+            target: format!("copy{i}"),
+        })
+        .collect();
+    ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .event_based_gateway("gw")
+        .signal_intermediate_catch_event("sig", "all-clear")
+        .timer_intermediate_catch_event("tc", 3_600_000)
+        .end_event("end")
+        .connect("start", "gw")
+        .connect("gw", "sig")
+        .connect("gw", "tc")
+        .connect("sig", "end")
+        .connect("tc", "end")
+        .with_io(
+            "gw",
+            crate::model::IoMapping {
+                inputs: Vec::new(),
+                outputs,
+            },
+        )
+        .build()
+        .unwrap()
+}
+
+/// #2584 review: a catch whose output mappings write large LITERALS — output
+/// independent of both the payload and the existing variables.
+fn literal_mappings() -> ProcessDefinition {
+    let literal = "y".repeat(8 * 1024);
+    let outputs = (0..MAPPINGS)
+        .map(|i| crate::model::Mapping {
+            source: literal.clone(),
+            target: format!("lit{i}"),
+        })
+        .collect();
+    ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .signal_intermediate_catch_event("await", "all-clear")
+        .end_event("end")
+        .connect("start", "await")
+        .connect("await", "end")
+        .with_io(
+            "await",
+            crate::model::IoMapping {
+                inputs: Vec::new(),
+                outputs,
+            },
+        )
+        .build()
+        .unwrap()
+}
+
+/// Slack for keys rendering with more digits than in the single-recipient
+/// probe.
+const KEY_WIDTH_SLACK: u64 = 512;
+
+const WIDE: usize = 40;
+const MAPPINGS: usize = 12;
+
+/// An interrupting signal boundary on a sub-process holding `WIDE` parallel
+/// user tasks: one trigger tears down every one of them.
+fn large_active_scope() -> ProcessDefinition {
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .sub_process("sub", "sub_start")
+        .start_event("sub_start")
+        .parallel_gateway("fork")
+        .parallel_gateway("join")
+        .end_event("sub_end")
+        .end_event("end")
+        .end_event("after")
+        .connect("start", "sub")
+        .connect("sub", "end")
+        .connect("sub_start", "fork")
+        .connect("join", "sub_end")
+        .connect("sig", "after")
+        .signal_boundary_event("sig", "sub", "all-clear");
+    for id in ["sub_start", "fork", "join", "sub_end"] {
+        b = b.contained_in(id, "sub");
+    }
+    for i in 0..WIDE {
+        let t = format!("t{i}");
+        b = b
+            .user_task(t.clone())
+            .connect("fork", t.clone())
+            .connect(t.clone(), "join")
+            .contained_in(t, "sub");
+    }
+    b.build().unwrap()
+}
+
+/// A signal catch whose output mappings copy `blob` into `MAPPINGS`
+/// distinct targets.
+fn amplifying_mappings() -> ProcessDefinition {
+    let outputs = (0..MAPPINGS)
+        .map(|i| crate::model::Mapping {
+            source: "=blob".into(),
+            target: format!("copy{i}"),
+        })
+        .collect();
+    ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .signal_intermediate_catch_event("await", "all-clear")
+        .end_event("end")
+        .connect("start", "await")
+        .connect("await", "end")
+        .with_io(
+            "await",
+            crate::model::IoMapping {
+                inputs: Vec::new(),
+                outputs,
+            },
+        )
+        .build()
+        .unwrap()
+}
+
+/// An event-based gateway with one signal catch and `WIDE` timer catches:
+/// the signal cancels every sibling timer.
+fn wide_gateway() -> ProcessDefinition {
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .event_based_gateway("gw")
+        .signal_intermediate_catch_event("sig", "all-clear")
+        .end_event("end")
+        .connect("start", "gw")
+        .connect("gw", "sig")
+        .connect("sig", "end");
+    for i in 0..WIDE {
+        let t = format!("tc{i}");
+        b = b
+            .timer_intermediate_catch_event(t.clone(), 3_600_000)
+            .connect("gw", t.clone())
+            .connect(t, "end");
+    }
+    b.build().unwrap()
+}
+
+/// `(shape, definition, broadcast payload, instance variables)`.
+type Shape = (
+    &'static str,
+    ProcessDefinition,
+    BTreeMap<String, Value>,
+    BTreeMap<String, Value>,
+);
+
+/// Every receiving shape, plus the shapes whose output no static estimate
+/// covered (downstream work, gateway outputs, literal mappings, teardown).
+fn all_shapes() -> Vec<Shape> {
+    let blob = vars(&[("blob", Value::Str("\u{1}".repeat(8 * 1024)))]);
+    let none = BTreeMap::new;
+    let mut out: Vec<Shape> = Vec::new();
+    for (shape, def) in shapes() {
+        out.push((shape, def, blob.clone(), none()));
+    }
+    out.extend([
+        (
+            "catch then call activity, empty payload",
+            catch_then_call_activity(),
+            none(),
+            blob.clone(),
+        ),
+        (
+            "event-based gateway outputs, empty payload",
+            gateway_with_outputs(),
+            none(),
+            blob.clone(),
+        ),
+        (
+            "literal mappings, empty payload",
+            literal_mappings(),
+            none(),
+            none(),
+        ),
+        ("large active scope", large_active_scope(), none(), none()),
+        (
+            "amplifying mappings",
+            amplifying_mappings(),
+            blob.clone(),
+            none(),
+        ),
+        (
+            "mappings of existing variables, empty payload",
+            amplifying_mappings(),
+            none(),
+            blob,
+        ),
+        ("wide event-based gateway", wide_gateway(), none(), none()),
+    ]);
+    out
+}
+
+/// The measured journal bytes of one recipient's whole delivery (its own
+/// command, unbounded), downstream work included.
+fn single_recipient_bytes(
+    def: &ProcessDefinition,
+    variables: &BTreeMap<String, Value>,
+    instance_vars: &BTreeMap<String, Value>,
+) -> u64 {
+    let mut engine = engine_with_vars(def, 1, u64::MAX, instance_vars);
+    let commands = drive(&mut engine, variables);
+    assert_eq!(commands.len(), 1);
+    measured_bytes(&commands[0])
+}
+
+/// Red/green for #2584 and its review findings: for every shape — including
+/// recipients whose output an estimate missed (a call activity downstream of
+/// an unmapped catch, the waiting gateway's own outputs, literal mappings) —
+/// a broadcast the unbounded engine emits in one oversized command is split
+/// into chunks whose MEASURED output, before the continuation record, never
+/// exceeds the budget plus one recipient's output, and every recipient gets
+/// the signal exactly once.
+#[test]
+fn every_shape_is_split_within_the_measured_budget() {
+    const N: usize = 12;
+    for (shape, def, variables, instance_vars) in all_shapes() {
+        let single = single_recipient_bytes(&def, &variables, &instance_vars);
+        let mut legacy = engine_with_vars(&def, N, u64::MAX, &instance_vars);
+        let whole = drive(&mut legacy, &variables);
+        assert_eq!(whole.len(), 1);
+        for budget in [1, single, 3 * single] {
+            assert!(
+                measured_bytes(&whole[0]) > budget + single,
+                "{shape}: the unchunked broadcast must exceed the bound to exercise it"
+            );
+            let mut engine = engine_with_vars(&def, N, budget, &instance_vars);
+            let commands = drive(&mut engine, &variables);
+            assert!(commands.len() > 1, "{shape}: split across commands");
+            let mut total = 0;
+            let mut log = Vec::new();
+            for out in &commands {
+                let bytes = bytes_without_continuation(out);
+                // `single` was measured on another engine, whose keys may
+                // render a few digits shorter.
+                assert!(
+                    bytes <= budget + single + KEY_WIDTH_SLACK,
+                    "{shape}: chunk emitted {bytes} > budget {budget} + one recipient {single}"
+                );
+                total += correlated(out);
+                log.extend(out.iter().cloned());
+            }
+            assert_eq!(
+                total,
+                correlated(&whole[0]),
+                "{shape}: every recipient got the signal exactly once"
+            );
+            let replayed = Engine::replay(log.iter().cloned());
+            assert!(replayed.state().pending_fanouts.is_empty());
+        }
+    }
+}
+
+/// A recipient whose output alone exceeds the budget still goes, one per
+/// command, so the chain always progresses.
+#[test]
+fn an_oversized_recipient_goes_alone() {
+    const N: usize = 3;
+    let variables = vars(&[("blob", Value::Str("x".repeat(4 * 1024)))]);
+    let mut engine = engine_with(&catch(), N, 1);
+    let commands = drive(&mut engine, &variables);
+    assert_eq!(commands.len(), N);
+    assert!(commands.iter().all(|c| correlated(c) == 1));
+}
+
+/// Below the byte budget the broadcast is still one command reaching every
+/// recipient with as many records as the unbounded (legacy-order) run; only
+/// their order differs (one recipient drained at a time).
+#[test]
+fn below_the_byte_budget_the_broadcast_is_one_command() {
+    let variables = vars(&[("k", Value::Int(1))]);
+    for (shape, def) in shapes() {
+        let mut bounded = engine_with(&def, 20, crate::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND);
+        let mut unbounded = engine_with(&def, 20, u64::MAX);
+        let b = drive(&mut bounded, &variables);
+        let u = drive(&mut unbounded, &variables);
+        assert_eq!(b.len(), 1, "{shape}");
+        assert_eq!(correlated(&b[0]), correlated(&u[0]), "{shape}");
+        assert_eq!(b[0].len(), u[0].len(), "{shape}: the same records");
+    }
+}
+
+/// #2584 adversarial review: signal recipients are drained one at a time, so a
+/// recipient whose drain ends an instance (here a terminate end) must
+/// cascade-cancel that instance's call-activity children BEFORE the next
+/// recipient is admitted — the sibling of the timer batch's guard
+/// (r4642239002). Otherwise the next recipient, waiting in the dead child,
+/// would still correlate.
+#[test]
+fn a_signal_recipient_that_ends_a_parent_cancels_its_child_before_the_next_recipient() {
+    let mut engine = Engine::new();
+    engine.set_fanout_byte_budget(u64::MAX / 4);
+    assert_parent_end_cancels_child_before_next_recipient(engine);
+}
+
+/// #2584 review r4907687236: tickless drivers (wasm `TestEngine`, processos
+/// simulators) must deliver signals with the SAME semantics as an upgraded
+/// server, not the legacy trigger-all-first order reserved for entries a
+/// pre-#2584 leader wrote.
+#[test]
+fn unbounded_fanout_delivers_signals_like_an_upgraded_server() {
+    assert_ne!(
+        crate::UNBOUNDED_FANOUT_BYTE_BUDGET,
+        crate::LEGACY_FANOUT_BYTE_BUDGET
+    );
+    assert_parent_end_cancels_child_before_next_recipient(Engine::new_unbounded_fanout());
+}
+
+fn assert_parent_end_cancels_child_before_next_recipient(mut engine: Engine) {
+    // parent: start -> fork -+-> stop_wait (signal) -> stop (terminate end)
+    //                        +-> call (child)
+    // child:  start -> cw (signal) -> work
+    let parent = ProcessBuilder::new("sig-parent")
+        .start_event("start")
+        .parallel_gateway("fork")
+        .signal_intermediate_catch_event("stop_wait", "all-clear")
+        .terminate_end_event("stop")
+        .call_activity("call", "sig-child")
+        .end_event("end")
+        .connect("start", "fork")
+        .connect("fork", "stop_wait")
+        .connect("fork", "call")
+        .connect("stop_wait", "stop")
+        .connect("call", "end")
+        .build()
+        .unwrap();
+    let child = ProcessBuilder::new("sig-child")
+        .start_event("cs")
+        .signal_intermediate_catch_event("cw", "all-clear")
+        .service_task("work", "work")
+        .end_event("ce")
+        .connect("cs", "cw")
+        .connect("cw", "work")
+        .connect("work", "ce")
+        .build()
+        .unwrap();
+    for def in [parent, child] {
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+    }
+    engine
+        .apply_command(Command::create_instance("sig-parent"))
+        .unwrap();
+    let out = drive(&mut engine, &BTreeMap::new());
+    assert_eq!(out.len(), 1, "both recipients fit one chunk");
+    let fired = &out[0];
+    assert_eq!(
+        correlated(fired),
+        1,
+        "the child's catch is cancelled by the cascade, not correlated: {fired:#?}"
+    );
+    assert!(
+        !fired.iter().any(
+            |e| matches!(e, Event::ElementActivated { element_id, .. } if element_id == "work")
+        ),
+        "no work may start in a torn-down child: {fired:#?}"
+    );
+    assert_eq!(
+        fired
+            .iter()
+            .filter(|e| matches!(e, Event::ProcessInstanceTerminated { .. }))
+            .count(),
+        1,
+        "the child is terminated by the cascade (the parent's terminate end completes it)"
+    );
+}
+
+/// #2584 review r4907143162: byte-bounded candidates are found lazily, one
+/// past the last taken. Both stop reasons — the byte budget and the count
+/// cap — must still record a continuation that resumes exactly after the
+/// last subscription taken, so every recipient correlates exactly once.
+#[test]
+fn lazy_candidates_resume_after_budget_and_count_cap_stops() {
+    const N: usize = 7;
+    let variables = vars(&[("k", Value::Int(1))]);
+    // Byte budget stops: one recipient per command.
+    let mut by_bytes = engine_with(&catch(), N, 1);
+    let commands = drive(&mut by_bytes, &variables);
+    assert_eq!(commands.len(), N);
+    assert!(commands.iter().all(|c| correlated(c) == 1));
+    // Count cap stops under a roomy byte budget: chunks of 3, 3, 1.
+    let mut by_count = engine_with(&catch(), N, crate::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND);
+    by_count.set_fanout_cap(3);
+    let commands = drive(&mut by_count, &variables);
+    let per: Vec<usize> = commands.iter().map(|c| correlated(c)).collect();
+    assert_eq!(per, vec![3, 3, 1]);
+    // An exact multiple of the cap records no empty trailing chunk.
+    let mut exact = engine_with(&catch(), 6, crate::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND);
+    exact.set_fanout_cap(3);
+    let per: Vec<usize> = drive(&mut exact, &variables)
+        .iter()
+        .map(|c| correlated(c))
+        .collect();
+    assert_eq!(per, vec![3, 3]);
+}
+
+/// A signal catch in parallel with a conditional catch that never fires.
+fn signal_and_waiting_conditional() -> ProcessDefinition {
+    ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .parallel_gateway("fork")
+        .signal_intermediate_catch_event("await", "all-clear")
+        .conditional_intermediate_catch_event("gate", "=approved = true")
+        .end_event("end")
+        .end_event("gated")
+        .connect("start", "fork")
+        .connect("fork", "await")
+        .connect("fork", "gate")
+        .connect("await", "end")
+        .connect("gate", "gated")
+        .build()
+        .unwrap()
+}
+
+/// r4908279999: draining a byte-bounded broadcast one recipient at a time
+/// re-evaluates conditionals per recipient. The collector must consider only
+/// the recipient's own (and newly opened) subscriptions, never every open
+/// conditional subscription, or N recipients cost N^2 visits.
+#[test]
+fn per_recipient_conditional_reevaluation_is_not_quadratic() {
+    const N: usize = 300;
+    let mut engine = engine_with(&signal_and_waiting_conditional(), N, u64::MAX / 4);
+    let payload: BTreeMap<String, Value> = [("ping".to_string(), Value::Int(1))].into();
+    crate::engine::resolve::reset_conditional_candidate_visits();
+    let commands = drive(&mut engine, &payload);
+    let visits = crate::engine::resolve::conditional_candidate_visits();
+    let fired: usize = commands.iter().map(|c| correlated(c)).sum();
+    assert_eq!(fired, N, "every recipient is delivered");
+    assert!(
+        visits <= 4 * N as u64,
+        "conditional candidate visits must be linear in recipients: {visits}"
+    );
+}
+
+/// A signal catch that leads into a conditional catch which never fires: each
+/// recipient opens a new conditional subscription during the drain.
+fn signal_then_conditional() -> ProcessDefinition {
+    ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .signal_intermediate_catch_event("await", "all-clear")
+        .conditional_intermediate_catch_event("gate", "=approved = true")
+        .end_event("end")
+        .connect("start", "await")
+        .connect("await", "gate")
+        .connect("gate", "end")
+        .build()
+        .unwrap()
+}
+
+/// Subscriptions opened during the drain must enter the index once: a fixed
+/// watermark would re-visit all of them for every later recipient (N^2).
+#[test]
+fn drain_opened_conditional_subscriptions_are_not_revisited() {
+    const N: usize = 300;
+    let mut engine = engine_with(&signal_then_conditional(), N, u64::MAX / 4);
+    let payload: BTreeMap<String, Value> = [("ping".to_string(), Value::Int(1))].into();
+    crate::engine::resolve::reset_conditional_candidate_visits();
+    let commands = drive(&mut engine, &payload);
+    let visits = crate::engine::resolve::conditional_candidate_visits();
+    let fired: usize = commands.iter().map(|c| correlated(c)).sum();
+    assert_eq!(fired, N, "every recipient is delivered");
+    assert!(
+        visits <= 4 * N as u64,
+        "conditional candidate visits must be linear in recipients: {visits}"
+    );
+}
