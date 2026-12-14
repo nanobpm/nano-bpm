@@ -133,8 +133,31 @@ impl ArchiveCompletenessDto {
 /// the blocking cold read (which stops itself at the budget's deadline).
 const COLD_READ_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Cold reads allowed in flight on this node at once.
-const MAX_COLD_READS: usize = 4;
+/// Cold reads allowed in flight on this node at once, unless
+/// `NANOBPMN_HISTORY_COLD_READS_MAX` overrides it.
+pub const DEFAULT_MAX_COLD_READS: usize = 4;
+
+/// Upper bound for `NANOBPMN_HISTORY_COLD_READS_MAX`: well under Tokio's
+/// default blocking-pool size (512), so admitted archive reads can never
+/// saturate the pool that the rest of the server shares.
+pub const MAX_COLD_READS_CEILING: usize = 64;
+
+/// Parses `NANOBPMN_HISTORY_COLD_READS_MAX`. Unset, blank, unparsable or `0`
+/// falls back to [`DEFAULT_MAX_COLD_READS`]; larger values are clamped to
+/// [`MAX_COLD_READS_CEILING`]. Pure.
+pub fn parse_max_cold_reads(v: Option<&str>) -> usize {
+    match v.map(str::trim).and_then(|s| s.parse::<usize>().ok()) {
+        Some(0) | None => DEFAULT_MAX_COLD_READS,
+        Some(n) => n.min(MAX_COLD_READS_CEILING),
+    }
+}
+
+/// Sets the node-wide cold-read admission limit (called once at startup
+/// from `NANOBPMN_HISTORY_COLD_READS_MAX`). Reads already admitted keep
+/// their slots; the new limit applies to the next admission.
+pub fn set_max_cold_reads(max: usize) {
+    COLD_READS.set_max(max);
+}
 
 /// Admission for cold reads. A slot is held by the blocking task itself and
 /// released only when that task actually returns — not when the request gives
@@ -143,22 +166,32 @@ const MAX_COLD_READS: usize = 4;
 /// pool.
 pub(crate) struct ColdAdmission {
     in_flight: std::sync::atomic::AtomicUsize,
-    max: usize,
+    max: std::sync::atomic::AtomicUsize,
 }
 
 impl ColdAdmission {
     pub(crate) const fn new(max: usize) -> Self {
         Self {
             in_flight: std::sync::atomic::AtomicUsize::new(0),
-            max,
+            max: std::sync::atomic::AtomicUsize::new(max),
         }
+    }
+
+    fn set_max(&self, max: usize) {
+        self.max.store(max, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
+        self.in_flight.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn try_acquire(&'static self) -> Option<ColdSlot> {
         use std::sync::atomic::Ordering;
+        let max = self.max.load(Ordering::Acquire);
         let mut n = self.in_flight.load(Ordering::Acquire);
         loop {
-            if n >= self.max {
+            if n >= max {
                 return None;
             }
             match self.in_flight.compare_exchange_weak(
@@ -185,7 +218,7 @@ impl Drop for ColdSlot {
     }
 }
 
-static COLD_READS: ColdAdmission = ColdAdmission::new(MAX_COLD_READS);
+static COLD_READS: ColdAdmission = ColdAdmission::new(DEFAULT_MAX_COLD_READS);
 
 /// The notice served for `include=archive` while cold reads are switched off.
 pub(crate) const COLD_READS_DISABLED: &str = "archive reads are disabled (experimental: deletion \
@@ -194,7 +227,7 @@ pub(crate) const COLD_READS_DISABLED: &str = "archive reads are disabled (experi
 /// Why a cold read produced no result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColdFailure {
-    /// [`MAX_COLD_READS`] reads are still running; this one was not started.
+    /// The admission limit's worth of reads are still running; this one was not started.
     Busy,
     /// The outer timeout fired (or the task failed).
     TimedOut,
@@ -265,25 +298,54 @@ pub(crate) async fn archived_instance_detail(
         return Ok(None);
     }
     let store = server.store().clone();
+    // Decoding the archived child rows (per-row binding) runs on the admitted
+    // blocking task under the read's deadline too, not on the async worker
+    // after it (#2734).
     let (found, coverage) = run_cold(ColdBudget::default(), move |b| {
-        history_cold::find_instance(&dir, &|p| store.owns_partition(p), key, b)
+        let (found, coverage) =
+            history_cold::find_instance(&dir, &|p| store.owns_partition(p), key, b);
+        (
+            found.map(|(rec, at)| (decode_archived(key, &rec, &at), at)),
+            coverage,
+        )
     })
     .await
     .unwrap_or_else(|f| (None, f.coverage()));
     if !coverage.complete() {
         tracing::warn!(key, ?coverage, "archive lookup incomplete");
     }
-    let Some((rec, at)) = lookup_verdict(found, &coverage)? else {
+    let Some((decoded, at)) = lookup_verdict(found, &coverage)? else {
         return Ok(None);
     };
+    let (row, variables, incidents) = decoded?;
+    let mut instance = InstanceDto::from(&row);
+    instance.archived = Some(ArchiveLocationDto::from(&at));
+    Ok(Some(InstanceDetailDto {
+        instance,
+        variables,
+        // An archived instance is terminal: no live jobs or token positions.
+        jobs: Vec::new(),
+        incidents,
+        active_elements: Vec::new(),
+        called_instances: Vec::new(),
+    }))
+}
+
+/// An archived record decoded for the detail view: its instance row,
+/// variables and incidents. Runs inside the admitted cold read.
+type DecodedArchived = (ProcessInstanceRow, Vec<VariableDto>, Vec<IncidentDto>);
+
+fn decode_archived(
+    key: u64,
+    rec: &nanobpmn_read_model::ArchivedInstance,
+    at: &ArchivedAt,
+) -> Result<DecodedArchived, ArchiveLookupIncomplete> {
     let Some(row) = rec.process_instance_row() else {
         return Err(ArchiveLookupIncomplete(format!(
             "archived record for instance {key} in {} has no readable process instance row",
             at.segment
         )));
     };
-    let mut instance = InstanceDto::from(&row);
-    instance.archived = Some(ArchiveLocationDto::from(&at));
     let undecodable = |e: nanobpmn_read_model::UndecodableRows| {
         ArchiveLookupIncomplete(format!(
             "archived record for instance {key} in {} has {} unreadable {} row(s)",
@@ -306,15 +368,7 @@ pub(crate) async fn archived_instance_detail(
         .into_iter()
         .map(|i| IncidentDto::from(&i))
         .collect();
-    Ok(Some(InstanceDetailDto {
-        instance,
-        variables,
-        // An archived instance is terminal: no live jobs or token positions.
-        jobs: Vec::new(),
-        incidents,
-        active_elements: Vec::new(),
-        called_instances: Vec::new(),
-    }))
+    Ok((row, variables, incidents))
 }
 
 /// Whether `key`'s history was explicitly deleted (#1783). Every cold read
@@ -471,15 +525,23 @@ fn merge_page(
     cold.sort_by_key(|(r, _)| std::cmp::Reverse(r.key));
     let end = offset.saturating_add(limit);
     let mut all: Vec<(usize, InstanceDto)> = Vec::new();
+    // Both sides are newest first, so each "newer rows on the other side"
+    // count only grows: one pointer per side keeps the merge linear (#2734).
+    let mut newer_cold = 0usize;
     for (w, r) in hot.iter().enumerate() {
-        let newer_cold = cold.iter().take_while(|(c, _)| c.key > r.key).count();
+        while newer_cold < cold.len() && cold[newer_cold].0.key > r.key {
+            newer_cold += 1;
+        }
         let pos = hot_start.saturating_add(w).saturating_add(newer_cold);
         if pos >= offset && pos < end {
             all.push((pos, InstanceDto::from(r)));
         }
     }
+    let mut newer_hot = 0usize;
     for (j, (r, at)) in cold.iter().enumerate() {
-        let newer_hot = hot.iter().take_while(|h| h.key > r.key).count();
+        while newer_hot < hot.len() && hot[newer_hot].key > r.key {
+            newer_hot += 1;
+        }
         let pos = j.saturating_add(hot_start).saturating_add(newer_hot);
         if pos >= offset && pos < end {
             let mut dto = InstanceDto::from(r);
@@ -983,6 +1045,207 @@ mod tests {
             }
             assert!(std::time::Instant::now() < deadline, "slot never released");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn the_cold_read_limit_parses_with_a_safe_default_and_ceiling() {
+        for v in [None, Some(""), Some("  "), Some("x"), Some("-1"), Some("0")] {
+            assert_eq!(parse_max_cold_reads(v), DEFAULT_MAX_COLD_READS, "{v:?}");
+        }
+        assert_eq!(parse_max_cold_reads(Some(" 9 ")), 9);
+        assert_eq!(parse_max_cold_reads(Some("1")), 1);
+        assert_eq!(parse_max_cold_reads(Some("100000")), MAX_COLD_READS_CEILING);
+    }
+
+    /// Load test (#2734): many concurrent reads against a small limit. The
+    /// in-flight count never exceeds the limit, the overflow is refused as
+    /// `Busy` (surfaced as the `busy` truncation), and every slot is
+    /// released once the reads return.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_cold_reads_are_capped_and_overflow_is_busy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ADMISSION: ColdAdmission = ColdAdmission::new(64);
+        const LIMIT: usize = 3;
+        ADMISSION.set_max(LIMIT);
+        static PEAK: AtomicUsize = AtomicUsize::new(0);
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(LIMIT + 1));
+        let mut tasks = Vec::new();
+        for _ in 0..LIMIT {
+            let gate = gate.clone();
+            tasks.push(tokio::spawn(run_cold_in(
+                &ADMISSION,
+                ColdBudget::default(),
+                move |_| {
+                    PEAK.fetch_max(ADMISSION.in_flight(), Ordering::AcqRel);
+                    gate.wait();
+                },
+            )));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ADMISSION.in_flight() < LIMIT {
+            assert!(std::time::Instant::now() < deadline, "reads never admitted");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Every further read under contention is refused, not queued.
+        let overflow: Vec<_> = (0..32)
+            .map(|_| tokio::spawn(run_cold_in(&ADMISSION, ColdBudget::default(), |_| ())))
+            .collect();
+        for t in overflow {
+            let err = t.await.unwrap().unwrap_err();
+            assert_eq!(err, ColdFailure::Busy);
+            let notice = ArchiveCompletenessDto::from_coverage(&err.coverage());
+            assert!(!notice.complete);
+            assert_eq!(
+                err.coverage().truncated.map(|t| t.as_str()),
+                Some(Truncation::Busy.as_str())
+            );
+        }
+        gate.wait();
+        for t in tasks {
+            assert!(t.await.unwrap().is_ok());
+        }
+        assert!(PEAK.load(Ordering::Acquire) <= LIMIT);
+        assert_eq!(ADMISSION.in_flight(), 0);
+        assert!(
+            run_cold_in(&ADMISSION, ColdBudget::default(), |_| ())
+                .await
+                .is_ok()
+        );
+    }
+
+    /// #2734: a read that outlives the request's outer timeout returns
+    /// `TimedOut`, and its slot comes back as soon as the read returns.
+    #[tokio::test]
+    async fn a_slot_is_released_after_an_outer_timeout_once_the_read_returns() {
+        static ADMISSION: ColdAdmission = ColdAdmission::new(1);
+        let budget = ColdBudget {
+            timeout: std::time::Duration::ZERO,
+            ..ColdBudget::default()
+        };
+        // Held on a channel until the timeout is observed, so the outcome
+        // does not depend on scheduling.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let res = run_cold_in(&ADMISSION, budget, move |_| {
+            let _ = held.recv();
+        })
+        .await;
+        assert_eq!(res.unwrap_err(), ColdFailure::TimedOut);
+        assert_eq!(ADMISSION.in_flight(), 1, "slot held while the read runs");
+        drop(release);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ADMISSION.in_flight() != 0 {
+            assert!(std::time::Instant::now() < deadline, "slot never released");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(run_cold_in(&ADMISSION, budget, |_| ()).await.is_ok());
+    }
+
+    /// Where an instance is when a `include=archive` page is served (#2734).
+    #[derive(Clone, Copy, Debug)]
+    enum Where {
+        /// Hot only, never archived.
+        Hot,
+        /// Archived but not yet pruned: a duplicate key on both sides.
+        Both,
+        /// Archived and pruned before the cold scan.
+        Cold,
+        /// Archived; pruned between the scan and the hot fetch.
+        PrunedBeforeFetch,
+        /// Archived; pruned after the hot fetch, before the rejoin check.
+        PrunedAfterFetch,
+    }
+
+    /// Runs the pure half of [`instances_with_archive`] for one placement.
+    fn simulate(
+        placement: &[(u64, Where)],
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<u64>, usize, usize) {
+        let cold: Vec<(ProcessInstanceRow, ArchivedAt)> = placement
+            .iter()
+            .filter(|(_, w)| matches!(w, Where::Cold))
+            .map(|&(k, _)| (row(k, ProcessInstanceState::Completed, false), at(0)))
+            .collect();
+        let deferred: Vec<(ProcessInstanceRow, ArchivedAt)> = placement
+            .iter()
+            .filter(|(_, w)| {
+                matches!(
+                    w,
+                    Where::Both | Where::PrunedBeforeFetch | Where::PrunedAfterFetch
+                )
+            })
+            .map(|&(k, _)| (row(k, ProcessInstanceState::Completed, false), at(0)))
+            .collect();
+        let mut hot_at_fetch: Vec<u64> = placement
+            .iter()
+            .filter(|(_, w)| matches!(w, Where::Hot | Where::Both | Where::PrunedAfterFetch))
+            .map(|&(k, _)| k)
+            .collect();
+        hot_at_fetch.sort_unstable_by(|a, b| b.cmp(a));
+        let hot_after: Vec<u64> = placement
+            .iter()
+            .filter(|(_, w)| matches!(w, Where::Hot | Where::Both))
+            .map(|&(k, _)| k)
+            .collect();
+        let (start, len) = hot_window(offset, limit, cold.len() + deferred.len());
+        let window: Vec<u64> = hot_at_fetch.iter().copied().skip(start).take(len).collect();
+        let (back, ambiguous) =
+            rejoin_pruned(deferred, |k| hot_after.contains(&k), &window, start, len);
+        let mut cold = cold;
+        cold.extend(back);
+        cold.retain(|(r, _)| !window.contains(&r.key));
+        let hot: Vec<ProcessInstanceRow> = window
+            .iter()
+            .map(|&k| row(k, ProcessInstanceState::Active, false))
+            .collect();
+        let (items, total) = merge_page(offset, limit, start, hot, hot_at_fetch.len(), cold);
+        let keys = items.into_iter().map(|d| d.key.parse().unwrap()).collect();
+        (keys, total, ambiguous)
+    }
+
+    /// Exhaustive over every placement of up to 5 instances across the hot
+    /// store, the archive, both (duplicates) and both prune races, and every
+    /// page: pages are newest first with no duplicates, and whenever the
+    /// read reports nothing ambiguous the page and total are exactly the
+    /// truth (no gaps, no double counts) and consecutive pages tile it.
+    #[test]
+    fn hot_cold_paging_is_exact_across_prunes_and_duplicates_exhaustively() {
+        const WHERE: [Where; 5] = [
+            Where::Hot,
+            Where::Both,
+            Where::Cold,
+            Where::PrunedBeforeFetch,
+            Where::PrunedAfterFetch,
+        ];
+        for n in 0..=5u32 {
+            for code in 0..WHERE.len().pow(n) {
+                let mut c = code;
+                let placement: Vec<(u64, Where)> = (1..=u64::from(n))
+                    .map(|k| {
+                        let w = WHERE[c % WHERE.len()];
+                        c /= WHERE.len();
+                        (k, w)
+                    })
+                    .collect();
+                let truth: Vec<u64> = (1..=u64::from(n)).rev().collect();
+                for limit in 1..=(n as usize + 1) {
+                    for offset in 0..=(n as usize + 1) {
+                        let (got, total, ambiguous) = simulate(&placement, offset, limit);
+                        assert!(
+                            got.windows(2).all(|w| w[0] > w[1]),
+                            "not strictly newest first: {got:?} {placement:?}"
+                        );
+                        assert!(got.len() <= limit);
+                        if ambiguous == 0 {
+                            let want: Vec<u64> =
+                                truth.iter().copied().skip(offset).take(limit).collect();
+                            assert_eq!(got, want, "{placement:?} offset {offset} limit {limit}");
+                            assert_eq!(total, n as usize, "{placement:?} offset {offset}");
+                        }
+                    }
+                }
+            }
         }
     }
 

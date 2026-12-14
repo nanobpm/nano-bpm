@@ -612,7 +612,7 @@ fn read_segments(
                     ControlFlow::Continue(())
                 }
             },
-            |rec| {
+            |ordinal, rec| {
                 index += 1;
                 if want(rec.instance_key) {
                     retained = retained.saturating_add(retained_size(&rec));
@@ -620,7 +620,9 @@ fn read_segments(
                         over_retained = true;
                         return ControlFlow::Break(());
                     }
-                    wanted.push((index.saturating_sub(1), rec));
+                    // The physical ordinal, not `index`: a skipped corrupt
+                    // record before this one still occupies its batch slot.
+                    wanted.push((ordinal, rec));
                 }
                 ControlFlow::Continue(())
             },
@@ -1314,6 +1316,23 @@ mod tests {
                 (8, serde_json::json!(1), 1_700_000_000_000),
             ]
         );
+    }
+
+    /// #2734: a corrupt record still occupies its batch slot, so the records
+    /// after it are dated by their own batch, not shifted into an earlier one.
+    #[test]
+    fn a_skipped_corrupt_record_does_not_shift_later_archive_times() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&["not a record".to_string(), record(5)], 1_700_000_000_000)
+            .unwrap();
+        a.append(&[record(6)], 1_700_000_000_000 + 9).unwrap();
+        drop(a);
+        let (found, cov) = find_instance(d.path(), &all, 6, &ColdBudget::default());
+        assert_eq!(cov.corrupt_records, 1, "{cov:?}");
+        assert_eq!(found.unwrap().1.archived_at_ms, 1_700_000_000_000 + 9);
+        let (found, _) = find_instance(d.path(), &all, 5, &ColdBudget::default());
+        assert_eq!(found.unwrap().1.archived_at_ms, 1_700_000_000_000);
     }
 
     #[test]
