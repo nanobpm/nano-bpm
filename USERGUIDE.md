@@ -750,6 +750,21 @@ while any member still runs an older binary. Once every member advertises the
 capability, the leader turns it on and each partition records a **latch** in
 its journal.
 
+Identity follows the same rule, but fails closed while the cluster is mixed
+(`identity-revision-v1`, #2805). Until every member advertises it, an older
+member has no revision guard, so a delayed identity copy could bring back a
+user, group, role, tenant, mapping rule, authorization or membership you
+deleted. While any member lacks the capability:
+
+- identity deletes (and membership removals) are refused with HTTP 503,
+  naming the members that still need upgrading; retry after the upgrade;
+- without Raft, the background identity sync is paused for every member
+  (an unstamped copy that arrives late could overwrite a newer change), and
+  the startup seed never carries identity state; members converge once every
+  member is upgraded and the next identity change is made.
+
+Creates and updates still work during the upgrade.
+
 Latches are **one-way**:
 
 - After the latch, the cluster refuses to admit an older binary as a member. The

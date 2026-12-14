@@ -1703,6 +1703,55 @@ async fn identity_gates_on_peer_capability() {
     assert!(server.identity_cluster_ready(&policy).await.is_ok());
 }
 
+/// #2805: without Raft, an identity change a peer missed (its link failed
+/// after the capability gate passed) is redelivered, as partition 0's
+/// current whole state, until the peer acknowledges. Before the fix the
+/// single-shot broadcast logged the failure and the peer never converged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_raft_identity_change_is_redelivered_until_acknowledged() {
+    let (n0, n1) = crate::subscription_placement_tests::two_node_cluster().await;
+    assert!(!n0.deploys_through_raft(), "precondition: no Raft");
+    // A link that advertises every feature (the gate passes) but whose
+    // requests all fail: the broadcast to node 1 is lost.
+    n0.peers
+        .seed_link_with_features(
+            1,
+            nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES,
+        )
+        .await;
+    let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
+    let events = n0.apply_identity_command(init).await.expect("commits");
+    assert!(!events.is_empty());
+    let initialized_on = |node: &ServerImpl, p: u64| {
+        let handle = node.engine_handle_for(p).expect("hosted");
+        async move {
+            handle
+                .with(|j| Ok::<_, ()>(j.engine().state().identity.initialized))
+                .await
+                .unwrap_or(false)
+        }
+    };
+    assert!(initialized_on(&n0, 0).await);
+    assert!(
+        !initialized_on(&n1, 1).await,
+        "precondition: node 1 missed the change"
+    );
+    // Node 1 becomes reachable again: the next dial reaches it.
+    n0.peers.drop_link(1).await;
+    let mut converged = false;
+    for _ in 0..200 {
+        if initialized_on(&n1, 1).await && initialized_on(&n1, 3).await {
+            converged = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        converged,
+        "node 1 converges on the redelivered identity state"
+    );
+}
+
 /// Applies `command` on this server's partition `p`.
 async fn apply_on_partition(server: &ServerImpl, p: u64, command: Command) {
     server

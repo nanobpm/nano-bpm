@@ -2105,6 +2105,11 @@ pub struct ServerImpl {
     /// an identical retry (which emits no events) cannot return success while a
     /// cancelled predecessor's fan-out of the same definition is still running.
     deploy_pipeline: Arc<tokio::sync::Mutex<()>>,
+    /// Guaranteed non-Raft identity delivery (#2805): the generation of
+    /// partition 0's identity state owed to every peer. Bumped by
+    /// [`ServerImpl::request_identity_sync`]; the single pump it starts
+    /// redelivers the CURRENT whole state until every peer acknowledges.
+    identity_sync: Arc<IdentitySyncPump>,
     /// When each owed resource-deletion fence release was first seen durably
     /// committed in partition 0's outbox (#2486), for the release-delay
     /// metric. Leader-local and advisory only: it never gates delivery.
@@ -3218,6 +3223,7 @@ impl ServerImpl {
             jobs_available: Arc::new(tokio::sync::Notify::new()),
             dispatch_wake: Arc::new(tokio::sync::Notify::new()),
             deploy_pipeline: Arc::new(tokio::sync::Mutex::new(())),
+            identity_sync: Arc::new(IdentitySyncPump::default()),
             release_owed_since: Arc::new(std::sync::Mutex::new(ReleaseDelayTracker::default())),
             release_drain: Arc::new(tokio::sync::Mutex::new(())),
             deployment_log_reconcile: Arc::new(DeploymentLogReconcile::default()),
@@ -3825,22 +3831,148 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
     // The enforcement policy (#2827) rides its own record after the sync
     // (`IdentityState::sync_records`), so the seed reaches a binary that
     // predates it as an unknown variant (fail closed), never a dropped field.
-    if state.staged_identity_ever_used || !state.identity.is_unused() {
-        seeded.extend(
-            state
-                .identity
-                .sync_records()
-                .into_iter()
-                // #2803: a sync's revision rides inside the synced state, so
-                // a seed captured before a later change is skipped as stale.
-                .map(|record| Event::IdentityChanged {
-                    record,
-                    revision: 0,
-                }),
-        );
-    }
+    seeded.extend(identity_sync_events(state));
     seeded
 }
+
+/// The startup seed a node broadcasts to its PEERS (#2805). Under Raft it is
+/// the whole replication seed. Without Raft identity records are left out:
+/// an out-of-log seed is unguarded by the pump's ordering and may land
+/// after a later change, so identity reaches peers only through the
+/// guarded identity pump ([`ServerImpl::deliver_identity_sync`]).
+fn peer_seed_events(state: &nanobpmn_engine_core::State, raft: bool) -> Vec<Event> {
+    let mut events = deployment_replication_events_from_state(state);
+    if !raft {
+        let identity = identity_sync_events(state).len();
+        events.truncate(events.len().saturating_sub(identity));
+    }
+    events
+}
+
+/// Partition 0's whole identity state as the install records that bring
+/// another partition to it (empty while identity was never used): the
+/// single derivation shared by the startup seed and the non-Raft identity
+/// pump (#2805).
+fn identity_sync_events(state: &nanobpmn_engine_core::State) -> Vec<Event> {
+    if !(state.staged_identity_ever_used || !state.identity.is_unused()) {
+        return Vec::new();
+    }
+    state
+        .identity
+        .sync_records()
+        .into_iter()
+        // #2803: a sync's revision rides inside the synced state, so
+        // a seed captured before a later change is skipped as stale.
+        .map(|record| Event::IdentityChanged {
+            record,
+            revision: 0,
+        })
+        .collect()
+}
+
+/// State of the non-Raft identity delivery pump (#2805).
+#[derive(Debug)]
+struct IdentitySyncPump {
+    /// Generation of the identity state owed to the peers (0 = nothing).
+    owed: tokio::sync::watch::Sender<u64>,
+    /// Whether the single pump task was started.
+    started: std::sync::atomic::AtomicBool,
+}
+
+impl Default for IdentitySyncPump {
+    fn default() -> Self {
+        Self {
+            owed: tokio::sync::watch::Sender::new(0),
+            started: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+/// Pause between redelivery passes of the identity pump (#2805).
+const IDENTITY_SYNC_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Ceiling of the identity pump's exponential redelivery backoff (#2805),
+/// so a permanently unreachable peer is retried at a bounded, low rate.
+const IDENTITY_SYNC_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Backoff before redelivery pass `failed_passes` (1-based) of the
+/// identity pump: `IDENTITY_SYNC_RETRY` doubled per consecutive failed
+/// pass, saturating at `IDENTITY_SYNC_RETRY_MAX`.
+fn identity_sync_backoff(failed_passes: u32) -> std::time::Duration {
+    let shift = failed_passes.saturating_sub(1).min(16);
+    IDENTITY_SYNC_RETRY
+        .saturating_mul(1u32 << shift)
+        .min(IDENTITY_SYNC_RETRY_MAX)
+}
+
+#[cfg(test)]
+mod identity_sync_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_from_retry_and_saturates_at_max() {
+        assert_eq!(identity_sync_backoff(0), IDENTITY_SYNC_RETRY);
+        assert_eq!(identity_sync_backoff(1), IDENTITY_SYNC_RETRY);
+        assert_eq!(identity_sync_backoff(2), IDENTITY_SYNC_RETRY * 2);
+        assert_eq!(identity_sync_backoff(3), IDENTITY_SYNC_RETRY * 4);
+        assert_eq!(identity_sync_backoff(10), IDENTITY_SYNC_RETRY_MAX);
+        assert_eq!(identity_sync_backoff(u32::MAX), IDENTITY_SYNC_RETRY_MAX);
+        // A permanently-down peer is retried far less often than every
+        // attempt limit, so the pump never dominates the node.
+        assert!(IDENTITY_SYNC_RETRY_MAX > IDENTITY_SYNC_ATTEMPT_LIMIT * 4);
+    }
+}
+
+/// Whether a failed identity install proves the used link's socket is dead or
+/// stalled, so it must be retired and the next pass redials (#2805 review).
+/// `NotSent` never reached the socket (lane down or queue admission failed),
+/// so it says nothing about the socket itself.
+fn identity_sync_retires_link(error: &nano_server_raft::peer::PeerError) -> bool {
+    use nano_server_raft::peer::PeerError;
+    match error {
+        PeerError::Timeout | PeerError::Closed => true,
+        PeerError::Connect(_) | PeerError::NotSent => false,
+    }
+}
+
+/// Whether a peer's reply to an identity redelivery acknowledges it
+/// (#2805): only a 200 install does. Any other status (e.g. 503 from a
+/// fenced partition or a non-durable install) keeps the peer pending.
+fn identity_sync_reply_outcome(status: u16) -> Result<(), String> {
+    if status == 200 {
+        Ok(())
+    } else {
+        Err(format!(
+            "peer rejected identity install with status {status}"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod identity_sync_reply_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_200_install_acknowledges() {
+        assert!(identity_sync_reply_outcome(200).is_ok());
+        for status in [400, 409, 500, 503] {
+            assert!(identity_sync_reply_outcome(status).is_err(), "{status}");
+        }
+    }
+
+    #[test]
+    fn only_a_dead_or_stalled_socket_retires_the_link() {
+        use nano_server_raft::peer::PeerError;
+        assert!(identity_sync_retires_link(&PeerError::Timeout));
+        assert!(identity_sync_retires_link(&PeerError::Closed));
+        assert!(!identity_sync_retires_link(&PeerError::NotSent));
+        assert!(!identity_sync_retires_link(&PeerError::Connect("x".into())));
+    }
+}
+
+/// Bounds one identity redelivery to one peer (#2805), including how long
+/// a mixed-version dial may hold `deploy_pipeline`.
+const IDENTITY_SYNC_ATTEMPT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Inline passes of the per-partition resource-deletion fan-out (#1954)
 /// before the remaining partitions are handed to the detached retry loop.
@@ -22159,7 +22291,7 @@ impl ServerImpl {
             // #2803: decided under the pipeline lock, so no proposal queued
             // behind a stamped one carries a stale decision.
             let stamp_revisions = owner
-                .identity_stamp_decision()
+                .identity_stamp_decision(identity_command_removes(&command))
                 .await
                 .map_err(|(status, message)| (status, message, None))?;
             let applied = nano_server_storage::caller_scope::scope(
@@ -22203,6 +22335,13 @@ impl ServerImpl {
             if owner.deploys_through_raft() {
                 owner.install_through_partition_logs(&events).await;
             } else {
+                // #2805: the broadcast is single-shot; a peer that missed it
+                // gets partition 0's current state until it acknowledges.
+                // Owed before the fallible fan-out below: partition 0 has
+                // committed, so a panicking sibling `with` must not skip the
+                // wake-up. The pump waits on `deploy_pipeline`, which this
+                // task holds, so ordering is unchanged.
+                owner.request_identity_sync();
                 owner.replicate_deployment(&events).await;
                 owner.install_into_raft_replicas(&events).await;
                 owner.broadcast_deployment(&events, None).await;
@@ -22236,8 +22375,11 @@ impl ServerImpl {
     /// requiring the feature), an unreachable or legacy peer refuses the
     /// command 503 rather than falling back to revision 0, which an earlier
     /// sync at the same revision could undo. Unknown latch state also fails
-    /// closed. Call under `deploy_pipeline`.
-    async fn identity_stamp_decision(&self) -> Result<bool, (u16, String)> {
+    /// closed. An unstamped REMOVAL (`removes`) is refused outright while
+    /// any peer lacks the feature (#2805, fail closed): a legacy receiver has
+    /// no revision guard, so a delayed sync could resurrect what it removes.
+    /// Call under `deploy_pipeline`.
+    async fn identity_stamp_decision(&self, removes: bool) -> Result<bool, (u16, String)> {
         let feature = nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION;
         let supported = self.peers.all_peers_support(feature).await;
         if supported {
@@ -22271,7 +22413,30 @@ impl ServerImpl {
                 None => None,
             }
         };
-        identity_stamp_kernel(supported, latched, barrier_ok)
+        match identity_stamp_kernel(supported, latched, barrier_ok, removes) {
+            Ok(stamp) => Ok(stamp),
+            Err((status, msg)) => {
+                let lacking = self.peers_lacking_identity_revision().await;
+                Err((
+                    status,
+                    format!("{msg} (peers still needing upgrade: {lacking})"),
+                ))
+            }
+        }
+    }
+
+    /// Comma-separated ids of the peers whose cached link does not advertise
+    /// `identity-revision-v1` (no link counts as lacking). Never dials.
+    async fn peers_lacking_identity_revision(&self) -> String {
+        let feature = nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION;
+        let topology = self.engine.topology();
+        let mut lacking = Vec::new();
+        for node in 0..topology.num_nodes() {
+            if node != topology.node_id && !self.peers.peer_advertises(node, feature).await {
+                lacking.push(format!("node {node}"));
+            }
+        }
+        lacking.join(", ")
     }
 
     /// Rolling-upgrade gate of identity (#2701, ADR 0071): an identity
@@ -24615,6 +24780,193 @@ impl ServerImpl {
         }
     }
 
+    /// Owes every peer partition 0's current identity state (#2805) and
+    /// starts the single delivery pump on first use. Without Raft there is
+    /// no log to reconcile from, so the pump redelivers the whole state —
+    /// read fresh, under `deploy_pipeline`, so it is ordered with every live
+    /// copy — until each peer acknowledges. Revision-guarded install
+    /// (#2803) makes a redelivered sync idempotent. A no-op without peers.
+    fn request_identity_sync(&self) {
+        if !self.peers.has_peers() {
+            return;
+        }
+        self.identity_sync
+            .owed
+            .send_modify(|g| *g = g.wrapping_add(1));
+        if self
+            .identity_sync
+            .started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let server = self.clone();
+        tokio::spawn(nano_server_storage::caller_scope::internal(async move {
+            server.identity_sync_pump().await;
+        }));
+    }
+
+    /// The body of the identity pump (#2805): for each owed generation,
+    /// delivers to every peer until all acknowledge; a newer generation
+    /// restarts the round, so every peer ends on the latest state.
+    async fn identity_sync_pump(&self) {
+        let mut owed = self.identity_sync.owed.subscribe();
+        let topology = self.engine.topology().clone();
+        loop {
+            owed.borrow_and_update();
+            let mut pending: Vec<u32> = (0..topology.num_nodes())
+                .filter(|n| *n != topology.node_id)
+                .collect();
+            let mut warned = false;
+            let mut failed_passes: u32 = 0;
+            while !pending.is_empty() {
+                let mut still = Vec::new();
+                for node in pending {
+                    if let Err(e) = self.deliver_identity_sync(node).await {
+                        if !warned {
+                            tracing::warn!("identity sync to node {node} failed: {e}; retrying");
+                            warned = true;
+                        }
+                        still.push(node);
+                    }
+                }
+                pending = still;
+                if owed.has_changed().unwrap_or(false) {
+                    // A newer state is owed to every peer: restart the round.
+                    pending = (0..topology.num_nodes())
+                        .filter(|n| *n != topology.node_id)
+                        .collect();
+                    owed.borrow_and_update();
+                    failed_passes = 0;
+                    continue;
+                }
+                if !pending.is_empty() {
+                    failed_passes = failed_passes.saturating_add(1);
+                    // Back off, but wake early when a newer state is owed.
+                    match tokio::time::timeout(identity_sync_backoff(failed_passes), owed.changed())
+                        .await
+                    {
+                        // `changed()` marked the newer generation seen:
+                        // restart the round for it here.
+                        Ok(Ok(())) => {
+                            pending = (0..topology.num_nodes())
+                                .filter(|n| *n != topology.node_id)
+                                .collect();
+                            failed_passes = 0;
+                        }
+                        Ok(Err(_)) => return,
+                        Err(_) => {}
+                    }
+                }
+            }
+            if owed.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// One bounded delivery of partition 0's current identity state to
+    /// `node` (#2805). The state is snapshotted under `deploy_pipeline`
+    /// (ordered with every live copy). Once revisions are required the lock
+    /// is released before the dial, so an unreachable peer never stalls
+    /// deploys; a stale sync landing after a newer copy is a no-op on the
+    /// receiver (revision guard, #2803). Otherwise the dial stays ordered. `Ok` when acknowledged or
+    /// when nothing is owed (identity unused, partition 0 not local, or
+    /// deployments now go through Raft, whose logs reconcile instead).
+    async fn deliver_identity_sync(&self, node: u32) -> Result<(), String> {
+        let _serial = self.deploy_pipeline.clone().lock_owned().await;
+        if self.deploys_through_raft() {
+            return Ok(());
+        }
+        let Some(handle) = self.engine_handle_for(0) else {
+            return Ok(());
+        };
+        // Bounded and fallible: a stalled engine actor must not hold
+        // `deploy_pipeline` indefinitely, and a dead one must fail this pass
+        // (the pump retries) rather than panic and end the only pump.
+        let read = handle.try_with(|journal| {
+            let engine = journal.engine();
+            (
+                identity_sync_events(engine.state()),
+                engine.identity_revision_required(),
+            )
+        });
+        let (events, revision_required) =
+            match tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, read).await {
+                Ok(Some(snapshot)) => snapshot,
+                Ok(None) => return Err("partition 0 engine actor is not running".to_string()),
+                Err(_) => {
+                    return Err(format!(
+                        "identity snapshot read timed out after {IDENTITY_SYNC_ATTEMPT_LIMIT:?}"
+                    ));
+                }
+            };
+        if events.is_empty() {
+            return Ok(());
+        }
+        // Release the lock before the dial only when every peer guards
+        // installs by revision (#2803), so a late stale sync is a no-op. In
+        // mixed-version mode an unstamped peer would accept it and restore a
+        // deleted identity, so the dial stays ordered under the lock there
+        // (bounded by `IDENTITY_SYNC_ATTEMPT_LIMIT`).
+        let _serial = if revision_required {
+            drop(_serial);
+            None
+        } else {
+            Some(_serial)
+        };
+        // The link this attempt used, so a transport error or an outer
+        // timeout retires exactly it (`drop_link_if_same`, as
+        // `forward_route_subscription` does): a connected-but-stalled link left
+        // cached would be reused by every retry and never converge.
+        let mut used: Option<nano_server_raft::peer::PeerLink> = None;
+        let attempt = async {
+            // #2803: a peer that would decode revisions away is refused by
+            // the dial itself once the requirement is latched.
+            if revision_required {
+                self.peers
+                    .require_feature(nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION)
+                    .await;
+            }
+            let link = self.peers.link(node).await.map_err(|e| e.to_string())?;
+            used = Some(link.clone());
+            // #2805 (fail closed): only a stamped snapshot is sent, and only
+            // to a peer that guards installs by revision. An unstamped one
+            // (mixed-version cluster) installs at revision 0, so a timed-out
+            // copy landing late could overwrite a newer change on ANY peer;
+            // identity waits until every peer is upgraded and stamping starts.
+            if !identity_sync_peer_allowed(
+                revision_required,
+                link.supports(nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION),
+            ) {
+                return Err(format!(
+                    "identity sync to node {node} refused: the snapshot is unstamped or the \
+                     peer lacks identity-revision-v1; upgrade every peer to sync identity state"
+                ));
+            }
+            let reply = match link.install_deployment(events, None).await {
+                Ok(reply) => reply,
+                Err(e) => {
+                    if identity_sync_retires_link(&e) {
+                        self.peers.drop_link_if_same(node, &link).await;
+                    }
+                    return Err(e.to_string());
+                }
+            };
+            identity_sync_reply_outcome(reply.status)
+        };
+        let outcome = tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, attempt).await;
+        match outcome {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                if let Some(link) = used.as_ref() {
+                    self.peers.drop_link_if_same(node, link).await;
+                }
+                Err(format!("timed out after {IDENTITY_SYNC_ATTEMPT_LIMIT:?}"))
+            }
+        }
+    }
+
     /// Re-latches, before a startup seed is sent, the peer requirements the
     /// recovered state depends on (#2803 review): identity revisions first,
     /// so a peer lacking `identity-revision-v1` is never dialled for a seed.
@@ -24639,6 +24991,12 @@ impl ServerImpl {
         if !self.peers.has_peers() || !self.engine.topology().is_local(0) {
             return;
         }
+        // #2805: the seed below is captured once, possibly before identity
+        // initialization commits; without Raft the identity pump keeps the
+        // peers on partition 0's CURRENT identity state instead.
+        if !raft_enabled() {
+            self.request_identity_sync();
+        }
         let server = self.clone();
         tokio::spawn(async move {
             let (events, revision_required): (Vec<Event>, bool) = server
@@ -24646,7 +25004,7 @@ impl ServerImpl {
                 .deploy_partition()
                 .with(|journal| {
                     (
-                        deployment_replication_events(journal),
+                        peer_seed_events(journal.engine().state(), raft_enabled()),
                         journal.engine().identity_revision_required(),
                     )
                 })
@@ -42216,20 +42574,68 @@ fn decision_history_batch_items(holders: &DecisionHistoryHolders) -> Vec<BatchIt
 /// `barrier_ok` is whether partition 0's read barrier proved the latch read
 /// reflects every committed entry (always `true` off the Raft path). An
 /// unset latch read before the barrier is unknown, so it fails closed.
+/// `removes` marks a command that deletes or revokes identity state: an
+/// unstamped one is refused while any peer lacks revisions (#2805).
 fn identity_stamp_kernel(
     supported: bool,
     latched: Option<bool>,
     barrier_ok: bool,
+    removes: bool,
 ) -> Result<bool, (u16, String)> {
-    match (supported, latched, barrier_ok) {
-        (true, _, _) => Ok(true),
-        (false, Some(false), true) => Ok(false),
-        (false, _, _) => Err((
+    match (supported, latched, barrier_ok, removes) {
+        (true, _, _, _) => Ok(true),
+        (false, Some(false), true, false) => Ok(false),
+        (false, Some(false), true, true) => Err((
+            503,
+            "identity deletes are refused while a peer lacks identity-revision-v1: a legacy \
+             peer could resurrect the deleted state; upgrade every peer, then retry"
+                .to_string(),
+        )),
+        (false, _, _, _) => Err((
             503,
             "identity revisions are active on partition 0, but a peer is unreachable or \
              lacks identity-revision-v1; retry once every peer is reachable"
                 .to_string(),
         )),
+    }
+}
+
+/// Whether a non-Raft identity sync may be sent to a peer (#2805, fail
+/// closed): only a STAMPED snapshot (an unstamped one installs at revision 0,
+/// so a timed-out copy landing late on any receiver could overwrite a newer
+/// change) and only to a peer that guards installs by revision.
+fn identity_sync_peer_allowed(snapshot_stamped: bool, peer_supports_revisions: bool) -> bool {
+    snapshot_stamped && peer_supports_revisions
+}
+
+/// Whether `command` removes identity state (a delete, or a membership
+/// removal), which an unguarded legacy peer could resurrect (#2805).
+/// Exhaustive so a new command variant must be classified.
+fn identity_command_removes(command: &nanobpmn_engine_core::identity::IdentityCommand) -> bool {
+    use nanobpmn_engine_core::identity::IdentityCommand as C;
+    match command {
+        C::DeleteUser { .. }
+        | C::DeleteGroup { .. }
+        | C::DeleteRole { .. }
+        | C::DeleteTenant { .. }
+        | C::DeleteMappingRule { .. }
+        | C::DeleteAuthorization { .. }
+        | C::RemoveMember(_) => true,
+        C::CreateUser { .. }
+        | C::UpdateUser { .. }
+        | C::CreateGroup { .. }
+        | C::UpdateGroup { .. }
+        | C::CreateRole { .. }
+        | C::UpdateRole { .. }
+        | C::CreateTenant { .. }
+        | C::UpdateTenant { .. }
+        | C::CreateMappingRule { .. }
+        | C::UpdateMappingRule { .. }
+        | C::CreateAuthorization(_)
+        | C::UpdateAuthorization { .. }
+        | C::AddMember(_)
+        | C::Initialize(_)
+        | C::SetEnforcementPolicy(_) => false,
     }
 }
 
@@ -42239,18 +42645,87 @@ mod identity_stamp_kernel_tests {
 
     #[test]
     fn stamping_is_one_way_once_latched() {
-        assert_eq!(identity_stamp_kernel(true, Some(false), true), Ok(true));
-        assert_eq!(identity_stamp_kernel(true, None, false), Ok(true));
-        assert_eq!(identity_stamp_kernel(false, Some(false), true), Ok(false));
+        assert_eq!(
+            identity_stamp_kernel(true, Some(false), true, false),
+            Ok(true)
+        );
+        assert_eq!(identity_stamp_kernel(true, None, false, false), Ok(true));
+        assert_eq!(
+            identity_stamp_kernel(false, Some(false), true, false),
+            Ok(false)
+        );
         // Latched (or unknown) and a peer unreachable: refuse, never revision 0.
         assert_eq!(
-            identity_stamp_kernel(false, Some(true), true).map_err(|e| e.0),
+            identity_stamp_kernel(false, Some(true), true, false).map_err(|e| e.0),
             Err(503)
         );
         assert_eq!(
-            identity_stamp_kernel(false, None, true).map_err(|e| e.0),
+            identity_stamp_kernel(false, None, true, false).map_err(|e| e.0),
             Err(503)
         );
+    }
+
+    /// #2805 mixed-version: a delete is refused 503 while any peer lacks
+    /// identity-revision-v1, and the sync is never sent to a legacy peer,
+    /// so a delayed unguarded sync cannot resurrect it. Non-removals still
+    /// proceed unstamped; once every peer supports revisions, deletes stamp.
+    #[test]
+    fn mixed_version_delete_and_sync_fail_closed() {
+        assert_eq!(
+            identity_stamp_kernel(false, Some(false), true, true).map_err(|e| e.0),
+            Err(503)
+        );
+        assert_eq!(
+            identity_stamp_kernel(false, Some(false), true, false),
+            Ok(false)
+        );
+        assert_eq!(
+            identity_stamp_kernel(true, Some(false), true, true),
+            Ok(true)
+        );
+        assert!(!super::identity_sync_peer_allowed(true, false));
+        assert!(!super::identity_sync_peer_allowed(false, true));
+        assert!(!super::identity_sync_peer_allowed(false, false));
+        assert!(super::identity_sync_peer_allowed(true, true));
+    }
+
+    /// #2805: without Raft the peer startup seed carries no identity record
+    /// (delivery is left to the guarded pump); under Raft it keeps them.
+    #[test]
+    fn peer_seed_excludes_identity_without_raft() {
+        let state = nanobpmn_engine_core::State {
+            staged_identity_ever_used: true,
+            ..Default::default()
+        };
+        let identity = super::identity_sync_events(&state);
+        assert!(!identity.is_empty(), "test needs identity records");
+        let is_identity = |e: &super::Event| matches!(e, super::Event::IdentityChanged { .. });
+        let without = super::peer_seed_events(&state, false);
+        assert!(!without.iter().any(is_identity));
+        assert_eq!(
+            without.len() + identity.len(),
+            super::deployment_replication_events_from_state(&state).len()
+        );
+        assert!(
+            super::peer_seed_events(&state, true)
+                .iter()
+                .any(is_identity)
+        );
+    }
+
+    #[test]
+    fn removals_are_classified() {
+        use nanobpmn_engine_core::identity::IdentityCommand as C;
+        let user = || "u".to_string();
+        assert!(super::identity_command_removes(&C::DeleteUser {
+            username: user()
+        }));
+        assert!(!super::identity_command_removes(&C::UpdateUser {
+            username: user(),
+            name: None,
+            email: None,
+            password_hash: None,
+        }));
     }
 
     /// #2803 review: an unset latch read by a new partition-0 leader before
@@ -42259,7 +42734,7 @@ mod identity_stamp_kernel_tests {
     #[test]
     fn unset_latch_without_read_barrier_fails_closed() {
         assert_eq!(
-            identity_stamp_kernel(false, Some(false), false).map_err(|e| e.0),
+            identity_stamp_kernel(false, Some(false), false, false).map_err(|e| e.0),
             Err(503)
         );
     }
