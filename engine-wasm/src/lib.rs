@@ -2673,7 +2673,13 @@ mod tests {
     #[test]
     fn replay_events_restores_the_unbounded_fanout_of_new() {
         let fresh = TestEngine::new();
-        assert_eq!(fresh.engine.fanout_bounds(), (usize::MAX, u64::MAX));
+        assert_eq!(
+            fresh.engine.fanout_bounds(),
+            (
+                usize::MAX,
+                nanobpmn_engine_core::UNBOUNDED_FANOUT_BYTE_BUDGET
+            )
+        );
         let mut replayed = TestEngine::new();
         replayed.replay_events(&fresh.events().unwrap()).unwrap();
         assert_eq!(

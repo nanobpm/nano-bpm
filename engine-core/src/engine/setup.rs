@@ -36,7 +36,7 @@ impl Engine {
     /// driver in step (#2584 review).
     pub fn unbound_fanout(&mut self) {
         self.set_fanout_cap(usize::MAX);
-        self.set_fanout_byte_budget(u64::MAX);
+        self.set_fanout_byte_budget(super::fanout::UNBOUNDED_FANOUT_BYTE_BUDGET);
     }
 
     /// The fan-out bounds the next command runs under: `(recipient cap,

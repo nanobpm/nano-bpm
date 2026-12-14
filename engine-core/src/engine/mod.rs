@@ -87,7 +87,10 @@ use command::{
 use debug::Paused;
 pub use debug::{BreakCondition, DebugSession};
 use event_subprocess::sorted_referenced_vars;
-pub use fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND;
+pub use fanout::{
+    ENTRY_OUTPUT_AMPLIFICATION, LEGACY_FANOUT_BYTE_BUDGET, MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
+    UNBOUNDED_FANOUT_BYTE_BUDGET,
+};
 pub use fanout_budget::MAX_FANOUT_PER_COMMAND;
 pub(crate) use incidents::IoMappingFailure;
 pub use jobs::LEASE_DIGEST_WORKER;

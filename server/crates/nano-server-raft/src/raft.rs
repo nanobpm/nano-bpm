@@ -1108,7 +1108,7 @@ pub fn fanout_byte_budget_for(fanout_byte_bounds: bool) -> u64 {
     if fanout_byte_bounds {
         nanobpmn_engine_core::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND
     } else {
-        u64::MAX
+        nanobpmn_engine_core::LEGACY_FANOUT_BYTE_BUDGET
     }
 }
 
@@ -17358,7 +17358,10 @@ mod tests {
             );
             let back: ReplicatedCommand = serde_json::from_str(&unmarked).unwrap();
             assert!(!back.fanout_byte_bounds);
-            assert_eq!(back.fanout_byte_budget(), u64::MAX);
+            assert_eq!(
+                back.fanout_byte_budget(),
+                nanobpmn_engine_core::LEGACY_FANOUT_BYTE_BUDGET
+            );
             let unmarked_bytes = entry.approx_bytes();
             entry.enable_fanout_byte_bounds();
             let marked = serde_json::to_string(&entry).unwrap();

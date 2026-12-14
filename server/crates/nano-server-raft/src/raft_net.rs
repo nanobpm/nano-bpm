@@ -119,7 +119,9 @@ const MIN_RPC_PAYLOAD_BYTES: usize = 64 * 1024;
 /// byte-bounded continuations are tracked as a follow-up. This clamp closes
 /// the configuration drift surface only (a raised `NANOBPMN_RAFT_MAX_RPC_BYTES`
 /// no longer raises the admitted entry size past the frame-derived bound).
-pub const ENTRY_OUTPUT_AMPLIFICATION: u64 = 8;
+/// Defined once in engine-core, which also derives the fan-out byte budget
+/// from it (#2584 review r4908026997).
+pub use nanobpmn_engine_core::ENTRY_OUTPUT_AMPLIFICATION;
 
 /// Largest serialized Raft entry whose amplified output still fits one
 /// atomic journal frame. Derived from the single frame cap.

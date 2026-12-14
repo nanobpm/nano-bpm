@@ -19,13 +19,30 @@ use crate::event::Event;
 use crate::model::{ElementId, Value};
 use crate::state::{self, Key, ProcessInstanceState};
 
-/// The journal bytes one fan-out chunk may emit (#2584): an eighth of the
-/// atomic journal frame, the same share the Raft admission bound
-/// (`nano-server-raft`'s `ENTRY_OUTPUT_AMPLIFICATION`) leaves each command
-/// of an entry, so a byte-chunked broadcast never needs more than its share
-/// of the entry's frame.
+/// Output amplification bound (#2427/#2584): the journal bytes one applied
+/// Raft entry may emit, as a multiple of the entry's serialized bytes. The
+/// single source for both the Raft admission bound (`nano-server-raft`
+/// derives its frame-derived entry cap from it) and the fan-out byte budget
+/// below, so the two cannot drift apart.
+pub const ENTRY_OUTPUT_AMPLIFICATION: u64 = 8;
+
+/// The journal bytes one fan-out chunk may emit (#2584): the share of the
+/// atomic journal frame the Raft admission bound
+/// ([`ENTRY_OUTPUT_AMPLIFICATION`]) leaves each command of an entry, so a
+/// byte-chunked broadcast never needs more than its share of the frame.
 pub const MAX_FANOUT_EMITTED_BYTES_PER_COMMAND: u64 =
-    super::install_stage::MAX_ATOMIC_FRAME_BYTES / 8;
+    super::install_stage::MAX_ATOMIC_FRAME_BYTES / ENTRY_OUTPUT_AMPLIFICATION;
+
+/// The byte budget marking an entry a pre-#2584 leader wrote: replayed with
+/// that release's exact signal-delivery order (every recipient triggered
+/// first). Only the Raft apply loop sets it, for unstamped entries.
+pub const LEGACY_FANOUT_BYTE_BUDGET: u64 = u64::MAX;
+
+/// The byte budget tickless drivers run under ([`Engine::unbound_fanout`]):
+/// effectively unbounded, but distinct from [`LEGACY_FANOUT_BYTE_BUDGET`] so
+/// simulators deliver signals in the same order as an upgraded server
+/// (#2584 review r4907687236).
+pub const UNBOUNDED_FANOUT_BYTE_BUDGET: u64 = u64::MAX - 1;
 
 const _: () = assert!(
     MAX_FANOUT_EMITTED_BYTES_PER_COMMAND > 0
@@ -246,7 +263,7 @@ impl Engine {
             // buffered).
             return self.clear_fanout(log, signal_key);
         };
-        if self.fanout_byte_budget != u64::MAX {
+        if self.fanout_byte_budget != LEGACY_FANOUT_BYTE_BUDGET {
             // #2584: byte-bounded. The recipients are delivered one at a time
             // at quiescence, each drained to completion (downstream steps
             // included) before the next, and the command's ACTUAL emitted
@@ -1269,13 +1286,32 @@ pub(super) struct PendingSignalDelivery {
 /// journals nothing, so there is no frame to bound: every record measures
 /// zero bytes. (One function with a gated block, not a `not(feature)` twin:
 /// the clippy matrix lints only the `serde` build, #1368.)
+/// A writer that only counts (saturating) the bytes written to it.
+#[cfg(feature = "serde")]
+struct CountingSink(u64);
+
+#[cfg(feature = "serde")]
+impl std::io::Write for CountingSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(crate) fn journal_bytes(events: &[Event]) -> u64 {
     let total = 0u64;
     #[cfg(feature = "serde")]
     let total = {
         let mut total = total;
         for event in events {
-            let body = serde_json::to_vec(event).map_or(u64::MAX, |v| v.len() as u64);
+            // Count through a sink rather than allocating the body (#2584
+            // review r4908027016).
+            let mut sink = CountingSink(0);
+            let body = serde_json::to_writer(&mut sink, event).map_or(u64::MAX, |()| sink.0);
             total = total
                 .saturating_add(body)
                 .saturating_add(super::install_stage::STAGED_INSTALL_RECORD_OVERHEAD_BYTES);

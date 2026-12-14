@@ -523,6 +523,25 @@ fn below_the_byte_budget_the_broadcast_is_one_command() {
 /// would still correlate.
 #[test]
 fn a_signal_recipient_that_ends_a_parent_cancels_its_child_before_the_next_recipient() {
+    let mut engine = Engine::new();
+    engine.set_fanout_byte_budget(u64::MAX / 4);
+    assert_parent_end_cancels_child_before_next_recipient(engine);
+}
+
+/// #2584 review r4907687236: tickless drivers (wasm `TestEngine`, processos
+/// simulators) must deliver signals with the SAME semantics as an upgraded
+/// server, not the legacy trigger-all-first order reserved for entries a
+/// pre-#2584 leader wrote.
+#[test]
+fn unbounded_fanout_delivers_signals_like_an_upgraded_server() {
+    assert_ne!(
+        crate::UNBOUNDED_FANOUT_BYTE_BUDGET,
+        crate::LEGACY_FANOUT_BYTE_BUDGET
+    );
+    assert_parent_end_cancels_child_before_next_recipient(Engine::new_unbounded_fanout());
+}
+
+fn assert_parent_end_cancels_child_before_next_recipient(mut engine: Engine) {
     // parent: start -> fork -+-> stop_wait (signal) -> stop (terminate end)
     //                        +-> call (child)
     // child:  start -> cw (signal) -> work
@@ -550,8 +569,6 @@ fn a_signal_recipient_that_ends_a_parent_cancels_its_child_before_the_next_recip
         .connect("work", "ce")
         .build()
         .unwrap();
-    let mut engine = Engine::new();
-    engine.set_fanout_byte_budget(u64::MAX / 4);
     for def in [parent, child] {
         engine.apply_command(Command::DeployProcess(def)).unwrap();
     }
