@@ -35,13 +35,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Same key / restore-keys as the nano-bernd-jvm job in ci.yml.
+      - name: Maven version for the cache key
+        id: mvnver
+        run: echo "v=$(mvn --version | head -1 | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
       - name: Touch Maven repository cache (nano-bernd)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.m2/repository
-          key: m2-${{ runner.os }}-nano-bernd-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-ok
+          key: m2-${{ runner.os }}-nano-bernd-${{ steps.mvnver.outputs.v }}-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-ok
           restore-keys: |
-            m2-${{ runner.os }}-nano-bernd-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-
+            m2-${{ runner.os }}-nano-bernd-${{ steps.mvnver.outputs.v }}-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-
+            m2-${{ runner.os }}-nano-bernd-${{ steps.mvnver.outputs.v }}-
             m2-${{ runner.os }}-nano-bernd-
       # Same path / key as the formal (tlc) job in ci.yml.
       - name: Touch feel-scala cache

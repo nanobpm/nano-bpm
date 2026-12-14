@@ -118,7 +118,7 @@ test('the keepalive workflow touches the same dependency cache keys ci.yml uses'
   const ka = read('.github/workflows/cache-keepalive.yml');
   assert.match(ka, /schedule:/);
   for (const key of [
-    "key: m2-${{ runner.os }}-nano-bernd-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-ok",
+    "key: m2-${{ runner.os }}-nano-bernd-${{ steps.mvnver.outputs.v }}-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-ok",
     "key: feel-scala-${{ hashFiles('formal/parity/zeebe-pin.json') }}",
   ]) {
     assert.ok(ci.includes(key), `ci.yml lost ${key}`);
@@ -168,4 +168,13 @@ test("no workflow overrides the Maven retry policy from .mvn/maven.config (#3087
 test("cache-keepalive reports usage even when warm-up fails (#3087)", () => {
   const text = read(".github/workflows/cache-keepalive.yml");
   assert.match(text, /- name: Report Actions cache usage\n(?:\s+#.*\n)*\s+if: always\(\)/);
+});
+
+test("zeebe trace checks fall back to a cold build on a cache miss (#3087)", () => {
+  for (const f of [".github/workflows/zeebe-fuzz-nightly.yml", ".github/workflows/zeebe-conformance-nightly.yml"]) {
+    const y = readFileSync(f, "utf8");
+    assert.match(y, /- id: traces-cache\n\s+uses: actions\/cache\/restore@/, f);
+    assert.doesNotMatch(y, /NANO_TRACES_OFFLINE: '1'/, `${f}: unconditional offline fails PRs on a cache miss`);
+    assert.match(y, /NANO_TRACES_OFFLINE: \$\{\{ steps\.traces-cache\.outputs\.cache-hit == 'true' && '1' \|\| '' \}\}/, f);
+  }
 });

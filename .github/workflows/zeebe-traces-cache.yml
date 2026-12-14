@@ -11,8 +11,10 @@
 #
 # Only main writes the cache (#3087): a PR run's cache is scoped to its merge
 # ref and never reused, so off main the cold build is skipped rather than
-# paying (and failing on) a network-bound Maven build. Callers' checks then
-# report the distinct "cache miss" message on a PR that bumps the pin.
+# paying a network-bound Maven build whose result no later run can restore.
+# Callers' checks then fall back to a cold in-job build on a cache miss (they
+# set NANO_TRACES_OFFLINE only on a hit), so a PR never fails because main's
+# entry was evicted or not yet written.
 #
 # No retries: a failed warm is a visible failure of THIS workflow, not of a check.
 

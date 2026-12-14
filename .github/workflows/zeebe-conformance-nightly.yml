@@ -91,9 +91,13 @@ jobs:
       # Maven repository its saved classpath points into (see
       # zeebe-fuzz-nightly.yml for why both).
       # RESTORE-ONLY (#2693): only zeebe-traces-cache.yml warms and saves this
-      # cache, and NANO_TRACES_OFFLINE=1 makes capture.sh fail with a distinct
-      # "cache miss" instead of a cold build that needs Maven Central.
-      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # cache; on a hit NANO_TRACES_OFFLINE=1 keeps capture.sh off the network.
+      # A PR restores main's entry. On a miss (main's entry evicted or not yet
+      # written, #3087) the check must not fail: NANO_TRACES_OFFLINE is set only
+      # on a hit, so a miss falls back to capture.sh's cold clone + build. A
+      # genuine fetch failure on that cold path still fails clearly.
+      - id: traces-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cache/nano-zeebe-traces
@@ -106,7 +110,7 @@ jobs:
       - name: Validate Zeebe traces against ZeebeTokenFlow.tla
         env:
           ZEEBE_TRACES_JAVA_HOME: ${{ env.JAVA_HOME }}
-          NANO_TRACES_OFFLINE: '1'
+          NANO_TRACES_OFFLINE: ${{ steps.traces-cache.outputs.cache-hit == 'true' && '1' || '' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           echo "::notice::bound $BOUND (each finding prints its complete repro: command)"
