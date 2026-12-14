@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { QUEUE_APP_LOGIN, decide, markerFor, queueComment, readRequiredChecks } from "./dependabot-auto-queue.mjs";
+import { QUEUE_APP_LOGIN, decide, markerFor, queueComment, readRequiredChecks, sameJob } from "./dependabot-auto-queue.mjs";
 
 const BOT = "nano-release";
 
@@ -199,4 +199,247 @@ test("a REST-sourced App marker suppresses a second queue comment", () => {
   const pr = green();
   pr.comments = [{ author: { login: "nanobpm-release[bot]" }, body: queueComment(SHA) }];
   assert.equal(decide(pr, required, "nanobpm-release").queue, false);
+});
+
+// #3089: a cancelled superseded workflow run poisoned the decision. Its jobs
+// stay in statusCheckRollup, and a job that exists only in the cancelled run
+// (the unexpanded matrix placeholder `Build ${{ matrix.asset }}`) was never
+// replaced by a newer same-named success, so green PRs sat unqueued. The
+// fixtures are the real "Publish c8ctl binaries" rollup entries of
+// https://github.com/nanobpm/nano-bpm/pull/2784 and
+// https://github.com/nanobpm/nano-bpm/pull/2783.
+const fixture = (n) => JSON.parse(readFileSync(
+  new URL(`./fixtures/dependabot-auto-queue/pr-${n}-publish-runs.json`, import.meta.url), "utf8"));
+
+test("#2784: a cancelled run superseded by a green run of the same workflow does not block", () => {
+  const pr = green();
+  pr.statusCheckRollup.push(...fixture(2784));
+  assert.deepEqual(decide(pr, required, BOT), { queue: true, reason: "all required checks green" });
+});
+
+test("#2783: only the latest run's own cancelled jobs block, not the superseded run's", () => {
+  // The later run was itself cancelled (darwin builds), so the PR stays red,
+  // but the superseded run's placeholder job is no longer what blocks it.
+  const pr = green();
+  pr.statusCheckRollup.push(...fixture(2783));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.doesNotMatch(d.reason, /matrix\.asset/);
+  assert.match(d.reason, /darwin-arm64/);
+});
+
+const job = (run, name, conclusion, status = "COMPLETED") => ({
+  __typename: "CheckRun", workflowName: "Publish", name, status, conclusion,
+  startedAt: "2026-01-01T00:00:00Z",
+  detailsUrl: `https://github.com/o/r/actions/runs/${run}/job/${run}0${name.length}`,
+});
+
+test("guard: a cancelled duplicate run plus a successful run decides queue", () => {
+  const pr = green();
+  pr.statusCheckRollup.push(job(1, "only-in-cancelled", "CANCELLED"), job(1, "build", "CANCELLED"),
+    job(2, "build", "SUCCESS"), job(2, "renamed", "SUCCESS"));
+  assert.equal(decide(pr, required, BOT).queue, true);
+});
+
+for (const [label, later] of [
+  ["the later run failed", [job(2, "build", "FAILURE")]],
+  ["the later run is still running", [job(2, "build", null, "IN_PROGRESS")]],
+  ["the later run was itself cancelled", [job(2, "build", "CANCELLED")]],
+]) {
+  test(`a cancelled run still blocks when ${label}`, () => {
+    const pr = green();
+    pr.statusCheckRollup.push(job(1, "only-in-cancelled", "CANCELLED"), ...later);
+    assert.equal(decide(pr, required, BOT).queue, false);
+  });
+}
+
+test("a green run of another workflow does not supersede a cancelled run", () => {
+  const pr = green();
+  pr.statusCheckRollup.push(job(1, "only-in-cancelled", "CANCELLED"),
+    { ...job(2, "build", "SUCCESS"), workflowName: "Other" });
+  assert.equal(decide(pr, required, BOT).queue, false);
+});
+
+test("an older green run does not supersede a newer cancelled run", () => {
+  const pr = green();
+  pr.statusCheckRollup.push(job(2, "only-in-cancelled", "CANCELLED"), job(1, "build", "SUCCESS"));
+  assert.equal(decide(pr, required, BOT).queue, false);
+});
+
+// #3089: nothing re-evaluated a PR whose last evaluation skipped. The same
+// queue job (and so the same decide()) must also run on a schedule over every
+// open Dependabot PR — shared, not a second implementation.
+test("the queue job also sweeps open Dependabot PRs on a schedule", () => {
+  const wf = readFileSync(new URL("../.github/workflows/dependabot-auto-queue.yml", import.meta.url), "utf8");
+  assert.match(wf, /^ {2}schedule:\s*\n\s*- cron: "[^"]+"/m);
+  const job = wf.slice(wf.indexOf("\n  queue:"), wf.indexOf("\n  rerun-ci:"));
+  const guard = job.slice(job.indexOf("if:"), job.indexOf("runs-on:"));
+  assert.match(guard, /github\.event_name == 'schedule'/);
+  assert.match(job, /gh pr list -R "\$REPO" --author "app\/dependabot" --base main --state open/);
+  assert.equal(wf.match(/node scripts\/dependabot-auto-queue\.mjs/g).length, 1);
+  // Sweep and per-PR runs must serialize in ONE group, or they race past the
+  // per-SHA marker check and both post a queue comment.
+  const groups = [...job.matchAll(/^\s*group:\s*(.+)$/gm)].map((m) => m[1].trim());
+  assert.deepEqual(groups, ["dependabot-auto-queue"]);
+});
+
+test("an older run's late-starting success does not hide the newest run's failure", () => {
+  const pr = green();
+  const at = (c, t) => ({ ...c, startedAt: t });
+  pr.statusCheckRollup.push(
+    at(job(1, "build", "CANCELLED"), "2026-01-01T00:00:00Z"),
+    at(job(2, "build", "SUCCESS"), "2026-01-01T00:10:00Z"),
+    at(job(3, "build", "FAILURE"), "2026-01-01T00:05:00Z"));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.match(d.reason, /failing: build/);
+});
+
+test("a later rerun of an older run id that fails is not hidden by a newer id's success", () => {
+  const pr = green();
+  const at = (c, t) => ({ ...c, startedAt: t });
+  pr.statusCheckRollup.push(
+    at(job(2, "build", "SUCCESS"), "2026-01-01T00:05:00Z"),
+    at(job(1, "build", "FAILURE"), "2026-01-01T00:10:00Z"));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.match(d.reason, /failing: build/);
+});
+
+test("a later rerun of an older run id that passes supersedes a newer id's failure only when orders agree", () => {
+  const pr = green();
+  const at = (c, t) => ({ ...c, startedAt: t });
+  pr.statusCheckRollup.push(
+    at(job(1, "build", "FAILURE"), "2026-01-01T00:00:00Z"),
+    at(job(2, "build", "SUCCESS"), "2026-01-01T00:10:00Z"));
+  assert.equal(decide(pr, required, BOT).queue, true);
+});
+
+// #3089 review: a rerun keeps its original run id, so a later rerun of an
+// older run must not be dropped as "superseded" before recency is judged.
+test("a later rerun of an older run that fails one job and cancels another blocks", () => {
+  const pr = green();
+  const at = (c, t) => ({ ...c, startedAt: t });
+  pr.statusCheckRollup.push(
+    at(job(200, "build", "SUCCESS"), "2026-01-01T00:05:00Z"),
+    at(job(200, "upload", "SUCCESS"), "2026-01-01T00:05:00Z"),
+    at(job(100, "build", "FAILURE"), "2026-01-01T00:10:00Z"),
+    at(job(100, "upload", "CANCELLED"), "2026-01-01T00:10:00Z"));
+  assert.equal(decide(pr, required, BOT).queue, false);
+});
+
+test("a later cancelled-only rerun of an older run is not discarded", () => {
+  const pr = green();
+  const at = (c, t) => ({ ...c, startedAt: t });
+  pr.statusCheckRollup.push(
+    at(job(200, "build", "SUCCESS"), "2026-01-01T00:05:00Z"),
+    at(job(100, "build", "CANCELLED"), "2026-01-01T00:10:00Z"));
+  assert.equal(decide(pr, required, BOT).queue, false);
+});
+
+test("the decision does not depend on rollup entry order (every permutation)", () => {
+  const at = (c, t) => ({ ...c, startedAt: t });
+  const entries = [
+    at(job(1, "build", "FAILURE"), "2026-01-01T00:10:00Z"),
+    at(job(2, "build", "SUCCESS"), "2026-01-01T00:20:00Z"),
+    at(job(3, "build", "SUCCESS"), "2026-01-01T00:05:00Z"),
+  ];
+  const perms = (xs) => xs.length <= 1 ? [xs]
+    : xs.flatMap((x, i) => perms([...xs.slice(0, i), ...xs.slice(i + 1)]).map((p) => [x, ...p]));
+  const results = new Set(perms(entries).map((p) => {
+    const pr = green();
+    pr.statusCheckRollup.push(...p);
+    return JSON.stringify(decide(pr, required, BOT));
+  }));
+  assert.equal(results.size, 1);
+  // Run 2 dominates run 1 (larger id, later start); run 3 is ambiguous with
+  // both but passes, so the kept set is all green.
+  assert.equal(JSON.parse([...results][0]).queue, true);
+});
+
+test("an ambiguous failure is kept regardless of entry order", () => {
+  const at = (c, t) => ({ ...c, startedAt: t });
+  for (const order of [[0, 1], [1, 0]]) {
+    const e = [at(job(1, "build", "FAILURE"), "2026-01-01T00:10:00Z"),
+      at(job(3, "build", "SUCCESS"), "2026-01-01T00:05:00Z")];
+    const pr = green();
+    pr.statusCheckRollup.push(...order.map((i) => e[i]));
+    assert.equal(decide(pr, required, BOT).queue, false);
+  }
+});
+
+test("a staggered later run does not hide a failed rerun of an older run", () => {
+  const pr = green();
+  const at = (c, s, e) => ({ ...c, startedAt: s, completedAt: e });
+  pr.statusCheckRollup.push(
+    at(job(200, "build", "SUCCESS"), "2026-01-01T00:05:00Z", "2026-01-01T00:06:00Z"),
+    at(job(200, "upload", "SUCCESS"), "2026-01-01T00:20:00Z", "2026-01-01T00:21:00Z"),
+    at(job(100, "build", "FAILURE"), "2026-01-01T00:10:00Z", "2026-01-01T00:10:30Z"),
+    at(job(100, "upload", "CANCELLED"), "2026-01-01T00:11:00Z", "2026-01-01T00:11:30Z"));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.match(d.reason, /failing: .*build/);
+});
+
+test("a successful same-id rerun with different job names supersedes the cancelled attempt", () => {
+  const pr = green();
+  const at = (c, s, e) => ({ ...c, startedAt: s, completedAt: e });
+  pr.statusCheckRollup.push(
+    at(job(100, "Build ${{ matrix.asset }}", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+    at(job(100, "Build linux", "SUCCESS"), "2026-01-01T01:00:00Z", "2026-01-01T01:05:00Z"),
+    at(job(100, "Build darwin", "SUCCESS"), "2026-01-01T01:00:00Z", "2026-01-01T01:06:00Z"));
+  assert.deepEqual(decide(pr, required, BOT), { queue: true, reason: "all required checks green" });
+});
+
+test("a failed later attempt of the same run id still blocks", () => {
+  const pr = green();
+  const at = (c, s, e) => ({ ...c, startedAt: s, completedAt: e });
+  pr.statusCheckRollup.push(
+    at(job(100, "Build ${{ matrix.asset }}", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+    at(job(100, "Build linux", "FAILURE"), "2026-01-01T01:00:00Z", "2026-01-01T01:05:00Z"));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.match(d.reason, /failing: Build linux/);
+});
+
+test("a needs-chain job after a cancelled job is the same attempt, not a rerun", () => {
+  const pr = green();
+  const at = (c, s, e) => ({ ...c, startedAt: s, completedAt: e });
+  pr.statusCheckRollup.push(
+    at(job(100, "build", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+    at(job(100, "report", "SUCCESS"), "2026-01-01T00:02:00Z", "2026-01-01T00:03:00Z"));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.match(d.reason, /failing: build/);
+});
+
+test("sameJob matches an unexpanded matrix placeholder to its expansions only", () => {
+  assert.equal(sameJob("Build ${{ matrix.asset }}", "Build linux"), true);
+  assert.equal(sameJob("Build linux", "Build ${{ matrix.asset }}"), true);
+  assert.equal(sameJob("Build ${{ matrix.asset }}", "Report"), false);
+  assert.equal(sameJob("a.b", "axb"), false);
+});
+
+test("a same-id partial rerun keeps an unreplaced failure of the earlier attempt", () => {
+  const pr = green();
+  const at = (c, s, e) => ({ ...c, startedAt: s, completedAt: e });
+  pr.statusCheckRollup.push(
+    at(job(100, "Build linux", "FAILURE"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+    at(job(100, "Build darwin", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+    at(job(100, "Build darwin", "SUCCESS"), "2026-01-01T01:00:00Z", "2026-01-01T01:05:00Z"));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.match(d.reason, /failing: Build linux/);
+});
+
+test("a same-id partial rerun keeps an unreplaced cancellation of the earlier attempt", () => {
+  const pr = green();
+  const at = (c, s, e) => ({ ...c, startedAt: s, completedAt: e });
+  pr.statusCheckRollup.push(
+    at(job(100, "Build linux", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+    at(job(100, "Build darwin", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+    at(job(100, "Build darwin", "SUCCESS"), "2026-01-01T01:00:00Z", "2026-01-01T01:05:00Z"));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.match(d.reason, /failing: Build linux/);
 });
