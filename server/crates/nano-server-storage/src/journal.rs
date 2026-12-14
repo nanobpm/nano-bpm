@@ -5078,7 +5078,6 @@ impl Journal {
         // #2700: the ambient caller, as for every other apply.
         let caller = crate::caller_scope::engine_caller();
         let audited = self.audited_rejection(&command, caller.as_ref());
-        let now = self.engine.now();
         let events = match self
             .engine
             .apply_command_attributed(command, caller.as_ref())
@@ -5086,7 +5085,10 @@ impl Journal {
             Ok(events) => Arc::new(events),
             Err(e) => {
                 if let Some(rejection) = audited {
-                    rejection.record(now);
+                    // The engine's logical clock is the last supplied time
+                    // (zero on a fresh engine), so this node-local entry is
+                    // stamped with wall-clock time instead (#2815).
+                    rejection.record(now_millis());
                 }
                 return Err(e);
             }
@@ -7800,6 +7802,30 @@ mod tests {
             .collect();
         keys.sort_unstable();
         assert_eq!(keys, vec![4242, 4243]);
+    }
+
+    /// #2815 review: a rejection on a fresh journal (engine clock still zero)
+    /// is stamped with wall-clock time, never 1970.
+    #[test]
+    fn a_rejection_on_a_fresh_journal_carries_wall_clock_time() {
+        use nanobpmn_engine_core::CallerClaims;
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(None).unwrap());
+        let mut journal = Journal::in_memory();
+        journal.set_audit_store(Arc::clone(&store));
+        let before = now_millis();
+        crate::caller_scope::run_as(Some(Arc::new(CallerClaims::user("bob"))), || {
+            assert!(
+                journal
+                    .apply_command(Command::cancel_instance(4242))
+                    .is_err()
+            );
+        });
+        let fail = store
+            .audit_logs()
+            .into_iter()
+            .find(|r| r.result == "FAIL")
+            .unwrap();
+        assert!(fail.timestamp_ms >= before, "{fail:?}");
     }
 
     /// #2815 review: a rejected command's `FAIL` entry names the definition

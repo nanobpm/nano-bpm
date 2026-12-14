@@ -235,8 +235,19 @@ fn enrich_from_user_task(conn: &rusqlite::Connection, key: i64) -> rusqlite::Res
 /// definition key, and the instance row is consulted only when it agrees with
 /// that key, so the key and id filters never disagree.
 fn enrich_from_process_instance(conn: &rusqlite::Connection, key: i64) -> rusqlite::Result<()> {
+    enrich_from_instances_in(conn, "main", key)
+}
+
+/// [`enrich_from_process_instance`] over the `process_instances` table of
+/// `schema` (`main`, or the attached `terminal_archive`: an instance pruned
+/// from the live store keeps its definition only there, #2815).
+fn enrich_from_instances_in(
+    conn: &rusqlite::Connection,
+    schema: &str,
+    key: i64,
+) -> rusqlite::Result<()> {
     conn.cexecute(
-        "UPDATE audit_logs SET process_definition_id = \
+        "UPDATE main.audit_logs SET process_definition_id = \
            (SELECT process_id FROM process_definitions \
             WHERE process_definitions.key = audit_logs.process_definition_key) \
          WHERE key = ?1 AND remaining = 0 AND process_definition_id IS NULL \
@@ -244,17 +255,19 @@ fn enrich_from_process_instance(conn: &rusqlite::Connection, key: i64) -> rusqli
         params![key],
     )?;
     conn.cexecute(
-        "UPDATE audit_logs SET \
+        &format!(
+            "UPDATE main.audit_logs SET \
          process_definition_key = COALESCE(process_definition_key, \
-           (SELECT CAST(process_definition_key AS INTEGER) FROM process_instances \
+           (SELECT CAST(process_definition_key AS INTEGER) FROM {schema}.process_instances \
             WHERE process_instances.key = audit_logs.process_instance_key)), \
          process_definition_id = COALESCE(process_definition_id, \
-           (SELECT process_definition_id FROM process_instances \
+           (SELECT process_definition_id FROM {schema}.process_instances \
             WHERE process_instances.key = audit_logs.process_instance_key)) \
          WHERE key = ?1 AND remaining = 0 AND process_instance_key IS NOT NULL \
          AND (process_definition_key IS NULL OR process_definition_key = \
-           (SELECT CAST(process_definition_key AS INTEGER) FROM process_instances \
-            WHERE process_instances.key = audit_logs.process_instance_key))",
+           (SELECT CAST(process_definition_key AS INTEGER) FROM {schema}.process_instances \
+            WHERE process_instances.key = audit_logs.process_instance_key))"
+        ),
         params![key],
     )?;
     Ok(())
@@ -587,6 +600,15 @@ impl ReadStore {
         // write against the pruner's separate connection.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // An instance already pruned from the live store keeps its definition
+        // only in the terminal archive (#2815), so a rejection naming an
+        // instance attaches it (read-only use) to resolve the definition.
+        let archived = facts.process_instance_key.is_some()
+            && facts.process_definition_id.is_none()
+            && match self.archive_path.as_deref() {
+                Some(a) if a.exists() => super::attach_archive(&conn, a).is_ok(),
+                _ => false,
+            };
         let res = (|| -> rusqlite::Result<()> {
             // A persisted counter that only goes up: a FAIL key is never
             // reused, even after the cap or a history deletion drops every
@@ -596,9 +618,15 @@ impl ReadStore {
             insert_entry(&conn, next, d, "FAIL", caller, now_ms, &facts, 0)?;
             enrich_from_user_task(&conn, next as i64)?;
             enrich_from_process_instance(&conn, next as i64)?;
+            if archived {
+                enrich_from_instances_in(&conn, "terminal_archive", next as i64)?;
+            }
             note_insert(&conn, AUDIT_LOG_MAX_ROWS)?;
             Ok(())
         })();
+        if archived {
+            let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+        }
         if let Err(e) = res {
             tracing::warn!(error = %e, "failed to record a rejected command's audit entry");
             return false;
@@ -962,6 +990,70 @@ mod tests {
             .unwrap_or_else(|| panic!("{rows:#?}"));
         assert_eq!(del.facts.process_definition_id.as_deref(), Some("p"));
         assert!(del.facts.process_definition_key.is_some());
+    }
+
+    /// #2815 review: a rejection naming an instance pruned from the live store
+    /// (and evicted from the engine, so no owner definition) resolves its
+    /// definition from the terminal archive.
+    #[test]
+    fn a_rejection_of_an_archived_instance_gets_its_definition() {
+        let (mut engine, mut log) = engine_with_task();
+        let mut piks = Vec::new();
+        for _ in 0..2 {
+            let created = engine.apply_command(Command::create_instance("p")).unwrap();
+            let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+            log.extend(created);
+            log.extend(engine.apply_command(Command::cancel_instance(pik)).unwrap());
+            piks.push(pik);
+        }
+        let path = crate::store::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        export(&store, &log);
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
+        assert!(store.process_instance(piks[0]).is_none(), "evicted");
+        let cmd = Command::cancel_instance(piks[0]);
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("a"), Some(piks[0]), 9));
+        let fail = store
+            .audit_logs()
+            .into_iter()
+            .find(|r| r.result == "FAIL")
+            .unwrap();
+        drop(store);
+        for ext in ["", "sqlite-wal", "sqlite-shm"] {
+            let f = if ext.is_empty() {
+                path.clone()
+            } else {
+                path.with_extension(ext)
+            };
+            std::fs::remove_file(f).ok();
+        }
+        std::fs::remove_file(ReadStore::terminal_archive_path(&path)).ok();
+        assert_eq!(fail.facts.process_definition_id.as_deref(), Some("p"));
+        assert!(fail.facts.process_definition_key.is_some());
+    }
+
+    /// #2815 review: the deployment-export backfill of FAIL definition ids is
+    /// served by a partial index, not a scan of every retained entry.
+    #[test]
+    fn the_definition_backfill_uses_its_partial_index() {
+        let store = ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN UPDATE audit_logs SET process_definition_id = ?2 \
+                 WHERE result = 'FAIL' AND process_definition_key = ?1 \
+                 AND process_definition_id IS NULL",
+            )
+            .unwrap()
+            .query_map(rusqlite::params![1_i64, "x"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("idx_audit_logs_fail_missing_definition")),
+            "{plan:?}"
+        );
     }
 
     /// #2815 adversarial review: an ended instance already evicted to the
