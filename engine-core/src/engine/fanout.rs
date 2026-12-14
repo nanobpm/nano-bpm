@@ -246,6 +246,32 @@ impl Engine {
             // buffered).
             return self.clear_fanout(log, signal_key);
         };
+        if self.fanout_byte_budget != u64::MAX {
+            // #2584: byte-bounded. The recipients are delivered one at a time
+            // at quiescence, each drained to completion (downstream steps
+            // included) before the next, and the command's ACTUAL emitted
+            // bytes are measured before admitting each one; once they reach
+            // the budget the rest are deferred to the continuation
+            // (`deliver_next_signal_recipient`). Measuring, not estimating,
+            // covers every output a recipient can produce (mappings, gateway
+            // outputs, call activities, teardown). Candidates are found
+            // lazily, one past the last taken, so a small budget never scans
+            // the whole count-capped prefix it cannot deliver.
+            self.pending_signal_delivery = Some(Box::new(PendingSignalDelivery {
+                signal_key,
+                signal_name: signal_name.to_owned(),
+                variables: variables.clone(),
+                watermark,
+                scan_from: cursor,
+                remaining: self.fanout_cap.max(1),
+                last_taken: None,
+                delivered: 0,
+                measured_upto: 0,
+                spent: 0,
+                claimed_gateways: BTreeSet::new(),
+            }));
+            return;
+        }
         let lower = cursor.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
         // Collect: matching open subscriptions in key order, at most one past
         // the cap (enough for the kernel to see whether a chunk remains).
@@ -268,30 +294,6 @@ impl Engine {
             .get(chunk.start..chunk.end)
             .map(<[Key]>::to_vec)
             .unwrap_or_default();
-        if self.fanout_byte_budget != u64::MAX {
-            // #2584: byte-bounded. The recipients are delivered one at a time
-            // at quiescence, each drained to completion (downstream steps
-            // included) before the next, and the command's ACTUAL emitted
-            // bytes are measured before admitting each one; once they reach
-            // the budget the rest are deferred to the continuation
-            // (`deliver_next_signal_recipient`). Measuring, not estimating,
-            // covers every output a recipient can produce (mappings, gateway
-            // outputs, call activities, teardown).
-            self.pending_signal_delivery = Some(Box::new(PendingSignalDelivery {
-                signal_key,
-                signal_name: signal_name.to_owned(),
-                variables: variables.clone(),
-                watermark,
-                recipients: this_chunk.into(),
-                next_cursor: chunk.next_cursor,
-                last_taken: None,
-                delivered: 0,
-                measured_upto: 0,
-                spent: 0,
-                claimed_gateways: BTreeSet::new(),
-            }));
-            return;
-        }
         // Unbounded (an entry a pre-#2584 leader wrote, or a tickless
         // driver): the previous release's exact event order — every
         // recipient triggered first, their follow-ups drained after.
@@ -423,42 +425,63 @@ impl Engine {
             ) {
                 // Budget reached: defer the rest to the continuation, which
                 // resumes after the last subscription taken.
-                let next = if pending.recipients.is_empty() {
-                    pending.next_cursor
-                } else {
-                    pending.last_taken.or(pending.next_cursor)
-                };
+                let next = self.signal_continuation(&pending);
                 return self.finish_pending_signal_chunk(log, &pending, next);
             }
-            let Some(subscription_key) = pending.recipients.pop_front() else {
-                let next = pending.next_cursor;
+            if pending.remaining == 0 {
+                // Count cap reached: continue past the last taken if any
+                // matching subscription remains.
+                let next = self.signal_continuation(&pending);
                 return self.finish_pending_signal_chunk(log, &pending, next);
+            }
+            let Some(subscription_key) = self.next_signal_candidate(&pending) else {
+                return self.finish_pending_signal_chunk(log, &pending, None);
             };
+            pending.remaining -= 1;
             pending.last_taken = Some(subscription_key);
             let from = log.len();
-            let skip = self
-                .state
-                .signal_subscriptions
-                .get(&subscription_key)
-                .is_some_and(|s| self.cancel_is_pending(s.instance_key));
-            if !skip {
-                let variables = std::mem::take(&mut pending.variables);
-                self.deliver_signal_recipient(
-                    log,
-                    queue,
-                    pending.signal_key,
-                    subscription_key,
-                    &variables,
-                    &mut pending.claimed_gateways,
-                );
-                pending.variables = variables;
-            }
+            let variables = std::mem::take(&mut pending.variables);
+            self.deliver_signal_recipient(
+                log,
+                queue,
+                pending.signal_key,
+                subscription_key,
+                &variables,
+                &mut pending.claimed_gateways,
+            );
+            pending.variables = variables;
             if log.len() > from {
                 pending.delivered = pending.delivered.saturating_add(1);
                 self.pending_signal_delivery = Some(pending);
                 return;
             }
         }
+    }
+
+    /// The next matching open subscription of a byte-bounded chunk: the
+    /// lowest key above the last taken (or the chunk's cursor) and at or
+    /// below the watermark, whose instance is not under a chunked cancel.
+    fn next_signal_candidate(&self, pending: &PendingSignalDelivery) -> Option<Key> {
+        let lower = pending
+            .last_taken
+            .or(pending.scan_from)
+            .map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+        self.state
+            .signal_subscriptions
+            .range((lower, std::ops::Bound::Included(pending.watermark)))
+            .find(|(_, s)| {
+                s.state == state::MessageSubscriptionState::Open
+                    && s.signal_name == pending.signal_name
+                    && !self.cancel_is_pending(s.instance_key)
+            })
+            .map(|(k, _)| *k)
+    }
+
+    /// The continuation cursor of a byte-bounded chunk that stops early:
+    /// the last subscription taken, if any matching subscription remains.
+    fn signal_continuation(&self, pending: &PendingSignalDelivery) -> Option<Key> {
+        self.next_signal_candidate(pending)?;
+        pending.last_taken.or(pending.scan_from)
     }
 
     fn finish_pending_signal_chunk(
@@ -1224,11 +1247,10 @@ pub(super) struct PendingSignalDelivery {
     signal_name: String,
     variables: BTreeMap<String, Value>,
     watermark: Key,
-    /// The chunk's candidates not yet taken, in key order.
-    recipients: VecDeque<Key>,
-    /// The count-capped plan's continuation cursor (`None`: the broadcast
-    /// ends with this chunk).
-    next_cursor: Option<Key>,
+    /// The chunk's starting cursor (exclusive; `None`: from the first key).
+    scan_from: Option<Key>,
+    /// How many more candidates the count cap lets this chunk take.
+    remaining: usize,
     /// The last subscription key taken (delivered or skipped).
     last_taken: Option<Key>,
     /// Recipients whose delivery emitted anything.

@@ -5845,6 +5845,11 @@ impl Engine {
             // record the continuation.
             if self.signal_delivery_pending() {
                 let delivered_from = log.len();
+                // Everything before this point is at a fixpoint (the cascade
+                // above swept the previous recipient's window): later sweeps
+                // need only consider what this recipient touches, as for a
+                // timer fire, so a large broadcast never rescans the log.
+                self.sweep_from = delivered_from;
                 self.deliver_next_signal_recipient(log, &mut queue);
                 if log.len() > delivered_from {
                     if let Drive::Pause = driver.after_step(&log[delivered_from..]) {

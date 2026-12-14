@@ -581,3 +581,32 @@ fn a_signal_recipient_that_ends_a_parent_cancels_its_child_before_the_next_recip
         "the child is terminated by the cascade (the parent's terminate end completes it)"
     );
 }
+
+/// #2584 review r4907143162: byte-bounded candidates are found lazily, one
+/// past the last taken. Both stop reasons — the byte budget and the count
+/// cap — must still record a continuation that resumes exactly after the
+/// last subscription taken, so every recipient correlates exactly once.
+#[test]
+fn lazy_candidates_resume_after_budget_and_count_cap_stops() {
+    const N: usize = 7;
+    let variables = vars(&[("k", Value::Int(1))]);
+    // Byte budget stops: one recipient per command.
+    let mut by_bytes = engine_with(&catch(), N, 1);
+    let commands = drive(&mut by_bytes, &variables);
+    assert_eq!(commands.len(), N);
+    assert!(commands.iter().all(|c| correlated(c) == 1));
+    // Count cap stops under a roomy byte budget: chunks of 3, 3, 1.
+    let mut by_count = engine_with(&catch(), N, crate::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND);
+    by_count.set_fanout_cap(3);
+    let commands = drive(&mut by_count, &variables);
+    let per: Vec<usize> = commands.iter().map(|c| correlated(c)).collect();
+    assert_eq!(per, vec![3, 3, 1]);
+    // An exact multiple of the cap records no empty trailing chunk.
+    let mut exact = engine_with(&catch(), 6, crate::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND);
+    exact.set_fanout_cap(3);
+    let per: Vec<usize> = drive(&mut exact, &variables)
+        .iter()
+        .map(|c| correlated(c))
+        .collect();
+    assert_eq!(per, vec![3, 3]);
+}
