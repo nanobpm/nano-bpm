@@ -28539,6 +28539,90 @@ impl ServerImpl {
         }
     }
 
+    /// Installs `events` into every local partition but 0, each through a
+    /// fallible `try_with` bounded by [`ENGINE_HEALTH_PROBE_BOUND`] (#2804
+    /// review). `Err` names the first partition that is dead, stalled or
+    /// refused the install, so the identity bootstrap retries.
+    async fn install_into_local_siblings_bounded(
+        &self,
+        events: &Arc<Vec<Event>>,
+    ) -> Result<(), String> {
+        for p in self.engine.topology().local_partitions() {
+            if p == 0 {
+                continue;
+            }
+            let Some(handle) = self.engine.local_for_partition(p) else {
+                continue;
+            };
+            if !handle.is_alive() {
+                return Err(format!("partition {p}'s engine is not running"));
+            }
+            let events = Arc::clone(events);
+            let install = async {
+                // Engine lifecycle lock SHARED (#1473), as in
+                // `replicate_deployment_unattributed`.
+                let _lifecycle = handle.lifecycle_shared().await;
+                handle
+                    .try_with(move |journal| journal.install_deployment(&events).is_ok())
+                    .await
+            };
+            match tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, install).await {
+                Ok(Some(true)) => {}
+                Ok(Some(false)) => {
+                    return Err(format!("partition {p} refused the repaired identity"));
+                }
+                _ => return Err(format!("partition {p} did not answer the repair install")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends `events`' deployment records to every peer in ordered,
+    /// size-bounded batches ([`chunk_seed_events`], as the startup seed does)
+    /// and requires a 200 acknowledgement for each (#2804 review): a lost or
+    /// refused batch is `Err`, so the identity bootstrap retries rather than
+    /// exiting with a remote partition uninitialized.
+    async fn broadcast_seed_acknowledged(&self, events: &Arc<Vec<Event>>) -> Result<(), String> {
+        if !self.peers.has_peers() {
+            return Ok(());
+        }
+        let deployed: Vec<Event> = events
+            .iter()
+            .filter(|e| e.is_deployment())
+            .cloned()
+            .collect();
+        if deployed.is_empty() {
+            return Ok(());
+        }
+        let batches = chunk_seed_events(deployed, SEED_BATCH_MAX_BYTES);
+        let topology = self.engine.topology().clone();
+        for node in 0..topology.num_nodes() {
+            if node == topology.node_id {
+                continue;
+            }
+            let link = self
+                .peers
+                .link(node)
+                .await
+                .map_err(|e| format!("node {node} unreachable for the identity repair: {e}"))?;
+            for batch in &batches {
+                match link.install_deployment(batch.clone(), None).await {
+                    Ok(reply) if reply.status == 200 => {}
+                    Ok(reply) => {
+                        return Err(format!(
+                            "node {node} refused the identity repair (status {})",
+                            reply.status
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(format!("identity repair to node {node} failed: {e}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Re-arms the whole-set deployment-log reconcile (#2804): the next
     /// background tick or in-request repair re-proposes partition 0's whole
     /// state (identity's `Synced` included), even if this term's pass ran.
@@ -28586,9 +28670,13 @@ impl ServerImpl {
                     .to_string(),
             );
         }
-        let Some(events) = tokio::time::timeout(
+        // Read the seed together with a durability barrier over it (#2804
+        // review): if partition 0's writer died during `Initialize`, its live
+        // state may hold identity that never persisted, and distributing it
+        // would let bootstrap exit on state partition 0 can lose on restart.
+        let Some((events, barrier)) = tokio::time::timeout(
             ENGINE_HEALTH_PROBE_BOUND,
-            handle.try_with(|journal| deployment_replication_events(journal)),
+            handle.try_with(|journal| (deployment_replication_events(journal), journal.barrier())),
         )
         .await
         .ok()
@@ -28598,18 +28686,29 @@ impl ServerImpl {
                     .to_string(),
             );
         };
+        if !matches!(
+            tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable()).await,
+            Ok(true)
+        ) {
+            return Err(
+                "partition 0's identity state is not durable; it was not distributed".to_string(),
+            );
+        }
         let seeds_identity = events
             .iter()
             .any(|e| matches!(e, Event::IdentityChanged { .. }));
         let events = Arc::new(events);
-        self.replicate_deployment(&events).await;
+        // Fallible, bounded sibling installs (#2804 review): the best-effort
+        // `replicate_deployment` awaits each sibling through an unbounded,
+        // panicking `with`, so a dead or stalled actor would kill or wedge
+        // this bootstrap instead of failing it retryably.
+        nano_server_storage::caller_scope::internal(
+            self.install_into_local_siblings_bounded(&events),
+        )
+        .await?;
         self.install_into_raft_replicas(&events).await;
-        self.broadcast_deployment(&events, None).await;
-        // The fan-out only logs a per-partition install refusal (a fenced
-        // journal, a failed durable install), so prove the outcome instead
-        // of trusting it (#2804 review): every local partition must now hold
-        // an initialized identity. Remote partitions are covered by their
-        // own node's bootstrap repair.
+        nano_server_storage::caller_scope::internal(self.broadcast_seed_acknowledged(&events))
+            .await?;
         if !seeds_identity {
             return Ok(());
         }

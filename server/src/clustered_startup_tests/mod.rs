@@ -25628,3 +25628,60 @@ async fn identity_bootstrap_repair_fails_closed_on_a_fenced_partition() {
         .expect_err("a fenced partition must fail the repair");
     assert!(err.contains("partition 1"), "{err}");
 }
+
+/// #2804 review: if partition 0's writer died, its identity state may be
+/// non-durable; the repair must not distribute it (nor report success).
+#[tokio::test]
+async fn identity_bootstrap_repair_refuses_non_durable_seed() {
+    let dir = std::env::temp_dir().join(format!(
+        "nanobpmn-2804-repair-durable-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let topology = cluster::Topology::single(2);
+    let owned = topology.local_partitions();
+    let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+    let (writer, recovery) =
+        SharedWriter::open_segmented(&dir, &owned, 2, Some(&varstore)).unwrap();
+    let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+        recovery.engines.into_iter().collect();
+    let journals: Vec<Journal> = owned
+        .iter()
+        .map(|&p| {
+            let engine = engines
+                .remove(&p)
+                .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+            Journal::from_engine_shared(p, engine, true, &writer)
+        })
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    assert!(!server.deploys_through_raft());
+    let p0 = server.engine_handle_for(0).expect("hosted");
+    p0.with(|j| j.kill_writer()).await;
+    let _ = p0
+        .with(|j| {
+            j.apply_synced(Command::Identity {
+                command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(
+                    Default::default(),
+                ),
+                local_users_enabled: false,
+                stamp_revisions: false,
+            })
+            .map(|_| ())
+        })
+        .await;
+    let err = server
+        .repair_identity_distribution()
+        .await
+        .expect_err("a non-durable seed must fail the repair");
+    assert!(err.contains("not durable"), "{err}");
+    let p1_unused = server
+        .engine_handle_for(1)
+        .expect("hosted")
+        .with(|j| Ok::<_, ()>(j.engine().state().identity.is_unused()))
+        .await
+        .expect("read");
+    assert!(p1_unused, "non-durable identity must not reach partition 1");
+    let _ = std::fs::remove_dir_all(&dir);
+}
