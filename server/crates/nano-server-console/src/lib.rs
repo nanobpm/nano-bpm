@@ -53,8 +53,8 @@ use history::{
     ArchiveCompletenessDto, ArchiveLocationDto, archived_instance_detail, ms_to_rfc3339,
 };
 pub use history::{
-    ArchiveLookupIncomplete, DEFAULT_MAX_COLD_READS, MAX_COLD_READS_CEILING, instances_with_archive,
-    parse_max_cold_reads, set_max_cold_reads,
+    ArchiveLookupIncomplete, DEFAULT_MAX_COLD_READS, MAX_COLD_READS_CEILING,
+    instances_with_archive, parse_max_cold_reads, set_max_cold_reads,
 };
 pub mod local_operator;
 pub mod projects;

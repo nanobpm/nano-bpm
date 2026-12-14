@@ -304,7 +304,10 @@ pub(crate) async fn archived_instance_detail(
     let (found, coverage) = run_cold(ColdBudget::default(), move |b| {
         let (found, coverage) =
             history_cold::find_instance(&dir, &|p| store.owns_partition(p), key, b);
-        (found.map(|(rec, at)| (decode_archived(key, &rec, &at), at)), coverage)
+        (
+            found.map(|(rec, at)| (decode_archived(key, &rec, &at), at)),
+            coverage,
+        )
     })
     .await
     .unwrap_or_else(|f| (None, f.coverage()));
@@ -1052,10 +1055,7 @@ mod tests {
         }
         assert_eq!(parse_max_cold_reads(Some(" 9 ")), 9);
         assert_eq!(parse_max_cold_reads(Some("1")), 1);
-        assert_eq!(
-            parse_max_cold_reads(Some("100000")),
-            MAX_COLD_READS_CEILING
-        );
+        assert_eq!(parse_max_cold_reads(Some("100000")), MAX_COLD_READS_CEILING);
     }
 
     /// Load test (#2734): many concurrent reads against a small limit. The
@@ -1107,7 +1107,11 @@ mod tests {
         }
         assert!(PEAK.load(Ordering::Acquire) <= LIMIT);
         assert_eq!(ADMISSION.in_flight(), 0);
-        assert!(run_cold_in(&ADMISSION, ColdBudget::default(), |_| ()).await.is_ok());
+        assert!(
+            run_cold_in(&ADMISSION, ColdBudget::default(), |_| ())
+                .await
+                .is_ok()
+        );
     }
 
     /// #2734: a read that outlives the request's outer timeout returns
@@ -1149,7 +1153,11 @@ mod tests {
     }
 
     /// Runs the pure half of [`instances_with_archive`] for one placement.
-    fn simulate(placement: &[(u64, Where)], offset: usize, limit: usize) -> (Vec<u64>, usize, usize) {
+    fn simulate(
+        placement: &[(u64, Where)],
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<u64>, usize, usize) {
         let cold: Vec<(ProcessInstanceRow, ArchivedAt)> = placement
             .iter()
             .filter(|(_, w)| matches!(w, Where::Cold))
@@ -1228,10 +1236,7 @@ mod tests {
                         if ambiguous == 0 {
                             let want: Vec<u64> =
                                 truth.iter().copied().skip(offset).take(limit).collect();
-                            assert_eq!(
-                                got, want,
-                                "{placement:?} offset {offset} limit {limit}"
-                            );
+                            assert_eq!(got, want, "{placement:?} offset {offset} limit {limit}");
                             assert_eq!(total, n as usize, "{placement:?} offset {offset}");
                         }
                     }

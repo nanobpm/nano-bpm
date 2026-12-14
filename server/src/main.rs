@@ -4818,7 +4818,9 @@ fn build_server(
     server.history_cold = cold_source(cold_target.as_ref(), cold_reads_from_env());
     // How many archive reads may run at once on the blocking pool (#2734).
     nano_server_console::set_max_cold_reads(nano_server_console::parse_max_cold_reads(
-        std::env::var("NANOBPMN_HISTORY_COLD_READS_MAX").ok().as_deref(),
+        std::env::var("NANOBPMN_HISTORY_COLD_READS_MAX")
+            .ok()
+            .as_deref(),
     ));
     // Tombstones are recorded whether or not cold reads are on, so they are
     // reclaimed against a readable archive either way.
