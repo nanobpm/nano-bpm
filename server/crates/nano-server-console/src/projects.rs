@@ -1055,6 +1055,135 @@ pub fn safe_project_path(name: &str, rel: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+/// Whether `path` (as resolved by [`safe_project_path`]) is the project config
+/// file [`CONFIG_FILE`] of project `name` (issue #3085). The config holds the
+/// project `env` map, which may carry secrets; the generic file API must not
+/// read or overwrite it (that would bypass the redaction and write-only rules
+/// of the config API). Compared case-insensitively so a case-insensitive
+/// filesystem cannot alias it.
+pub fn is_project_config_path(name: &str, path: &std::path::Path) -> bool {
+    let Some(dir) = project_dir(name) else {
+        return false;
+    };
+    path.parent() == Some(dir.as_path())
+        && path
+            .file_name()
+            .and_then(|f| f.to_str())
+            .is_some_and(|f| f.eq_ignore_ascii_case(CONFIG_FILE))
+}
+
+/// Why the generic file API refused a path.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileApiPathError {
+    /// Not a safe in-project path (traversal, bad segment, symlink escape).
+    Invalid,
+    /// The project config file, which only the config API may touch (#3085).
+    ConfigFile,
+}
+
+/// The single path guard for the generic project file API (read, save,
+/// create, delete): [`safe_project_path`] plus the [`CONFIG_FILE`] deny, so
+/// every file route inherits the deny (#3085).
+pub fn file_api_path(name: &str, rel: &str) -> Result<PathBuf, FileApiPathError> {
+    let path = safe_project_path(name, rel).ok_or(FileApiPathError::Invalid)?;
+    if is_project_config_path(name, &path) {
+        return Err(FileApiPathError::ConfigFile);
+    }
+    Ok(path)
+}
+
+/// The job secret store prefix for env redaction. An invalid (empty) prefix
+/// fails closed: the empty string makes every name count as secret.
+fn redaction_secret_prefix() -> String {
+    use nano_server_runtime::secret_env::{SECRET_ENV_PREFIX_ENV, secret_env_prefix};
+    secret_env_prefix(std::env::var(SECRET_ENV_PREFIX_ENV).ok().as_deref()).unwrap_or_default()
+}
+
+/// The echo-safe view of one env value (#3085): a secret-named entry becomes
+/// [`REDACTED`](nano_server_runtime::secret_env::REDACTED); any other value
+/// goes through `redact_value` (URL userinfo, credential query params).
+fn redact_env_value(key: &str, value: &str, prefix: &str) -> String {
+    use nano_server_runtime::secret_env::{REDACTED, env_name_is_secret, redact_value};
+    if env_name_is_secret(key, prefix) {
+        REDACTED.to_string()
+    } else {
+        redact_value(value)
+    }
+}
+
+fn redact_env_map(env: &mut std::collections::BTreeMap<String, String>, prefix: &str) {
+    for (k, v) in env.iter_mut() {
+        *v = redact_env_value(k, v, prefix);
+    }
+}
+
+/// The echo-safe copy of a project config (#3085): the project `env` and
+/// every run-config `env` redacted. Every console route that returns a
+/// [`ProjectConfig`] (or its run configs) goes through this one helper.
+pub fn redacted_config(cfg: &ProjectConfig) -> ProjectConfig {
+    redacted_config_with_prefix(cfg, &redaction_secret_prefix())
+}
+
+fn redacted_config_with_prefix(cfg: &ProjectConfig, prefix: &str) -> ProjectConfig {
+    let mut out = cfg.clone();
+    redact_env_map(&mut out.env, prefix);
+    if let Some(tc) = out.toolchain.as_mut() {
+        for rc in &mut tc.run_configs {
+            redact_env_map(&mut rc.env, prefix);
+        }
+    }
+    out
+}
+
+/// Write-only secrets (#3085): an incoming env value equal to the redacted
+/// view of the stored value (e.g. `***`, or a URL with `***` userinfo) means
+/// "keep the stored value", so a GET → edit → PUT round trip is lossless.
+/// A new value replaces it; a key absent from `incoming` is deleted.
+fn merge_env_write_only(
+    incoming: &mut std::collections::BTreeMap<String, String>,
+    stored: Option<&std::collections::BTreeMap<String, String>>,
+    prefix: &str,
+) {
+    use nano_server_runtime::secret_env::REDACTED;
+    let mut drop = Vec::new();
+    for (k, v) in incoming.iter_mut() {
+        match stored.and_then(|s| s.get(k)) {
+            Some(old) if *v == redact_env_value(k, old, prefix) => v.clone_from(old),
+            // A placeholder for a key with no stored value is not a value.
+            None if v == REDACTED => drop.push(k.clone()),
+            _ => {}
+        }
+    }
+    for k in drop {
+        incoming.remove(&k);
+    }
+}
+
+/// Restores write-only secret values in a config submitted by the console
+/// from the `stored` config (#3085); see [`merge_env_write_only`]. Run-config
+/// envs are matched by run-config id.
+pub fn restore_redacted_secrets(incoming: &mut ProjectConfig, stored: &ProjectConfig) {
+    restore_redacted_secrets_with_prefix(incoming, stored, &redaction_secret_prefix());
+}
+
+fn restore_redacted_secrets_with_prefix(
+    incoming: &mut ProjectConfig,
+    stored: &ProjectConfig,
+    prefix: &str,
+) {
+    merge_env_write_only(&mut incoming.env, Some(&stored.env), prefix);
+    if let Some(tc) = incoming.toolchain.as_mut() {
+        for rc in &mut tc.run_configs {
+            let old = stored
+                .toolchain
+                .as_ref()
+                .and_then(|t| t.run_configs.iter().find(|o| o.id == rc.id))
+                .map(|o| &o.env);
+            merge_env_write_only(&mut rc.env, old, prefix);
+        }
+    }
+}
+
 /// True when `path` — after resolving symlinks in its deepest existing
 /// ancestor — is inside `base` (also resolved). A path whose ancestors cannot
 /// be resolved at all is refused.
@@ -7055,11 +7184,30 @@ pub fn export_zip(name: &str, opts: ExportOptions) -> Result<Vec<u8>, String> {
     let _ = ensure_project_sdk(name);
     let mut entries = Vec::new();
     collect_files(&dir, name, opts, &mut entries);
+    redact_exported_config(name, &mut entries);
     if entries.is_empty() {
         return Err("project is empty".into());
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(worker_export::build_stored_zip(&entries))
+}
+
+/// A project export is a raw download: its copy of [`CONFIG_FILE`] carries
+/// the redacted config, never the stored secret env values (#3085).
+fn redact_exported_config(name: &str, entries: &mut [(String, Vec<u8>)]) {
+    let config_entry = format!("{name}/{CONFIG_FILE}");
+    for (path, bytes) in entries.iter_mut() {
+        if *path != config_entry {
+            continue;
+        }
+        *bytes = match read_config(name)
+            .and_then(|cfg| serde_json::to_string_pretty(&redacted_config(&cfg)).ok())
+        {
+            Some(json) => format!("{json}\n").into_bytes(),
+            // Unparseable config: ship nothing rather than unredacted bytes.
+            None => b"{}\n".to_vec(),
+        };
+    }
 }
 
 /// The download filename for a project export.

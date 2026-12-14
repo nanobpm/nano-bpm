@@ -110,3 +110,22 @@ test("the configuration save affordance is gated on appRunning, not on busy", ()
     "save() must short-circuit on appRunning",
   );
 });
+
+// Issue #3085: secret env values are write-only. The server echoes them as
+// `***`; the editor shows "set (hidden)" with Replace, never the placeholder
+// as an editable value.
+test("a redacted secret env value renders as set (hidden) with Replace", () => {
+  const html = renderToStaticMarkup(
+    <ConfigModal
+      config={{ ...baseConfig, env: { API_TOKEN: "***", FOO: "bar" } }}
+      appRunning={false}
+      onClose={noop}
+      onSaved={noop}
+      onSave={neverCalled}
+    />,
+  );
+  assert.ok(html.includes("set (hidden)"), html);
+  assert.ok(html.includes(">Replace<"), html);
+  assert.ok(!html.includes('value="***"'), "placeholder must not be editable");
+  assert.ok(html.includes('value="bar"'), "non-secret values stay editable");
+});

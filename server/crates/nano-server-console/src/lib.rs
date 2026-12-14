@@ -5041,7 +5041,7 @@ pub fn project_create(
     options: &std::collections::HashMap<String, String>,
 ) -> ApiResult {
     match projects::create_project_with_options(name, description, template, options) {
-        Ok(cfg) => json_response(cfg),
+        Ok(cfg) => json_response(projects::redacted_config(&cfg)),
         Err(e) if e.contains("already exists") => Err((StatusCode::CONFLICT, e)),
         Err(e) if e.contains("invalid") => Err((StatusCode::BAD_REQUEST, e)),
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
@@ -5262,7 +5262,7 @@ pub async fn project_detail(name: &str) -> ApiResult {
     });
     let app_ui = sup.app_ui(name).await;
     Ok(serde_json::json!({
-        "config": cfg,
+        "config": projects::redacted_config(&cfg),
         "files": tree,
         "runState": sup.run_state(name).await,
         "appUi": app_ui,
@@ -5416,7 +5416,7 @@ pub async fn project_rename(name: &str, new_name: &str) -> ApiResult {
             if cfg.name != name {
                 projects::supervisor().forget(name).await;
             }
-            json_response(cfg)
+            json_response(projects::redacted_config(&cfg))
         }
         Err(e) if e.contains("already exists") => Err((StatusCode::CONFLICT, e)),
         Err(e) if e.contains("no such") => Err((StatusCode::NOT_FOUND, e)),
@@ -5425,23 +5425,27 @@ pub async fn project_rename(name: &str, new_name: &str) -> ApiResult {
     }
 }
 
-/// `GET /console/api/projects/{name}/config` — the project config.
+/// `GET /console/api/projects/{name}/config` — the project config, with
+/// secret env values redacted (#3085).
 pub fn project_config_get(name: &str) -> ApiResult {
     match projects::read_config(name) {
-        Some(cfg) => json_response(cfg),
+        Some(cfg) => json_response(projects::redacted_config(&cfg)),
         None => Err((StatusCode::NOT_FOUND, "no such project".to_string())),
     }
 }
 
 /// `PUT /console/api/projects/{name}/config` — update the project config.
+/// Secret env values are write-only (#3085): an echoed redacted value keeps
+/// the stored one; the response is redacted like `GET`.
 pub fn project_config_put(name: &str, mut cfg: projects::ProjectConfig) -> ApiResult {
-    if projects::read_config(name).is_none() {
+    let Some(stored) = projects::read_config(name) else {
         return Err((StatusCode::NOT_FOUND, "no such project".to_string()));
-    }
+    };
+    projects::restore_redacted_secrets(&mut cfg, &stored);
     cfg.name = name.to_string();
     cfg.updated_ms = now_ms_proj();
     match projects::write_config(name, &cfg) {
-        Ok(()) => json_response(cfg),
+        Ok(()) => json_response(projects::redacted_config(&cfg)),
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("could not save config: {e}"),
@@ -5457,6 +5461,7 @@ pub fn project_run_configs_list(name: &str) -> ApiResult {
     let Some(cfg) = projects::read_config(name) else {
         return Err((StatusCode::NOT_FOUND, "no such project".to_string()));
     };
+    let cfg = projects::redacted_config(&cfg);
     let (configs, active) = match cfg.toolchain.as_ref() {
         Some(tc) => (tc.run_configs.clone(), tc.active_run_config.clone()),
         None => (vec![], None),
@@ -5521,8 +5526,9 @@ pub fn project_files(name: &str) -> ApiResult {
 /// JSON descriptor `{ absPath, size }` so the UI can show a placeholder. Every
 /// response carries `X-File-Binary` (`true`/`false`) and `X-File-Size` (bytes).
 async fn project_file_get(Path(name): Path<String>, Query(q): Query<FilePathQuery>) -> Response {
-    let Some(path) = projects::safe_project_path(&name, &q.path) else {
-        return (StatusCode::BAD_REQUEST, "invalid path").into_response();
+    let path = match projects::file_api_path(&name, &q.path) {
+        Ok(p) => p,
+        Err(e) => return file_api_path_error(e).into_response(),
     };
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
@@ -7362,10 +7368,25 @@ mod app_view_icon_tests {
     }
 }
 
+/// Maps a refused file-API path to its HTTP error (#3085).
+fn file_api_path_error(e: projects::FileApiPathError) -> (StatusCode, String) {
+    match e {
+        projects::FileApiPathError::Invalid => {
+            (StatusCode::BAD_REQUEST, "invalid path".to_string())
+        }
+        projects::FileApiPathError::ConfigFile => (
+            StatusCode::FORBIDDEN,
+            format!(
+                "{} is managed through the project config API \
+                 (/console/api/projects/{{name}}/config), not the file API",
+                projects::CONFIG_FILE
+            ),
+        ),
+    }
+}
+
 pub fn project_file_save(name: &str, rel: &str, body: &str) -> ApiResult {
-    let Some(path) = projects::safe_project_path(name, rel) else {
-        return Err((StatusCode::BAD_REQUEST, "invalid path".to_string()));
-    };
+    let path = projects::file_api_path(name, rel).map_err(file_api_path_error)?;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -7396,9 +7417,7 @@ pub fn project_file_save(name: &str, rel: &str, body: &str) -> ApiResult {
 
 /// `POST /console/api/projects/{name}/file` — create an empty file or a folder.
 pub fn project_path_create(name: &str, rel: &str, dir: bool) -> ApiResult {
-    let Some(path) = projects::safe_project_path(name, rel) else {
-        return Err((StatusCode::BAD_REQUEST, "invalid path".to_string()));
-    };
+    let path = projects::file_api_path(name, rel).map_err(file_api_path_error)?;
     if path.exists() {
         return Err((StatusCode::CONFLICT, "that path already exists".to_string()));
     }
@@ -7447,6 +7466,140 @@ mod inbox_memo_invalidation_tests {
             std::env::set_var("NANOBPMN_PROJECTS_DIR", &p);
         }
         p
+    }
+
+    /// Seeds project `name` with secret-named, URL-credential and plain env
+    /// entries in both the project `env` and a run config's `env` (#3085).
+    fn seed_secret_env(name: &str) {
+        projects::create_project(name, "", "starter").unwrap();
+        let mut cfg = projects::read_config(name).unwrap();
+        cfg.env = [
+            ("NANO_AGENTIC_SECRET", "s3cr3t-agentic"),
+            ("GATEWAY_URL", "https://bob:hunter2pw@gw.test/x"),
+            ("PLAIN", "plain-value"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        cfg.toolchain = Some(
+            serde_json::from_value(serde_json::json!({
+                "run": [], "compile": [],
+                "runConfigs": [{
+                    "id": "rc1", "label": "RC",
+                    "env": { "API_TOKEN": "rc-tok-value", "RC_PLAIN": "rc-plain" }
+                }]
+            }))
+            .unwrap(),
+        );
+        projects::write_config(name, &cfg).unwrap();
+    }
+
+    const LEAKS: [&str; 3] = ["s3cr3t-agentic", "hunter2pw", "rc-tok-value"];
+
+    fn assert_no_leak(what: &str, body: &serde_json::Value) {
+        let s = body.to_string();
+        for leak in LEAKS {
+            assert!(!s.contains(leak), "{what} leaks {leak}: {s}");
+        }
+        assert!(!s.contains("bob:"), "{what} leaks URL userinfo: {s}");
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn project_config_echo_sites_redact_env_secrets() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        seed_secret_env("sec");
+
+        let got = project_config_get("sec").unwrap();
+        assert_no_leak("GET config", &got);
+        assert_eq!(got["env"]["NANO_AGENTIC_SECRET"], "***");
+        assert_eq!(got["env"]["PLAIN"], "plain-value", "non-secret verbatim");
+        assert_eq!(
+            got["toolchain"]["runConfigs"][0]["env"]["RC_PLAIN"],
+            "rc-plain"
+        );
+
+        assert_no_leak("project detail", &project_detail("sec").await.unwrap());
+        assert_no_leak("run-configs", &project_run_configs_list("sec").unwrap());
+
+        // GET → PUT round trip: the response is redacted and disk keeps secrets.
+        let cfg: projects::ProjectConfig = serde_json::from_value(got).unwrap();
+        assert_no_leak("PUT config", &project_config_put("sec", cfg).unwrap());
+        let disk = projects::read_config("sec").unwrap();
+        assert_eq!(disk.env["NANO_AGENTIC_SECRET"], "s3cr3t-agentic");
+        assert_eq!(disk.env["GATEWAY_URL"], "https://bob:hunter2pw@gw.test/x");
+        assert_eq!(disk.env["PLAIN"], "plain-value");
+        let rc = &disk.toolchain.as_ref().unwrap().run_configs[0];
+        assert_eq!(rc.env["API_TOKEN"], "rc-tok-value");
+
+        // A new value replaces; a missing key deletes; a placeholder for an
+        // unknown key is not stored.
+        let mut cfg: projects::ProjectConfig =
+            serde_json::from_value(project_config_get("sec").unwrap()).unwrap();
+        cfg.env
+            .insert("NANO_AGENTIC_SECRET".into(), "rotated".into());
+        cfg.env.remove("PLAIN");
+        cfg.env.insert("NEW_SECRET".into(), "***".into());
+        project_config_put("sec", cfg).unwrap();
+        let disk = projects::read_config("sec").unwrap();
+        assert_eq!(disk.env["NANO_AGENTIC_SECRET"], "rotated");
+        assert!(!disk.env.contains_key("PLAIN"));
+        assert!(!disk.env.contains_key("NEW_SECRET"));
+
+        // The export download ships the redacted config too.
+        let zip = projects::export_zip("sec", projects::ExportOptions::default()).unwrap();
+        let zip = String::from_utf8_lossy(&zip);
+        assert!(!zip.contains("rotated") && !zip.contains("hunter2pw"));
+    }
+
+    #[test]
+    fn file_api_refuses_the_project_config_file() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        seed_secret_env("fapi");
+        for rel in [
+            "nanobpm.project.json",
+            "/nanobpm.project.json",
+            "NANOBPM.project.JSON",
+        ] {
+            assert_eq!(
+                project_file_save("fapi", rel, "{}").unwrap_err().0,
+                StatusCode::FORBIDDEN,
+                "{rel}"
+            );
+            assert_eq!(
+                project_path_delete("fapi", rel).unwrap_err().0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                project_path_create("fapi", rel, false).unwrap_err().0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            projects::read_config("fapi").unwrap().env["NANO_AGENTIC_SECRET"],
+            "s3cr3t-agentic",
+            "the refused writes left the config intact"
+        );
+        // Other files still work.
+        project_file_save("fapi", "README.md", "hi").unwrap();
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn file_api_read_of_project_config_is_forbidden() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        seed_secret_env("fget");
+        let resp = project_file_get(
+            Path("fget".to_string()),
+            Query(FilePathQuery {
+                path: "nanobpm.project.json".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
     // Holds the std env-lock across `.await` (`project_rename` reads the
@@ -8119,9 +8272,7 @@ pub fn project_connector_add(
 
 /// `DELETE /console/api/projects/{name}/file?path=...` — remove a file or folder.
 pub fn project_path_delete(name: &str, rel: &str) -> ApiResult {
-    let Some(path) = projects::safe_project_path(name, rel) else {
-        return Err((StatusCode::BAD_REQUEST, "invalid path".to_string()));
-    };
+    let path = projects::file_api_path(name, rel).map_err(file_api_path_error)?;
     let res = if path.is_dir() {
         std::fs::remove_dir_all(&path)
     } else {

@@ -4,6 +4,11 @@ import { Button, inputClass, Modal } from "@nanobpm/process-explorer/ui";
 
 const inputCls = `mt-1 w-full ${inputClass}`;
 
+/** The server's placeholder for a write-only secret env value (#3085,
+ * `nano_server_runtime::secret_env::REDACTED`). Sending it back unchanged
+ * keeps the stored value; the editor shows it as "set (hidden)". */
+export const REDACTED_ENV_VALUE = "***";
+
 /// "Configure project" modal (extracted from ProjectWorkspace so the
 /// configuration-save gate is directly testable — issue #1350). The caller
 /// injects the actual write (`onSave`) so the modal carries no API dependency:
@@ -139,16 +144,35 @@ export function ConfigModal({
                 placeholder="KEY"
                 className={`${inputClass} font-mono w-2/5`}
               />
-              <input
-                value={row.value}
-                onChange={(e) => setEnvRow(i, { value: e.target.value })}
-                placeholder="value"
-                className={`${inputClass} font-mono min-w-0 flex-1`}
-              />
+              {row.value === REDACTED_ENV_VALUE ? (
+                <>
+                  <span
+                    className={`${inputClass} min-w-0 flex-1 italic text-fg-faint`}
+                    title="Secret value: stored on the server, never sent to the browser"
+                  >
+                    set (hidden)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setEnvRow(i, { value: "" })}
+                    className="px-2 text-xs text-fg-faint hover:text-fg"
+                  >
+                    Replace
+                  </button>
+                </>
+              ) : (
+                <input
+                  value={row.value}
+                  onChange={(e) => setEnvRow(i, { value: e.target.value })}
+                  placeholder="value"
+                  className={`${inputClass} font-mono min-w-0 flex-1`}
+                />
+              )}
               <button
                 type="button"
                 onClick={() => removeEnvRow(i)}
                 aria-label="Remove"
+                title="Clear (delete this variable)"
                 className="px-2 text-fg-faint hover:text-fg"
               >
                 ×
