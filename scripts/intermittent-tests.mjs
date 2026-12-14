@@ -784,7 +784,16 @@ export function playwrightTestDirs(text) {
     if (moduleRefs.length > (topWrite ? 1 : 0)) fail();
     // Dynamic code (`eval("c.testDir = …")`, `new Function(…)`) can mutate a
     // followed binding without any identifier reference to it: unknown.
-    if (refsOf.has("eval") || refsOf.has("Function")) fail();
+    // The same holds when it is reached through a property or computed access
+    // (`globalThis.eval`, `globalThis["ev" + "al"]`): fail on any mention of
+    // `eval`/`Function` as an identifier or property name, and on any
+    // reference to a global object at all.
+    if (["eval", "Function", "globalThis", "global", "window", "self"].some((g) => refsOf.has(g))) fail();
+    const dynamicName = (n) => {
+      if ((ts.isIdentifier(n) || ts.isPrivateIdentifier(n) || ts.isStringLiteralLike(n)) && (n.text === "eval" || n.text === "Function")) fail();
+      ts.forEachChild(n, dynamicName);
+    };
+    dynamicName(sf);
 
     const unwrap = (e) => {
       while (e && (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e) || ts.isNonNullExpression(e))) e = e.expression;
