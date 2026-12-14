@@ -433,6 +433,27 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame_e).unwrap(), wire_e);
     }
 
+    /// #2478 review: the cluster-wide DRD evaluation listing round-trips its
+    /// exact wire shape and stays intra-cluster.
+    #[test]
+    fn list_decision_requirements_evaluations_wire_shape() {
+        let wire = serde_json::json!({
+            "type": "listDecisionRequirementsEvaluations", "corr": 4,
+            "decisionRequirementsKey": 11
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ListDecisionRequirementsEvaluations {
+                corr: 4,
+                decision_requirements_key: 11
+            }
+        ));
+        assert_eq!(frame.corr(), 4);
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #1600 (#1556 step 4): `PublishMessage`, `RouteSubscription` and
     /// `InstallDeployment` gained an additive `operationReference`. A frame
     /// from an older node (no `operationReference`) still decodes — as `None`,
@@ -1141,6 +1162,21 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ended: bool,
     },
+    /// **Intra-cluster only.** A gateway collecting the `DELETE_DECISION_INSTANCE`
+    /// batch of a `deleteHistory` deletion of a decision requirements
+    /// definition (#2478) asks a peer for the decision evaluation keys its read
+    /// model holds (its own partitions, live store AND terminal archive) for
+    /// any decision of `decision_requirements_key`. The peer first proves
+    /// every partition it owns is applied through a leader-confirmed Raft
+    /// position and drains its projection, and answers a non-200 rather than
+    /// a partial list. Answered by a `CommandResult`: 200 with a JSON array of
+    /// evaluation keys. Only sent to a peer advertising
+    /// `FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING` (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    ListDecisionRequirementsEvaluations {
+        corr: u64,
+        decision_requirements_key: u64,
+    },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a resource deletion (#1954) to its owner, which
     /// applies `Command::DeleteResource` like a deployment and fans the
@@ -1737,6 +1773,7 @@ impl ClientFrame {
             Self::DeleteDecisionInstance { corr, .. } => *corr,
             Self::SetProcessDefinitionSuspension { corr, .. } => *corr,
             Self::ListDefinitionInstances { corr, .. } => *corr,
+            Self::ListDecisionRequirementsEvaluations { corr, .. } => *corr,
             Self::DeleteResource { corr, .. } => *corr,
             Self::ResumeInstance { corr, .. } => *corr,
             Self::MigrateInstance { corr, .. } => *corr,

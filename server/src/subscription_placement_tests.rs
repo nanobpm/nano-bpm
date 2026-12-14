@@ -6831,3 +6831,90 @@ async fn decision_instance_deletion_without_local_rows_forwards_to_the_owner() {
         .expect_err("an evaluation the owner does not know is not found");
     assert_eq!(err.0, 404, "{err:?}");
 }
+
+/// #2478 review: evaluations of one DRD on two nodes are BOTH in the
+/// `deleteHistory` batch, whichever node gathers it — the peer's rows reach
+/// the batch through `ListDecisionRequirementsEvaluations`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decision_requirements_history_collection_spans_every_node() {
+    let (n0, n1) = two_node_cluster().await;
+    let p0 = n0.engine.topology().local_partitions()[0];
+    let p1 = n1.engine.topology().local_partitions()[0];
+    let e0 = nanobpmn_engine_core::compose_key(p0, 4_300);
+    let e1 = nanobpmn_engine_core::compose_key(p1, 4_301);
+    n0.store
+        .shard_for_partition(p0)
+        .expect("n0 shard")
+        .export(&[&standalone_evaluation(e0)])
+        .expect("n0 rows");
+    n1.store
+        .shard_for_partition(p1)
+        .expect("n1 shard")
+        .export(&[&standalone_evaluation(e1)])
+        .expect("n1 rows");
+    let expected: std::collections::BTreeSet<u64> = [e0, e1].into_iter().collect();
+    for gateway in [&n0, &n1] {
+        let collected = gateway
+            .cluster_decision_requirements_history_keys(77)
+            .await
+            .expect("cluster-wide collection");
+        assert_eq!(collected, expected, "the peer's evaluations are included");
+        let items = gateway
+            .decision_requirements_history_batch_items(77)
+            .await
+            .expect("batch items");
+        assert_eq!(
+            items.iter().map(|i| i.item_key).collect::<Vec<_>>(),
+            expected.iter().copied().collect::<Vec<_>>()
+        );
+    }
+}
+
+/// #2478 review: a peer that cannot list its decision history (an older
+/// binary during a rolling upgrade) fails the collection closed (503).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decision_requirements_history_collection_rejects_an_older_peer() {
+    let (n0, n1) = two_node_cluster().await;
+    n1.withheld_cluster_features
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(nano_falcon_protocol::cluster_join::FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING);
+    let err = n0
+        .cluster_decision_requirements_history_keys(77)
+        .await
+        .expect_err("an older peer must fail the collection");
+    assert_eq!(err.0, 503, "{err:?}");
+}
+
+/// #2478 review: an unreachable peer, or a lagging local owner, fails the
+/// decision history collection closed instead of returning a partial set.
+#[tokio::test]
+async fn decision_requirements_history_collection_fails_closed() {
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 2,
+        replication_factor: 1,
+    };
+    let journals: Vec<Journal> = topology
+        .local_partitions()
+        .iter()
+        .map(|p| Journal::in_memory_partition(*p))
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    let err = server
+        .cluster_decision_requirements_history_keys(77)
+        .await
+        .expect_err("an unreachable peer must fail the collection");
+    assert_eq!(err.0, 503, "{err:?}");
+    let err = server
+        .local_decision_requirements_history_keys_with(77, async {
+            Err((503, "partition 0 lags its leader".to_string()))
+        })
+        .await
+        .expect_err("a lagging owner must fail the listing");
+    assert_eq!(err.0, 503, "{err:?}");
+}

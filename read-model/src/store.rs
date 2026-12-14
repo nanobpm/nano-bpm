@@ -1681,6 +1681,81 @@ fn decision_deletions<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<(K
         .collect()
 }
 
+/// The `(instance_key, decision_evaluation_key)` retractions of the
+/// [`Event::DecisionInstanceDeleted`]s in a surviving journal tail `events`,
+/// resolved as chronological replay would (#2478 review). A deletion with no
+/// later `DecisionEvaluated` of the same instance in the tail is kept as-is.
+/// Otherwise its rows are resolved to concrete evaluation keys (live store
+/// and, when present, the archive) and every key evaluated LATER in the tail
+/// is dropped: a legacy definition-keyed deletion (pre-#1292) matches every
+/// evaluation of that decision in the instance, including a re-evaluation
+/// that followed it. Concrete evaluation keys never match the
+/// definition-keyed arm of [`retract_decision_evaluation`] (one key space).
+fn chronological_decision_deletions(
+    conn: &Connection,
+    archive: Option<&Path>,
+    events: &[&Event],
+) -> rusqlite::Result<Vec<(Key, Key)>> {
+    let mut out: Vec<(Key, Key)> = Vec::new();
+    let mut attached = false;
+    let result = (|| -> rusqlite::Result<()> {
+        for (i, event) in events.iter().enumerate() {
+            let Event::DecisionInstanceDeleted {
+                decision_evaluation_key,
+                instance_key,
+            } = event
+            else {
+                continue;
+            };
+            let later: Vec<Key> = events[i + 1..]
+                .iter()
+                .filter(|e| {
+                    matches!(e, Event::DecisionEvaluated { instance_key: ik, .. } if ik == instance_key)
+                })
+                .filter_map(|e| e.decision_evaluation_key())
+                .collect();
+            if later.is_empty() {
+                out.push((*instance_key, *decision_evaluation_key));
+                continue;
+            }
+            let mut schemas = vec!["main"];
+            if let Some(a) = archive
+                && archive_present(a)?
+            {
+                if !attached {
+                    attach_archive(conn, a)?;
+                    attached = true;
+                }
+                schemas.push("terminal_archive");
+            }
+            for schema in schemas {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT DISTINCT decision_evaluation_key FROM {schema}.decision_instances \
+                     WHERE instance_key = ?1 \
+                     AND (decision_evaluation_key = ?2 OR root_decision_key = ?2)"
+                ))?;
+                let keys = stmt
+                    .query_map(
+                        params![*instance_key as i64, *decision_evaluation_key as i64],
+                        |r| r.get::<_, i64>(0),
+                    )?
+                    .collect::<rusqlite::Result<Vec<i64>>>()?;
+                for k in keys {
+                    let k = k as Key;
+                    if !later.contains(&k) && !out.contains(&(*instance_key, k)) {
+                        out.push((*instance_key, k));
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    if attached {
+        let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+    }
+    result.map(|()| out)
+}
+
 /// Drains the archive-retraction outbox: deletes every queued key's rows from
 /// the archive in ONE archive-only transaction, then clears the queued
 /// entries from the main store. Idempotent; a failure (or crash) leaves the
@@ -4606,12 +4681,17 @@ impl ReadStore {
     ) -> rusqlite::Result<()> {
         let events: Vec<&Event> = events.into_iter().collect();
         let deleted = history_deletions(events.iter().copied());
-        let evaluations = decision_deletions(events.iter().copied());
-        if deleted.is_empty() && evaluations.is_empty() {
+        let has_evaluations = !decision_deletions(events.iter().copied()).is_empty();
+        if deleted.is_empty() && !has_evaluations {
             return Ok(());
         }
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // #2478 review: resolve each deletion in journal order, so a legacy
+        // definition-keyed deletion never retracts an evaluation the tail
+        // re-created after it (chronological replay keeps that one).
+        let evaluations =
+            chronological_decision_deletions(&conn, self.archive_path.as_deref(), &events)?;
         // #2478: a deleted decision evaluation is retracted from the live store
         // and queued for the archive in one transaction, then drained below.
         if !evaluations.is_empty() {
@@ -17703,6 +17783,58 @@ mod decision_deletion_tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: compacted-gap recovery restores the archive, then
+    /// retracts the surviving tail's deletions. A legacy definition-keyed
+    /// deletion followed IN THE TAIL by a re-evaluation of the same decision
+    /// must keep the re-evaluation (live and archived), as chronological
+    /// replay would; without a later re-evaluation it retracts every match.
+    #[test]
+    fn retract_deleted_history_keeps_evaluations_created_after_a_legacy_deletion() {
+        for reevaluated in [true, false] {
+            let dir = temp_dir(if reevaluated {
+                "legacy-later"
+            } else {
+                "legacy-all"
+            });
+            let path = dir.join("read-model.sqlite");
+            {
+                let store = ReadStore::open(Some(&path)).unwrap();
+                let [created, completed] = instance(5);
+                let first = evaluated_event(5, 100, 1);
+                let second = evaluated_event(5, 101, 1);
+                store
+                    .export(&[&created, &first, &second, &completed])
+                    .unwrap();
+                let deletion = Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: ROOT_DECISION_KEY,
+                };
+                let tail: Vec<Event> = if reevaluated {
+                    vec![deletion, second.clone()]
+                } else {
+                    vec![deletion]
+                };
+                store.reset().unwrap();
+                store.replay_terminal_archive().unwrap();
+                store.retract_deleted_history(tail.iter()).unwrap();
+                for round in ["live", "archive"] {
+                    assert!(
+                        store.decision_instances_by_evaluation_key(100).is_empty(),
+                        "{round}: the evaluation before the deletion must be retracted"
+                    );
+                    assert_eq!(
+                        store.decision_instances_by_evaluation_key(101).len(),
+                        usize::from(reevaluated),
+                        "{round}: re-evaluated={reevaluated}"
+                    );
+                    store.reset().unwrap();
+                    store.replay_terminal_archive().unwrap();
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// #2478 review: once retention prunes a completed instance, its

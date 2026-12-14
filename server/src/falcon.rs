@@ -1323,6 +1323,9 @@ async fn handle_client_frame(
         ClientFrame::DeleteDecisionInstance { .. } => "delete_decision_instance",
         ClientFrame::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
         ClientFrame::ListDefinitionInstances { .. } => "list_definition_instances",
+        ClientFrame::ListDecisionRequirementsEvaluations { .. } => {
+            "list_decision_requirements_evaluations"
+        }
         ClientFrame::DeleteResource { .. } => "delete_resource",
         ClientFrame::MigrateInstance { .. } => "migrate_instance",
         ClientFrame::ModifyInstance { .. } => "modify_instance",
@@ -2013,6 +2016,30 @@ async fn handle_client_frame(
                             "definition suspension outcome encoding failed: {e}"
                         ))),
                     },
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            conn.send(frame);
+        }
+        ClientFrame::ListDecisionRequirementsEvaluations {
+            corr,
+            decision_requirements_key,
+        } => {
+            // A gateway collecting a DRD `deleteHistory` batch (#2478
+            // review): this node's evaluations, live and archived, behind its
+            // own Raft fence — or a non-200, never a partial list.
+            let frame = match server
+                .local_decision_requirements_history_keys(decision_requirements_key)
+                .await
+            {
+                Ok(keys) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(Value::from(keys)),
                 },
                 Err((status, message)) => ServerFrame::CommandResult {
                     corr,

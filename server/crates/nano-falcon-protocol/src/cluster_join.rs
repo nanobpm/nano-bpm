@@ -295,6 +295,16 @@ pub const FEATURE_DEFINITION_HISTORY_LISTING: &str = "definition-history-listing
 /// listing) fails the collection closed during a rolling upgrade.
 pub const FEATURE_FENCED_DEFINITION_HISTORY_LISTING: &str = "definition-history-listing-v2-fenced";
 
+/// Cluster-wide decision history listing for `deleteHistory` of a decision
+/// requirements definition (#2478 review): this binary answers
+/// `ListDecisionRequirementsEvaluations` with every evaluation key of the DRD
+/// its read model holds (live store and terminal archive), behind the
+/// owned-partition Raft fence, failing rather than answering a partial list.
+/// Evaluations run on any node, so a DRD `deleteHistory` batch is refused
+/// (503) while any peer does not advertise this.
+pub const FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING: &str =
+    "decision-requirements-history-listing-v1";
+
 /// Failure variables on `FailJob` (#2614): this binary decodes and applies
 /// the `variables` of `Command::FailJob` and of a forwarded FALCON `FailJob`
 /// frame. An older binary ignores the field, so its replica would diverge and
@@ -348,6 +358,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
     FEATURE_DEFINITION_HISTORY_LISTING,
     FEATURE_FENCED_DEFINITION_HISTORY_LISTING,
+    FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING,
     FEATURE_START_DISPATCH_ACK,
     FEATURE_STORED_VALUE_BOUNDS,
     FEATURE_STORED_VALUE_BOUNDS_V2,

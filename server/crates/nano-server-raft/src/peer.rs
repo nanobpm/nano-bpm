@@ -1131,6 +1131,21 @@ impl PeerLink {
         .await
     }
 
+    /// Asks this peer for the decision evaluation keys of
+    /// `decision_requirements_key` its read model holds, live and archived,
+    /// behind its Raft fence (#2478 review). A 200 reply carries the keys as a
+    /// JSON array.
+    pub async fn list_decision_requirements_evaluations(
+        &self,
+        decision_requirements_key: u64,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::ListDecisionRequirementsEvaluations {
+            corr,
+            decision_requirements_key,
+        })
+        .await
+    }
+
     /// Broadcasts an already-minted deployment's `ProcessDeployed` events to this
     /// peer so it durably installs the definition(s) on its owned partitions.
     /// `operation_reference` is the deploying request's `operationReference`

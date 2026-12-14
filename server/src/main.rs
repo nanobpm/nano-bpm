@@ -20769,7 +20769,10 @@ impl ServerImpl {
                 ))
             }
             (true, nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements) => {
-                let items = match self.decision_requirements_history_batch_items(resource_key) {
+                let items = match self
+                    .decision_requirements_history_batch_items(resource_key)
+                    .await
+                {
                     Ok(items) => items,
                     Err((status, detail)) => {
                         return Ok(fail((
@@ -21153,25 +21156,123 @@ impl ServerImpl {
             .collect())
     }
 
-    /// The items of the `DELETE_DECISION_INSTANCE` batch of a `deleteHistory`
-    /// deletion of a decision requirements definition (#2306): one item per
-    /// decision evaluation (the key `DELETE /v2/decision-instances/{key}`
-    /// takes) with any decision instance evaluated from the definition, in
-    /// key order. Not process instances, so `processInstanceKey` stays null
-    /// (spec/batch-operations.yaml).
-    fn decision_requirements_history_batch_items(
+    /// The decision evaluation keys of `decision_requirements_key` this node's
+    /// read model holds, live store AND terminal archive (#2478), sorted —
+    /// after the owned-partition Raft fence and the projection barrier, so a
+    /// lagging owner answers 503 instead of a partial list. An unreadable
+    /// archive fails closed (503).
+    pub(crate) async fn local_decision_requirements_history_keys(
         &self,
         decision_requirements_key: u64,
-    ) -> Result<Vec<BatchItem>, (u16, String)> {
+    ) -> Result<Vec<u64>, (u16, String)> {
+        self.local_decision_requirements_history_keys_with(
+            decision_requirements_key,
+            self.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT),
+        )
+        .await
+    }
+
+    /// [`Self::local_decision_requirements_history_keys`] with the Raft fence
+    /// injected (#2478). A failed fence fails the listing without reading.
+    async fn local_decision_requirements_history_keys_with(
+        &self,
+        decision_requirements_key: u64,
+        raft_fence: impl std::future::Future<Output = Result<(), (u16, String)>>,
+    ) -> Result<Vec<u64>, (u16, String)> {
+        self.raft_fenced_read_model_projection(raft_fence).await?;
         // An indexed lookup (#2478), never a decision-table scan. Live store
         // AND terminal archive (#2478 review): an evaluation whose owning
         // instance retention pruned is still history archive replay would
-        // restore. An unreadable archive fails closed (503), never a partial
-        // batch.
-        let keys = self
-            .store
+        // restore.
+        self.store
             .try_decision_evaluation_keys_by_requirements(decision_requirements_key)
-            .map_err(|e| (503, format!("terminal archive unreadable: {e}")))?;
+            .map_err(|e| (503, format!("terminal archive unreadable: {e}")))
+    }
+
+    /// The decision evaluations of `decision_requirements_key` across EVERY
+    /// node (#2478 review): evaluations run on any node
+    /// (`evaluate_decision_impl` applies on the evaluating node's partition),
+    /// so this node's [`Self::local_decision_requirements_history_keys`] is
+    /// unioned with every peer's `ListDecisionRequirementsEvaluations` answer.
+    /// Any peer that is unreachable, does not advertise
+    /// `FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING`, or cannot enumerate
+    /// completely fails the whole collection (503) — never a partial batch.
+    async fn cluster_decision_requirements_history_keys(
+        &self,
+        decision_requirements_key: u64,
+    ) -> Result<std::collections::BTreeSet<u64>, (u16, String)> {
+        let mut all: std::collections::BTreeSet<u64> = self
+            .local_decision_requirements_history_keys(decision_requirements_key)
+            .await?
+            .into_iter()
+            .collect();
+        for node in self.engine.peer_nodes() {
+            let link = self.peer_link(node).await.map_err(|(_, m)| {
+                (
+                    503,
+                    format!("decision history collection: peer {node} unreachable: {m}"),
+                )
+            })?;
+            if !link.supports(
+                nano_falcon_protocol::cluster_join::FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING,
+            ) {
+                return Err((
+                    503,
+                    format!(
+                        "deleteHistory unavailable: peer {node} cannot list its decision \
+                         history yet (rolling upgrade in progress)"
+                    ),
+                ));
+            }
+            let res = link
+                .list_decision_requirements_evaluations(decision_requirements_key)
+                .await
+                .map_err(|e| {
+                    (
+                        503,
+                        format!("decision history collection from peer {node} failed: {e}"),
+                    )
+                })?;
+            if res.status != 200 {
+                return Err((
+                    503,
+                    format!(
+                        "decision history collection from peer {node} answered {}: {}",
+                        res.status,
+                        res.body.map(|b| b.to_string()).unwrap_or_default()
+                    ),
+                ));
+            }
+            let keys: Vec<u64> = res
+                .body
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| {
+                    (
+                        502,
+                        format!("malformed decision history listing from peer {node}: {e}"),
+                    )
+                })?
+                .unwrap_or_default();
+            all.extend(keys);
+        }
+        Ok(all)
+    }
+
+    /// The items of the `DELETE_DECISION_INSTANCE` batch of a `deleteHistory`
+    /// deletion of a decision requirements definition (#2306): one item per
+    /// decision evaluation (the key `DELETE /v2/decision-instances/{key}`
+    /// takes) with any decision instance evaluated from the definition, on
+    /// EVERY node (#2478 review), in key order. The per-item step forwards a
+    /// key this node holds no row of to its owner. Not process instances, so
+    /// `processInstanceKey` stays null (spec/batch-operations.yaml).
+    async fn decision_requirements_history_batch_items(
+        &self,
+        decision_requirements_key: u64,
+    ) -> Result<Vec<BatchItem>, (u16, String)> {
+        let keys = self
+            .cluster_decision_requirements_history_keys(decision_requirements_key)
+            .await?;
         Ok(keys
             .into_iter()
             .map(|key| BatchItem {
