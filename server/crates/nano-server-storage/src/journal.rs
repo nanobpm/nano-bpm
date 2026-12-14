@@ -13100,7 +13100,7 @@ mod tests {
                 .expect("a durable journal persists the reconcile-pending marker");
             assert!(pending.exists());
             assert_eq!(
-                crate::seglog::pending_reseeds(&dir, 0),
+                crate::seglog::pending_reseeds(&dir, 0).unwrap(),
                 vec![pending.clone()]
             );
         }

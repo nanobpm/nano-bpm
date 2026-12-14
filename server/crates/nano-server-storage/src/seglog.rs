@@ -4181,7 +4181,7 @@ pub fn mark_reseed_pending(
         file.write_all(&serde_json::to_vec(state).map_err(io::Error::other)?)?;
         file.sync_all()?;
         fs::rename(&tmp, &path)?;
-        fs::File::open(dir)?.sync_all()
+        sync_marker_dir(dir)
     })();
     if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
@@ -4191,24 +4191,50 @@ pub fn mark_reseed_pending(
     Ok(path)
 }
 
+/// Makes a marker's rename durable (#2589). On Unix a directory fsync failure
+/// is fatal: the marker might not survive a crash, so the adoption must not
+/// proceed. Windows cannot open a directory as a file to fsync it (the rename
+/// is durable by other means there), so the step is skipped, as
+/// `history_archive.rs` does.
+fn sync_marker_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
 /// Every pending reconciliation marker of `partition` in `dir` (#2589), in
-/// creation order.
-pub fn pending_reseeds(dir: &Path, partition: u64) -> Vec<PathBuf> {
+/// creation order. A missing directory holds no markers; any other directory
+/// or entry read error is returned, since treating it as "nothing pending"
+/// would let boot skip a required reconcile.
+pub fn pending_reseeds(dir: &Path, partition: u64) -> io::Result<Vec<PathBuf>> {
     let prefix = format!("{RESEED_PENDING_PREFIX}{partition}-");
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
-    let mut paths: Vec<(u128, u64, PathBuf)> = entries
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let rest = name.strip_prefix(&prefix)?;
-            let (nonce, seq) = rest.split_once('-')?;
-            Some((nonce.parse().ok()?, seq.parse().ok()?, e.path()))
-        })
-        .collect();
+    let mut paths: Vec<(u128, u64, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some((nonce, seq)) = rest.split_once('-') else {
+            continue;
+        };
+        if let (Ok(nonce), Ok(seq)) = (nonce.parse(), seq.parse()) {
+            paths.push((nonce, seq, entry.path()));
+        }
+    }
     paths.sort();
-    paths.into_iter().map(|(_, _, p)| p).collect()
+    Ok(paths.into_iter().map(|(_, _, p)| p).collect())
 }
 
 /// Reads the adopted state a pending marker carries (#2589). An unreadable
@@ -4238,18 +4264,38 @@ pub fn clear_reseed_pending(path: &Path) -> io::Result<()> {
 
 /// The part of an adopted `state` the recovered boot `current` state no longer
 /// holds (#2589 review): the terminal instances the adoption evicted from
-/// memory, with their jobs, user tasks and incidents. Waits are dropped (a
-/// terminal instance has none). Definitions are kept so the instances resolve
-/// their pinned identity; reconciling with `current` afterwards applies every
-/// later deletion.
+/// memory, with their jobs, user tasks and incidents. Only `Completed` and
+/// `Terminated` instances qualify: a suspended or terminating one is not
+/// terminal, so its absence from `current` means it finished (and was evicted)
+/// later, and restoring the marker's older state would regress it. Instances
+/// whose history was deleted since (`history_deleted`, the shard's
+/// tombstones, which cover resolved descendants too) are skipped too. Waits
+/// are dropped (a terminal instance has none). Definitions are kept so the
+/// instances resolve their pinned identity; reconciling with `current`
+/// afterwards applies every later deletion.
 fn evicted_terminal_part(
     mut adopted: nanobpmn_engine_core::State,
     current: &nanobpmn_engine_core::State,
-) -> nanobpmn_engine_core::State {
+    history_deleted: impl Fn(u64) -> io::Result<bool>,
+) -> io::Result<nanobpmn_engine_core::State> {
+    use nanobpmn_engine_core::ProcessInstanceState as S;
+    let mut deleted = std::collections::BTreeSet::new();
+    for key in adopted.instances.keys() {
+        if history_deleted(*key)? {
+            deleted.insert(*key);
+        }
+    }
     adopted.instances.retain(|key, inst| {
         !current.instances.contains_key(key)
-            && inst.state != nanobpmn_engine_core::ProcessInstanceState::Active
+            && matches!(inst.state, S::Completed | S::Terminated)
+            && !deleted.contains(key)
     });
+    Ok(restrict_to_instances(adopted))
+}
+
+/// Drops every row of `adopted` not owned by one of its (already filtered)
+/// instances, plus all waits. Definitions are kept.
+fn restrict_to_instances(mut adopted: nanobpmn_engine_core::State) -> nanobpmn_engine_core::State {
     let keep = |k: &u64| adopted.instances.contains_key(k);
     let jobs = std::mem::take(&mut adopted.jobs);
     adopted.jobs = jobs
@@ -4273,6 +4319,35 @@ fn evicted_terminal_part(
     adopted
 }
 
+/// Boot step that must run BEFORE [`catch_up_shard`] replays the surviving
+/// tail (#2589 review): a pending marker's adopted state may hold definitions
+/// only the snapshot deployed, and a tail event (e.g. `ProcessInstanceMigrated`
+/// onto such a definition) fails to project without them. Projects only the
+/// markers' definitions, no instance rows and no deletions; the full
+/// reconcile in [`finish_pending_reseeds`] still runs after the tail. A
+/// no-op with [`TailRoute::Redeliver`], whose local shard is not the
+/// projection.
+pub fn restore_pending_reseed_prerequisites(
+    shard: &crate::readstore::ReadStore,
+    dir: &Path,
+    partition: u64,
+    route: TailRoute,
+) -> io::Result<()> {
+    if route != TailRoute::Local {
+        return Ok(());
+    }
+    for path in pending_reseeds(dir, partition)? {
+        let mut defs = read_reseed_pending(&path)?;
+        defs.instances.clear();
+        let mut defs = restrict_to_instances(defs);
+        defs.deleted_resources.clear();
+        shard
+            .reconcile_from_engine_state(&defs)
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
 /// Boot half of the #2589 adoption reconcile: after [`catch_up_shard`] has
 /// projected the surviving tail, finish every runtime snapshot adoption whose
 /// reconcile never committed before the restart (its marker survived). The
@@ -4290,14 +4365,18 @@ pub fn finish_pending_reseeds(
     state: Option<&nanobpmn_engine_core::State>,
     route: TailRoute,
 ) -> io::Result<bool> {
-    let pending = pending_reseeds(dir, partition);
+    let pending = pending_reseeds(dir, partition)?;
     if pending.is_empty() {
         return Ok(false);
     }
     let mut ran = false;
     if let (TailRoute::Local, Some(state)) = (route, state) {
         for path in &pending {
-            let evicted = evicted_terminal_part(read_reseed_pending(path)?, state);
+            let evicted = evicted_terminal_part(read_reseed_pending(path)?, state, |k| {
+                shard
+                    .try_is_instance_history_deleted(k)
+                    .map_err(io::Error::other)
+            })?;
             if !evicted.instances.is_empty() {
                 shard
                     .reconcile_from_engine_state(&evicted)
@@ -7462,6 +7541,11 @@ mod tests {
             .find(|r| r.key == first[0].key)
             .expect("the completed job's row survives");
         assert_eq!(first_after.state, JobState::Completed);
+        assert_eq!(
+            first_after.worker.as_deref(),
+            Some("w"),
+            "a completed job keeps its worker attribution on adoption"
+        );
         let expired_after = jobs_after
             .iter()
             .find(|r| r.key == second[0].key)
@@ -7471,6 +7555,10 @@ mod tests {
             "a job's last_update_ms must never move backwards on adoption"
         );
         assert_eq!(expired_after.state, JobState::Created);
+        assert_eq!(
+            expired_after.worker, None,
+            "a released job sheds its stale owner"
+        );
     }
 
     /// #2589 review: rows of an instance the adopted snapshot retains, which
@@ -7580,7 +7668,7 @@ mod tests {
             .unwrap()
         );
         assert_eq!(store.process_instances().len(), 1);
-        assert!(pending_reseeds(&dir, 0).is_empty());
+        assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
         assert!(other.exists(), "another partition's marker is untouched");
 
         let _ = mark_reseed_pending(&dir, 0, leader.engine_state()).unwrap();
@@ -7595,7 +7683,7 @@ mod tests {
             )
             .unwrap()
         );
-        assert!(pending_reseeds(&dir, 0).is_empty());
+        assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
         clear_reseed_pending(&other).unwrap();
         clear_reseed_pending(&other).expect("clearing a gone marker is fine");
         let _ = fs::remove_dir_all(&dir);
@@ -7630,10 +7718,10 @@ mod tests {
             .expect("valid timer process");
         let target = ProcessBuilder::new("target")
             .start_event("start")
-            .user_task("ut")
+            .user_task("ut2")
             .end_event("end")
-            .connect("start", "ut")
-            .connect("ut", "end")
+            .connect("start", "ut2")
+            .connect("ut2", "end")
             .build()
             .expect("valid target process");
         let doomed = ProcessBuilder::new("doomed")
@@ -7692,6 +7780,20 @@ mod tests {
         let task_inst = adopted.instances.get_mut(&task_instance).unwrap();
         task_inst.process_id = "target".into();
         task_inst.process_definition_key = target_key;
+        // A non-identity element mapping `ut` -> `ut2`.
+        for id in task_inst.active.values_mut() {
+            if id.as_str() == "ut" {
+                *id = "ut2".into();
+            }
+        }
+        for t in adopted.user_tasks.values_mut() {
+            t.element_id = "ut2".into();
+        }
+        for job in adopted.jobs.values_mut() {
+            if job.instance_key == task_instance {
+                job.element_id = "ut2".into();
+            }
+        }
 
         ProjectionSink::reseed_from_adopted_state(&store, &adopted).expect("reconcile");
 
@@ -7714,6 +7816,17 @@ mod tests {
         assert_eq!(task_row.assignee.as_deref(), Some("bob"));
         assert_eq!(task_row.priority, 80);
         assert_eq!(task_row.process_definition_key, target_key.to_string());
+        assert_eq!(
+            task_row.element_id, "ut2",
+            "the mapped id lands on the task"
+        );
+        let el = store
+            .element_instances()
+            .into_iter()
+            .find(|e| e.element_instance_key == task_row.element_instance_key)
+            .expect("the task's element row");
+        assert_eq!(el.element_id, "ut2", "the mapped id lands on the element");
+        assert_eq!(el.element_type, "USER_TASK");
         assert!(store.event_waits().is_empty(), "a settled wait is removed");
         assert_eq!(
             store
@@ -7735,6 +7848,38 @@ mod tests {
                 .iter()
                 .all(|d| d.key != doomed_key),
             "a snapshot-only deletion is applied"
+        );
+    }
+
+    /// #2589 review: a business id only the adopted snapshot assigned to an
+    /// existing instance row lands on it, as the assignment event would.
+    #[test]
+    fn adoption_reconcile_applies_snapshot_business_id() {
+        use nanobpmn_engine_core::Command;
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let mut j = crate::journal::Journal::in_memory_partition(0);
+        let mut all: Vec<Event> = Vec::new();
+        for c in [
+            Command::DeployProcess(demo()),
+            Command::create_instance("demo"),
+        ] {
+            all.extend(j.apply_synced(c).unwrap().iter().cloned());
+        }
+        let store = ReadStore::open(None).expect("read store");
+        store
+            .export(&all.iter().collect::<Vec<_>>())
+            .expect("export");
+        let mut adopted = j.engine_state().clone();
+        let inst = adopted.instances.values_mut().next().unwrap();
+        let key = inst.key;
+        assert!(store.process_instance(key).unwrap().business_id.is_none());
+        inst.business_id = Some("order-7".into());
+        ProjectionSink::reseed_from_adopted_state(&store, &adopted).expect("reconcile");
+        assert_eq!(
+            store.process_instance(key).unwrap().business_id.as_deref(),
+            Some("order-7")
         );
     }
 
@@ -7779,8 +7924,97 @@ mod tests {
             .process_instance(done[0])
             .expect("the evicted shell is projected");
         assert_eq!(row.state, ProcessInstanceState::Completed);
-        assert!(pending_reseeds(&dir, 0).is_empty());
+        assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589 review: only `Completed`/`Terminated` marker instances are
+    /// restored. A suspended (or terminating) one absent from the recovered
+    /// state finished later and was evicted, so the marker's older state must
+    /// not regress it; a history-deleted one (tombstoned) must not reappear.
+    #[test]
+    fn evicted_part_skips_nonterminal_and_history_deleted_instances() {
+        use nanobpmn_engine_core::{Command, ProcessInstanceState};
+
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let _ = leader.apply_synced(Command::DeployProcess(demo())).unwrap();
+        for _ in 0..4 {
+            let _ = leader
+                .apply_synced(Command::create_instance("demo"))
+                .unwrap();
+        }
+        let mut adopted = leader.engine_state().clone();
+        let keys: Vec<u64> = adopted.instances.keys().copied().collect();
+        assert_eq!(keys.len(), 4);
+        let states = [
+            ProcessInstanceState::Suspended,
+            ProcessInstanceState::Terminating,
+            ProcessInstanceState::Completed,
+            ProcessInstanceState::Terminated,
+        ];
+        for (k, st) in keys.iter().zip(states) {
+            adopted.instances.get_mut(k).unwrap().state = st;
+        }
+        let mut current = adopted.clone();
+        current.instances.clear();
+        let tombstoned = keys[3];
+        let part = evicted_terminal_part(adopted, &current, |k| Ok(k == tombstoned)).unwrap();
+        let kept: Vec<u64> = part.instances.keys().copied().collect();
+        assert_eq!(kept, vec![keys[2]], "only the live-history Completed one");
+        assert!(part.jobs.values().all(|j| j.instance_key == keys[2]));
+
+        let mut failing = part.clone();
+        failing.instances.clear();
+        assert!(
+            evicted_terminal_part(part, &failing, |_| Err(io::Error::other("io"))).is_err(),
+            "a tombstone read error fails closed"
+        );
+    }
+
+    /// #2589 review: before the boot tail replays, a pending marker's
+    /// snapshot-only definitions are projected (a tail migration onto one
+    /// must resolve it), without projecting any instance row early.
+    #[test]
+    fn boot_restores_marker_definitions_before_the_tail() {
+        use nanobpmn_engine_core::Command;
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-prereq-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let _ = leader.apply_synced(Command::DeployProcess(demo())).unwrap();
+        let _ = leader
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        mark_reseed_pending(&dir, 0, leader.engine_state()).unwrap();
+        let store = ReadStore::open(None).expect("read store");
+        restore_pending_reseed_prerequisites(&store, &dir, 0, TailRoute::Redeliver).unwrap();
+        assert!(store.process_definitions().is_empty(), "redeliver: no-op");
+        restore_pending_reseed_prerequisites(&store, &dir, 0, TailRoute::Local).unwrap();
+        assert!(
+            store
+                .process_definitions()
+                .iter()
+                .any(|d| d.process_id == "demo"),
+            "the snapshot-only definition is projected"
+        );
+        assert!(store.process_instances().is_empty(), "no instance row yet");
+        assert_eq!(pending_reseeds(&dir, 0).unwrap().len(), 1, "marker kept");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589 review: a marker directory that cannot be listed is an error, not
+    /// "nothing pending"; only a missing directory means no markers.
+    #[test]
+    fn pending_reseeds_propagates_directory_errors() {
+        let base = temp_dir("pending-reseed-dir-err-2589");
+        fs::create_dir_all(&base).unwrap();
+        assert!(pending_reseeds(&base.join("absent"), 0).unwrap().is_empty());
+        let not_dir = base.join("file");
+        fs::write(&not_dir, b"x").unwrap();
+        assert!(pending_reseeds(&not_dir, 0).is_err());
+        let _ = fs::remove_dir_all(&base);
     }
 
     /// #2589 review: a marker that cannot be made durable fails rather than
@@ -7801,7 +8035,11 @@ mod tests {
         fs::write(dir.join(format!("{RESEED_PENDING_PREFIX}0-1-0")), b"{torn").unwrap();
         let store = ReadStore::open(None).expect("read store");
         assert!(finish_pending_reseeds(&store, &dir, 0, Some(&state), TailRoute::Local).is_err());
-        assert_eq!(pending_reseeds(&dir, 0).len(), 1, "the marker is kept");
+        assert_eq!(
+            pending_reseeds(&dir, 0).unwrap().len(),
+            1,
+            "the marker is kept"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

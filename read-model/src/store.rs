@@ -4681,6 +4681,7 @@ impl ReadStore {
         // and rebuilt by the seed from the adopted state: a flag or wait the
         // snapshot settled must not survive (#2589 review).
         clear_snapshot_owned_rows(&tx, state)?;
+        refresh_instance_business_ids(&tx, state)?;
         project_engine_state(&tx, state, now)?;
         reconcile_retained_instances(&tx, state, now)?;
         // Deletions the adopted state applied, unconditionally: the
@@ -7485,8 +7486,84 @@ fn reconcile_retained_instances(
             )?;
         }
     }
+    reconcile_mapped_element_ids(tx, state)?;
     reconcile_user_tasks(tx, state)?;
     reconcile_incidents_and_message_waits(tx, state)
+}
+
+/// Aligns element ids a snapshot-only migration remapped (#2589 review): the
+/// seed's conflict arms keep an existing row's `element_id`, so an element,
+/// job, user task or incident that a migration moved from `oldTask` to
+/// `newTask` would keep naming `oldTask`. Each row the snapshot still holds is
+/// matched by its stable key and takes the snapshot's element id; an active
+/// element row also re-resolves its name and type against the instance's
+/// (already re-homed) definition. Completed element history is not in the
+/// snapshot's active set and keeps the id it ran under. Jobs, user tasks and
+/// incidents follow the engine applier, which re-points every such row the
+/// instance owns regardless of state.
+fn reconcile_mapped_element_ids(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<()> {
+    let active_el = element_instance_state_code(ElementInstanceState::Active);
+    for inst in state.instances.values() {
+        for (eik, element_id) in &inst.active {
+            tx.cexecute(
+                "UPDATE element_instances SET element_id = ?2, \
+                 element_type = COALESCE((SELECT d.element_type FROM definition_elements d \
+                     JOIN process_instances p ON p.key = element_instances.instance_key \
+                     WHERE d.process_definition_key = CAST(p.process_definition_key AS INTEGER) \
+                     AND d.element_id = ?2), element_type), \
+                 element_name = (SELECT d.element_name FROM definition_elements d \
+                     JOIN process_instances p ON p.key = element_instances.instance_key \
+                     WHERE d.process_definition_key = CAST(p.process_definition_key AS INTEGER) \
+                     AND d.element_id = ?2) \
+                 WHERE element_instance_key = ?1 AND state = ?3 AND element_id != ?2",
+                params![*eik as i64, element_id.as_str(), active_el],
+            )?;
+        }
+    }
+    for job in state.jobs.values() {
+        tx.cexecute(
+            "UPDATE jobs SET element_id = ?2 WHERE key = ?1 AND element_id != ?2",
+            params![job.key as i64, job.element_id.as_str()],
+        )?;
+    }
+    for task in state.user_tasks.values() {
+        tx.cexecute(
+            "UPDATE user_tasks SET element_id = ?2 WHERE key = ?1 AND element_id != ?2",
+            params![task.key as i64, task.element_id.as_str()],
+        )?;
+    }
+    for incident in state.incidents.values() {
+        tx.cexecute(
+            "UPDATE incidents SET element_id = ?2 WHERE key = ?1 AND element_id != ?2",
+            params![incident.key as i64, incident.element_id.as_str()],
+        )?;
+    }
+    Ok(())
+}
+
+/// Applies a business id the adopted snapshot assigned to an existing
+/// instance row (#2589 review), exactly as `ProcessInstanceBusinessIdAssigned`
+/// projects it. Runs before the seed so snapshot-only jobs and user tasks,
+/// which copy the instance row's `business_id`, inherit the new one. A
+/// snapshot without a business id leaves the row alone (ids are only ever
+/// assigned, never cleared).
+fn refresh_instance_business_ids(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<()> {
+    for inst in state.instances.values() {
+        if let Some(id) = inst.business_id.as_deref() {
+            tx.cexecute(
+                "UPDATE process_instances SET business_id = ?2 \
+                 WHERE key = ?1 AND business_id IS NOT ?2",
+                params![inst.key as i64, id],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Aligns the snapshot-owned identity of a retained instance (#2589 review):
@@ -7960,7 +8037,9 @@ fn project_engine_state(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
              ?18, ?19, (SELECT business_id FROM process_instances WHERE key = ?2), ?20, ?21) \
              ON CONFLICT(key) DO UPDATE SET state = excluded.state, retries = excluded.retries, \
-             worker = excluded.worker, deadline_ms = excluded.deadline_ms, \
+             worker = CASE WHEN excluded.state = ?22 \
+                 THEN COALESCE(excluded.worker, jobs.worker) ELSE excluded.worker END, \
+             deadline_ms = excluded.deadline_ms, \
              lease_token = excluded.lease_token, error_message = excluded.error_message, \
              error_code = excluded.error_code, \
              has_failed_with_retries_left = excluded.has_failed_with_retries_left, \
@@ -8016,6 +8095,12 @@ fn project_engine_state(
                 last_update as i64,
                 replay_floor as i64,
                 end_ms.map(|e| e as i64),
+                // `JobCompleted` clears the engine's worker but the event
+                // projection keeps the completing worker: a completed job's
+                // attribution survives a reconcile upsert (#2589 review),
+                // while any other state takes the snapshot's (possibly NULL)
+                // owner so a canceled/released job sheds stale ownership.
+                job_state_code(JobState::Completed),
             ],
         )?;
     }
