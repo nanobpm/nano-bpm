@@ -4174,19 +4174,22 @@ pub fn mark_reseed_pending(
     fence: u64,
     state: &nanobpmn_engine_core::State,
 ) -> io::Result<PathBuf> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let name = format!("{RESEED_PENDING_PREFIX}{partition}-{nonce}-{seq}");
+    // The name orders adoptions durably (#2589 review): by fence, then by a
+    // generation one past every marker of this partition still on disk. Both
+    // survive a restart and neither depends on the wall clock, so a clock
+    // stepping backwards can never reorder two adoptions.
+    let generation = pending_reseed_entries(dir, partition)?
+        .last()
+        .map_or(0, |(_, g, _)| g.saturating_add(1));
+    let name = format!("{RESEED_PENDING_PREFIX}{partition}-{fence:020}-{generation:020}");
     let path = dir.join(&name);
     let tmp = dir.join(format!(".{name}.tmp"));
     let written = (|| {
-        let mut file = fs::File::create(&tmp)?;
+        let file = fs::File::create(&tmp)?;
+        let mut out = io::BufWriter::new(file);
         let marker = ReseedMarkerRef { fence, state };
-        file.write_all(&serde_json::to_vec(&marker).map_err(io::Error::other)?)?;
+        serde_json::to_writer(&mut out, &marker).map_err(io::Error::other)?;
+        let file = out.into_inner().map_err(|e| e.into_error())?;
         file.sync_all()?;
         fs::rename(&tmp, &path)?;
         sync_marker_dir(dir)
@@ -4239,36 +4242,47 @@ fn sync_marker_dir(dir: &Path) -> io::Result<()> {
 /// or entry read error is returned, since treating it as "nothing pending"
 /// would let boot skip a required reconcile.
 pub fn pending_reseeds(dir: &Path, partition: u64) -> io::Result<Vec<PathBuf>> {
+    Ok(pending_reseed_entries(dir, partition)?
+        .into_iter()
+        .map(|(_, _, p)| p)
+        .collect())
+}
+
+/// Every pending marker of `partition` as `(fence, generation, path)`, sorted
+/// in adoption order (#2589 review). Generations rise strictly with each
+/// adoption while its predecessors' markers remain, and fences never fall, so
+/// the sort by `(generation, fence)` is the adoption order.
+fn pending_reseed_entries(dir: &Path, partition: u64) -> io::Result<Vec<(u64, u64, PathBuf)>> {
     let prefix = format!("{RESEED_PENDING_PREFIX}{partition}-");
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    let mut paths: Vec<(u128, u64, PathBuf)> = Vec::new();
+    let mut found: Vec<(u64, u64, PathBuf)> = Vec::new();
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(rest) = name.strip_prefix(&prefix) else {
             continue;
         };
-        let Some((nonce, seq)) = rest.split_once('-') else {
+        let Some((fence, generation)) = rest.split_once('-') else {
             continue;
         };
-        if let (Ok(nonce), Ok(seq)) = (nonce.parse(), seq.parse()) {
-            paths.push((nonce, seq, entry.path()));
+        if let (Ok(fence), Ok(generation)) = (fence.parse(), generation.parse()) {
+            found.push((fence, generation, entry.path()));
         }
     }
-    paths.sort();
-    Ok(paths.into_iter().map(|(_, _, p)| p).collect())
+    found.sort_by_key(|(fence, generation, _)| (*generation, *fence));
+    Ok(found)
 }
 
 /// Reads the adopted state and fence a pending marker carries (#2589). An
 /// unreadable marker is an error: silently skipping it would drop its
 /// snapshot-only rows.
 pub fn read_reseed_pending(path: &Path) -> io::Result<ReseedMarker> {
-    let bytes = fs::read(path)?;
-    serde_json::from_slice(&bytes).map_err(|e| {
+    let reader = io::BufReader::new(fs::File::open(path)?);
+    serde_json::from_reader(reader).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -4279,9 +4293,30 @@ pub fn read_reseed_pending(path: &Path) -> io::Result<ReseedMarker> {
     })
 }
 
-/// Removes a reconciliation marker once its reconcile committed (#2589). A
-/// marker already gone is fine.
+/// Removes a reconciliation marker once its reconcile committed (#2589),
+/// together with every EARLIER marker of the same partition: the committed
+/// reconcile brought the shard to a newer adoption, so an older marker whose
+/// own removal failed is superseded and replaying it at boot would regress
+/// the shard (#2589 review). A marker already gone is fine.
 pub fn clear_reseed_pending(path: &Path) -> io::Result<()> {
+    if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+        let name = name.to_string_lossy();
+        if let Some(rest) = name.strip_prefix(RESEED_PENDING_PREFIX)
+            && let Some((partition, _)) = rest.split_once('-')
+            && let Ok(partition) = partition.parse::<u64>()
+        {
+            let entries = pending_reseed_entries(dir, partition)?;
+            if let Some(pos) = entries.iter().position(|(_, _, p)| p == path) {
+                for (_, _, older) in &entries[..pos] {
+                    remove_marker(older)?;
+                }
+            }
+        }
+    }
+    remove_marker(path)
+}
+
+fn remove_marker(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -4309,19 +4344,36 @@ pub fn restore_pending_reseeds_before_tail(
     shard: &crate::readstore::ReadStore,
     dir: &Path,
     partition: u64,
+    floor: u64,
+    surviving: &[&Event],
     route: TailRoute,
 ) -> io::Result<()> {
     if route != TailRoute::Local {
         return Ok(());
     }
+    let end = floor.saturating_add(surviving.len() as u64);
     for path in pending_reseeds(dir, partition)? {
         let marker = read_reseed_pending(&path)?;
         let cursor = shard.exported_position() as u64;
         if cursor > marker.fence {
             continue;
         }
+        // #2589 review: first project every still-available event below the
+        // fence. The adopted state cannot carry what those events did to
+        // rows it no longer holds (a completion, a history deletion between
+        // two adoptions), and the reconcile below overrides whatever they
+        // set on rows it does hold.
+        let from = cursor.max(floor);
+        let to = marker.fence.min(end);
+        if from == cursor && from < to {
+            let lo = usize::try_from(from - floor).map_err(io::Error::other)?;
+            let hi = usize::try_from(to - floor).map_err(io::Error::other)?;
+            shard.export(&surviving[lo..hi]).map_err(io::Error::other)?;
+        }
         reseed_from_adopted_state(shard, &marker.state).map_err(io::Error::other)?;
-        let skip = usize::try_from(marker.fence - cursor).map_err(io::Error::other)?;
+        let cursor = shard.exported_position() as u64;
+        let skip =
+            usize::try_from(marker.fence.saturating_sub(cursor)).map_err(io::Error::other)?;
         shard.advance_exported(skip).map_err(io::Error::other)?;
     }
     Ok(())
@@ -7933,6 +7985,56 @@ mod tests {
         assert_eq!(var.process_definition_key, dst_key.to_string());
     }
 
+    /// #2589 review: a job the snapshot re-homed to a target element, whose
+    /// row already went terminal before the adoption, takes the target
+    /// definition identity with the target element id, never pairing the new
+    /// id with the source definition.
+    #[test]
+    fn adoption_reconcile_rehomes_terminal_mapped_rows() {
+        use nanobpmn_engine_core::Command;
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let dst = ProcessBuilder::new("dst")
+            .start_event("start")
+            .service_task("work2", "demo-work")
+            .end_event("end")
+            .connect("start", "work2")
+            .connect("work2", "end")
+            .build()
+            .expect("valid target process");
+        let mut j = crate::journal::Journal::in_memory_partition(0);
+        let mut all = journal_events(
+            &mut j,
+            vec![
+                Command::DeployProcess(demo()),
+                Command::DeployProcess(dst),
+                Command::create_instance("demo"),
+                activate_demo_work(),
+            ],
+        );
+        let job = activated_job_key(&all);
+        let mut adopted = j.engine_state().clone();
+        all.extend(journal_events(&mut j, vec![Command::complete_job(job)]));
+        let store = ReadStore::open(None).expect("read store");
+        store
+            .export(&all.iter().collect::<Vec<_>>())
+            .expect("export");
+
+        let dst_key = adopted.processes["dst"].key;
+        for inst in adopted.instances.values_mut() {
+            inst.process_id = "dst".into();
+            inst.process_definition_key = dst_key;
+        }
+        adopted.jobs.get_mut(&job).unwrap().element_id = "work2".into();
+        ProjectionSink::reseed_from_adopted_state(&store, &adopted).expect("reconcile");
+
+        let row = store.jobs().into_iter().find(|r| r.key == job).unwrap();
+        assert_eq!(row.element_id, "work2");
+        assert_eq!(row.process_definition_id, "dst");
+        assert_eq!(row.process_definition_key, dst_key.to_string());
+    }
+
     /// #2589 review: a business id only the adopted snapshot assigned to an
     /// existing instance row lands on it, as the assignment event would.
     #[test]
@@ -8047,9 +8149,11 @@ mod tests {
 
         let store = ReadStore::open(None).expect("read store");
         let surviving: Vec<&Event> = tail.iter().collect();
-        restore_pending_reseeds_before_tail(&store, &dir, 0, TailRoute::Redeliver).unwrap();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Redeliver)
+            .unwrap();
         assert_eq!(store.exported_position(), 0, "redeliver: no-op");
-        restore_pending_reseeds_before_tail(&store, &dir, 0, TailRoute::Local).unwrap();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+            .unwrap();
         assert_eq!(
             store.exported_position() as u64,
             fence,
@@ -8124,7 +8228,8 @@ mod tests {
 
         let store = ReadStore::open(None).expect("read store");
         let surviving: Vec<&Event> = tail.iter().collect();
-        restore_pending_reseeds_before_tail(&store, &dir, 0, TailRoute::Local).unwrap();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+            .unwrap();
         catch_up_shard(&store, 0, &surviving, Some(&second_state), TailRoute::Local).unwrap();
         finish_pending_reseeds(&store, &dir, 0, Some(&second_state), TailRoute::Local).unwrap();
         assert_eq!(store.process_instances().len(), 2);
@@ -8139,11 +8244,88 @@ mod tests {
         stale.instances.get_mut(&first_key).unwrap().state = ProcessInstanceState::Active;
         mark_reseed_pending(&dir, 0, 1, &stale).unwrap();
         let cursor = store.exported_position();
-        restore_pending_reseeds_before_tail(&store, &dir, 0, TailRoute::Local).unwrap();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+            .unwrap();
         assert_eq!(store.exported_position(), cursor);
         assert_eq!(
             store.process_instance(first_key).unwrap().state,
             ProcessInstanceState::Completed
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589 review: adoption order is durable and clock-free. Markers sort
+    /// by a generation persisted in their names, a committed reconcile
+    /// clears every older marker of its partition (so a superseded marker
+    /// whose removal failed can never regress a newer adoption at boot), and
+    /// the marker round-trips through the buffered writer and reader.
+    #[test]
+    fn reseed_markers_order_durably_and_clear_superseded() {
+        let dir = temp_dir("pending-reseed-order-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let state = crate::journal::Journal::in_memory_partition(0)
+            .engine_state()
+            .clone();
+        let a = mark_reseed_pending(&dir, 0, 5, &state).unwrap();
+        let b = mark_reseed_pending(&dir, 0, 5, &state).unwrap();
+        let c = mark_reseed_pending(&dir, 0, 9, &state).unwrap();
+        assert_eq!(
+            pending_reseeds(&dir, 0).unwrap(),
+            vec![a.clone(), b.clone(), c.clone()]
+        );
+        assert_eq!(read_reseed_pending(&b).unwrap().fence, 5);
+        // B's reconcile commits while A's marker removal had failed: A is
+        // superseded and goes with B, C (newer) stays.
+        clear_reseed_pending(&b).unwrap();
+        assert_eq!(pending_reseeds(&dir, 0).unwrap(), vec![c.clone()]);
+        // A marker made after the others were cleared still sorts last.
+        let d = mark_reseed_pending(&dir, 0, 9, &state).unwrap();
+        assert_eq!(pending_reseeds(&dir, 0).unwrap(), vec![c, d]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589 review: with two adoptions pending, the journal interval between
+    /// them is projected before the second reconcile, so an instance the
+    /// first snapshot held that completed before the second (absent from it)
+    /// does not keep its stale live rows.
+    #[test]
+    fn boot_projects_the_interval_between_pending_adoptions() {
+        use nanobpmn_engine_core::{Command, ProcessInstanceState};
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-interval-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let mut tail = journal_events(
+            &mut leader,
+            vec![
+                Command::DeployProcess(demo()),
+                Command::create_instance("demo"),
+                activate_demo_work(),
+            ],
+        );
+        let job = activated_job_key(&tail);
+        let first_state = leader.engine_state().clone();
+        let key = *first_state.instances.keys().next().unwrap();
+        mark_reseed_pending(&dir, 0, tail.len() as u64, &first_state).unwrap();
+        tail.extend(journal_events(
+            &mut leader,
+            vec![Command::complete_job(job)],
+        ));
+        let mut second_state = leader.engine_state().clone();
+        second_state.instances.remove(&key);
+        mark_reseed_pending(&dir, 0, tail.len() as u64, &second_state).unwrap();
+
+        let store = ReadStore::open(None).expect("read store");
+        let surviving: Vec<&Event> = tail.iter().collect();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+            .unwrap();
+        assert_eq!(store.exported_position(), tail.len());
+        assert_eq!(
+            store.process_instance(key).unwrap().state,
+            ProcessInstanceState::Completed,
+            "the completion between the adoptions is projected"
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -8178,7 +8360,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(format!("{RESEED_PENDING_PREFIX}0-1-0")), b"{torn").unwrap();
         let store = ReadStore::open(None).expect("read store");
-        assert!(restore_pending_reseeds_before_tail(&store, &dir, 0, TailRoute::Local).is_err());
+        assert!(
+            restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &[], TailRoute::Local).is_err()
+        );
         assert_eq!(
             pending_reseeds(&dir, 0).unwrap().len(),
             1,

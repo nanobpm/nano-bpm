@@ -7506,7 +7506,11 @@ fn reconcile_retained_instances(
 /// (already re-homed) definition. Completed element history is not in the
 /// snapshot's active set and keeps the id it ran under. Jobs, user tasks and
 /// incidents follow the engine applier, which re-points every such row the
-/// instance owns regardless of state.
+/// instance owns regardless of state, and take the definition identity (and
+/// a user task its definition version) of the instance row, already re-homed,
+/// with the new id: a row that went terminal before the adoption is skipped by
+/// the instance-level re-home, so it must not pair the target element id with
+/// the source definition.
 fn reconcile_mapped_element_ids(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
@@ -7531,19 +7535,31 @@ fn reconcile_mapped_element_ids(
     }
     for job in state.jobs.values() {
         tx.cexecute(
-            "UPDATE jobs SET element_id = ?2 WHERE key = ?1 AND element_id != ?2",
+            "UPDATE jobs SET element_id = ?2, process_definition_id = COALESCE((SELECT p.process_definition_id FROM process_instances p \
+                 WHERE p.key = jobs.instance_key), process_definition_id), \
+             process_definition_key = COALESCE((SELECT p.process_definition_key FROM process_instances p \
+                 WHERE p.key = jobs.instance_key), process_definition_key) \
+             WHERE key = ?1 AND element_id != ?2",
             params![job.key as i64, job.element_id.as_str()],
         )?;
     }
     for task in state.user_tasks.values() {
         tx.cexecute(
-            "UPDATE user_tasks SET element_id = ?2 WHERE key = ?1 AND element_id != ?2",
+            "UPDATE user_tasks SET element_id = ?2, process_definition_id = COALESCE((SELECT p.process_definition_id FROM process_instances p \
+                 WHERE p.key = user_tasks.instance_key), process_definition_id), \
+             process_definition_key = COALESCE((SELECT p.process_definition_key FROM process_instances p \
+                 WHERE p.key = user_tasks.instance_key), process_definition_key), process_definition_version = COALESCE((SELECT p.version FROM process_instances p WHERE p.key = user_tasks.instance_key), process_definition_version) \
+             WHERE key = ?1 AND element_id != ?2",
             params![task.key as i64, task.element_id.as_str()],
         )?;
     }
     for incident in state.incidents.values() {
         tx.cexecute(
-            "UPDATE incidents SET element_id = ?2 WHERE key = ?1 AND element_id != ?2",
+            "UPDATE incidents SET element_id = ?2, process_definition_id = COALESCE((SELECT p.process_definition_id FROM process_instances p \
+                 WHERE p.key = incidents.instance_key), process_definition_id), \
+             process_definition_key = COALESCE((SELECT p.process_definition_key FROM process_instances p \
+                 WHERE p.key = incidents.instance_key), process_definition_key) \
+             WHERE key = ?1 AND element_id != ?2",
             params![incident.key as i64, incident.element_id.as_str()],
         )?;
     }

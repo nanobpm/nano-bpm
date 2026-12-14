@@ -4256,9 +4256,14 @@ fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecove
         // loudly rather than serve a stale read model.
         // #2589: a pending adoption's full snapshot state is restored, and the
         // cursor raised to its fence, before the tail replays.
-        if let Err(e) =
-            seglog::restore_pending_reseeds_before_tail(shard, &recovery.shared.dir, *pid, route)
-        {
+        if let Err(e) = seglog::restore_pending_reseeds_before_tail(
+            shard,
+            &recovery.shared.dir,
+            *pid,
+            base_p,
+            &p_events,
+            route,
+        ) {
             panic!("failed to restore an adopted snapshot on read-model shard {pid}: {e}")
         }
         match seglog::catch_up_shard(shard, base_p, &p_events, reseed_state, route) {
@@ -36840,6 +36845,8 @@ async fn main() {
                         &shard,
                         &dir,
                         journal.partition_id(),
+                        recovery.first_index,
+                        &surviving,
                         ReadExporterCfg::from_env().tail_route(),
                     ) {
                         panic!("failed to restore an adopted snapshot on the read model: {e}");
