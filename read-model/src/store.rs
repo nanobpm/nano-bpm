@@ -1862,6 +1862,10 @@ fn retract_history_tree(
     enqueue: bool,
     key: Key,
 ) -> rusqlite::Result<()> {
+    // Every retraction path (the archive-aware export retracts BEFORE it
+    // projects the deletion record) first copies the instance's definition
+    // onto the open `DELETE` audit entry, which would otherwise lose it (#2815).
+    audit::capture_deleted_instance_definition(conn, key)?;
     let walk = if archived {
         "WITH RECURSIVE tree(k) AS ( \
            SELECT ?1 \
@@ -8400,7 +8404,6 @@ fn project(
     position: u64,
     now_ms: u64,
 ) -> rusqlite::Result<i64> {
-    audit::pre_project_audit(tx, event)?;
     let delta = project_state(tx, event, position, now_ms)?;
     // After the state projection, so an audit entry naming an instance whose
     // history this very record deletes survives that deletion (#2705).
@@ -11910,7 +11913,7 @@ mod writability_tests {
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-    pub(super) fn scratch_db() -> std::path::PathBuf {
+    pub(crate) fn scratch_db() -> std::path::PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
             "nanobpm-readstore-{}-{}.sqlite",

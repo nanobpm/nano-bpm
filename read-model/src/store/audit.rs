@@ -325,22 +325,42 @@ pub(super) fn restore_audit(conn: &rusqlite::Connection) -> rusqlite::Result<()>
     )
 }
 
-/// Captures, before the state projection of `event` runs, audit metadata
-/// that projection destroys: a history deletion removes the instance row the
-/// open `DELETE PROCESS_INSTANCE` entry would take its definition from
-/// (#2815), so the definition is copied onto the open entry first.
-pub(super) fn pre_project_audit(tx: &rusqlite::Transaction, event: &Event) -> rusqlite::Result<()> {
-    if let Event::ProcessInstanceHistoryDeleted { instance_key } = event {
-        tx.cexecute(
-            "UPDATE audit_logs SET \
-             process_definition_key = COALESCE(process_definition_key, \
-               (SELECT CAST(process_definition_key AS INTEGER) FROM process_instances WHERE key = ?1)), \
-             process_definition_id = COALESCE(process_definition_id, \
-               (SELECT process_definition_id FROM process_instances WHERE key = ?1)) \
-             WHERE remaining > 0 AND (process_instance_key IS NULL OR process_instance_key = ?1)",
-            params![*instance_key as i64],
-        )?;
-    }
+/// Captures audit metadata a history retraction destroys: deleting instance
+/// `instance_key`'s history removes the instance row the open
+/// `DELETE PROCESS_INSTANCE` entry would take its definition from (#2815), so
+/// the definition is copied onto the open entry first. Called by the one
+/// retraction implementation, so every path (in-memory projection and the
+/// archive-aware export, which retracts before projecting) captures it.
+pub(super) fn capture_deleted_instance_definition(
+    conn: &rusqlite::Connection,
+    instance_key: Key,
+) -> rusqlite::Result<()> {
+    conn.cexecute(
+        "UPDATE audit_logs SET \
+         process_definition_key = COALESCE(process_definition_key, \
+           (SELECT CAST(process_definition_key AS INTEGER) FROM process_instances WHERE key = ?1)), \
+         process_definition_id = COALESCE(process_definition_id, \
+           (SELECT process_definition_id FROM process_instances WHERE key = ?1)) \
+         WHERE remaining > 0 AND (process_instance_key IS NULL OR process_instance_key = ?1)",
+        params![instance_key as i64],
+    )?;
+    Ok(())
+}
+
+/// Fills the definition id of every `FAIL` entry that names definition
+/// `definition_key` but lacks its id: a command refused before its target
+/// deployment was exported (a migration) names only the key (#2815).
+fn backfill_fail_entries_of_definition(
+    conn: &rusqlite::Connection,
+    definition_key: Key,
+    definition_id: &str,
+) -> rusqlite::Result<()> {
+    conn.cexecute(
+        "UPDATE audit_logs SET process_definition_id = ?2 \
+         WHERE result = 'FAIL' AND process_definition_key = ?1 \
+         AND process_definition_id IS NULL",
+        params![definition_key as i64, definition_id],
+    )?;
     Ok(())
 }
 
@@ -385,6 +405,14 @@ pub(super) fn project_audit(
     // is not enriched again otherwise.
     if let Event::ProcessInstanceCreated { instance_key, .. } = event {
         backfill_fail_entries_of_instance(tx, *instance_key)?;
+    }
+    if let Event::ProcessDeployed {
+        process_definition_key,
+        process,
+        ..
+    } = event
+    {
+        backfill_fail_entries_of_definition(tx, *process_definition_key, &process.id)?;
     }
     let open: Option<i64> = tx
         .prepare_cached("SELECT key FROM audit_logs WHERE remaining > 0 LIMIT 1")?
@@ -875,6 +903,66 @@ mod tests {
         assert_eq!(r.facts.process_instance_key, Some(pik));
         assert_eq!(r.facts.process_definition_key, Some(dk));
         assert_eq!(r.facts.process_definition_id.as_deref(), Some("d"));
+    }
+
+    /// #2815 review: a file-backed store retracts the deleted history before
+    /// it projects the deletion record; the `DELETE` entry must still name the
+    /// instance's definition.
+    #[test]
+    fn a_file_backed_history_deletion_keeps_the_delete_definition() {
+        let (mut engine, mut log) = engine_with_task();
+        let created = engine.apply_command(Command::create_instance("p")).unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        log.extend(created);
+        log.extend(engine.apply_command(Command::cancel_instance(pik)).unwrap());
+        let path = crate::store::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        export(&store, &log);
+        let deleted = engine
+            .apply_command_attributed(
+                Command::DeleteProcessInstanceHistory { instance_key: pik },
+                Some(&CallerClaims::user("alice")),
+            )
+            .unwrap();
+        export(&store, &deleted);
+        let rows = store.audit_logs();
+        drop(store);
+        for ext in ["", "sqlite-wal", "sqlite-shm"] {
+            let f = if ext.is_empty() {
+                path.clone()
+            } else {
+                path.with_extension(ext)
+            };
+            std::fs::remove_file(f).ok();
+        }
+        std::fs::remove_file(ReadStore::terminal_archive_path(&path)).ok();
+        let del = rows
+            .iter()
+            .find(|r| r.operation_type == "DELETE")
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert_eq!(del.facts.process_definition_id.as_deref(), Some("p"));
+        assert!(del.facts.process_definition_key.is_some());
+    }
+
+    /// #2815 review: a migration refused before its target deployment is
+    /// exported gets the target id once the deployment arrives.
+    #[test]
+    fn a_rejected_migration_gets_its_target_id_on_a_late_deployment_export() {
+        let mut engine = Engine::new();
+        let (mut log, _) = deploy_catch(&mut engine, "p");
+        let (target_log, target) = deploy_catch(&mut engine, "q");
+        let created = engine.apply_command(Command::create_instance("p")).unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        log.extend(created);
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        let cmd = Command::migrate_instance(pik, target, vec![]);
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), Some(pik), 1));
+        export(&store, &target_log);
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].facts.process_definition_key, Some(target));
+        assert_eq!(rows[0].facts.process_definition_id.as_deref(), Some("q"));
     }
 
     #[test]
