@@ -1938,6 +1938,9 @@ impl Engine {
                         // subscription; re-driving `Complete` would advance the
                         // token past the wait (skipping the message). Instead
                         // re-open its subscription so the token keeps waiting.
+                        // A receive task is NOT special-cased here (#2751
+                        // review): its incidents carry a phase descriptor
+                        // (activation body / completion), dispatched below.
                         if matches!(
                             self.element_kind(instance_key, &element_id),
                             Some(ElementKind::MessageIntermediateCatchEvent { .. })
