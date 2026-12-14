@@ -753,6 +753,62 @@ fn enclosing_is_forwarding(head: &str) -> bool {
     false
 }
 
+/// The `self.<callee>(body, …)` calls in `src` that hand the WHOLE request
+/// body on as the first argument (comments and literals stripped). A handler
+/// that is a thin wrapper (e.g. `create_process_instance_impl` →
+/// `create_process_instance_impl_placed`, #2619) forwards the
+/// `operationReference` iff its callee does.
+fn body_delegations(src: &str) -> Vec<String> {
+    let code = strip_rust_comments(src);
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = Vec::new();
+    for (at, _) in code.match_indices("self.") {
+        let rest = &code[at + "self.".len()..];
+        let name: String = rest.chars().take_while(|c| is_ident(*c)).collect();
+        if name.is_empty() {
+            continue;
+        }
+        let after = rest[name.len()..].trim_start();
+        let Some(args) = after.strip_prefix('(') else {
+            continue;
+        };
+        let args = args.trim_start();
+        let Some(tail) = args.strip_prefix("body") else {
+            continue;
+        };
+        if matches!(tail.trim_start().chars().next(), Some(',' | ')')) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Whether `handler` forwards the request's `operationReference`, either
+/// directly ([`forwards_operation_reference`]) or by handing the whole body
+/// to a callee that does (followed up to `depth` hops).
+fn handler_forwards_operation_reference(handler: &str, depth: usize) -> bool {
+    let Some(src) = fn_source(handler) else {
+        return false;
+    };
+    if forwards_operation_reference(&src) {
+        return true;
+    }
+    depth > 0
+        && body_delegations(&src).iter().any(|callee| {
+            callee != handler && handler_forwards_operation_reference(callee, depth - 1)
+        })
+}
+
+#[test]
+fn body_delegations_finds_only_whole_body_hand_offs() {
+    let wrapper = "fn h(&self, body: &B) {\n    self.h_placed(body, P::Cluster, \"rest\").await\n}";
+    assert_eq!(body_delegations(wrapper), vec!["h_placed".to_string()]);
+    let field_only = "fn h(&self, body: &B) {\n    self.h_placed(body.x, P::Cluster)\n}";
+    assert!(body_delegations(field_only).is_empty());
+    let commented = "fn h(&self, body: &B) {\n    // self.h_placed(body)\n    self.other(k)\n}";
+    assert!(body_delegations(commented).is_empty());
+}
+
 #[test]
 fn forwards_operation_reference_rejects_dropping_handlers() {
     let good = "fn h(body: &Option<B>) {\n    let operation_reference = body.as_ref().and_then(|b| b.operation_reference);\n    self.cancel_core(k, operation_reference)\n}";
@@ -834,7 +890,7 @@ fn honoured_operation_references_are_forwarded_by_their_handler() {
             ));
             continue;
         }
-        let forwards = fn_source(handler).is_some_and(|src| forwards_operation_reference(&src));
+        let forwards = handler_forwards_operation_reference(handler, 3);
         if !forwards {
             dropped.push(format!("{op} -> {handler}: drops {reaches:?}"));
         }
