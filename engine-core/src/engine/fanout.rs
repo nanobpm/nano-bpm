@@ -1265,22 +1265,23 @@ pub(super) struct PendingSignalDelivery {
 
 /// The journal bytes `events` occupy (#2584): each record's serialized JSON
 /// body plus its per-record framing. An unserializable record counts as the
-/// whole budget, so measurement fails closed.
-#[cfg(feature = "serde")]
+/// whole budget, so measurement fails closed. Without `serde` the engine
+/// journals nothing, so there is no frame to bound: every record measures
+/// zero bytes. (One function with a gated block, not a `not(feature)` twin:
+/// the clippy matrix lints only the `serde` build, #1368.)
 pub(crate) fn journal_bytes(events: &[Event]) -> u64 {
-    let mut total = 0u64;
-    for event in events {
-        let body = serde_json::to_vec(event).map_or(u64::MAX, |v| v.len() as u64);
-        total = total
-            .saturating_add(body)
-            .saturating_add(super::install_stage::STAGED_INSTALL_RECORD_OVERHEAD_BYTES);
-    }
+    let total = 0u64;
+    #[cfg(feature = "serde")]
+    let total = {
+        let mut total = total;
+        for event in events {
+            let body = serde_json::to_vec(event).map_or(u64::MAX, |v| v.len() as u64);
+            total = total
+                .saturating_add(body)
+                .saturating_add(super::install_stage::STAGED_INSTALL_RECORD_OVERHEAD_BYTES);
+        }
+        total
+    };
+    let _ = events;
     total
-}
-
-/// Without `serde` the engine journals nothing, so there is no frame to
-/// bound: every record measures zero bytes.
-#[cfg(not(feature = "serde"))]
-pub(crate) fn journal_bytes(_events: &[Event]) -> u64 {
-    0
 }
