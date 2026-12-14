@@ -11793,8 +11793,9 @@ impl ServerImpl {
     /// review). A group this node LEADS counts once a local quorum round-trip
     /// (`ensure_linearizable`) confirms a live majority; a group this node
     /// FOLLOWS counts once its leader answers the same check over the
-    /// `ConfirmLeaderQuorum` peer probe. A partition this node does not host
-    /// is probed at each of its configured replicas (`replicas_of`), so the
+    /// `ConfirmLeaderQuorum` peer probe. A partition this node does not host,
+    /// or hosts with a leaderless (e.g. stopped) local group, is probed at
+    /// each of its configured remote replicas (`replicas_of`), so the
     /// answer does not depend on which gateway is asked. All probes run concurrently under ONE
     /// shared [`write_forward_timeout`] deadline, so a call is bounded by one
     /// forward timeout however many partitions are hosted, and the call returns
@@ -11809,38 +11810,40 @@ impl ServerImpl {
         // hosted group with a live leader and every replica of an unhosted
         // partition; each must be quorum-confirmed before it counts.
         let mut pending: Vec<(usize, u64, u64)> = Vec::new();
+        // A partition this node cannot vouch for locally — not hosted here, or
+        // hosted but leaderless (e.g. its local core stopped) — is asked at
+        // its configured remote replicas: the tenant-wide contract is "any
+        // partition has a healthy leader", so only the replica that leads with
+        // a live majority answers 200; followers and down nodes leave it
+        // unconfirmed (#2925 review).
+        let remote_replicas = |p: u64| -> Vec<u64> {
+            self.engine
+                .topology()
+                .replicas_of(p)
+                .into_iter()
+                .map(u64::from)
+                .filter(|&r| r != me)
+                .collect()
+        };
         for p in 0..n {
-            let Some(part) = self.raft.get(p) else {
-                // Not hosted here: the tenant-wide contract is "any partition
-                // has a healthy leader", so ask the partition's configured
-                // replicas. Only the one that leads with a live majority
-                // answers 200; the rest (followers, down nodes) leave it
-                // unconfirmed (#2925 review).
-                let remote: Vec<u64> = self
-                    .engine
-                    .topology()
-                    .replicas_of(p)
-                    .into_iter()
-                    .map(u64::from)
-                    .filter(|&r| r != me)
-                    .collect();
-                if remote.is_empty() {
-                    hosted.push(PartitionLeaderHealth::NotHosted);
-                } else {
-                    for r in remote {
-                        pending.push((hosted.len(), p, r));
+            let (fallback, remote) = match self.raft.get(p) {
+                None => (PartitionLeaderHealth::NotHosted, remote_replicas(p)),
+                Some(part) => match live_current_leader(&part.raft.metrics().borrow()) {
+                    Some(l) => {
+                        pending.push((hosted.len(), p, l));
+                        hosted.push(PartitionLeaderHealth::LeaderUnconfirmed);
+                        continue;
                     }
-                    hosted.push(PartitionLeaderHealth::LeaderUnconfirmed);
-                }
-                continue;
+                    None => (PartitionLeaderHealth::Leaderless, remote_replicas(p)),
+                },
             };
-            let leader = live_current_leader(&part.raft.metrics().borrow());
-            match leader {
-                None => hosted.push(PartitionLeaderHealth::Leaderless),
-                Some(l) => {
-                    pending.push((hosted.len(), p, l));
-                    hosted.push(PartitionLeaderHealth::LeaderUnconfirmed);
+            if remote.is_empty() {
+                hosted.push(fallback);
+            } else {
+                for r in remote {
+                    pending.push((hosted.len(), p, r));
                 }
+                hosted.push(PartitionLeaderHealth::LeaderUnconfirmed);
             }
         }
         let replicated = self.raft_replicated();

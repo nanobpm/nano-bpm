@@ -24913,6 +24913,98 @@ async fn status_probes_replicas_of_unhosted_partitions() {
     }
 }
 
+/// #2925 review: a gateway whose own Raft cores stopped (its hosted group is
+/// leaderless locally) must still probe the partition's remote replicas. Three
+/// nodes, three partitions, RF=3: after a follower's cores stop, the other two
+/// keep a quorum-backed leader, so the stopped node's gateway reports UP.
+#[tokio::test]
+async fn status_probes_remote_replicas_when_local_group_is_leaderless() {
+    const N: u32 = 3;
+    let mut listeners = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..N {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind node");
+        peers.push(crate::test_peer_url::peer_url(
+            l.local_addr().expect("addr").port(),
+        ));
+        listeners.push(l);
+    }
+    let nodes: Vec<_> = (0..N)
+        .map(|node_id| {
+            let topology = cluster::Topology {
+                node_id,
+                peers: peers.clone(),
+                num_partitions: u64::from(N),
+                replication_factor: N,
+            };
+            let journals: Vec<Journal> = topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect();
+            build_server_in_memory(journals, topology)
+        })
+        .collect();
+    for (server, listener) in nodes.iter().cloned().zip(listeners) {
+        let registry = falcon::Registry::new();
+        falcon::spawn_dispatcher(server.clone(), registry.clone());
+        let app = peer_facing_app(server.clone(), registry);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+    }
+    futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
+    let leader_seen = |node: &ServerImpl| {
+        node.raft_registry()
+            .get(0u64)
+            .and_then(|part| part.raft.metrics().borrow().current_leader)
+    };
+    let mut leader = None;
+    for _ in 0..500 {
+        let seen: Vec<_> = nodes.iter().map(leader_seen).collect();
+        if let Some(Some(l)) = seen.first()
+            && seen.iter().all(|s| *s == Some(*l))
+        {
+            leader = Some(*l);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let leader = leader.expect("one agreed leader") as usize;
+    let stopped = (0..N as usize).find(|&i| i != leader).expect("a follower");
+    for p in 0..u64::from(N) {
+        if let Some(part) = nodes[stopped].raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    assert!(
+        nodes[stopped].raft_registry().get(0u64).is_some(),
+        "the stopped group stays registered (the case the unhosted fallback misses)"
+    );
+    let up = Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader);
+    let mut healthy = false;
+    for _ in 0..200 {
+        if nodes[stopped].get_status_impl().await == up {
+            healthy = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        healthy,
+        "the other two replicas keep a quorum-backed leader, so the stopped node's gateway is UP"
+    );
+    for node in &nodes {
+        for p in 0..u64::from(N) {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
 /// #2925 review: `getStatus` reads live Raft leadership, not static topology,
 /// and a leader without a quorum never counts as healthy.
 #[test]
