@@ -4687,9 +4687,14 @@ impl ReadStore {
         // Deletions the adopted state applied, unconditionally: the
         // schema-upgrade gate of `reconcile_engine_deletions` does not apply
         // to a runtime adoption (#2589 review).
+        // The tombstones too, in this same transaction, so a runtime caller
+        // never needs a second, separately failing `reconcile_engine_deletions`
+        // transaction whose retry would lose the gauge delta. (Its boot-only
+        // schema-upgrade flag stays with that method.)
         for (key, kind) in &state.deleted_resources {
             project_resource_deleted(&tx, *key, *kind)?;
         }
+        insert_deletion_tombstones(&tx, state)?;
         tx.commit()?;
         let after = count_active(&conn)?;
         // #2836: republish the scrape snapshot after the Active rows moved.
@@ -7480,7 +7485,8 @@ fn reconcile_retained_instances(
                 continue;
             }
             tx.cexecute(
-                "UPDATE jobs SET state = ?2, end_ms = ?3, \
+                "UPDATE jobs SET state = ?2, end_ms = ?3, worker = NULL, \
+                 has_failed_with_retries_left = 0, \
                  last_update_ms = MAX(COALESCE(last_update_ms, 0), ?3) WHERE key = ?1",
                 params![job, canceled, now_ms as i64],
             )?;
@@ -7518,7 +7524,7 @@ fn reconcile_mapped_element_ids(
                      JOIN process_instances p ON p.key = element_instances.instance_key \
                      WHERE d.process_definition_key = CAST(p.process_definition_key AS INTEGER) \
                      AND d.element_id = ?2) \
-                 WHERE element_instance_key = ?1 AND state = ?3 AND element_id != ?2",
+                 WHERE element_instance_key = ?1 AND state = ?3",
                 params![*eik as i64, element_id.as_str(), active_el],
             )?;
         }
@@ -7587,6 +7593,15 @@ fn reconcile_instance_fields(
          process_definition_key = ?3, version = ?4 WHERE key = ?1 AND \
          (process_id != ?2 OR process_definition_key != ?3 OR version != ?4)",
         params![key, inst.process_id, def_key, version],
+    )?;
+    // Variables carry the definition identity too; re-home them whenever the
+    // instance row names a different definition, matching the migration
+    // projector (the seed may already have re-homed the instance row itself).
+    tx.cexecute(
+        "UPDATE variables SET process_definition_id = ?2, process_definition_key = ?3 \
+         WHERE instance_key = ?1 AND \
+         (process_definition_id IS NOT ?2 OR process_definition_key IS NOT ?3)",
+        params![key, inst.process_id, def_key],
     )?;
     if moved == 0 {
         return Ok(());
@@ -7799,15 +7814,17 @@ fn project_engine_state(
         .values()
         .chain(state.decision_requirements.values())
     {
-        // `resource_name` is not retained in engine state; default to '' as
-        // the column does (it only backs a display field).
+        // `resource_name` is not retained in engine state; synthesize it from
+        // the DRG id exactly as the `DecisionRequirementsDeployed` projector
+        // does, so a snapshot projection never blanks it (#2589 review).
+        let resource_name = format!("{}.dmn", dep.drg.id);
         upsert_decision_requirements(
             tx,
             dep.key,
             &dep.drg.id,
             &dep.drg.name,
             dep.version,
-            "",
+            &resource_name,
             &dep.drg.xml,
         )?;
     }

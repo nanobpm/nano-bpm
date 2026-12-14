@@ -4139,10 +4139,10 @@ pub fn reseed_from_adopted_state(
     // The adopted state's instances never flowed through this shard, so the
     // correlation GC can no longer prove absence (#2291 review).
     shard.disable_correlation_gc()?;
-    let delta = shard.reconcile_from_engine_state(state)?;
-    // #2278: deletions the adopted state already applied.
-    shard.reconcile_engine_deletions(state)?;
-    Ok(delta)
+    // One transaction, deletions and tombstones included (#2278, #2589
+    // review): a second transaction here could fail after the first
+    // committed, and the retry would then report a zero gauge delta.
+    shard.reconcile_from_engine_state(state)
 }
 
 /// The prefix of a durable "read-model reconciliation pending" marker file
@@ -7849,6 +7849,124 @@ mod tests {
                 .all(|d| d.key != doomed_key),
             "a snapshot-only deletion is applied"
         );
+    }
+
+    /// #2589 review (round 5): an adoption reconcile must not blank or leave
+    /// stale any event-derived column the snapshot projection also owns — a
+    /// DRG's synthesized resource name on an unchanged snapshot, the
+    /// retry/ownership flags of an absent (now canceled) failed job, the
+    /// name/type of an element an identity-mapped migration re-homed, and the
+    /// definition identity of the migrated instance's variables.
+    #[test]
+    fn adoption_reconcile_keeps_derived_columns_consistent() {
+        use nanobpmn_engine_core::{Command, JobState};
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let src = ProcessBuilder::new("src")
+            .start_event("start")
+            .user_task("ut")
+            .end_event("end")
+            .connect("start", "ut")
+            .connect("ut", "end")
+            .build()
+            .expect("valid source process");
+        let dst = ProcessBuilder::new("dst")
+            .start_event("start")
+            .service_task("ut", "dst-work")
+            .end_event("end")
+            .connect("start", "ut")
+            .connect("ut", "end")
+            .build()
+            .expect("valid target process");
+        let drg = nanobpmn_engine_core::dmn::parse_dmn(
+            r#"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="greet" name="greet">
+              <decision id="base" name="Base">
+                <literalExpression id="bl"><text>"v1"</text></literalExpression>
+              </decision>
+            </definitions>"#,
+        )
+        .unwrap();
+
+        let mut j = crate::journal::Journal::in_memory_partition(0);
+        let mut all: Vec<Event> = Vec::new();
+        let run = |j: &mut crate::journal::Journal, c: Command, all: &mut Vec<Event>| {
+            all.extend(j.apply_synced(c).unwrap().iter().cloned());
+        };
+        for def in [demo(), src, dst] {
+            run(&mut j, Command::DeployProcess(def), &mut all);
+        }
+        run(
+            &mut j,
+            Command::DeployDecisionRequirements(vec![drg]),
+            &mut all,
+        );
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("x".to_string(), nanobpmn_engine_core::Value::Bool(true));
+        run(&mut j, Command::create_instance_with("src", vars), &mut all);
+        run(&mut j, Command::create_instance("demo"), &mut all);
+        let job = j.activate_jobs("demo-work", "w", 1, 1_000, 0);
+        run(&mut j, Command::fail_job(job[0].key, 1, "boom"), &mut all);
+
+        let store = ReadStore::open(None).expect("read store");
+        store
+            .export(&all.iter().collect::<Vec<_>>())
+            .expect("export");
+        assert_eq!(store.decision_requirements()[0].resource_name, "greet.dmn");
+        let failed = store
+            .jobs()
+            .into_iter()
+            .find(|r| r.key == job[0].key)
+            .unwrap();
+        assert!(failed.has_failed_with_retries_left);
+
+        let mut adopted = j.engine_state().clone();
+        adopted.jobs.remove(&job[0].key);
+        let dst_key = adopted.processes["dst"].key;
+        let src_instance = *adopted
+            .instances
+            .iter()
+            .find(|(_, i)| i.process_id == "src")
+            .unwrap()
+            .0;
+        let inst = adopted.instances.get_mut(&src_instance).unwrap();
+        inst.process_id = "dst".into();
+        inst.process_definition_key = dst_key;
+
+        ProjectionSink::reseed_from_adopted_state(&store, &adopted).expect("reconcile");
+
+        assert_eq!(
+            store.decision_requirements()[0].resource_name,
+            "greet.dmn",
+            "an unchanged snapshot keeps the DRG resource name"
+        );
+        let canceled = store
+            .jobs()
+            .into_iter()
+            .find(|r| r.key == job[0].key)
+            .unwrap();
+        assert_eq!(canceled.state, JobState::Canceled);
+        assert!(
+            !canceled.has_failed_with_retries_left,
+            "no longer retry-eligible"
+        );
+        assert!(canceled.worker.is_none());
+        let el = store
+            .element_instances()
+            .into_iter()
+            .find(|e| e.instance_key == src_instance && e.element_id == "ut")
+            .expect("the migrated element row");
+        assert_eq!(
+            el.element_type, "SERVICE_TASK",
+            "target metadata on an unchanged id"
+        );
+        let var = store
+            .variables()
+            .into_iter()
+            .find(|v| v.instance_key == src_instance)
+            .expect("the instance variable");
+        assert_eq!(var.process_definition_id, "dst");
+        assert_eq!(var.process_definition_key, dst_key.to_string());
     }
 
     /// #2589 review: a business id only the adopted snapshot assigned to an
