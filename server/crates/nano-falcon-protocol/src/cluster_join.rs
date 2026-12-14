@@ -313,6 +313,13 @@ pub const FEATURE_IDENTITY: &str = "identity-v1";
 /// previous release refuses on log reload (roll forward only).
 pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v1";
 
+/// Remote leader-quorum probe (#2863, #2925 review): this binary answers the
+/// intra-cluster `ConfirmLeaderQuorum` frame. A follower's `getStatus` counts
+/// a partition healthy only when its leader confirms a live majority through
+/// this probe; a leader that does not advertise it is never probed, so the
+/// follower fails closed (reports that partition as unconfirmed).
+pub const FEATURE_LEADER_QUORUM_PROBE: &str = "leader-quorum-probe-v1";
+
 /// Receive tasks (#2751): this binary decodes `ElementKind::ReceiveTask` in a
 /// deployed process definition (deploy commands, `ProcessDeployed` install
 /// records, snapshots). A previous release cannot deserialize the variant,
@@ -360,6 +367,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_CALLER_ATTRIBUTION,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
+    FEATURE_LEADER_QUORUM_PROBE,
     FEATURE_RECEIVE_TASK,
 ];
 
@@ -899,5 +907,57 @@ mod peer_publish_buffering_tests {
     fn peer_publish_buffering_is_distinct_and_advertised() {
         assert_ne!(FEATURE_PEER_PUBLISH_BUFFERING, FEATURE_MESSAGE_BUFFERING);
         assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_PEER_PUBLISH_BUFFERING));
+    }
+}
+
+#[cfg(test)]
+mod advertised_features_tests {
+    use super::*;
+
+    /// #2925 review: a `FEATURE_*` capability declared but missing from
+    /// [`LOCAL_CLUSTER_FEATURES`] is never advertised, so same-version peers
+    /// treat each other as lacking it (`leader-quorum-probe-v1` made every
+    /// follower's `/v2/status` 503). Guard the class: every `pub const
+    /// FEATURE_*` declared in this module must be advertised.
+    #[test]
+    fn every_declared_feature_is_advertised() {
+        let src = include_str!("cluster_join.rs");
+        let mut declared = 0usize;
+        let list_start = src
+            .find("\npub const LOCAL_CLUSTER_FEATURES")
+            .expect("LOCAL_CLUSTER_FEATURES declaration");
+        let list = &src[list_start..];
+        let list = &list[..list.find("];").expect("LOCAL_CLUSTER_FEATURES end")];
+        let advertised: Vec<&str> = list
+            .lines()
+            .skip(1)
+            .map(|l| l.trim().trim_end_matches(','))
+            .collect();
+        // Scan whole declarations (up to the terminating `;`), not lines:
+        // rustfmt wraps a long one so its value sits on the next line.
+        let mut rest = src;
+        // Anchor at a line start so this test's own string literal is skipped.
+        while let Some(at) = rest.find("\npub const FEATURE_") {
+            let decl_start = &rest[at..];
+            let end = decl_start
+                .find(';')
+                .expect("FEATURE_ declaration without `;`");
+            let decl = &decl_start[..end];
+            rest = &decl_start[end..];
+            // Match by const name, not literal: a value may be derived from
+            // another crate's const (e.g. FEATURE_RECEIVE_TASK).
+            let name = decl["\npub const ".len()..]
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .trim();
+            declared += 1;
+            assert!(
+                advertised.contains(&name),
+                "feature {name} is declared but not in LOCAL_CLUSTER_FEATURES"
+            );
+        }
+        assert!(declared > 0, "no FEATURE_ consts found; scanner is broken");
+        assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_LEADER_QUORUM_PROBE));
     }
 }
