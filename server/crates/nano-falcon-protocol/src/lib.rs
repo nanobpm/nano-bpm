@@ -222,6 +222,26 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #2925: the leader-quorum probe round-trips on the wire in its camelCase
+    /// spelling.
+    #[test]
+    fn confirm_leader_quorum_round_trips_on_the_wire() {
+        let wire = serde_json::json!({
+            "type": "confirmLeaderQuorum", "corr": 4, "partition": 2, "deadlineMs": 900
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        let ClientFrame::ConfirmLeaderQuorum {
+            corr,
+            partition,
+            deadline_ms,
+        } = &frame
+        else {
+            panic!("decodes as a leader-quorum probe");
+        };
+        assert_eq!((*corr, *partition, *deadline_ms), (4, 2, 900));
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #1954: the resource-deletion forward round-trips its exact wire shape.
     #[test]
     fn delete_resource_wire_shape() {
@@ -1267,6 +1287,18 @@ pub enum ClientFrame {
         correlation_key: String,
         deadline_ms: u64,
     },
+    /// **Intra-cluster only.** Leader-quorum probe (#2863, #2925 review): asks
+    /// the peer whether it currently leads Raft partition `partition` AND a
+    /// quorum round-trip confirms a live majority, bounded by `deadlineMs`.
+    /// Local-only: the peer never re-forwards. Answered by a `CommandResult`:
+    /// 200 when confirmed, 503 otherwise. Sent only to peers advertising
+    /// [`cluster_join::FEATURE_LEADER_QUORUM_PROBE`].
+    #[serde(rename_all = "camelCase")]
+    ConfirmLeaderQuorum {
+        corr: u64,
+        partition: u64,
+        deadline_ms: u64,
+    },
     /// **Intra-cluster only.** A gateway forwards a by-key job-retries update to
     /// the peer that owns the job's partition. Answered by a `CommandResult`.
     #[serde(rename_all = "camelCase")]
@@ -1772,6 +1804,7 @@ impl ClientFrame {
             Self::ModifyInstance { corr, .. } => *corr,
             Self::RouteSubscription { corr, .. } => *corr,
             Self::AwaitPendingOpens { corr, .. } => *corr,
+            Self::ConfirmLeaderQuorum { corr, .. } => *corr,
             Self::UpdateJobRetries { corr, .. } => *corr,
             Self::UpdateJobTimeout { corr, .. } => *corr,
             Self::UpdateJob { corr, .. } => *corr,

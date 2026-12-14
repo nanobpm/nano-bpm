@@ -11861,6 +11861,163 @@ impl ServerImpl {
         }
     }
 
+    /// Health of the default physical tenant (Zeebe `getStatus`, #2863): 204
+    /// when at least one partition has a leader that can commit, else 503.
+    /// The decision is [`cluster_status_up_decision`] over every configured
+    /// partition, classified by
+    /// [`PartitionLeaderHealth`]. A known leader never counts on its own:
+    /// openraft keeps a leader that lost its quorum in `Leader` state, and it
+    /// keeps heartbeating the followers it still reaches, so neither the
+    /// leader's nor a connected follower's view proves a majority (#2925
+    /// review). A group this node LEADS counts once a local quorum round-trip
+    /// (`ensure_linearizable`) confirms a live majority; a group this node
+    /// FOLLOWS counts once its leader answers the same check over the
+    /// `ConfirmLeaderQuorum` peer probe. A partition this node does not host,
+    /// or hosts with a leaderless (e.g. stopped) local group, is probed at
+    /// each of its configured remote replicas (`replicas_of`), so the
+    /// answer does not depend on which gateway is asked. All probes run concurrently under ONE
+    /// shared [`write_forward_timeout`] deadline, so a call is bounded by one
+    /// forward timeout however many partitions are hosted, and the call returns
+    /// 204 at the first confirmed probe (Camunda `StatusController`: UP once any
+    /// partition has a healthy leader) instead of waiting for the slow ones.
+    pub(crate) async fn get_status_impl(&self) -> Result<apis::cluster::GetStatusResponse, ()> {
+        use apis::cluster::GetStatusResponse as Resp;
+        let n = self.engine.topology().num_partitions;
+        let me = u64::from(self.engine.topology().node_id);
+        let mut hosted: Vec<PartitionLeaderHealth> = Vec::with_capacity(n as usize);
+        // (index into `hosted`, partition, candidate leader node): the local
+        // group's live leader plus every other configured replica
+        // (`status_probe_targets`); each must be quorum-confirmed to count.
+        let mut pending: Vec<(usize, u64, u64)> = Vec::new();
+        // Every partition is also asked at its configured remote replicas —
+        // even when a local leader is known, since an isolated former leader
+        // can keep a stale `Some(me)` while the others elect a healthy
+        // replacement. The tenant-wide contract is "any
+        // partition has a healthy leader", so only the replica that leads with
+        // a live majority answers 200; followers and down nodes leave it
+        // unconfirmed (#2925 review).
+        for p in 0..n {
+            let replicas: Vec<u64> = self
+                .engine
+                .topology()
+                .replicas_of(p)
+                .into_iter()
+                .map(u64::from)
+                .collect();
+            let (fallback, local_leader) = match self.raft.get(p) {
+                None => (PartitionLeaderHealth::NotHosted, None),
+                Some(part) => (
+                    PartitionLeaderHealth::Leaderless,
+                    live_current_leader(&part.raft.metrics().borrow()),
+                ),
+            };
+            let targets = status_probe_targets(local_leader, &replicas, me);
+            if targets.is_empty() {
+                hosted.push(fallback);
+            } else {
+                for t in targets {
+                    pending.push((hosted.len(), p, t));
+                }
+                hosted.push(PartitionLeaderHealth::LeaderUnconfirmed);
+            }
+        }
+        let replicated = self.raft_replicated();
+        if replicated && !pending.is_empty() {
+            let deadline = tokio::time::Instant::now() + write_forward_timeout();
+            let probes = pending.iter().map(|&(idx, p, leader)| async move {
+                let ok = matches!(
+                    tokio::time::timeout_at(
+                        deadline,
+                        self.leader_quorum_confirmed(p, leader, me, deadline)
+                    )
+                    .await,
+                    Ok(true)
+                );
+                (idx, ok)
+            });
+            // Camunda's StatusController answers UP as soon as ONE partition
+            // has a healthy leader, so stop at the first confirmed probe
+            // rather than wait out every (possibly timing-out) probe during a
+            // partial outage (#2925 review).
+            if let Some(idx) = first_confirmed_probe(probes).await
+                && let Some(h) = hosted.get_mut(idx)
+            {
+                *h = PartitionLeaderHealth::LeaderQuorumConfirmed;
+            }
+        }
+        if cluster_status_up_decision(&hosted, replicated) {
+            Ok(Resp::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader)
+        } else {
+            Ok(Resp::Status503_TheDefaultPhysicalTenantIsDOWNAndDoesNotHaveAnyPartitionWithAHealthyLeader)
+        }
+    }
+
+    /// Whether Raft `partition`'s `leader` confirms a live majority before
+    /// `deadline`: a local quorum round-trip when this node (`me`) leads, else
+    /// the leader's `ConfirmLeaderQuorum` peer probe. A leader that is
+    /// unreachable, does not advertise
+    /// [`FEATURE_LEADER_QUORUM_PROBE`](nano_falcon_protocol::cluster_join::FEATURE_LEADER_QUORUM_PROBE)
+    /// or answers anything but 200 is unconfirmed (fail closed).
+    async fn leader_quorum_confirmed(
+        &self,
+        partition: u64,
+        leader: u64,
+        me: u64,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        if leader == me {
+            let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+            return self.confirm_local_leader_quorum(partition, budget).await;
+        }
+        let Ok(node) = u32::try_from(leader) else {
+            return false;
+        };
+        let Ok(link) = self.peers.link(node).await else {
+            return false;
+        };
+        if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_LEADER_QUORUM_PROBE) {
+            return false;
+        }
+        let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        matches!(
+            link.confirm_leader_quorum(partition, budget).await,
+            Ok(r) if r.status == 200
+        )
+    }
+
+    /// Whether this node leads Raft `partition` and a quorum round-trip
+    /// (`ensure_linearizable`) confirms a live majority within `budget`. The
+    /// local half of `getStatus` and the answer to the `ConfirmLeaderQuorum`
+    /// peer probe (#2925 review).
+    pub(crate) async fn confirm_local_leader_quorum(
+        &self,
+        partition: u64,
+        budget: std::time::Duration,
+    ) -> bool {
+        let Some(part) = self.raft.get(partition) else {
+            return false;
+        };
+        let me = u64::from(self.engine.topology().node_id);
+        if live_current_leader(&part.raft.metrics().borrow()) != Some(me) {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(budget, part.raft.ensure_linearizable()).await,
+            Ok(Ok(_))
+        )
+    }
+
+    /// License status (Zeebe `getLicense`, #2863). Nano carries no Camunda
+    /// license, so it answers as a Camunda cluster started without a license
+    /// key does: not valid, type `unknown`, not commercial, no expiry.
+    pub(crate) async fn get_license_impl(&self) -> Result<apis::license::GetLicenseResponse, ()> {
+        Ok(
+            apis::license::GetLicenseResponse::Status200_ObtainsTheCurrentStatusOfTheCamundaLicense(
+                unlicensed_license_response(),
+            ),
+        )
+    }
+
     /// Reports the real cluster topology: one broker per node, each advertising
     /// every partition it is a replica of (deterministic `replicas_of` placement).
     /// Partition ids are surfaced 1-based (Camunda convention) over nano's 0-based
@@ -18018,31 +18175,80 @@ impl ServerImpl {
         ))
     }
 
-    /// Searches open message subscriptions (Zeebe `searchMessageSubscriptions`).
+    /// Message subscription statistics grouped by process definition (Zeebe
+    /// `getProcessDefinitionMessageSubscriptionStatistics`, #2863).
     ///
-    /// Backed by two read-model tables:
-    /// * `message_subscriptions` retains only *open*, instance-scoped
-    ///   subscriptions (a running element instance parked on a message catch),
-    ///   dropped on correlate/cancel/terminate. Every retained row surfaces with
-    ///   `state = CREATED` and `type = PROCESS_EVENT`; settled subscriptions are
-    ///   not materialised and so are not returned. Process-definition attributes
-    ///   are resolved by joining each subscription's instance to
-    ///   `process_instances`.
-    /// * `message_start_subscriptions` (#1499) retains the definition-scoped
-    ///   message *start event* subscriptions, one per deployed start message.
-    ///   These surface with `type = START_EVENT`, a null `processInstanceKey` /
-    ///   `elementInstanceKey` / `correlationKey` (they are not bound to an
-    ///   instance), and the MCP tool metadata (`toolName` / `toolProperties`)
-    ///   the start event declared via `zeebe:properties` (`io.camunda.tool:*`).
-    async fn search_message_subscriptions_impl(
+    /// Aggregates the same rows `searchMessageSubscriptions` returns for the
+    /// filter ([`Self::matched_message_subscriptions`]): one item per process
+    /// definition key with the count of active subscriptions and of distinct
+    /// process instances holding one (definition-scoped start subscriptions
+    /// count as subscriptions but belong to no instance). Items are ordered by
+    /// process definition key and paged with the forward cursor.
+    async fn get_process_definition_message_subscription_statistics_impl(
         &self,
-        body: &Option<models::MessageSubscriptionSearchQuery>,
-    ) -> Result<apis::message_subscription::SearchMessageSubscriptionsResponse, ()> {
-        use apis::message_subscription::SearchMessageSubscriptionsResponse as Resp;
-
-        let state_str = models::MessageSubscriptionStateEnum::Created.to_string();
+        body: &Option<models::ProcessDefinitionMessageSubscriptionStatisticsQuery>,
+    ) -> Result<
+        apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse,
+        (),
+    > {
+        use apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse as Resp;
 
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+        let rows: Vec<(u64, String, Option<u64>)> = self
+            .matched_message_subscriptions(filter)
+            .into_iter()
+            .filter_map(|e| {
+                let key = e.process_definition_key.as_deref()?.parse::<u64>().ok()?;
+                Some((key, e.process_definition_id, e.process_instance_key))
+            })
+            .collect();
+        let sorted: Vec<(
+            u64,
+            models::ProcessDefinitionMessageSubscriptionStatisticsResult,
+        )> = message_subscription_statistics(rows)
+            .into_iter()
+            .map(|g| {
+                (
+                    g.process_definition_key,
+                    models::ProcessDefinitionMessageSubscriptionStatisticsResult {
+                        process_definition_id: g.process_definition_id,
+                        tenant_id: "<default>".to_string(),
+                        process_definition_key: models::ProcessDefinitionKey(
+                            g.process_definition_key.to_string(),
+                        ),
+                        process_instances_with_active_subscriptions: g.instances,
+                        active_subscriptions: g.subscriptions,
+                    },
+                )
+            })
+            .collect();
+        let page_request = body
+            .as_ref()
+            .and_then(|q| q.page.clone())
+            .map(models::SearchQueryPageRequest::CursorForwardPagination);
+        let page = query::paginate_key_ordered(sorted, page_request.as_ref());
+        Ok(
+            Resp::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult(
+                models::ProcessDefinitionMessageSubscriptionStatisticsQueryResult::new(
+                    page.response,
+                    page.items,
+                ),
+            ),
+        )
+    }
+
+    /// The retained message subscriptions (instance-scoped `PROCESS_EVENT` and
+    /// definition-scoped `START_EVENT` rows) matching a Zeebe
+    /// `MessageSubscriptionFilter`. The single source for
+    /// `searchMessageSubscriptions` and
+    /// `getProcessDefinitionMessageSubscriptionStatistics`, so both always see
+    /// the same rows for the same filter.
+    fn matched_message_subscriptions(
+        &self,
+        filter: Option<&models::MessageSubscriptionFilter>,
+    ) -> Vec<MsgSubEntry> {
+        let state_str = models::MessageSubscriptionStateEnum::Created.to_string();
+
         let subs = self.store.message_subscriptions();
         let start_subs = self.store.message_start_subscriptions();
 
@@ -18056,45 +18262,7 @@ impl ServerImpl {
         let by_definition_key: std::collections::HashMap<u64, &readstore::ProcessDefinitionRow> =
             definitions.iter().map(|d| (d.key, d)).collect();
 
-        struct MsgSubEntry {
-            subscription_key: u64,
-            process_definition_id: String,
-            process_definition_key: Option<String>,
-            /// `Some` for instance-scoped (`PROCESS_EVENT`) subscriptions; `None`
-            /// for definition-scoped (`START_EVENT`) ones.
-            process_instance_key: Option<u64>,
-            element_id: String,
-            /// `Some` for `PROCESS_EVENT`; `None` for `START_EVENT`.
-            element_instance_key: Option<u64>,
-            last_updated_ms: u64,
-            message_name: String,
-            /// `Some` for `PROCESS_EVENT`; `None` for `START_EVENT` (a start
-            /// subscription correlates by message name only).
-            correlation_key: Option<String>,
-            process_definition_version: Option<i32>,
-            /// The owning instance's business id (joined, like the definition
-            /// attributes): the single source for both filter and result.
-            /// `None` for `START_EVENT` rows (not bound to an instance).
-            business_id: Option<String>,
-            /// The MCP tool name from the start event's `io.camunda.tool:name`
-            /// zeebe:property (#1499). `None` when the property is absent and on
-            /// `PROCESS_EVENT` rows.
-            tool_name: Option<String>,
-            /// The start event's `io.camunda.tool:*` zeebe:properties subset.
-            /// Empty when none and on `PROCESS_EVENT` rows.
-            tool_properties: std::collections::HashMap<String, String>,
-            /// The Zeebe `messageSubscriptionType` of this row.
-            is_start_event: bool,
-        }
-        // The Zeebe `messageSubscriptionType` string of a row: the single
-        // source for the filter and the sort.
-        let type_str = |e: &MsgSubEntry| {
-            if e.is_start_event {
-                models::MessageSubscriptionTypeEnum::StartEvent.to_string()
-            } else {
-                models::MessageSubscriptionTypeEnum::ProcessEvent.to_string()
-            }
-        };
+        let type_str = msg_sub_type_str;
 
         let mut entries: Vec<MsgSubEntry> = subs
             .into_iter()
@@ -18159,7 +18327,7 @@ impl ServerImpl {
         // `inboundConnectorType`) are matched against an absent value, so an
         // equality/`$like` filter on them correctly yields no rows (rather than
         // being silently ignored) while `$exists: false` still matches.
-        let mut matched: Vec<MsgSubEntry> = entries
+        entries
             .into_iter()
             .filter(|e| match filter {
                 None => true,
@@ -18206,7 +18374,35 @@ impl ServerImpl {
                         && query::match_string_opt(&f.business_id, e.business_id.as_deref())
                 }
             })
-            .collect();
+            .collect()
+    }
+
+    /// Searches open message subscriptions (Zeebe `searchMessageSubscriptions`).
+    ///
+    /// Backed by two read-model tables:
+    /// * `message_subscriptions` retains only *open*, instance-scoped
+    ///   subscriptions (a running element instance parked on a message catch),
+    ///   dropped on correlate/cancel/terminate. Every retained row surfaces with
+    ///   `state = CREATED` and `type = PROCESS_EVENT`; settled subscriptions are
+    ///   not materialised and so are not returned. Process-definition attributes
+    ///   are resolved by joining each subscription's instance to
+    ///   `process_instances`.
+    /// * `message_start_subscriptions` (#1499) retains the definition-scoped
+    ///   message *start event* subscriptions, one per deployed start message.
+    ///   These surface with `type = START_EVENT`, a null `processInstanceKey` /
+    ///   `elementInstanceKey` / `correlationKey` (they are not bound to an
+    ///   instance), and the MCP tool metadata (`toolName` / `toolProperties`)
+    ///   the start event declared via `zeebe:properties` (`io.camunda.tool:*`).
+    async fn search_message_subscriptions_impl(
+        &self,
+        body: &Option<models::MessageSubscriptionSearchQuery>,
+    ) -> Result<apis::message_subscription::SearchMessageSubscriptionsResponse, ()> {
+        use apis::message_subscription::SearchMessageSubscriptionsResponse as Resp;
+
+        let state_str = models::MessageSubscriptionStateEnum::Created.to_string();
+        let type_str = msg_sub_type_str;
+        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+        let mut matched = self.matched_message_subscriptions(filter);
 
         let sort = query::sort_keys(
             body.as_ref().and_then(|q| q.sort.as_ref()),
@@ -34523,6 +34719,100 @@ pub(crate) use nanobpmn_read_model::json_to_value;
 /// keeps a single source of truth with the projection.
 pub(crate) use nanobpmn_read_model::value_to_json;
 
+/// The leader a hosted Raft group's metrics vouch for *right now*: `None` when
+/// the core has shut down or its main loop failed, because a stopped core keeps
+/// its last `current_leader` (openraft's shutdown path updates only `state` and
+/// `running_state`), so reading `current_leader` alone would report a dead
+/// group as led (#2925 review).
+fn live_current_leader(m: &openraft::RaftMetrics<u64, openraft::BasicNode>) -> Option<u64> {
+    if m.state == openraft::ServerState::Shutdown || m.running_state.is_err() {
+        return None;
+    }
+    m.current_leader
+}
+
+/// Races `getStatus`'s quorum probes, each yielding `(index, confirmed)`,
+/// and returns the index of the FIRST confirmed one without waiting for the
+/// rest (Camunda `StatusController`: UP once any partition has a healthy
+/// leader, #2925 review); `None` once every probe has answered unconfirmed.
+pub(crate) async fn first_confirmed_probe<F>(probes: impl IntoIterator<Item = F>) -> Option<usize>
+where
+    F: std::future::Future<Output = (usize, bool)>,
+{
+    let mut pending: futures_util::stream::FuturesUnordered<F> = probes.into_iter().collect();
+    while let Some((idx, ok)) = futures_util::StreamExt::next(&mut pending).await {
+        if ok {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Pure kernel behind `getStatus`'s probe fan-out (#2925 review): which nodes
+/// to ask to confirm a quorum-backed leader of one partition. The locally
+/// known live leader (if any) is asked first, then every OTHER configured
+/// replica except this node (`me`). A known leader never short-circuits the
+/// remote probes: an isolated former leader can keep `current_leader =
+/// Some(me)` while the other replicas elect a healthy replacement, and only
+/// a remote probe can find it. Only the replica that actually leads with a
+/// live majority answers 200, so extra targets cannot make the check pass
+/// wrongly. Duplicates are dropped.
+fn status_probe_targets(local_leader: Option<u64>, replicas: &[u64], me: u64) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::with_capacity(replicas.len().saturating_add(1));
+    if let Some(l) = local_leader {
+        out.push(l);
+    }
+    let mut i = 0;
+    while i < replicas.len() {
+        let r = replicas[i];
+        if r != me && !out.contains(&r) {
+            out.push(r);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// How one partition's locally hosted Raft group vouches for a leader, as
+/// gathered by `get_status_impl` (#2863, #2925 review).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PartitionLeaderHealth {
+    /// No Raft group for the partition is hosted here.
+    NotHosted,
+    /// The group knows no live leader (electing, shut down or failed).
+    Leaderless,
+    /// The group's live leader (this node or a peer) just confirmed a live
+    /// majority with a quorum round-trip.
+    LeaderQuorumConfirmed,
+    /// The group knows a live leader, but it did not confirm a majority in
+    /// time (lost quorum, unreachable, or no probe support): it may not be
+    /// able to commit.
+    LeaderUnconfirmed,
+}
+
+/// Pure decision behind `getStatus` (#2863). With Raft off, partitions are
+/// served in-process by static ownership, so the tenant is UP iff any
+/// partition exists. With Raft on, it is UP iff some hosted group's leader
+/// just confirmed a live majority. A leaderless, shut-down or unconfirmed
+/// group (or no registered group at all) never counts as healthy, so the
+/// check fails closed.
+fn cluster_status_up_decision(hosted: &[PartitionLeaderHealth], raft_replicated: bool) -> bool {
+    if !raft_replicated {
+        return !hosted.is_empty();
+    }
+    let mut i = 0;
+    while i < hosted.len() {
+        match hosted[i] {
+            PartitionLeaderHealth::LeaderQuorumConfirmed => return true,
+            PartitionLeaderHealth::NotHosted
+            | PartitionLeaderHealth::Leaderless
+            | PartitionLeaderHealth::LeaderUnconfirmed => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Pure decision behind `local_write_confirmed`: `hosted_leader` is `None` when
 /// no Raft group for the partition is hosted here, else `Some(current_leader)`.
 /// A missing group is authoritative only in Raft-off mode (static ownership);
@@ -36885,7 +37175,7 @@ fn build_security_gate_or_exit(
                         .as_deref(),
                 ),
             },
-            exempt: remote_auth_exempt,
+            exempt: crate::security_gate::remote_auth_exempt,
             cluster_secrets: nano_falcon_protocol::cluster_secrets(),
             cluster_header: falcon::CLUSTER_SECRET_HEADER,
         },
@@ -36902,31 +37192,6 @@ fn build_security_gate_or_exit(
             std::process::exit(2);
         }
     }
-}
-
-/// Requests the remote-peer bearer layer exempts (issue #2299): the liveness
-/// probe, a signed document link, which carries its own credential (#2905),
-/// and the self-authenticating console routes (the webhook ingresses, which
-/// carry their own per-trigger secret, and an app's agentic WebSocket upgrade,
-/// which the app authenticates, issue #2917).
-fn remote_auth_exempt(req: &nano_server_net::security::RequestParts<'_>) -> bool {
-    req.path == "/health"
-        || req.path.starts_with(documents::LINK_PREFIX)
-        || is_self_authenticating_request(req)
-}
-
-/// Those routes exist only with the `console` feature. Gating a helper
-/// (rather than a statement inside `remote_auth_exempt`) keeps both feature
-/// builds a single boolean expression, which `clippy::needless_bool` (Rust
-/// 1.100, #2540) otherwise flags in the default build.
-#[cfg(feature = "console")]
-fn is_self_authenticating_request(req: &nano_server_net::security::RequestParts<'_>) -> bool {
-    nano_server_console::local_operator::is_self_authenticating_request(req)
-}
-
-#[cfg(not(feature = "console"))]
-fn is_self_authenticating_request(_req: &nano_server_net::security::RequestParts<'_>) -> bool {
-    false
 }
 
 /// Help text. The gateway is a long-running server configured entirely through
@@ -38187,6 +38452,7 @@ async fn main() {
     // touching dispatch.
     // Built before `server` is moved into the REST router below.
     let mcp_server = server.clone();
+    let alias_server = server.clone();
     // The console's read-only MCP processes view (issue #1612) reads the same
     // tool catalog the `/mcp/processes` server lists.
     #[cfg(feature = "console")]
@@ -38195,6 +38461,7 @@ async fn main() {
     let mut app =
         nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), RestCaller>(server)
             .merge(cs_router)
+            .merge(default_tenant_public_alias_router(alias_server))
             .route(
                 "/debug/raft",
                 axum::routing::get(move || {
@@ -41201,3 +41468,137 @@ mod shared_shutdown_tests {
 #[cfg(test)]
 #[path = "audit_log_tests.rs"]
 mod audit_log_tests;
+
+/// One message subscription row as seen by the message-subscription reads.
+struct MsgSubEntry {
+    subscription_key: u64,
+    process_definition_id: String,
+    process_definition_key: Option<String>,
+    /// `Some` for instance-scoped (`PROCESS_EVENT`) subscriptions; `None`
+    /// for definition-scoped (`START_EVENT`) ones.
+    process_instance_key: Option<u64>,
+    element_id: String,
+    /// `Some` for `PROCESS_EVENT`; `None` for `START_EVENT`.
+    element_instance_key: Option<u64>,
+    last_updated_ms: u64,
+    message_name: String,
+    /// `Some` for `PROCESS_EVENT`; `None` for `START_EVENT` (a start
+    /// subscription correlates by message name only).
+    correlation_key: Option<String>,
+    process_definition_version: Option<i32>,
+    /// The owning instance's business id (joined, like the definition
+    /// attributes): the single source for both filter and result.
+    /// `None` for `START_EVENT` rows (not bound to an instance).
+    business_id: Option<String>,
+    /// The MCP tool name from the start event's `io.camunda.tool:name`
+    /// zeebe:property (#1499). `None` when the property is absent and on
+    /// `PROCESS_EVENT` rows.
+    tool_name: Option<String>,
+    /// The start event's `io.camunda.tool:*` zeebe:properties subset.
+    /// Empty when none and on `PROCESS_EVENT` rows.
+    tool_properties: std::collections::HashMap<String, String>,
+    /// The Zeebe `messageSubscriptionType` of this row.
+    is_start_event: bool,
+}
+
+/// The Zeebe `messageSubscriptionType` string of a row: the single source for
+/// the filter and the sort.
+fn msg_sub_type_str(e: &MsgSubEntry) -> String {
+    if e.is_start_event {
+        models::MessageSubscriptionTypeEnum::StartEvent.to_string()
+    } else {
+        models::MessageSubscriptionTypeEnum::ProcessEvent.to_string()
+    }
+}
+
+/// The default-physical-tenant aliases of the public routes
+/// (`security_gate::PUBLIC_API_ROUTES`): `GET /physical-tenants/default/v2/status`
+/// and `.../v2/license` answer exactly like their unprefixed `/v2` twins
+/// (`spec/cluster.yaml` getStatus). The generated router only mounts the `/v2`
+/// prefix, so without these the security gate's alias exemption would guard a
+/// 404 (#2925 review). Both delegate to the same `*_impl` as the `/v2` route.
+fn default_tenant_public_alias_router(server: ServerImpl) -> axum::Router {
+    use axum::response::IntoResponse;
+    let status_server = server.clone();
+    axum::Router::new()
+        .route(
+            "/physical-tenants/default/v2/status",
+            axum::routing::get(move || {
+                let srv = status_server.clone();
+                async move {
+                    use apis::cluster::GetStatusResponse as Resp;
+                    match srv.get_status_impl().await {
+                        Ok(Resp::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader) => {
+                            axum::http::StatusCode::NO_CONTENT
+                        }
+                        _ => axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    }
+                }
+            }),
+        )
+        .route(
+            "/physical-tenants/default/v2/license",
+            axum::routing::get(move || {
+                let srv = server.clone();
+                async move {
+                    match srv.get_license_impl().await {
+                        Ok(apis::license::GetLicenseResponse::Status200_ObtainsTheCurrentStatusOfTheCamundaLicense(body)) => {
+                            axum::Json(body).into_response()
+                        }
+                        _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    }
+                }
+            }),
+        )
+}
+
+/// The license Nano reports: a Camunda cluster without a license key.
+fn unlicensed_license_response() -> models::LicenseResponse {
+    models::LicenseResponse {
+        valid_license: false,
+        license_type: "unknown".to_string(),
+        is_commercial: false,
+        expires_at: types::Nullable::Null,
+    }
+}
+
+/// Per-definition aggregate of message subscriptions.
+#[derive(Debug, PartialEq, Eq)]
+struct MessageSubscriptionStatistics {
+    process_definition_key: u64,
+    process_definition_id: String,
+    subscriptions: i64,
+    instances: i64,
+}
+
+/// Groups `(process definition key, process definition id, process instance
+/// key)` subscription rows by definition key, ordered by key: the count of rows
+/// and of distinct non-null instance keys per definition.
+fn message_subscription_statistics(
+    rows: Vec<(u64, String, Option<u64>)>,
+) -> Vec<MessageSubscriptionStatistics> {
+    let mut groups: std::collections::BTreeMap<
+        u64,
+        (String, i64, std::collections::BTreeSet<u64>),
+    > = std::collections::BTreeMap::new();
+    for (key, id, instance) in rows {
+        let group = groups
+            .entry(key)
+            .or_insert_with(|| (id, 0, std::collections::BTreeSet::new()));
+        group.1 = group.1.saturating_add(1);
+        if let Some(instance) = instance {
+            group.2.insert(instance);
+        }
+    }
+    groups
+        .into_iter()
+        .map(
+            |(key, (id, subscriptions, instances))| MessageSubscriptionStatistics {
+                process_definition_key: key,
+                process_definition_id: id,
+                subscriptions,
+                instances: i64::try_from(instances.len()).unwrap_or(i64::MAX),
+            },
+        )
+        .collect()
+}

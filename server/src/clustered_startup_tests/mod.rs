@@ -24803,3 +24803,657 @@ async fn rest_job_time_series_distributes_events_across_buckets() {
     assert_eq!(completed, vec![2, 0, 2], "completed per bucket");
     assert_eq!(failed, vec![0, 0, 1], "failed per bucket");
 }
+
+/// #2863: `getProcessDefinitionMessageSubscriptionStatistics` was a 501 stub,
+/// which made the Camunda connectors inbound importer fail on every poll. It
+/// aggregates the same rows `searchMessageSubscriptions` sees, per definition.
+#[tokio::test]
+async fn message_subscription_statistics_group_open_subscriptions_by_definition() {
+    use apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse as Resp;
+    let server = ServerImpl::default();
+
+    let waiter = ProcessBuilder::new("waiter")
+        .start_event("s")
+        .message_intermediate_catch_event("await", "OrderPlaced", "orderId")
+        .end_event("e")
+        .connect("s", "await")
+        .connect("await", "e")
+        .build()
+        .expect("valid message-catch process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("waiter".to_string(), "waiter.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![waiter],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    for order in ["A1", "A2"] {
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("orderId".to_string(), Value::Str(order.to_string()));
+        server
+            .create_for_stream(Some("waiter".into()), None, vars)
+            .await
+            .expect("create waiter");
+    }
+
+    let stats = |filter: Option<models::MessageSubscriptionFilter>| {
+        let server = &server;
+        async move {
+            let resp = server
+                .get_process_definition_message_subscription_statistics_impl(&Some(
+                    models::ProcessDefinitionMessageSubscriptionStatisticsQuery {
+                        page: None,
+                        filter,
+                    },
+                ))
+                .await
+                .expect("statistics return");
+            let Resp::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult(result) =
+                resp
+            else {
+                panic!("expected a 200 result, got {resp:?}");
+            };
+            result
+        }
+    };
+
+    let mut result = stats(None).await;
+    for _ in 0..200 {
+        if result.items.first().map(|i| i.active_subscriptions) == Some(2) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        result = stats(None).await;
+    }
+    assert_eq!(result.items.len(), 1, "one definition holds subscriptions");
+    let item = &result.items[0];
+    assert_eq!(item.process_definition_id, "waiter");
+    assert_eq!(item.tenant_id, "<default>");
+    assert_eq!(item.active_subscriptions, 2);
+    assert_eq!(item.process_instances_with_active_subscriptions, 2);
+    assert_eq!(result.page.total_items, 1);
+
+    // The filter is the searchMessageSubscriptions filter.
+    let miss = models::MessageSubscriptionFilter {
+        message_name: Some(models::StringFilterProperty::String("Nope".to_string())),
+        ..models::MessageSubscriptionFilter::new()
+    };
+    assert!(stats(Some(miss)).await.items.is_empty());
+
+    // Bodyless request is accepted.
+    let resp = server
+        .get_process_definition_message_subscription_statistics_impl(&None)
+        .await
+        .expect("statistics return");
+    assert!(matches!(
+        resp,
+        Resp::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult(_)
+    ));
+}
+
+/// #2925 review: the statistics kernel counts every subscription row but only
+/// DISTINCT non-null instance keys. Repeated instance keys (two catch events of
+/// one instance) and definition-scoped START_EVENT rows without an instance
+/// (the inbound-connector case) must not inflate the instance count.
+#[test]
+fn message_subscription_statistics_count_distinct_instances_and_instance_less_rows() {
+    use crate::{MessageSubscriptionStatistics as S, message_subscription_statistics as stats};
+    let rows = vec![
+        (20, "b".to_string(), None),
+        (10, "a".to_string(), Some(7)),
+        (10, "a".to_string(), Some(7)),
+        (10, "a".to_string(), Some(8)),
+        (10, "a".to_string(), None),
+        (20, "b".to_string(), None),
+    ];
+    assert_eq!(
+        stats(rows),
+        vec![
+            S {
+                process_definition_key: 10,
+                process_definition_id: "a".into(),
+                subscriptions: 4,
+                instances: 2,
+            },
+            S {
+                process_definition_key: 20,
+                process_definition_id: "b".into(),
+                subscriptions: 2,
+                instances: 0,
+            },
+        ]
+    );
+    assert!(stats(Vec::new()).is_empty());
+}
+
+/// #2925 review: the default-physical-tenant aliases of the public routes are
+/// mounted (not just exempted by the security gate) and answer like `/v2`.
+#[tokio::test]
+async fn default_tenant_public_aliases_are_mounted() {
+    use tower::ServiceExt;
+    let app = crate::default_tenant_public_alias_router(ServerImpl::default());
+    let get = |path: &str| {
+        axum::http::Request::builder()
+            .uri(path)
+            .body(axum::body::Body::empty())
+            .expect("request")
+    };
+    let status = app
+        .clone()
+        .oneshot(get("/physical-tenants/default/v2/status"))
+        .await
+        .expect("status");
+    assert_eq!(status.status(), axum::http::StatusCode::NO_CONTENT);
+    let license = app
+        .clone()
+        .oneshot(get("/physical-tenants/default/v2/license"))
+        .await
+        .expect("license");
+    assert_eq!(license.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(license.into_body(), 1 << 16)
+        .await
+        .expect("body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(json["licenseType"], "unknown");
+    let other = app
+        .oneshot(get("/physical-tenants/other/v2/status"))
+        .await
+        .expect("other");
+    assert_eq!(other.status(), axum::http::StatusCode::NOT_FOUND);
+}
+
+/// #2925 review: tenant status is "any partition has a healthy leader",
+/// whichever gateway is asked. Two nodes, two partitions, RF=1: once node 0's
+/// own partition stops, node 0 must still report UP because node 1's
+/// partition (which node 0 does not host) has a quorum-backed leader.
+#[tokio::test]
+async fn status_probes_replicas_of_unhosted_partitions() {
+    let mut listeners = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..2 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind node");
+        peers.push(crate::test_peer_url::peer_url(
+            l.local_addr().expect("addr").port(),
+        ));
+        listeners.push(l);
+    }
+    let nodes: Vec<_> = (0..2u32)
+        .map(|node_id| {
+            let topology = cluster::Topology {
+                node_id,
+                peers: peers.clone(),
+                num_partitions: 2,
+                replication_factor: 1,
+            };
+            let journals: Vec<Journal> = topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect();
+            build_server_in_memory(journals, topology)
+        })
+        .collect();
+    for (server, listener) in nodes.iter().cloned().zip(listeners) {
+        let registry = falcon::Registry::new();
+        falcon::spawn_dispatcher(server.clone(), registry.clone());
+        let app = peer_facing_app(server.clone(), registry);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+    }
+    futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
+    let up = Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader);
+    for (i, node) in nodes.iter().enumerate() {
+        let mut healthy = false;
+        for _ in 0..200 {
+            if node.get_status_impl().await == up {
+                healthy = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(healthy, "node {i} is UP while both partitions lead");
+    }
+    // Stop node 0's only hosted group (partition 0).
+    for p in 0..2u64 {
+        if let Some(part) = nodes[0].raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        assert_eq!(
+            node.get_status_impl().await,
+            up,
+            "node {i}: partition 1 still has a healthy leader, so the tenant is UP"
+        );
+    }
+    for node in &nodes {
+        for p in 0..2u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #2925 review: a gateway whose own Raft cores stopped (its hosted group is
+/// leaderless locally) must still probe the partition's remote replicas. Three
+/// nodes, three partitions, RF=3: after a follower's cores stop, the other two
+/// keep a quorum-backed leader, so the stopped node's gateway reports UP.
+#[tokio::test]
+async fn status_probes_remote_replicas_when_local_group_is_leaderless() {
+    const N: u32 = 3;
+    let mut listeners = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..N {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind node");
+        peers.push(crate::test_peer_url::peer_url(
+            l.local_addr().expect("addr").port(),
+        ));
+        listeners.push(l);
+    }
+    let nodes: Vec<_> = (0..N)
+        .map(|node_id| {
+            let topology = cluster::Topology {
+                node_id,
+                peers: peers.clone(),
+                num_partitions: u64::from(N),
+                replication_factor: N,
+            };
+            let journals: Vec<Journal> = topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect();
+            build_server_in_memory(journals, topology)
+        })
+        .collect();
+    for (server, listener) in nodes.iter().cloned().zip(listeners) {
+        let registry = falcon::Registry::new();
+        falcon::spawn_dispatcher(server.clone(), registry.clone());
+        let app = peer_facing_app(server.clone(), registry);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+    }
+    futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
+    let leader_seen = |node: &ServerImpl| {
+        node.raft_registry()
+            .get(0u64)
+            .and_then(|part| part.raft.metrics().borrow().current_leader)
+    };
+    let mut leader = None;
+    for _ in 0..500 {
+        let seen: Vec<_> = nodes.iter().map(leader_seen).collect();
+        if let Some(Some(l)) = seen.first()
+            && seen.iter().all(|s| *s == Some(*l))
+        {
+            leader = Some(*l);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let leader = leader.expect("one agreed leader") as usize;
+    let stopped = (0..N as usize).find(|&i| i != leader).expect("a follower");
+    for p in 0..u64::from(N) {
+        if let Some(part) = nodes[stopped].raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    assert!(
+        nodes[stopped].raft_registry().get(0u64).is_some(),
+        "the stopped group stays registered (the case the unhosted fallback misses)"
+    );
+    let up = Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader);
+    let mut healthy = false;
+    for _ in 0..200 {
+        if nodes[stopped].get_status_impl().await == up {
+            healthy = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        healthy,
+        "the other two replicas keep a quorum-backed leader, so the stopped node's gateway is UP"
+    );
+    for node in &nodes {
+        for p in 0..u64::from(N) {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #2925 review: a known local leader must not stop `getStatus` probing the
+/// partition's other replicas — an isolated former leader keeps a stale
+/// `current_leader = Some(me)` while the others elect a healthy replacement.
+#[test]
+fn status_probe_targets_include_other_replicas_beside_known_leader() {
+    use crate::status_probe_targets as t;
+    assert_eq!(t(Some(0), &[0, 1, 2], 0), vec![0, 1, 2], "minority leader");
+    assert_eq!(t(Some(1), &[0, 1, 2], 0), vec![1, 2], "follower");
+    assert_eq!(t(None, &[0, 1, 2], 0), vec![1, 2], "leaderless local group");
+    assert_eq!(t(None, &[0], 0), Vec::<u64>::new(), "RF=1, sole replica");
+    assert_eq!(t(None, &[1], 0), vec![1], "unhosted partition");
+}
+
+/// #2925 review: `getStatus` reads live Raft leadership, not static topology,
+/// and a leader without a quorum never counts as healthy.
+#[test]
+fn status_decision_fails_closed_on_leaderless_raft() {
+    use crate::{PartitionLeaderHealth as H, cluster_status_up_decision as up};
+    assert!(up(&[H::NotHosted], false));
+    assert!(!up(&[], false));
+    assert!(
+        !up(&[H::Leaderless, H::Leaderless], true),
+        "all leaderless is DOWN"
+    );
+    assert!(
+        !up(&[H::NotHosted, H::NotHosted], true),
+        "no hosted group is DOWN"
+    );
+    assert!(
+        !up(&[H::LeaderUnconfirmed, H::Leaderless], true),
+        "a known but unconfirmed leader may not commit: DOWN"
+    );
+    assert!(up(&[H::LeaderUnconfirmed, H::LeaderQuorumConfirmed], true));
+}
+
+/// #2925 review: losing quorum while the leader stays known must report the
+/// tenant DOWN. RF=2 over two nodes; node 1's Raft groups shut down, so node
+/// 0 still believes it leads its partitions (openraft keeps a quorum-less
+/// leader in `Leader` state) but can no longer commit.
+#[tokio::test]
+async fn status_is_down_when_leader_loses_quorum() {
+    use crate::raft::RaftPartition;
+    let l0 = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind node 0");
+    let p0 = l0.local_addr().expect("addr0").port();
+    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind node 1");
+    let p1 = l1.local_addr().expect("addr1").port();
+    let peers = vec![
+        crate::test_peer_url::peer_url(p0),
+        crate::test_peer_url::peer_url(p1),
+    ];
+    let build_node = |node_id: u32| {
+        let topology = cluster::Topology {
+            node_id,
+            peers: peers.clone(),
+            num_partitions: 2,
+            replication_factor: 2,
+        };
+        let journals: Vec<Journal> = topology
+            .local_partitions()
+            .iter()
+            .map(|p| Journal::in_memory_partition(*p))
+            .collect();
+        build_server_in_memory(journals, topology)
+    };
+    let node0 = build_node(0);
+    let node1 = build_node(1);
+    for (server, listener) in [(node0.clone(), l0), (node1.clone(), l1)] {
+        let registry = falcon::Registry::new();
+        falcon::spawn_dispatcher(server.clone(), registry.clone());
+        let app = peer_facing_app(server.clone(), registry);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+    }
+    tokio::join!(node0.raft_bootstrap(), node1.raft_bootstrap());
+
+    let metrics = |node: &ServerImpl, p: u64| {
+        node.raft_registry()
+            .get(p)
+            .map(|part: Arc<RaftPartition>| part.raft.metrics().borrow().clone())
+    };
+    let mut led = false;
+    for _ in 0..400 {
+        if metrics(&node0, 0).and_then(|m| m.current_leader) == Some(0) {
+            led = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(led, "node 0 must lead partition 0");
+    assert_eq!(
+        node0.get_status_impl().await,
+        Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader),
+        "a quorum-backed leader is UP"
+    );
+
+    // Lose quorum: node 1's groups stop.
+    for p in 0..2u64 {
+        if let Some(part) = node1.raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    // Node 0's follower group(s) lose their leader on election timeout; its
+    // own group keeps itself as leader.
+    let mut settled = false;
+    for _ in 0..400 {
+        let followers_leaderless = (0..2u64).all(|p| match metrics(&node0, p) {
+            Some(m) if m.state != openraft::ServerState::Leader => m.current_leader.is_none(),
+            _ => true,
+        });
+        if followers_leaderless {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        settled,
+        "node 0's follower groups must drop the dead leader"
+    );
+    let m0 = metrics(&node0, 0).expect("partition 0 hosted");
+    assert_eq!(
+        m0.state,
+        openraft::ServerState::Leader,
+        "leader stays known"
+    );
+    assert_eq!(m0.current_leader, Some(0), "leader stays known");
+    assert_eq!(
+        node0.get_status_impl().await,
+        Ok(apis::cluster::GetStatusResponse::Status503_TheDefaultPhysicalTenantIsDOWNAndDoesNotHaveAnyPartitionWithAHealthyLeader),
+        "a leader without quorum cannot commit: DOWN"
+    );
+
+    for node in [&node0, &node1] {
+        for p in 0..2u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #2925 review: a FOLLOWER still hearing its leader's heartbeats must not
+/// report UP once that leader has lost its quorum. RF=4 over four nodes and
+/// four partitions: every group on two of the nodes stops, leaving partition
+/// 0's leader and one follower connected (2 of 4 voters, no majority, so no
+/// partition can commit or re-elect). The surviving
+/// follower is UP while the leader confirms its quorum over the peer probe,
+/// and DOWN once it cannot.
+#[tokio::test]
+async fn follower_status_is_down_when_its_leader_loses_quorum() {
+    use crate::raft::RaftPartition;
+    const N: u32 = 4;
+    let mut listeners = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..N {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind node");
+        peers.push(crate::test_peer_url::peer_url(
+            l.local_addr().expect("addr").port(),
+        ));
+        listeners.push(l);
+    }
+    let nodes: Vec<_> = (0..N)
+        .map(|node_id| {
+            let topology = cluster::Topology {
+                node_id,
+                peers: peers.clone(),
+                num_partitions: u64::from(N),
+                replication_factor: N,
+            };
+            let journals: Vec<Journal> = topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect();
+            build_server_in_memory(journals, topology)
+        })
+        .collect();
+    for (server, listener) in nodes.iter().cloned().zip(listeners) {
+        let registry = falcon::Registry::new();
+        falcon::spawn_dispatcher(server.clone(), registry.clone());
+        let app = peer_facing_app(server.clone(), registry);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+    }
+    futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
+
+    let metrics = |node: &ServerImpl| {
+        node.raft_registry()
+            .get(0u64)
+            .map(|part: Arc<RaftPartition>| part.raft.metrics().borrow().clone())
+    };
+    // Every node agrees on one leader.
+    let mut leader = None;
+    for _ in 0..500 {
+        let seen: Vec<_> = nodes
+            .iter()
+            .map(|n| metrics(n).and_then(|m| m.current_leader))
+            .collect();
+        if let Some(Some(l)) = seen.first()
+            && seen.iter().all(|s| *s == Some(*l))
+        {
+            leader = Some(*l);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let leader = leader.expect("one agreed leader") as usize;
+    let others: Vec<usize> = (0..N as usize).filter(|&i| i != leader).collect();
+    let follower = others[0];
+    let up = Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader);
+    let down = Ok(apis::cluster::GetStatusResponse::Status503_TheDefaultPhysicalTenantIsDOWNAndDoesNotHaveAnyPartitionWithAHealthyLeader);
+    let mut healthy = false;
+    for _ in 0..100 {
+        if nodes[follower].get_status_impl().await == up {
+            healthy = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(healthy, "a follower of a quorum-backed leader is UP");
+
+    // Lose quorum while the leader and `follower` stay connected.
+    for &i in &others[1..] {
+        for p in 0..u64::from(N) {
+            if let Some(part) = nodes[i].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    assert_eq!(
+        metrics(&nodes[follower]).and_then(|m| m.current_leader),
+        Some(leader as u64),
+        "the surviving follower still hears its leader"
+    );
+    assert_eq!(
+        nodes[follower].get_status_impl().await,
+        down,
+        "a follower of a quorum-less leader cannot commit: DOWN"
+    );
+    assert_eq!(
+        metrics(&nodes[follower]).and_then(|m| m.current_leader),
+        Some(leader as u64),
+        "the leader stayed known throughout the check"
+    );
+
+    for node in &nodes {
+        for p in 0..u64::from(N) {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #2925 review: a shut-down (or failed) Raft core keeps its last
+/// `current_leader`, so `getStatus` must not count it as led.
+#[test]
+fn live_current_leader_ignores_shut_down_and_failed_cores() {
+    use openraft::{BasicNode, RaftMetrics, ServerState};
+    let mut m = RaftMetrics::<u64, BasicNode>::new_initial(1);
+    m.current_leader = Some(1);
+    m.state = ServerState::Leader;
+    assert_eq!(crate::live_current_leader(&m), Some(1));
+    let mut shut = m.clone();
+    shut.state = ServerState::Shutdown;
+    assert_eq!(crate::live_current_leader(&shut), None);
+    let mut failed = m.clone();
+    failed.running_state = Err(openraft::error::Fatal::Stopped);
+    assert_eq!(crate::live_current_leader(&failed), None);
+}
+
+/// #2925 review (Camunda `StatusController` parity): status is UP as soon
+/// as one probe confirms; a probe that never answers (a partial outage) must
+/// not hold the response until it times out.
+#[tokio::test]
+async fn status_probe_race_returns_at_first_confirmation() {
+    use futures_util::FutureExt;
+    let hang = std::future::pending::<(usize, bool)>().boxed();
+    let unconfirmed = std::future::ready((0, false)).boxed();
+    let confirmed = std::future::ready((2, true)).boxed();
+    let got = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::first_confirmed_probe([unconfirmed, hang, confirmed]),
+    )
+    .await;
+    assert_eq!(got, Ok(Some(2)), "UP without waiting on the hung probe");
+    let none = crate::first_confirmed_probe([
+        std::future::ready((0, false)).boxed(),
+        std::future::ready((1, false)).boxed(),
+    ])
+    .await;
+    assert_eq!(none, None, "no confirmed probe: not UP");
+}
+
+/// #2863: `getStatus` and `getLicense` were 501 stubs, which kept the Camunda
+/// connectors runtime's actuator health DOWN.
+#[tokio::test]
+async fn status_is_up_and_license_reports_unlicensed() {
+    let server = ServerImpl::default();
+    assert_eq!(
+        server.get_status_impl().await,
+        Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader)
+    );
+    let apis::license::GetLicenseResponse::Status200_ObtainsTheCurrentStatusOfTheCamundaLicense(
+        license,
+    ) = server.get_license_impl().await.expect("license returns")
+    else {
+        panic!("expected a 200 license");
+    };
+    assert!(!license.valid_license);
+    assert_eq!(license.license_type, "unknown");
+    assert!(!license.is_commercial);
+    assert_eq!(license.expires_at, types::Nullable::Null);
+}
