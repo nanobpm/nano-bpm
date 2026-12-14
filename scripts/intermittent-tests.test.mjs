@@ -1741,3 +1741,27 @@ test("rustPathDepDirs: workspace-root inheritance and effective root patches (#2
   const dirs = rustPathDepDirs("app", repoFiles, (p) => manifests[p] ?? null);
   assert.deepEqual([...dirs].sort(), ["app", "h2", "helper", "vendor/openraft"]);
 });
+
+test("test diagnostics quoting cargo-like `error:` text are never build failures (#2744)", () => {
+  // Cargo prints its diagnostics at column 0; a test's diagnostics (TAP YAML
+  // blocks, spec-reporter output, indented panic messages) are always indented.
+  const log = [
+    "not ok 1 - fetches metadata",
+    "  ---",
+    "  duration_ms: 1.2",
+    "  failureType: 'testCodeFailure'",
+    "  error: |-",
+    "    error: failed to connect to metadata service",
+    "    error: could not compile `fake` due to 1 previous error",
+    "    error: failed to run custom build command for `fake v1`",
+    "    error: no matching package named `fake` found",
+    "  error: failed to connect to metadata service",
+    "  ...",
+    "  \u2716 fetches metadata (1.2ms)",
+    "    error: failed to connect to metadata service",
+    "test\tRun\t2026-12-08T03:32:19.1Z     error: failed to connect to metadata service",
+  ].join("\n");
+  assert.deepEqual(parseBuildFailures(log), []);
+  const v = runVerdicts(log, parseLog(log), () => ({ intermittent: true, reason: "suspect" }));
+  assert.equal(v.filter((x) => !x.c.intermittent).length, 0);
+});

@@ -1395,11 +1395,14 @@ export function parseBuildFailures(log) {
   const out = [];
   log.split("\n").forEach((raw, i) => {
     if (mask[i]) return;
+    // Cargo prints these diagnostics at column 0; test output quoting them
+    // (TAP YAML blocks, spec-reporter messages, panic text) is always
+    // indented, so every matcher below is anchored without leading space.
     const line = stripAnsi(stripLogPrefix(raw));
     let crate;
     let name;
-    const m = line.match(/^\s*error: could not compile `([^`]+)`(.*)$/);
-    const bs = line.match(/^\s*error: failed to run custom build command for `([^`\s]+)[^`]*`/);
+    const m = line.match(/^error: could not compile `([^`]+)`(.*)$/);
+    const bs = line.match(/^error: failed to run custom build command for `([^`\s]+)[^`]*`/);
     if (m) {
       const target = m[2].match(/^ \(([^)]+)\)/);
       crate = m[1];
@@ -1414,7 +1417,7 @@ export function parseBuildFailures(log) {
       // "any `error:` line": TAP/YAML test output also carries `error:` keys. rustc's own diagnostics carry a
       // code (`error[E…]`) and test-run summaries ("test failed", "N targets
       // failed", "test run failed") never match these phrasings.
-      const pre = line.match(/^\s*error: ((?:failed to (?!run custom build command)|no matching package |rustc \S+ is not supported by the following packages?|the lock file .* needs to be updated|package `[^`]+` cannot be built because it requires rustc ).*?)\s*$/);
+      const pre = line.match(/^error: ((?:failed to (?!run custom build command)|no matching package |rustc \S+ is not supported by the following packages?|the lock file .* needs to be updated|package `[^`]+` cannot be built because it requires rustc ).*?)\s*$/);
       if (!pre) return;
       name = `cargo: ${pre[1]}`;
     }
