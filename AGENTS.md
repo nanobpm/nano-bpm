@@ -629,6 +629,18 @@ bump is not wanted. Mergify `pull_request_rules` are sunset and never fire, so
 `.mergify.yml` must not contain them; `console/scripts/merge-gates.test.mjs`
 guards this and the workflow's triggers and conditions.
 
+**Closed PRs release their runners (#3146).** CI and Publish c8ctl binaries give
+each `pull_request` run its own concurrency group (#2768), so closing a PR does
+not cancel its runs. `.github/workflows/cancel-closed-pr-runs.yml` does: on
+`pull_request: closed` (and on deletion of a `mergify/merge-queue/*` branch) it
+cancels every queued or in-progress CI / Publish c8ctl binaries run of that PR or
+branch, so an evicted Mergify batch draft no longer holds the macOS runners. The
+selection (`scripts/cancel-closed-pr-runs.mjs`, tested by its `.test.mjs`) never
+touches the default branch or a run linked to another PR; the job has
+`actions: write` only and runs the default branch's script, never PR code.
+Publish c8ctl binaries also skips Mergify batch drafts outright: the PR already
+ran that non-required dry run.
+
 This repository does **not** auto-merge pull requests. Opening a PR is *not* the
 same as committing to `main` — a PR sits open until a human or agent deliberately
 merges it:
