@@ -1976,6 +1976,40 @@ mod tests {
         assert_eq!(s.records(), 2);
     }
 
+    /// Lock contention on the sidecar is bounded by the cold-read deadline
+    /// (#2677): SQLite's busy handler waits outside the progress handler, so
+    /// without a budget-derived `busy_timeout` a write-locked sidecar would
+    /// stall validation for the default five seconds. It must instead give up
+    /// within the budget and fall back to gzip (`None`).
+    #[test]
+    fn sealed_validation_under_write_lock_falls_back_within_budget() {
+        let d = tmp();
+        seeded(d.path());
+        let seg = segments_of(d.path())
+            .into_iter()
+            .find(|p| crate::history_seal::open_sealed(p).is_some())
+            .unwrap();
+        let side = crate::history_seal::sidecar_path(&seg);
+        let locker = rusqlite::Connection::open(&side).unwrap();
+        locker.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let budget = std::time::Duration::from_millis(200);
+        let started = Instant::now();
+        assert!(crate::history_seal::open_sealed_until(&seg, Some(started + budget)).is_none());
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(2),
+            "validation blocked {took:?} on a locked sidecar, budget {budget:?}"
+        );
+        locker.execute_batch("ROLLBACK").unwrap();
+        assert!(
+            crate::history_seal::open_sealed_until(
+                &seg,
+                Some(Instant::now() + std::time::Duration::from_secs(60))
+            )
+            .is_some()
+        );
+    }
+
     /// Keys of partition 4096+ exceed `i64::MAX` (#2677): they seal, and the
     /// indexed lookup finds them, as do low keys beside them.
     #[test]
