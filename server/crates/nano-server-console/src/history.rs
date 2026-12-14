@@ -1123,12 +1123,16 @@ mod tests {
             timeout: std::time::Duration::ZERO,
             ..ColdBudget::default()
         };
-        // Outlives the outer timeout (budget + COLD_READ_GRACE).
-        let res = run_cold_in(&ADMISSION, budget, |_| {
-            std::thread::sleep(COLD_READ_GRACE + std::time::Duration::from_millis(300));
+        // Held on a channel until the timeout is observed, so the outcome
+        // does not depend on scheduling.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let res = run_cold_in(&ADMISSION, budget, move |_| {
+            let _ = held.recv();
         })
         .await;
         assert_eq!(res.unwrap_err(), ColdFailure::TimedOut);
+        assert_eq!(ADMISSION.in_flight(), 1, "slot held while the read runs");
+        drop(release);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while ADMISSION.in_flight() != 0 {
             assert!(std::time::Instant::now() < deadline, "slot never released");
