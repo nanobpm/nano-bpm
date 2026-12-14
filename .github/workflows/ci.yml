@@ -1134,27 +1134,12 @@ jobs:
         run: |
           npm ci --prefix website
           node --test website/*.test.mjs
-      - name: Mint a docs-fetch token (own API quota, #3068)
-        # A GitHub App installation token has its own rate limit, so the live
-        # docs fetch does not fail when the shared GITHUB_TOKEN quota is spent.
-        # Unavailable (fork / Dependabot PR, app not installed): fall back to
-        # GITHUB_TOKEN; website/nano-coder-docs.mjs then waits out a short reset.
-        id: docs-token
-        continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
-        with:
-          app-id: ${{ vars.RELEASE_APP_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          owner: nanobpm
-          repositories: nano-coder
-          permission-contents: read
       - name: Build publish site with live nano-coder docs
         # The tests above build offline (NANO_CODER_DOCS_OFFLINE=1, fixture
         # docs). This is the same live fetch pages.yml deploys with: CI=true
         # makes a failed fetch of nano-coder's latest release docs/ fatal.
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NANO_CODER_DOCS_TOKEN: ${{ steps.docs-token.outputs.token }}
+        # No GITHUB_TOKEN: the fetch uses no REST API (web redirect + codeload),
+        # so it never draws on the installation's shared core quota (#3035).
         run: node website/build.mjs
       - name: Fail if the console landscape/videos artifacts are stale
         # website/build.mjs also renders the shared landscape table into
@@ -1178,20 +1163,7 @@ jobs:
     if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.site == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Mint a docs-fetch token (own API quota, #3068)
-        id: docs-token
-        continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
-        with:
-          app-id: ${{ vars.RELEASE_APP_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          owner: nanobpm
-          repositories: nano-coder
-          permission-contents: read
       - uses: ./.github/actions/site-build
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          docs-token: ${{ steps.docs-token.outputs.token }}
       - name: Every demo scenario runs to completion (#2689)
         # site-build installed website/demo's deps; this drives each scripted
         # scenario headless on the real wasm engine, so a script that no longer

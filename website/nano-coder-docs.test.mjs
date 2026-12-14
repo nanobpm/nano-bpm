@@ -3,16 +3,17 @@
 // site build, plus unit checks of the source-resolution fallback rules.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { buildSite } from "./test-build.mjs";
-import { describeGhError, fetchLatestDocs, rateLimitWaitMs, parseFrontMatter, resolveNanoCoderDocs, rewriteDocsTarget, routeFor } from "./nano-coder-docs.mjs";
+import { describeGhError, fetchLatestDocs, tarballUrl, parseFrontMatter, resolveNanoCoderDocs, rewriteDocsTarget, routeFor } from "./nano-coder-docs.mjs";
 
 const FIXTURE = fileURLToPath(new URL("./test-fixtures/nano-coder-docs/", import.meta.url));
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
+const here = fileURLToPath(new URL("./", import.meta.url));
 
 const site = buildSite({ NANO_CODER_DOCS_SNAPSHOT: FIXTURE });
 const page = (route) => site(join(route, "index.html"));
@@ -155,7 +156,7 @@ test("latest release without docs/ is skipped (not an error, even in CI)", async
     const tgz = readFileSync(join(work, "t.tgz"));
     const fetchImpl = async (url) =>
       url.endsWith("/releases/latest")
-        ? { ok: true, json: async () => ({ tag_name: "v1.0.0" }) }
+        ? new Response(null, { status: 302, headers: { location: "https://github.com/nanobpm/nano-coder/releases/tag/v1.0.0" } })
         : { ok: true, arrayBuffer: async () => tgz.buffer.slice(tgz.byteOffset, tgz.byteOffset + tgz.byteLength) };
     const warnings = [];
     const got = await resolveNanoCoderDocs({ env: { CI: "true" }, fetchImpl, warn: (m) => warnings.push(m) });
@@ -188,7 +189,7 @@ test("fetchLatestDocs removes its temp dir when the tarball fails to extract", a
   const before = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith("nano-coder-docs-")));
   const fetchImpl = async (url) =>
     url.endsWith("/releases/latest")
-      ? { ok: true, json: async () => ({ tag_name: "v9.9.9" }) }
+      ? new Response(null, { status: 302, headers: { location: "https://github.com/nanobpm/nano-coder/releases/tag/v9.9.9" } })
       : { ok: true, arrayBuffer: async () => new TextEncoder().encode("not a tarball").buffer };
   await assert.rejects(fetchLatestDocs({ env: {}, fetchImpl }));
   const leaked = readdirSync(tmpdir()).filter((n) => n.startsWith("nano-coder-docs-") && !before.has(n));
@@ -218,25 +219,17 @@ test("HTML comments are stripped from prose but kept in code (generated-block ma
   assert.match(content, /<code>&lt;!-- keep-\swrapped --&gt;<\/code>/);
 });
 
-test("a non-2xx release response reports its cause: status, token, rate limit, message (#3035)", async () => {
+test("a non-redirect releases/latest response fails with its status and message, no token sent (#3035)", async () => {
   const fetchImpl = async () =>
-    new Response(JSON.stringify({ message: "API rate limit exceeded for installation ID 1." }), {
+    new Response(JSON.stringify({ message: "rate limited" }), {
       status: 403,
-      headers: {
-        "x-ratelimit-limit": "1000",
-        "x-ratelimit-remaining": "0",
-        "x-ratelimit-reset": "1765000000",
-        "x-ratelimit-resource": "core",
-      },
     });
   await assert.rejects(
-    resolveNanoCoderDocs({ env: { CI: "true", GITHUB_TOKEN: "t" }, fetchImpl, warn: () => {}, sleep: async () => {} }),
+    resolveNanoCoderDocs({ env: { CI: "true" }, fetchImpl, warn: () => {} }),
     (e) => {
       assert.match(e.message, /releases\/latest: HTTP 403/);
-      assert.match(e.message, /token: yes/);
-      assert.match(e.message, /x-ratelimit-remaining: 0\/1000/);
-      assert.match(e.message, /resource: core/);
-      assert.match(e.message, /API rate limit exceeded/);
+      assert.match(e.message, /token: no/);
+      assert.match(e.message, /rate limited/);
       return true;
     },
   );
@@ -247,57 +240,53 @@ test("describeGhError: non-JSON body and no rate-limit headers", async () => {
   assert.equal(msg, 'tarball v1: HTTP 403; token: no; message: "nope"');
 });
 
-const limited = (resetS) =>
-  new Response(JSON.stringify({ message: "API rate limit exceeded" }), {
-    status: 403,
-    headers: { "x-ratelimit-remaining": "0", "x-ratelimit-limit": "5000", "x-ratelimit-reset": String(resetS) },
-  });
-
-test("rateLimitWaitMs: waits only for an exhausted limit that resets soon (#3068)", () => {
-  const now = 1_000_000_000_000;
-  assert.equal(rateLimitWaitMs(limited(now / 1000 + 60), now), 61_000);
-  assert.equal(rateLimitWaitMs(limited(now / 1000 + 3600), now), null); // too far off
-  assert.equal(rateLimitWaitMs(new Response("x", { status: 403 }), now), null); // not a rate limit
-  assert.equal(rateLimitWaitMs(new Response("x", { status: 500, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1" } }), now), null);
+test("the docs fetch makes no api.github.com call, so it never spends the shared REST quota (#3035)", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const work = mkdtempSync(join(tmpdir(), "nano-coder-tar-"));
+  try {
+    execFileSync("mkdir", ["-p", join(work, "nano-coder-abc", "docs")]);
+    writeFileSync(join(work, "nano-coder-abc", "docs", "index.md"), "# Hi\n");
+    execFileSync("tar", ["-czf", join(work, "t.tgz"), "-C", work, "nano-coder-abc"]);
+    const tgz = readFileSync(join(work, "t.tgz"));
+    const calls = [];
+    const fetchImpl = async (url, init = {}) => {
+      calls.push({ url, init });
+      return url === "https://github.com/nanobpm/nano-coder/releases/latest"
+        ? new Response(null, { status: 302, headers: { location: "https://github.com/nanobpm/nano-coder/releases/tag/v2.3.4" } })
+        : new Response(tgz, { status: 200 });
+    };
+    const got = await fetchLatestDocs({ fetchImpl });
+    got.cleanup();
+    assert.equal(got.version, "v2.3.4");
+    assert.deepEqual(
+      calls.map((c) => c.url),
+      ["https://github.com/nanobpm/nano-coder/releases/latest", "https://codeload.github.com/nanobpm/nano-coder/tar.gz/refs/tags/v2.3.4"],
+    );
+    assert.equal(calls[0].init.redirect, "manual");
+    for (const c of calls) {
+      assert.doesNotMatch(c.url, /api\.github\.com/);
+      assert.equal(c.init.headers?.Authorization, undefined);
+    }
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
 });
 
-test("an exhausted rate limit is waited out and the fetch retried, still live (#3068)", async () => {
-  const now = 1_000_000_000_000;
-  const slept = [];
-  const seen = [];
-  let calls = 0;
-  const fetchImpl = async (url, init) => {
-    seen.push(init.headers.Authorization);
-    calls++;
-    if (calls === 1) return limited(now / 1000 + 120);
-    if (url.endsWith("/releases/latest")) return new Response(JSON.stringify({ tag_name: "v1.0.0" }));
-    return new Response("not a tarball"); // extract fails: we only assert the retry path
-  };
-  await assert.rejects(
-    fetchLatestDocs({
-      env: { GITHUB_TOKEN: "gh", NANO_CODER_DOCS_TOKEN: "app" },
-      fetchImpl,
-      sleep: async (ms) => slept.push(ms),
-      now: () => now,
-      warn: () => {},
-    }),
-  );
-  assert.deepEqual(slept, [121_000]);
-  assert.equal(calls, 3); // limited, retried releases/latest, tarball
-  assert.ok(seen.every((a) => a === "Bearer app"), "the docs token wins over GITHUB_TOKEN");
+test("no website build source calls api.github.com (defect class: shared REST quota, #3035)", () => {
+  const files = ["build.mjs", "nano-coder-docs.mjs", ...readdirSync(join(here, "scripts")).map((f) => join("scripts", f))].filter((f) => f.endsWith(".mjs"));
+  for (const f of files) assert.doesNotMatch(readFileSync(join(here, f), "utf8"), /api\.github\.com/, f);
 });
 
-test("a rate limit resetting beyond the wait cap still fails in CI, never stale (#3068)", async () => {
-  const now = 1_000_000_000_000;
-  const fetchImpl = async () => limited(now / 1000 + 3600);
-  await assert.rejects(
-    resolveNanoCoderDocs({
-      env: { CI: "true", NANO_CODER_DOCS_SNAPSHOT: FIXTURE },
-      fetchImpl,
-      warn: () => {},
-      sleep: async () => assert.fail("must not wait"),
-      now: () => now,
-    }),
-    /live fetch failed in CI/,
-  );
+test("an unexpected release redirect is rejected with its location", async () => {
+  const fetchImpl = async () => new Response(null, { status: 302, headers: { location: "https://github.com/login" } });
+  await assert.rejects(fetchLatestDocs({ fetchImpl }), /unexpected latest release redirect "https:\/\/github.com\/login"/);
+});
+
+test("a 304 from releases/latest is not treated as a redirect (#3035)", async () => {
+  const fetchImpl = async () => new Response(null, { status: 304, headers: { location: "/x/releases/tag/v1.0.0" } });
+  await assert.rejects(fetchLatestDocs({ fetchImpl }), /releases\/latest: HTTP 304/);
+});
+
+test("tarballUrl encodes the tag (#3035)", () => {
+  assert.match(tarballUrl("v1.0.0+a/b"), /refs\/tags\/v1\.0\.0%2Ba%2Fb$/);
 });

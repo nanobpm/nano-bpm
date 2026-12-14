@@ -7,15 +7,6 @@
 name: Build nanobpm.io site
 description: Build website/_site exactly as the Pages deploy does.
 inputs:
-  github-token:
-    description: Token for website/build.mjs's live nano-coder docs fetch.
-    required: true
-  docs-token:
-    description: >-
-      Optional GitHub App token for the docs fetch (#3068). Preferred over
-      github-token so the fetch does not share the GITHUB_TOKEN API quota.
-    required: false
-    default: ''
   cache-scope:
     description: >-
       Cache policy (#2286), forwarded to every cache-bearing nested action.
@@ -62,10 +53,8 @@ runs:
     - name: Build site
       # CI=true makes a failed nano-coder docs fetch fatal, so a broken fetch
       # never deploys silently.
+      # No token: the fetch uses no REST API (#3035).
       shell: bash
-      env:
-        GITHUB_TOKEN: ${{ inputs.github-token }}
-        NANO_CODER_DOCS_TOKEN: ${{ inputs.docs-token }}
       run: node website/build.mjs
     - name: Mirror the blessed install script (nano-workforce/install.sh, pinned)
       # Serves https://nanobpm.io/install.sh as the pinned, checksum-verified
