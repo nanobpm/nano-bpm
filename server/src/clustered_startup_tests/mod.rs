@@ -2372,7 +2372,9 @@ async fn raft_start_requires_fanout_bounds_from_a_recovered_fanout_latch() {
     assert!(journal.engine().state().pending_fanouts.is_empty());
     // Snapshot-only restart: compaction covered the cleared continuation.
     let mut restarted = Journal::in_memory();
-    restarted.restore_engine_from_snapshot(journal.engine_snapshot());
+    restarted
+        .restore_engine_from_snapshot(journal.engine_snapshot())
+        .expect("restore");
     assert!(
         restarted.engine().fanout_continuations_required(),
         "precondition: the latch survives the snapshot"
@@ -2417,7 +2419,9 @@ async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() 
     );
     // Snapshot-only restart: compaction covered the policy entry.
     let mut restarted = Journal::in_memory();
-    restarted.restore_engine_from_snapshot(journal.engine_snapshot());
+    restarted
+        .restore_engine_from_snapshot(journal.engine_snapshot())
+        .expect("restore");
     assert!(
         restarted.engine().enforcement_policy_required(),
         "precondition: the policy survives the snapshot"

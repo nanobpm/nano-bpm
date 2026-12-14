@@ -1802,7 +1802,13 @@ impl Journal {
     /// This does NOT lift the #1405 abort fence: only
     /// [`adopt_snapshot_as_base`](Self::adopt_snapshot_as_base) may, and only
     /// once the adopted state is durably checkpointed (#1691).
-    pub fn restore_engine_from_snapshot(&mut self, snapshot: nanobpmn_engine_core::EngineSnapshot) {
+    ///
+    /// Fails when the durable read-model reconcile marker (#2589) cannot be
+    /// written; the engine is then already replaced, so the caller must fence.
+    pub fn restore_engine_from_snapshot(
+        &mut self,
+        snapshot: nanobpmn_engine_core::EngineSnapshot,
+    ) -> io::Result<()> {
         // The REPLICATED lenient flag (#1661) is in the snapshot body; only the
         // pre-cutover legacy host flag is config to re-apply.
         let legacy = self.legacy_lenient_completion;
@@ -1922,23 +1928,25 @@ impl Journal {
         // A durable "reconcile pending" file (written first) covers a restart
         // before the exporter reconciles: boot catch-up then reconciles from
         // the recovered engine state (`seglog::finish_pending_reseeds`).
+        // The marker also carries the adopted state itself (#2589 review): the
+        // eviction below drops the snapshot's terminal shells from memory, so
+        // a checkpoint taken after it no longer holds them, and boot would
+        // have nothing to project them from. A marker that cannot be made
+        // durable FAILS the adoption (the caller fences the journal) rather
+        // than publishing a base without reconciliation coverage.
         let adopted = self
             .exporter_sender()
             .map(|_| Arc::new(self.engine.state().clone()));
+        let pending = match (&adopted, self.seg.as_ref()) {
+            (Some(state), Some(seg)) => Some(crate::seglog::mark_reseed_pending(
+                &seg.dir,
+                self.partition_id,
+                state,
+            )?),
+            _ => None,
+        };
         self.evict_completed_retaining_cold_parents();
         if let Some(state) = adopted {
-            let pending = self.seg.as_ref().and_then(|seg| {
-                crate::seglog::mark_reseed_pending(&seg.dir, self.partition_id)
-                    .inspect_err(|e| {
-                        tracing::warn!(
-                            error = %e,
-                            "could not persist the read-model reconcile marker of a \
-                             snapshot adoption (#2589); a restart before the exporter \
-                             reconciles would skip it"
-                        )
-                    })
-                    .ok()
-            });
             let _ = self.enqueue_export_marker(ExportBatch::snapshot_adopted(state, pending));
         }
         // #1608: a report whose supersede is DURABLE survives the adoption —
@@ -1947,6 +1955,7 @@ impl Journal {
         // surviving tail or the loss is never reported after a failover.
         self.rebuild_orphan_backlog();
         self.fresh = false;
+        Ok(())
     }
 
     /// Adopts an AUTHORITATIVE snapshot (a leader's Raft snapshot) and
@@ -1967,7 +1976,11 @@ impl Journal {
         snapshot: nanobpmn_engine_core::EngineSnapshot,
         permit: Option<&crate::seglog::CheckpointPermit>,
     ) -> io::Result<()> {
-        self.restore_engine_from_snapshot(snapshot);
+        if let Err(e) = self.restore_engine_from_snapshot(snapshot) {
+            // The live state is no longer what the durable journal recovers.
+            self.fenced = true;
+            return Err(e);
+        }
         self.raft_entry = None;
         self.fenced = false;
         let published = self
@@ -10689,7 +10702,9 @@ mod tests {
         let snapshot = journal.engine_snapshot();
         let mut recovered = Journal::in_memory();
         recovered.set_cold_spill(Arc::clone(&store), 1, 0);
-        recovered.restore_engine_from_snapshot(snapshot);
+        recovered
+            .restore_engine_from_snapshot(snapshot)
+            .expect("restore");
         assert!(
             recovered.instance(live_key).is_some(),
             "recovery restored the live instance"
@@ -11355,7 +11370,9 @@ mod tests {
             src.engine_snapshot()
         };
 
-        receiver.restore_engine_from_snapshot(captured);
+        receiver
+            .restore_engine_from_snapshot(captured)
+            .expect("restore");
 
         assert!(!receiver.is_fresh());
         assert_eq!(
@@ -11962,7 +11979,9 @@ mod tests {
             if replace {
                 journal.replace_engine(Engine::from_snapshot(source.engine.snapshot()));
             } else {
-                journal.restore_engine_from_snapshot(source.engine.snapshot());
+                journal
+                    .restore_engine_from_snapshot(source.engine.snapshot())
+                    .expect("restore");
             }
             let _ = journal
                 .apply_synced(Command::create_instance_with("demo", vars.clone()))
@@ -12074,7 +12093,9 @@ mod tests {
         let mut journal = Journal::in_memory_partition(0);
         journal.set_exporter(tx, Arc::new(AtomicU64::new(0)));
 
-        journal.restore_engine_from_snapshot(captured);
+        journal
+            .restore_engine_from_snapshot(captured)
+            .expect("restore");
 
         // The snapshot's terminal shell is shed (it never flows through this node's
         // exporter, so it must not linger in hot state), while the live instance
@@ -12598,7 +12619,9 @@ mod tests {
         let mut journal = Journal::in_memory();
         let store = Arc::new(crate::varspill::VarSpillStore::open(Some(path)).unwrap());
         journal.set_spill(store, usize::MAX);
-        journal.restore_engine_from_snapshot(snapshot);
+        journal
+            .restore_engine_from_snapshot(snapshot)
+            .expect("restore");
         journal
     }
 
@@ -12698,7 +12721,9 @@ mod tests {
         assert_eq!(journal.cold_count(), 1, "live cold state untouched");
 
         let mut rebooted = Journal::in_memory();
-        rebooted.restore_engine_from_snapshot(snapshot);
+        rebooted
+            .restore_engine_from_snapshot(snapshot)
+            .expect("restore");
         assert!(rebooted.instance(key).is_some(), "recovered after restart");
         assert_eq!(
             rebooted.activate_jobs("demo-work", "w", 1, 60_000, 0).len(),
@@ -13051,7 +13076,7 @@ mod tests {
                     .expect("deploy");
                 commits.push(commit);
             }
-            j0.restore_engine_from_snapshot(captured);
+            j0.restore_engine_from_snapshot(captured).expect("restore");
             for commit in commits {
                 commit.blocking_wait();
             }
@@ -13239,7 +13264,9 @@ mod tests {
 
         let mut rebooted = Journal::in_memory();
         rebooted.set_varstore(Arc::clone(&varstore));
-        rebooted.restore_engine_from_snapshot(snap);
+        rebooted
+            .restore_engine_from_snapshot(snap)
+            .expect("restore");
         if let Some(stored) = varstore.try_get(key).unwrap() {
             rebooted.engine.install_variables(key, stored);
         }
@@ -13806,7 +13833,9 @@ mod tests {
         // backlog — but the journaled supersede in the surviving tail must
         // re-park the still-pending report.
         let adopted = journal.engine_snapshot();
-        journal.restore_engine_from_snapshot(adopted);
+        journal
+            .restore_engine_from_snapshot(adopted)
+            .expect("restore");
         assert_eq!(
             journal.orphan_backlog(),
             vec![keys[0]],
@@ -13864,7 +13893,9 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         receiver.set_orphan_sink(sink.clone());
         receiver.set_orphan_leadership(true);
-        receiver.restore_engine_from_snapshot(snap);
+        receiver
+            .restore_engine_from_snapshot(snap)
+            .expect("restore");
         assert_eq!(
             receiver.orphan_backlog(),
             vec![keys[0]],
@@ -13877,7 +13908,7 @@ mod tests {
         other.set_replicated_apply(true);
         other.set_orphan_leadership(true);
         let own = other.engine_snapshot();
-        other.restore_engine_from_snapshot(own);
+        other.restore_engine_from_snapshot(own).expect("restore");
         assert!(other.orphan_backlog().is_empty(), "no cross-partition park");
 
         drop(store);
@@ -13928,7 +13959,7 @@ mod tests {
         );
         // The payload is restored before adoption.
         store.put(keys[0], &saved).unwrap();
-        journal.restore_engine_from_snapshot(snap);
+        journal.restore_engine_from_snapshot(snap).expect("restore");
         assert!(
             journal.orphan_backlog().is_empty(),
             "a restored payload settles the rebuilt report"
@@ -15664,7 +15695,9 @@ mod tests {
             let mut journal = Journal::open(&journal_path).unwrap();
             let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&new_path)).unwrap());
             journal.set_spill(store, usize::MAX);
-            journal.restore_engine_from_snapshot(legacy);
+            journal
+                .restore_engine_from_snapshot(legacy)
+                .expect("restore");
             assert!(
                 journal.engine.is_variables_spilled(key),
                 "precondition: orphan"
@@ -15868,7 +15901,9 @@ mod tests {
         let mut orphan_journal = Journal::in_memory();
         let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&new_path)).unwrap());
         orphan_journal.set_spill(store, 0);
-        orphan_journal.restore_engine_from_snapshot(legacy);
+        orphan_journal
+            .restore_engine_from_snapshot(legacy)
+            .expect("restore");
         assert!(orphan_journal.engine.is_variables_spilled(key));
 
         // Activation discovers the orphan, quarantines it and raises the
@@ -16051,7 +16086,9 @@ mod tests {
         let legacy = journal.engine.snapshot();
         drop(journal);
         let mut rebooted = Journal::in_memory();
-        rebooted.restore_engine_from_snapshot(legacy);
+        rebooted
+            .restore_engine_from_snapshot(legacy)
+            .expect("restore");
 
         assert!(rebooted.try_engine_snapshot_quarantining().is_none());
         assert!(rebooted.reconcile_offheap_orphans().is_empty());
@@ -16072,7 +16109,9 @@ mod tests {
         let legacy = journal.engine.snapshot();
         drop(journal);
         let mut rebooted = Journal::in_memory();
-        rebooted.restore_engine_from_snapshot(legacy);
+        rebooted
+            .restore_engine_from_snapshot(legacy)
+            .expect("restore");
 
         for command in [
             Command::migrate_instance(keys[0], 0, Vec::new()),
@@ -16130,7 +16169,9 @@ mod tests {
         drop(journal);
         let vpath = restart_store_path("orphan-lean-unwired-vs");
         let mut rebooted = Journal::in_memory();
-        rebooted.restore_engine_from_snapshot(legacy);
+        rebooted
+            .restore_engine_from_snapshot(legacy)
+            .expect("restore");
         let varstore = Arc::new(crate::varstore::VarStore::open(Some(&vpath)).unwrap());
         rebooted.set_varstore(varstore);
 
@@ -16217,7 +16258,9 @@ mod tests {
         );
 
         // A healthy, self-contained snapshot is installed.
-        journal.restore_engine_from_snapshot(healthy);
+        journal
+            .restore_engine_from_snapshot(healthy)
+            .expect("restore");
         assert!(journal.orphan_backlog().is_empty(), "backlog discarded");
         assert!(
             !journal.orphans.inbox.contains(keys[0] + 1),
@@ -17423,7 +17466,9 @@ mod tests {
             .apply_command(Command::DeployProcess(gateway_race()))
             .expect("deploy");
         let snapshot = journal.engine().snapshot();
-        journal.restore_engine_from_snapshot(snapshot);
+        journal
+            .restore_engine_from_snapshot(snapshot)
+            .expect("restore");
         let (events, _) = journal.apply_command(create_race()).expect("create");
         assert!(!latches_gateway_runtime(&events), "{events:?}");
         journal.replace_engine(nanobpmn_engine_core::Engine::new());
