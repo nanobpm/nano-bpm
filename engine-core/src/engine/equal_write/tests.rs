@@ -60,3 +60,16 @@ fn script_result_route_matches_legacy_adhoc_rule() {
         }
     }
 }
+
+/// Operator review of #2911: an unchanged input-mapped value is not consumed
+/// by the task scope; the distinct inner seed captures it.
+#[test]
+fn seeded_result_scope_walks_task_then_inner() {
+    use SeededResultScope::*;
+    assert_eq!(seeded_result_scope(true, true, false, true), Inner);
+    assert_eq!(seeded_result_scope(true, true, true, true), Propagate);
+    assert_eq!(seeded_result_scope(true, false, false, true), Task);
+    assert_eq!(seeded_result_scope(true, true, false, false), Task);
+    assert_eq!(seeded_result_scope(false, false, false, true), Inner);
+    assert_eq!(seeded_result_scope(false, false, true, true), Propagate);
+}

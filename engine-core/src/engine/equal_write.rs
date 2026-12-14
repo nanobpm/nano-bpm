@@ -53,6 +53,43 @@ pub fn script_result_route(
     }
 }
 
+/// Which scope captures an ad-hoc tool's completion write of one PATH-SEEDED
+/// name when the tool has no output mappings (#2906, operator review of
+/// #2911). Zeebe completes such a tool with
+/// `mergeDocumentWithPropagationOfUnmodifiedVariable` (camunda/camunda#55491):
+/// the task scope consumes the name only with a DIFFERENT value; an unchanged
+/// value propagates on to the `#innerInstance`, which captures it when its
+/// seed differs. The tool scope flattens both, so the engine keeps the inner
+/// seed separately and needs this decision to tell them apart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SeededResultScope {
+    /// The task scope (an input mapping's target) captures it.
+    Task,
+    /// The `#innerInstance` seed captures it.
+    Inner,
+    /// Neither: propagate from the container upward.
+    Propagate,
+}
+
+/// `task_holds` / `task_equal`: the tool's input mappings define the name /
+/// with an equal value; `inner_equal`: the inner instance's seed holds an
+/// equal value (it always holds the seeded name); `suppress` as in
+/// [`scope_captures`].
+pub fn seeded_result_scope(
+    task_holds: bool,
+    task_equal: bool,
+    inner_equal: bool,
+    suppress: bool,
+) -> SeededResultScope {
+    if scope_captures(task_holds, task_equal, suppress) {
+        SeededResultScope::Task
+    } else if scope_captures(true, inner_equal, suppress) {
+        SeededResultScope::Inner
+    } else {
+        SeededResultScope::Propagate
+    }
+}
+
 #[cfg(test)]
 mod tests;
 

@@ -8542,3 +8542,102 @@ fn adhoc_leaf_call_activity_keeps_the_bridge_view_with_unrelated_outputs() {
         .unwrap();
     assert_eq!(collected_results(&mut engine), vec![Value::Int(24)]);
 }
+
+/// Operator review of #2911 (Zeebe parity, camunda/camunda#55491): a tool with
+/// no output mappings completes via `mergeDocumentWithPropagationOfUnmodifiedVariable`.
+/// When the seeded root `toolCallResult` (`""` on the `#innerInstance`) is
+/// input-mapped to `24` and the result is the UNCHANGED `24`, the task scope
+/// does not consume it: it propagates to the inner instance, whose distinct
+/// seed `""` takes `24`. The follow-up and the leaf `outputElement` read `24`.
+const INPUT_MAPPED_24_JOB: &str = r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+     <zeebe:taskDefinition type="toolA" />
+     <zeebe:ioMapping><zeebe:input source="=24" target="toolCallResult" /></zeebe:ioMapping>
+   </bpmn:extensionElements></bpmn:serviceTask>"#;
+const INPUT_MAPPED_24_SCRIPT: &str = r#"<bpmn:scriptTask id="Head"><bpmn:extensionElements>
+     <zeebe:script expression="=24" resultVariable="toolCallResult" />
+     <zeebe:ioMapping><zeebe:input source="=24" target="toolCallResult" /></zeebe:ioMapping>
+   </bpmn:extensionElements></bpmn:scriptTask>"#;
+
+#[test]
+fn adhoc_job_unchanged_input_mapped_result_reaches_inner_seed() {
+    let mut engine = Engine::new();
+    start_ai_agent_turn(
+        &mut engine,
+        ai_agent_seeded_chain_process(INPUT_MAPPED_24_JOB),
+        "Head",
+    );
+    complete_head_job(&mut engine, &[("toolCallResult", Value::Int(24))]);
+    assert_seeded_chain_follow_up_sees_result(&mut engine);
+}
+
+#[test]
+fn adhoc_script_unchanged_input_mapped_result_reaches_inner_seed() {
+    let mut engine = Engine::new();
+    start_ai_agent_turn(
+        &mut engine,
+        ai_agent_seeded_chain_process(INPUT_MAPPED_24_SCRIPT),
+        "Head",
+    );
+    assert_seeded_chain_follow_up_sees_result(&mut engine);
+}
+
+fn ai_agent_seeded_leaf_process(head: &str) -> ProcessDefinition {
+    let xml = format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="AI_Agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent" />
+              <zeebe:adHoc outputCollection="toolCallResults"
+                           outputElement="={{id: toolCall.id, content: toolCallResult}}" />
+            </bpmn:extensionElements>
+            {head}
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="AI_Agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="e" />
+        </bpmn:process>
+      </bpmn:definitions>"#
+    );
+    crate::bpmn::parse_bpmn(&xml).unwrap().remove(0)
+}
+
+fn assert_leaf_output_element_reads_24(engine: &mut Engine) {
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent re-emits after the leaf completes");
+    assert_eq!(
+        agent.variables.get("toolCallResults"),
+        Some(&Value::List(vec![tool_result_entry(
+            "call-1",
+            Value::Int(24)
+        )])),
+    );
+}
+
+#[test]
+fn adhoc_leaf_job_unchanged_input_mapped_result_feeds_output_element() {
+    let mut engine = Engine::new();
+    start_ai_agent_turn(
+        &mut engine,
+        ai_agent_seeded_leaf_process(INPUT_MAPPED_24_JOB),
+        "Head",
+    );
+    complete_head_job(&mut engine, &[("toolCallResult", Value::Int(24))]);
+    assert_leaf_output_element_reads_24(&mut engine);
+}
+
+#[test]
+fn adhoc_leaf_script_unchanged_input_mapped_result_feeds_output_element() {
+    let mut engine = Engine::new();
+    start_ai_agent_turn(
+        &mut engine,
+        ai_agent_seeded_leaf_process(INPUT_MAPPED_24_SCRIPT),
+        "Head",
+    );
+    assert_leaf_output_element_reads_24(&mut engine);
+}

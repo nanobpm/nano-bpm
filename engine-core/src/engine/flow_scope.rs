@@ -188,10 +188,52 @@ impl Engine {
             // the flow scope exactly as before #2906, so an input-only binding
             // never swallows the result. Gated on `adhoc_script_tools`.
             if let Some(seeded) = self.adhoc_tool_seeded_names(instance_key, element_instance_key) {
+                let mut variables = variables;
+                let mut inner_events = Vec::new();
+                if let Some((container_key, inner_key)) =
+                    self.adhoc_tool_container_of(instance_key, element_instance_key)
+                {
+                    let container_element_id = self
+                        .state
+                        .instances
+                        .get(&instance_key)
+                        .and_then(|i| i.adhoc_instances.get(&container_key))
+                        .map(|a| a.element_id.clone());
+                    if let Some(cid) = container_element_id {
+                        let tool_view = self
+                            .state
+                            .instances
+                            .get(&instance_key)
+                            .and_then(|i| i.scope_variables.get(&element_instance_key))
+                            .cloned()
+                            .unwrap_or_default();
+                        let inner = self.adhoc_inner_seed_captures(
+                            instance_key,
+                            (container_key, inner_key),
+                            (&cid, element_id),
+                            &tool_view,
+                            None,
+                            &mut variables,
+                        );
+                        if !inner.is_empty() {
+                            // The `#innerInstance` seed captured an unchanged
+                            // input-mapped value (#2911 operator review).
+                            inner_events.push(Event::ScopedVariablesUpdated {
+                                instance_key,
+                                scope_key: inner_key,
+                                variables: inner,
+                            });
+                        }
+                    }
+                }
+                if variables.is_empty() {
+                    return inner_events;
+                }
                 let (captured, rest): (BTreeMap<_, _>, BTreeMap<_, _>) = variables
                     .into_iter()
                     .partition(|(name, _)| seeded.contains(name));
-                let mut events = if captured.is_empty() {
+                let mut events = inner_events;
+                events.extend(if captured.is_empty() {
                     Vec::new()
                 } else {
                     self.propagated_updates(
@@ -201,7 +243,7 @@ impl Engine {
                         false,
                         pending,
                     )
-                };
+                });
                 if !rest.is_empty() {
                     let flow_scope = self.scope_of(instance_key, element_instance_key);
                     let mut batch = pending.to_vec();

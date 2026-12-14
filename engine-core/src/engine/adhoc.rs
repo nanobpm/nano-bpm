@@ -504,6 +504,67 @@ impl Engine {
         )
     }
 
+    /// Splits off the completion writes of a tool WITHOUT output mappings that
+    /// its `#innerInstance` seed captures (#2906, operator review of #2911):
+    /// Zeebe merges them with `mergeDocumentWithPropagationOfUnmodifiedVariable`
+    /// (camunda/camunda#55491), so a seeded name that an input mapping holds
+    /// with an EQUAL value is not consumed by the task scope — it propagates on
+    /// to the inner instance and updates a differing seed there. The tool scope
+    /// flattens task-local inputs over the seed, so this is decided against the
+    /// recorded path seed ([`super::equal_write::seeded_result_scope`]). The
+    /// returned names are removed from `variables`; every other name keeps its
+    /// existing route. Empty below the `adhoc-script-tools-v1` gate.
+    pub(crate) fn adhoc_inner_seed_captures(
+        &self,
+        instance_key: Key,
+        (container_key, inner_key): (Key, Key),
+        tool: (&str, &str),
+        tool_view: &BTreeMap<String, Value>,
+        pending_seed: Option<&BTreeMap<String, Value>>,
+        variables: &mut BTreeMap<String, Value>,
+    ) -> BTreeMap<String, Value> {
+        let mut captured = BTreeMap::new();
+        if !self.adhoc_script_tools {
+            return captured;
+        }
+        // An inline script tool completes in its activation batch, before the
+        // `AdHocToolActivated` that records its seed applies.
+        let Some(seed) = pending_seed.or_else(|| {
+            self.state
+                .instances
+                .get(&instance_key)
+                .and_then(|i| i.adhoc_instances.get(&container_key))
+                .and_then(|a| a.path_seeds.get(&inner_key))
+        }) else {
+            return captured;
+        };
+        let io = self.adhoc_tool_io(instance_key, tool.0, tool.1);
+        if !io.outputs.is_empty() {
+            return captured;
+        }
+        let suppress = self.may_suppress_equal_writes(instance_key);
+        for input in &io.inputs {
+            let Some(root) = crate::engine::resolve::io_target_segments(&input.target)
+                .first()
+                .map(|r| r.to_string())
+            else {
+                continue;
+            };
+            let (Some(value), Some(seeded)) = (variables.get(&root), seed.get(&root)) else {
+                continue;
+            };
+            let task_equal = tool_view.get(&root) == Some(value);
+            if super::equal_write::seeded_result_scope(true, task_equal, seeded == value, suppress)
+                == super::equal_write::SeededResultScope::Inner
+            {
+                if let Some(value) = variables.remove(&root) {
+                    captured.insert(root, value);
+                }
+            }
+        }
+        captured
+    }
+
     /// The path variables a mid-chain hand-off carries from a completing tool
     /// into its follow-up(s) (#2906). Zeebe holds the activate-element seed on
     /// the tool's `#innerInstance`, which the follow-up shares; the tool's own
@@ -1128,6 +1189,21 @@ impl Engine {
         // activation seed), so the read model projects it like any job result.
         let mut script_propagation: Option<BTreeMap<String, Value>> = None;
         let mut script_local_write: Option<BTreeMap<String, Value>> = None;
+        let mut script_inner_write = BTreeMap::new();
+        let script_result = script_result.and_then(|(result_variable, value)| {
+            let mut update = BTreeMap::from([(result_variable, value)]);
+            if let Some(cid) = container_element_id.as_deref() {
+                script_inner_write = self.adhoc_inner_seed_captures(
+                    instance_key,
+                    (container_key, inner_key),
+                    (cid, &element_id),
+                    &local_variables,
+                    Some(&redrive_seed),
+                    &mut update,
+                );
+            }
+            update.pop_first()
+        });
         if let Some((result_variable, value)) = script_result {
             let has_outputs = container_element_id.as_deref().is_some_and(|cid| {
                 !self
@@ -1214,6 +1290,14 @@ impl Engine {
                 instance_key,
                 scope_key: child_key,
                 variables,
+            });
+        }
+        if !script_inner_write.is_empty() {
+            // The `#innerInstance` seed captured the unchanged result (#2911).
+            events.push(Event::ScopedVariablesUpdated {
+                instance_key,
+                scope_key: inner_key,
+                variables: script_inner_write,
             });
         }
         if let Some(update) = script_propagation {
