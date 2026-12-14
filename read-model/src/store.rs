@@ -6327,30 +6327,34 @@ impl ReadStore {
             let pending = self.pending_decision_retraction_evaluations()?;
             let conn =
                 Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            // Filter by the full (instance, evaluation) pair BEFORE collapsing
+            // to keys (#2478 review): legacy evaluations of several instances
+            // can share one key, and a pending retraction of one instance's
+            // rows must not hide another instance's undeleted rows.
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
+                "SELECT DISTINCT instance_key, decision_evaluation_key FROM decision_instances \
                  WHERE decision_requirements_key = ?1",
             )?;
-            for k in stmt.query_map(params![decision_requirements_key as i64], |r| {
-                r.get::<_, i64>(0)
+            for row in stmt.query_map(params![decision_requirements_key as i64], |r| {
+                Ok((r.get::<_, i64>(0)? as Key, r.get::<_, i64>(1)? as Key))
             })? {
-                let k = k? as Key;
-                if !pending.contains(&k) {
-                    keys.insert(k);
+                let pair = row?;
+                if !pending.contains(&pair) {
+                    keys.insert(pair.1);
                 }
             }
         }
         Ok(keys.into_iter().collect())
     }
 
-    /// Evaluation keys queued in the archive-retraction outbox (#2478).
+    /// `(instance_key, decision_evaluation_key)` pairs queued in the
+    /// archive-retraction outbox (#2478).
     fn pending_decision_retraction_evaluations(
         &self,
-    ) -> rusqlite::Result<std::collections::HashSet<Key>> {
+    ) -> rusqlite::Result<std::collections::HashSet<(Key, Key)>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Ok(pending_archive_decision_retractions(&conn)?
             .into_iter()
-            .map(|(_, e)| e)
             .collect())
     }
 
@@ -17969,6 +17973,57 @@ mod decision_deletion_tests {
             owners.sort_unstable();
             owners.dedup();
             assert_eq!(owners, vec![5, 6], "an owning instance was dropped");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: a pending archive retraction of one instance's legacy
+    /// evaluation must not hide another instance's undeleted archived rows
+    /// that share the same definition-keyed evaluation key from the DRD
+    /// `deleteHistory` listing.
+    #[test]
+    fn pending_retraction_does_not_hide_a_sibling_owner_of_a_shared_key() {
+        let dir = temp_dir("legacy-shared-pending");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            for (i, k) in [(5u64, 100u64), (6, 200)] {
+                let [created, completed] = instance(i);
+                store
+                    .export(&[&created, &evaluated_event(i, k, 1), &completed])
+                    .unwrap();
+            }
+            let conn = store.conn.lock().unwrap();
+            super::attach_archive(&conn, store.archive_path.as_deref().unwrap()).unwrap();
+            conn.execute(
+                "UPDATE terminal_archive.decision_instances SET decision_evaluation_key = ?1",
+                rusqlite::params![ROOT_DECISION_KEY as i64],
+            )
+            .unwrap();
+            conn.execute_batch("DETACH DATABASE terminal_archive")
+                .unwrap();
+            // Both owners are archive-only; only instance 5's deletion is
+            // pending (a failed drain).
+            conn.execute("DELETE FROM decision_instances", []).unwrap();
+            super::enqueue_archive_decision_retractions(&conn, &[(5, ROOT_DECISION_KEY)]).unwrap();
+            drop(conn);
+            assert_eq!(
+                store
+                    .try_decision_evaluation_keys_by_requirements(77)
+                    .unwrap(),
+                vec![ROOT_DECISION_KEY],
+                "instance 6's undeleted history was hidden by instance 5's pending deletion"
+            );
+            // With both owners pending, the key is fully deleted.
+            let conn = store.conn.lock().unwrap();
+            super::enqueue_archive_decision_retractions(&conn, &[(6, ROOT_DECISION_KEY)]).unwrap();
+            drop(conn);
+            assert!(
+                store
+                    .try_decision_evaluation_keys_by_requirements(77)
+                    .unwrap()
+                    .is_empty()
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

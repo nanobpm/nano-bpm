@@ -20797,11 +20797,11 @@ impl ServerImpl {
                 ))
             }
             (true, nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements) => {
-                let items = match self
-                    .decision_requirements_history_batch_items(resource_key)
+                let holders = match self
+                    .cluster_decision_requirements_history_holders(resource_key)
                     .await
                 {
-                    Ok(items) => items,
+                    Ok(holders) => std::sync::Arc::new(holders),
                     Err((status, detail)) => {
                         return Ok(fail((
                             status,
@@ -20812,14 +20812,22 @@ impl ServerImpl {
                         )));
                     }
                 };
+                let items = decision_history_batch_items(&holders);
                 let key = self.drive_process_instance_batch(
                     models::BatchOperationTypeEnum::DeleteDecisionInstance,
                     items,
-                    move |server, evaluation| async move {
-                        server
-                            .delete_decision_instance_core(evaluation, operation_reference)
-                            .await
-                            .map_err(|(_, detail)| detail)
+                    move |server, evaluation| {
+                        let owners = holders.get(&evaluation).cloned().unwrap_or_default();
+                        async move {
+                            server
+                                .delete_decision_history_item(
+                                    evaluation,
+                                    &owners,
+                                    operation_reference,
+                                )
+                                .await
+                                .map_err(|(_, detail)| detail)
+                        }
                     },
                 );
                 types::Nullable::Present(models::BatchOperationCreatedResult::new(
@@ -21225,15 +21233,23 @@ impl ServerImpl {
     /// Any peer that is unreachable, does not advertise
     /// `FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING`, or cannot enumerate
     /// completely fails the whole collection (503) — never a partial batch.
-    async fn cluster_decision_requirements_history_keys(
+    ///
+    /// Node ownership is kept (#2478 review): each evaluation key maps to every node that
+    /// listed it (`None` = this node). Legacy (pre-#1292) archived evaluations
+    /// on different nodes can share one definition-keyed evaluation key, so
+    /// the batch step must delete the key on EVERY holder, never only where
+    /// it first finds a row.
+    async fn cluster_decision_requirements_history_holders(
         &self,
         decision_requirements_key: u64,
-    ) -> Result<std::collections::BTreeSet<u64>, (u16, String)> {
-        let mut all: std::collections::BTreeSet<u64> = self
+    ) -> Result<DecisionHistoryHolders, (u16, String)> {
+        let mut all = DecisionHistoryHolders::new();
+        for key in self
             .local_decision_requirements_history_keys(decision_requirements_key)
             .await?
-            .into_iter()
-            .collect();
+        {
+            all.entry(key).or_default().insert(None);
+        }
         for node in self.engine.peer_nodes() {
             let link = self.peer_link(node).await.map_err(|(_, m)| {
                 (
@@ -21282,32 +21298,54 @@ impl ServerImpl {
                     )
                 })?
                 .unwrap_or_default();
-            all.extend(keys);
+            for key in keys {
+                all.entry(key).or_default().insert(Some(node));
+            }
         }
         Ok(all)
     }
 
-    /// The items of the `DELETE_DECISION_INSTANCE` batch of a `deleteHistory`
-    /// deletion of a decision requirements definition (#2306): one item per
-    /// decision evaluation (the key `DELETE /v2/decision-instances/{key}`
-    /// takes) with any decision instance evaluated from the definition, on
-    /// EVERY node (#2478 review), in key order. The per-item step forwards a
-    /// key this node holds no row of to its owner. Not process instances, so
-    /// `processInstanceKey` stays null (spec/batch-operations.yaml).
-    async fn decision_requirements_history_batch_items(
+    /// The per-item step of a DRD `deleteHistory` batch (#2478 review):
+    /// deletes evaluation `key` on every node that listed it — locally through
+    /// [`Self::delete_decision_instance_core`], on each peer through the
+    /// forwarded by-key deletion (which resolves the peer's own rows), so
+    /// legacy evaluations sharing one key on several nodes are all deleted. A
+    /// holder answering 404 already lost its rows (a sibling deletion reached
+    /// them first) and is not an error unless no holder deleted anything.
+    async fn delete_decision_history_item(
         &self,
-        decision_requirements_key: u64,
-    ) -> Result<Vec<BatchItem>, (u16, String)> {
-        let keys = self
-            .cluster_decision_requirements_history_keys(decision_requirements_key)
-            .await?;
-        Ok(keys
-            .into_iter()
-            .map(|key| BatchItem {
-                item_key: key,
-                process_instance_key: None,
-            })
-            .collect())
+        key: u64,
+        holders: &std::collections::BTreeSet<Option<u32>>,
+        operation_reference: Option<i64>,
+    ) -> Result<(), (u16, String)> {
+        if holders.is_empty() {
+            return self
+                .delete_decision_instance_core(key, operation_reference)
+                .await;
+        }
+        let mut deleted_any = false;
+        let mut not_found = None;
+        for holder in holders {
+            let res = match holder {
+                None => {
+                    self.delete_decision_instance_core(key, operation_reference)
+                        .await
+                }
+                Some(node) => {
+                    self.forward_decision_instance_deletion(*node, None, key, operation_reference)
+                        .await
+                }
+            };
+            match res {
+                Ok(()) => deleted_any = true,
+                Err((404, detail)) => not_found = Some(detail),
+                Err(e) => return Err(e),
+            }
+        }
+        match not_found {
+            Some(detail) if !deleted_any => Err((404, detail)),
+            _ => Ok(()),
+        }
     }
 
     /// The per-item step of every `DELETE_PROCESS_INSTANCE` batch (#1948,
@@ -41275,3 +41313,23 @@ mod shared_shutdown_tests {
 #[cfg(test)]
 #[path = "audit_log_tests.rs"]
 mod audit_log_tests;
+
+/// Evaluation key -> every node that listed it (`None` = this node) for a DRD
+/// `deleteHistory` (#2478 review).
+type DecisionHistoryHolders =
+    std::collections::BTreeMap<u64, std::collections::BTreeSet<Option<u32>>>;
+
+/// The items of the `DELETE_DECISION_INSTANCE` batch of a `deleteHistory`
+/// deletion of a decision requirements definition (#2306): one item per
+/// decision evaluation key listed on EVERY node (#2478 review), in key order.
+/// The per-item step deletes it on each holder. Not process instances, so
+/// `processInstanceKey` stays null (spec/batch-operations.yaml).
+fn decision_history_batch_items(holders: &DecisionHistoryHolders) -> Vec<BatchItem> {
+    holders
+        .keys()
+        .map(|&key| BatchItem {
+            item_key: key,
+            process_instance_key: None,
+        })
+        .collect()
+}

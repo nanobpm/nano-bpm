@@ -6832,6 +6832,89 @@ async fn decision_instance_deletion_without_local_rows_forwards_to_the_owner() {
     assert_eq!(err.0, 404, "{err:?}");
 }
 
+/// #2478 review: legacy archived evaluations on two nodes can share one
+/// definition-keyed evaluation key. The batch collapses them to one item, so
+/// the item step must delete the key on EVERY node that listed it — a gateway
+/// holding its own row must not stop at its local owners while the peer's
+/// history survives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decision_history_item_deletes_a_shared_key_on_every_holder() {
+    let (n0, n1) = two_node_cluster().await;
+    let p0 = n0.engine.topology().local_partitions()[0];
+    let p1 = n1.engine.topology().local_partitions()[0];
+    let shared = 9_000;
+    let owned_by = |instance_key: u64| match standalone_evaluation(shared) {
+        Event::DecisionEvaluated {
+            element_instance_key: _,
+            element_id: _,
+            instance_key: _,
+            decision_key,
+            decision_id,
+            decision_output,
+            evaluated_decisions,
+            evaluated_at,
+            decision_evaluation_key,
+            failure,
+            decision_requirements_key,
+            decision_requirements_id,
+        } => Event::DecisionEvaluated {
+            instance_key,
+            element_instance_key: instance_key + 1,
+            element_id: "brt".to_string(),
+            decision_key,
+            decision_id,
+            decision_output,
+            evaluated_decisions,
+            evaluated_at,
+            decision_evaluation_key,
+            failure,
+            decision_requirements_key,
+            decision_requirements_id,
+        },
+        other => other,
+    };
+    n0.store
+        .shard_for_partition(p0)
+        .expect("n0 shard")
+        .export(&[&owned_by(nanobpmn_engine_core::compose_key(p0, 4_400))])
+        .expect("n0 rows");
+    n1.store
+        .shard_for_partition(p1)
+        .expect("n1 shard")
+        .export(&[&owned_by(nanobpmn_engine_core::compose_key(p1, 4_401))])
+        .expect("n1 rows");
+    let holders = n0
+        .cluster_decision_requirements_history_holders(77)
+        .await
+        .expect("cluster-wide collection");
+    let owners = holders.get(&shared).cloned().unwrap_or_default();
+    assert_eq!(
+        owners.len(),
+        2,
+        "both nodes hold the shared key: {holders:?}"
+    );
+    n0.delete_decision_history_item(shared, &owners, None)
+        .await
+        .expect("the shared key is deleted on every holder");
+    let mut deleted = false;
+    for _ in 0..2_000 {
+        if n0
+            .store
+            .decision_instances_by_evaluation_key(shared)
+            .is_empty()
+            && n1
+                .store
+                .decision_instances_by_evaluation_key(shared)
+                .is_empty()
+        {
+            deleted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(deleted, "a holder's history survived the batch item");
+}
+
 /// #2478 review: evaluations of one DRD on two nodes are BOTH in the
 /// `deleteHistory` batch, whichever node gathers it — the peer's rows reach
 /// the batch through `ListDecisionRequirementsEvaluations`.
@@ -6854,15 +6937,13 @@ async fn decision_requirements_history_collection_spans_every_node() {
         .expect("n1 rows");
     let expected: std::collections::BTreeSet<u64> = [e0, e1].into_iter().collect();
     for gateway in [&n0, &n1] {
-        let collected = gateway
-            .cluster_decision_requirements_history_keys(77)
+        let holders = gateway
+            .cluster_decision_requirements_history_holders(77)
             .await
             .expect("cluster-wide collection");
+        let collected: std::collections::BTreeSet<u64> = holders.keys().copied().collect();
         assert_eq!(collected, expected, "the peer's evaluations are included");
-        let items = gateway
-            .decision_requirements_history_batch_items(77)
-            .await
-            .expect("batch items");
+        let items = decision_history_batch_items(&holders);
         assert_eq!(
             items.iter().map(|i| i.item_key).collect::<Vec<_>>(),
             expected.iter().copied().collect::<Vec<_>>()
@@ -6880,7 +6961,7 @@ async fn decision_requirements_history_collection_rejects_an_older_peer() {
         .unwrap_or_else(|e| e.into_inner())
         .push(nano_falcon_protocol::cluster_join::FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING);
     let err = n0
-        .cluster_decision_requirements_history_keys(77)
+        .cluster_decision_requirements_history_holders(77)
         .await
         .expect_err("an older peer must fail the collection");
     assert_eq!(err.0, 503, "{err:?}");
@@ -6906,7 +6987,7 @@ async fn decision_requirements_history_collection_fails_closed() {
         .collect();
     let server = build_server_in_memory(journals, topology);
     let err = server
-        .cluster_decision_requirements_history_keys(77)
+        .cluster_decision_requirements_history_holders(77)
         .await
         .expect_err("an unreachable peer must fail the collection");
     assert_eq!(err.0, 503, "{err:?}");
