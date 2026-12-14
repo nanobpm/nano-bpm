@@ -4254,12 +4254,12 @@ fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecove
         // Boot-fatal: a read model that cannot catch up (typed error from the
         // store) means the projection is not durable/consistent — abort boot
         // loudly rather than serve a stale read model.
-        // #2589: definitions only a pending adoption's snapshot deployed must
-        // be projected before the tail that may reference them replays.
+        // #2589: a pending adoption's full snapshot state is restored, and the
+        // cursor raised to its fence, before the tail replays.
         if let Err(e) =
-            seglog::restore_pending_reseed_prerequisites(shard, &recovery.shared.dir, *pid, route)
+            seglog::restore_pending_reseeds_before_tail(shard, &recovery.shared.dir, *pid, route)
         {
-            panic!("failed to restore adopted-snapshot definitions on read-model shard {pid}: {e}")
+            panic!("failed to restore an adopted snapshot on read-model shard {pid}: {e}")
         }
         match seglog::catch_up_shard(shard, base_p, &p_events, reseed_state, route) {
             Ok(tail) => read_model.stage_boot_redelivery(*pid, tail),
@@ -36833,15 +36833,16 @@ async fn main() {
                     // boot loudly rather than serve a stale read model. Written as
                     // `if let Err .. panic!` (not `.expect`) to satisfy the
                     // workspace `expect_used = "deny"` lint.
-                    // #2589: definitions only a pending adoption's snapshot
-                    // deployed must be projected before the tail replays.
-                    if let Err(e) = seglog::restore_pending_reseed_prerequisites(
+                    // #2589: a pending adoption's full snapshot state is
+                    // restored, and the cursor raised to its fence, before
+                    // the tail replays.
+                    if let Err(e) = seglog::restore_pending_reseeds_before_tail(
                         &shard,
                         &dir,
                         journal.partition_id(),
                         ReadExporterCfg::from_env().tail_route(),
                     ) {
-                        panic!("failed to restore adopted-snapshot definitions: {e}");
+                        panic!("failed to restore an adopted snapshot on the read model: {e}");
                     }
                     match seglog::catch_up_shard(
                         &shard,

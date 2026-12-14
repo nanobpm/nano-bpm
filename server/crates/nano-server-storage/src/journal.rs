@@ -1937,12 +1937,28 @@ impl Journal {
         let adopted = self
             .exporter_sender()
             .map(|_| Arc::new(self.engine.state().clone()));
-        let pending = match (&adopted, self.seg.as_ref()) {
-            (Some(state), Some(seg)) => Some(crate::seglog::mark_reseed_pending(
-                &seg.dir,
-                self.partition_id,
-                state,
-            )?),
+        //
+        // The marker also records the journal position the adopted snapshot
+        // covers (#2589 review): this partition's cumulative event count at
+        // the adoption, read through the writer so every event journaled
+        // before the adoption is counted. Boot restores the marker state and
+        // skips every tail event below that fence, so a pre-adoption event can
+        // never be projected over the newer snapshot rows.
+        let pending = match (&adopted, self.seg.clone()) {
+            (Some(state), Some(seg)) => {
+                let fence = self.rotate_sealing().ok_or_else(|| {
+                    io::Error::other(
+                        "could not read the journal position an adopted snapshot covers \
+                         (#2589): the journal writer is gone",
+                    )
+                })?;
+                Some(crate::seglog::mark_reseed_pending(
+                    &seg.dir,
+                    self.partition_id,
+                    fence,
+                    state,
+                )?)
+            }
             _ => None,
         };
         self.evict_completed_retaining_cold_parents();
