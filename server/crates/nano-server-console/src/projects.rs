@@ -1247,7 +1247,7 @@ fn merge_env_write_only(
             // above), so embedded asterisks in its new value are a genuine
             // replacement, not a partial-redaction echo. Only keys that can
             // echo a partial redaction (URL userinfo) are checked.
-            _ if !env_name_is_secret(k, prefix) && v.contains(REDACTED) => {
+            _ if !env_name_is_secret(k, prefix) && placeholder_in_credential_position(v) => {
                 return Err(format!(
                     "env `{k}` carries a redacted placeholder that no longer matches the \
                      stored value (changed since it was read); reload the config and retry"
@@ -1260,6 +1260,17 @@ fn merge_env_write_only(
         incoming.remove(&k);
     }
     Ok(())
+}
+
+/// Whether `v` carries the redaction placeholder in a position redaction
+/// would rewrite (URL userinfo, credential query params) — i.e. it can be a
+/// redacted echo. A literal `***` elsewhere (`left***right`, a URL path) is an
+/// ordinary value and must stay writable verbatim (#3085). Probe: put a
+/// neutral token where each placeholder is; if redaction then emits a
+/// placeholder, a placeholder sat in a credential position.
+fn placeholder_in_credential_position(v: &str) -> bool {
+    use nano_server_runtime::secret_env::{REDACTED, redact_value};
+    v.contains(REDACTED) && redact_value(&v.replace(REDACTED, "x")).contains(REDACTED)
 }
 
 /// Restores write-only secret values in a config submitted by the console
@@ -7308,6 +7319,45 @@ pub fn export_zip(name: &str, opts: ExportOptions) -> Result<Vec<u8>, String> {
     Ok(worker_export::build_stored_zip(&entries))
 }
 
+/// Redacts a config-shaped JSON document in place, preserving every other
+/// field (#3085): only the project `env` and each `toolchain.runConfigs[*].env`
+/// map are rewritten, so a checkpointed non-config document that merely looks
+/// like a config (e.g. `{"name":..,"script":..,"env":..}`) keeps its unknown
+/// fields. Unchanged documents keep their original bytes. `None` when the
+/// bytes are not JSON (the caller ships nothing rather than plaintext).
+fn redact_config_json(bytes: &[u8], prefix: &str) -> Option<Vec<u8>> {
+    use serde_json::Value;
+    fn redact_env(v: Option<&mut Value>, prefix: &str, changed: &mut bool) {
+        let Some(Value::Object(env)) = v else { return };
+        for (k, val) in env.iter_mut() {
+            if let Value::String(s) = val {
+                let r = redact_env_value(k, s, prefix);
+                if r != *s {
+                    *s = r;
+                    *changed = true;
+                }
+            }
+        }
+    }
+    let mut doc: Value = serde_json::from_slice(bytes).ok()?;
+    let mut changed = false;
+    redact_env(doc.get_mut("env"), prefix, &mut changed);
+    if let Some(Value::Array(rcs)) = doc
+        .get_mut("toolchain")
+        .and_then(|tc| tc.get_mut("runConfigs"))
+    {
+        for rc in rcs.iter_mut() {
+            redact_env(rc.get_mut("env"), prefix, &mut changed);
+        }
+    }
+    if !changed {
+        return Some(bytes.to_vec());
+    }
+    serde_json::to_string_pretty(&doc)
+        .ok()
+        .map(|json| format!("{json}\n").into_bytes())
+}
+
 /// A project export is a raw download: its copy of [`CONFIG_FILE`] carries
 /// the redacted config, never the stored secret env values (#3085).
 fn redact_exported_config(name: &str, entries: &mut [(String, Vec<u8>)]) {
@@ -7333,13 +7383,8 @@ fn redact_exported_config(name: &str, entries: &mut [(String, Vec<u8>)]) {
         if fs_path.as_ref().is_some_and(|(fs, d)| {
             is_checkpoint_config(d, fs) || (is_checkpoint_entry(d, fs) && looks_like_config(bytes))
         }) {
-            *bytes = match serde_json::from_slice::<ProjectConfig>(bytes)
-                .ok()
-                .and_then(|cfg| serde_json::to_string_pretty(&redacted_config(&cfg)).ok())
-            {
-                Some(json) => format!("{json}\n").into_bytes(),
-                None => b"{}\n".to_vec(),
-            };
+            *bytes = redact_config_json(bytes, &redaction_secret_prefix())
+                .unwrap_or_else(|| b"{}\n".to_vec());
             continue;
         }
         // Every other checkpoint file is exported verbatim: the file API's
@@ -9813,6 +9858,47 @@ mod tests {
         )]);
         merge_env_write_only(&mut incoming, Some(&stored), prefix).unwrap();
         assert_eq!(incoming, stored);
+    }
+
+    #[test]
+    fn literal_asterisks_in_non_secret_values_are_writable() {
+        use std::collections::BTreeMap;
+        let prefix = "NANO_SECRET_";
+        let stored = BTreeMap::from([("BANNER".to_string(), "old".to_string())]);
+        for v in [
+            "left***right",
+            "https://gw.test/a***b",
+            "https://gw.test/?note=a***",
+        ] {
+            let mut incoming = BTreeMap::from([("BANNER".to_string(), v.to_string())]);
+            merge_env_write_only(&mut incoming, Some(&stored), prefix).unwrap();
+            assert_eq!(incoming["BANNER"], v);
+            let mut incoming = BTreeMap::from([("NEW".to_string(), v.to_string())]);
+            merge_env_write_only(&mut incoming, None, prefix).unwrap();
+            assert_eq!(incoming["NEW"], v);
+        }
+        // Placeholders in credential positions are still stale echoes.
+        for v in ["https://***@gw.test/v1", "https://gw.test/?token=***"] {
+            let mut incoming = BTreeMap::from([("GW".to_string(), v.to_string())]);
+            assert!(
+                merge_env_write_only(&mut incoming, None, prefix).is_err(),
+                "{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_json_redaction_preserves_unknown_fields() {
+        let prefix = "NANO_SECRET_";
+        let doc = br#"{"name":"worker","script":"worker.js","env":{"NODE_ENV":"production"}}"#;
+        assert_eq!(redact_config_json(doc, prefix).unwrap(), doc.to_vec());
+        let doc = br#"{"name":"w","script":"w.js","env":{"NANO_SECRET_X":"PLAIN"},
+            "toolchain":{"runConfigs":[{"id":"a","extra":1,"env":{"NANO_SECRET_Y":"PLAIN2"}}]}}"#;
+        let out = String::from_utf8(redact_config_json(doc, prefix).unwrap()).unwrap();
+        assert!(!out.contains("PLAIN"));
+        assert!(out.contains("\"script\": \"w.js\""));
+        assert!(out.contains("\"extra\": 1"));
+        assert!(redact_config_json(b"not json", prefix).is_none());
     }
 
     use std::sync::MutexGuard;
