@@ -3870,8 +3870,40 @@ impl Default for IdentitySyncPump {
 /// Pause between redelivery passes of the identity pump (#2805).
 const IDENTITY_SYNC_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// Bounds one identity redelivery to one peer (#2805), so an unresponsive
-/// peer never holds `deploy_pipeline` for long.
+/// Ceiling of the identity pump's exponential redelivery backoff (#2805),
+/// so a permanently unreachable peer is retried at a bounded, low rate.
+const IDENTITY_SYNC_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Backoff before redelivery pass `failed_passes` (1-based) of the
+/// identity pump: `IDENTITY_SYNC_RETRY` doubled per consecutive failed
+/// pass, saturating at `IDENTITY_SYNC_RETRY_MAX`.
+fn identity_sync_backoff(failed_passes: u32) -> std::time::Duration {
+    let shift = failed_passes.saturating_sub(1).min(16);
+    IDENTITY_SYNC_RETRY
+        .saturating_mul(1u32 << shift)
+        .min(IDENTITY_SYNC_RETRY_MAX)
+}
+
+#[cfg(test)]
+mod identity_sync_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_from_retry_and_saturates_at_max() {
+        assert_eq!(identity_sync_backoff(0), IDENTITY_SYNC_RETRY);
+        assert_eq!(identity_sync_backoff(1), IDENTITY_SYNC_RETRY);
+        assert_eq!(identity_sync_backoff(2), IDENTITY_SYNC_RETRY * 2);
+        assert_eq!(identity_sync_backoff(3), IDENTITY_SYNC_RETRY * 4);
+        assert_eq!(identity_sync_backoff(10), IDENTITY_SYNC_RETRY_MAX);
+        assert_eq!(identity_sync_backoff(u32::MAX), IDENTITY_SYNC_RETRY_MAX);
+        // A permanently-down peer is retried far less often than every
+        // attempt limit, so the pump never dominates the node.
+        assert!(IDENTITY_SYNC_RETRY_MAX > IDENTITY_SYNC_ATTEMPT_LIMIT * 4);
+    }
+}
+
+/// Bounds one identity redelivery to one peer (#2805). The dial runs
+/// outside `deploy_pipeline`, so this bounds only the pump's own pass.
 const IDENTITY_SYNC_ATTEMPT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Inline passes of the per-partition resource-deletion fan-out (#1954)
@@ -24345,6 +24377,7 @@ impl ServerImpl {
                 .filter(|n| *n != topology.node_id)
                 .collect();
             let mut warned = false;
+            let mut failed_passes: u32 = 0;
             while !pending.is_empty() {
                 let mut still = Vec::new();
                 for node in pending {
@@ -24363,10 +24396,26 @@ impl ServerImpl {
                         .filter(|n| *n != topology.node_id)
                         .collect();
                     owed.borrow_and_update();
+                    failed_passes = 0;
                     continue;
                 }
                 if !pending.is_empty() {
-                    tokio::time::sleep(IDENTITY_SYNC_RETRY).await;
+                    failed_passes = failed_passes.saturating_add(1);
+                    // Back off, but wake early when a newer state is owed.
+                    match tokio::time::timeout(identity_sync_backoff(failed_passes), owed.changed())
+                        .await
+                    {
+                        // `changed()` marked the newer generation seen:
+                        // restart the round for it here.
+                        Ok(Ok(())) => {
+                            pending = (0..topology.num_nodes())
+                                .filter(|n| *n != topology.node_id)
+                                .collect();
+                            failed_passes = 0;
+                        }
+                        Ok(Err(_)) => return,
+                        Err(_) => {}
+                    }
                 }
             }
             if owed.changed().await.is_err() {
@@ -24376,7 +24425,11 @@ impl ServerImpl {
     }
 
     /// One bounded delivery of partition 0's current identity state to
-    /// `node` (#2805), under `deploy_pipeline`. `Ok` when acknowledged or
+    /// `node` (#2805). The state is snapshotted under `deploy_pipeline`
+    /// (ordered with every live copy), but the lock is released before the
+    /// dial, so an unreachable peer never stalls deploys, suspensions or
+    /// identity commands; a stale sync landing after a newer copy is a
+    /// no-op on the receiver (revision guard, #2803). `Ok` when acknowledged or
     /// when nothing is owed (identity unused, partition 0 not local, or
     /// deployments now go through Raft, whose logs reconcile instead).
     async fn deliver_identity_sync(&self, node: u32) -> Result<(), String> {
@@ -24396,6 +24449,7 @@ impl ServerImpl {
                 )
             })
             .await;
+        drop(_serial);
         if events.is_empty() {
             return Ok(());
         }
