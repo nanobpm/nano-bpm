@@ -92,7 +92,8 @@ pub(crate) struct ControlFrame {
     #[serde(
         alias = "latched_control",
         alias = "fanout_control",
-        alias = "policy_control"
+        alias = "policy_control",
+        alias = "revision_control"
     )]
     control: EngineSnapshot,
     /// The rebase-floor identity this snapshot was stamped with (#1405), see
@@ -106,7 +107,8 @@ pub(crate) struct ControlFrame {
 /// [`control_frame_key`]: `control` before any latch, `latched_control` once
 /// the `start-dispatch-ack-v1` latch is recorded, `fanout_control` once a
 /// fan-out continuation ever was, `policy_control` once the authorization
-/// enforcement policy was ever applied or staged (#2827). A reader predating a latch requires one of
+/// enforcement policy was ever applied or staged (#2827), `revision_control`
+/// once the state depends on identity revisions (#2803). A reader predating a latch requires one of
 /// the keys it knows, so it REFUSES a post-latch snapshot (missing field)
 /// instead of silently dropping the latched state (pending dispatches and
 /// dedup pins for #2404, `pending_fanouts` for #2660). This is the rollback
@@ -140,6 +142,8 @@ impl serde::Serialize for KeyedControlFrame<'_> {
 fn control_frame_key(state: &nanobpmn_engine_core::State) -> &'static str {
     let version = state.snapshot_format_version();
     if version >= nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION {
+        "revision_control"
+    } else if version >= nanobpmn_engine_core::PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION {
         "policy_control"
     } else if version >= nanobpmn_engine_core::PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION {
         "fanout_control"
@@ -1303,8 +1307,21 @@ mod tests {
             #[serde(alias = "latched_control", alias = "fanout_control")]
             control: EngineSnapshot,
         }
-        for mask in 0u8..8 {
-            let (start_ack, fanout, policy) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
+        /// Byte-for-byte the pre-#2803 (#2827) control frame shape.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreRevisionControlFrame {
+            covered_events: u64,
+            #[serde(
+                alias = "latched_control",
+                alias = "fanout_control",
+                alias = "policy_control"
+            )]
+            control: EngineSnapshot,
+        }
+        for mask in 0u8..16 {
+            let (start_ack, fanout, policy, revision) =
+                (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
             let engine = engine_with_instances(3);
             let (control, instances) =
                 Engine::decompose_state_for_streaming(engine.state().clone());
@@ -1316,7 +1333,12 @@ mod tests {
             if policy {
                 snap.state.identity.enforcement.authorizations_enabled = true;
             }
-            let path = tmp_path(&format!("latched-{start_ack}-{fanout}-{policy}"));
+            // #2803: the revision fence, set through revisions themselves
+            // (the snapshot-only recovery shape: no latch, revisions held).
+            if revision {
+                snap.state.identity.revision = 1;
+            }
+            let path = tmp_path(&format!("latched-{start_ack}-{fanout}-{policy}-{revision}"));
             write_streaming_snapshot(StreamWrite {
                 path: &path,
                 header_line: &header_line(),
@@ -1335,25 +1357,32 @@ mod tests {
             let pre_latch = serde_json::from_str::<PreLatchControlFrame>(control_line);
             assert_eq!(
                 pre_latch.is_err(),
-                start_ack || fanout || policy,
+                start_ack || fanout || policy || revision,
                 "a pre-#2404 reader must refuse iff any latch is set"
             );
             let pre_fanout = serde_json::from_str::<PreFanoutControlFrame>(control_line);
             assert_eq!(
                 pre_fanout.is_err(),
-                fanout || policy,
+                fanout || policy || revision,
                 "a pre-#2578 reader must refuse iff the fan-out or policy latch is set"
             );
             let pre_policy = serde_json::from_str::<PrePolicyControlFrame>(control_line);
             assert_eq!(
                 pre_policy.is_err(),
-                policy,
-                "a pre-#2827 reader must refuse iff the enforcement policy is set"
+                policy || revision,
+                "a pre-#2827 reader must refuse iff the enforcement policy or revisions are set"
+            );
+            let pre_revision = serde_json::from_str::<PreRevisionControlFrame>(control_line);
+            assert_eq!(
+                pre_revision.is_err(),
+                revision,
+                "a pre-#2803 reader must refuse iff identity revisions are held"
             );
             let restored = read_streaming_engine_snapshot(&path).expect("this build reads it");
             assert_eq!(restored.state.start_dispatch_ack_latched, start_ack);
             assert_eq!(restored.state.fanout_continuations_latched, fanout);
             assert_eq!(restored.state.enforcement_policy_required(), policy);
+            assert_eq!(restored.state.identity_revision_required(), revision);
             assert_eq!(restored.state.instances.len(), 3);
             let _ = std::fs::remove_file(&path);
         }

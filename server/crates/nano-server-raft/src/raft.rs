@@ -360,6 +360,7 @@ impl Serialize for ReplicatedCommand {
                 self.caller.is_some(),
                 self.command.carries_enforcement_policy(),
                 self.adhoc_tool_boundaries,
+                self.command.carries_identity_revision(),
                 self.command.carries_receive_task(),
                 self.fanout_byte_bounds,
             ),
@@ -518,7 +519,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_FANOUT_BYTE_BOUNDS;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_IDENTITY_REVISION;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -552,6 +553,19 @@ pub const CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY: u32 = 7;
 /// makes the old decoder fail closed on log reload (the outbound capability
 /// gate protects only replication). Same pattern as ADR 0071's policy cutover.
 pub const CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES: u32 = 8;
+/// The cluster version of an entry carrying identity revisions (#2803): a
+/// stamped `Command::Identity`, or an install whose records (or fragment)
+/// carry them (derived by `Command::carries_identity_revision`). A binary
+/// supporting at most [`CLUSTER_VERSION_FANOUT_BYTE_BOUNDS`] would drop
+/// the unknown revision fields when reloading a committed-but-unapplied
+/// entry and emit different events and digest inputs; the stamp makes it
+/// fail closed on log reload instead (the peer capability gate protects only
+/// replication).
+pub const CLUSTER_VERSION_IDENTITY_REVISION: u32 = 11;
+/// Serialized size of `,"cluster_version":11` (#2803): charged whenever an
+/// entry carries identity revisions, an upper bound whatever other latch is
+/// set.
+const IDENTITY_REVISION_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
 /// Serialized size of `,"adhoc_tool_boundaries":true,"cluster_version":8`
 /// (#632): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
@@ -609,10 +623,13 @@ pub fn cluster_version_for(
     caller_attributed: bool,
     enforcement_policy: bool,
     adhoc_tool_boundaries: bool,
+    identity_revision: bool,
     receive_task: bool,
     fanout_byte_bounds: bool,
 ) -> u32 {
-    if fanout_byte_bounds {
+    if identity_revision {
+        CLUSTER_VERSION_IDENTITY_REVISION
+    } else if fanout_byte_bounds {
         CLUSTER_VERSION_FANOUT_BYTE_BOUNDS
     } else if receive_task {
         CLUSTER_VERSION_RECEIVE_TASK
@@ -728,6 +745,11 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let identity_revision = if self.command.carries_identity_revision() {
+            IDENTITY_REVISION_CLUSTER_VERSION_FIELD_BYTES
+        } else {
+            0
+        };
         let receive_task = if self.command.carries_receive_task() {
             RECEIVE_TASK_CLUSTER_VERSION_FIELD_BYTES
         } else {
@@ -739,6 +761,7 @@ impl ReplicatedCommand {
             0
         };
         self.command.approx_bytes()
+            + identity_revision
             + byte_bounds
             + receive_task
             + adhoc_boundaries
@@ -1022,6 +1045,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             wire.caller.is_some(),
             legacy_command.command.carries_enforcement_policy(),
             wire.adhoc_tool_boundaries,
+            legacy_command.command.carries_identity_revision(),
             legacy_command.command.carries_receive_task(),
             wire.fanout_byte_bounds,
         );
@@ -4804,6 +4828,7 @@ fn install_fragments(
         .into_iter()
         .map(str::to_string)
         .collect();
+    let revision = event.carries_identity_revision();
     let empty = ReplicatedCommand::new(
         Command::InstallDeployment {
             events: Vec::new(),
@@ -4816,6 +4841,7 @@ fn install_fragments(
                 last: true,
                 identity: true,
                 model_capabilities: model_capabilities.clone(),
+                revision: true,
             }),
         },
         u64::MAX,
@@ -4839,6 +4865,7 @@ fn install_fragments(
                 last: false,
                 identity,
                 model_capabilities: model_capabilities.clone(),
+                revision,
             });
             start = i;
             (exact, raw) = (0, 0);
@@ -4854,6 +4881,7 @@ fn install_fragments(
         last: true,
         identity,
         model_capabilities,
+        revision,
     });
     Some(pieces)
 }
@@ -5012,6 +5040,12 @@ fn install_record_bytes(event: &nanobpmn_engine_core::Event) -> (u64, u64) {
     } else {
         0
     };
+    // #2803: likewise the identity-revision cluster version.
+    let stamp = stamp.saturating_add(if event.carries_identity_revision() {
+        IDENTITY_REVISION_CLUSTER_VERSION_FIELD_BYTES
+    } else {
+        0
+    });
     (exact.saturating_add(stamp), approx.saturating_add(stamp))
 }
 
@@ -8011,12 +8045,17 @@ mod tests {
         let seed: Vec<Event> = state
             .sync_records()
             .into_iter()
-            .map(|record| Event::IdentityChanged { record })
+            .map(|record| Event::IdentityChanged {
+                record,
+                revision: 0,
+            })
             .collect();
         assert!(matches!(
             seed.last(),
             Some(Event::IdentityChanged {
-                record: IdentityRecord::EnforcementPolicySet(_)
+                revision: 0,
+                record: IdentityRecord::EnforcementPolicySet(_),
+                ..
             })
         ));
         let admits = |batch: &InstallBatch, limit: u64| {
@@ -17058,9 +17097,11 @@ mod tests {
             Command::Identity {
                 command: IdentityCommand::SetEnforcementPolicy(policy),
                 local_users_enabled: false,
+                stamp_revisions: false,
             },
             Command::InstallDeployment {
                 events: vec![Event::IdentityChanged {
+                    revision: 0,
                     record: IdentityRecord::EnforcementPolicySet(policy),
                 }],
                 stage: Default::default(),
@@ -17107,6 +17148,7 @@ mod tests {
             Command::Identity {
                 command: IdentityCommand::Initialize(Default::default()),
                 local_users_enabled: false,
+                stamp_revisions: false,
             },
             1,
         );
@@ -17261,9 +17303,10 @@ mod tests {
             CLUSTER_VERSION_CALLER_ATTRIBUTION,
             CLUSTER_VERSION_FANOUT_BOUNDS + 1
         );
+        assert_eq!(SUPPORTED_CLUSTER_VERSION, CLUSTER_VERSION_IDENTITY_REVISION);
         assert_eq!(
-            SUPPORTED_CLUSTER_VERSION,
-            CLUSTER_VERSION_FANOUT_BYTE_BOUNDS
+            CLUSTER_VERSION_IDENTITY_REVISION,
+            CLUSTER_VERSION_FANOUT_BYTE_BOUNDS + 1
         );
         assert_eq!(
             CLUSTER_VERSION_FANOUT_BYTE_BOUNDS,
@@ -17283,7 +17326,7 @@ mod tests {
         );
         assert_eq!(
             cluster_version_for(
-                false, false, false, false, true, false, false, false, false, false
+                false, false, false, false, true, false, false, false, false, false, false
             ),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
@@ -17296,6 +17339,72 @@ mod tests {
             "{} must quote {quoted}",
             doc_path.display()
         );
+    }
+
+    /// #2803 previous-release decoder regression: a release supporting at
+    /// most `CLUSTER_VERSION_FANOUT_BYTE_BOUNDS` drops identity revisions,
+    /// so a stamped identity command or a revision-carrying install must be
+    /// stamped `CLUSTER_VERSION_IDENTITY_REVISION` (the old decoder refuses it
+    /// on log reload), its charge covers the stamp, and a stripped stamp is
+    /// refused. An unstamped command keeps its previous shape.
+    #[test]
+    fn identity_revision_entry_is_rejected_by_previous_release_decoder() {
+        use nanobpmn_engine_core::identity::{IdentityCommand, IdentityRecord};
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_FANOUT_BYTE_BOUNDS;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        let identity = |stamp_revisions| Command::Identity {
+            command: IdentityCommand::Initialize(Default::default()),
+            local_users_enabled: false,
+            stamp_revisions,
+        };
+        let unstamped = serde_json::to_string(&ReplicatedCommand::new(identity(false), 1)).unwrap();
+        assert!(cluster_version(&unstamped) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+        let install = |revision| Command::InstallDeployment {
+            events: vec![nanobpmn_engine_core::Event::IdentityChanged {
+                record: IdentityRecord::Initialized,
+                revision,
+            }],
+            stage: nanobpmn_engine_core::InstallStage::Publish,
+            fragment: None,
+        };
+        for (plain, command) in [(identity(false), identity(true)), (install(0), install(3))] {
+            assert!(!plain.carries_identity_revision());
+            assert!(command.carries_identity_revision());
+            let plain = ReplicatedCommand::new(plain, 1);
+            let plain_json = serde_json::to_string(&plain).unwrap();
+            assert!(cluster_version(&plain_json) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            let bare = ReplicatedCommand::new(command.clone(), 1);
+            let json = serde_json::to_string(&bare).unwrap();
+            assert_eq!(
+                cluster_version(&json),
+                CLUSTER_VERSION_IDENTITY_REVISION,
+                "{json}"
+            );
+            assert!(cluster_version(&json) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.command, command);
+            let forged = json.replace(
+                &format!(r#","cluster_version":{CLUSTER_VERSION_IDENTITY_REVISION}"#),
+                "",
+            );
+            assert_ne!(forged, json);
+            // The charge covers the bytes the stamp adds to the entry.
+            assert!(
+                IDENTITY_REVISION_CLUSTER_VERSION_FIELD_BYTES >= (json.len() - forged.len()) as u64
+            );
+            assert!(
+                bare.approx_bytes()
+                    >= plain.approx_bytes() + IDENTITY_REVISION_CLUSTER_VERSION_FIELD_BYTES
+            );
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
     }
 
     /// #632 previous-release decoder regression: a release supporting at most
@@ -17323,6 +17432,7 @@ mod tests {
                     multi_tenancy_checks_enabled: false,
                 }),
                 local_users_enabled: false,
+                stamp_revisions: false,
             },
         ];
         for command in commands {
@@ -17838,6 +17948,7 @@ mod install_fragment_identity_tests {
         use nanobpmn_engine_core::Event;
         use nanobpmn_engine_core::identity::IdentityRecord;
         let id = Event::IdentityChanged {
+            revision: 0,
             record: IdentityRecord::Initialized,
         };
         let other = Event::DeploymentInstallFragmentStaged {
@@ -17846,6 +17957,7 @@ mod install_fragment_identity_tests {
             bytes: r#"{"IdentityChanged":{"id":"x"}}"#.repeat(40),
             identity: false,
             model_capabilities: Vec::new(),
+            revision: false,
         };
         for (event, want) in [(id, true), (other, false)] {
             let mut pieces = None;
@@ -17858,6 +17970,32 @@ mod install_fragment_identity_tests {
             let pieces = pieces.expect("some limit fragments the record");
             assert!(!pieces.is_empty());
             assert!(pieces.iter().all(|p| p.identity == want), "{event:?}");
+        }
+    }
+    /// #2803 review: the fragmenter stamps the typed revision flag on EVERY
+    /// slice of a record carrying identity revisions and on none of an
+    /// unstamped one, so a fragmented stamped sync still requires
+    /// `identity-revision-v1` from the peer.
+    #[test]
+    fn every_slice_carries_the_records_typed_revision_flag() {
+        use nanobpmn_engine_core::Event;
+        use nanobpmn_engine_core::identity::IdentityRecord;
+        let record = |revision| Event::IdentityChanged {
+            revision,
+            record: IdentityRecord::Initialized,
+        };
+        for (event, want) in [(record(5), true), (record(0), false)] {
+            let mut pieces = None;
+            for limit in 300..4096u64 {
+                if let Some(p) = install_fragments(&event, limit)
+                    && p.len() > 1
+                {
+                    pieces = Some(p);
+                    break;
+                }
+            }
+            let pieces = pieces.expect("some limit fragments the record");
+            assert!(pieces.iter().all(|p| p.revision == want), "{event:?}");
         }
     }
 }

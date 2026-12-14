@@ -25,7 +25,7 @@ pub(crate) fn nullable(s: &str) -> Nullable<String> {
 /// exactly one record for the entity it changes).
 pub fn committed(events: &[Event]) -> Option<&IdentityRecord> {
     events.iter().find_map(|e| match e {
-        Event::IdentityChanged { record } => Some(record),
+        Event::IdentityChanged { record, .. } => Some(record),
         _ => None,
     })
 }

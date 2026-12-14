@@ -5,6 +5,7 @@ import {
   clampHeartbeatMs,
   type ClientFrame,
   type CommandResultFrame,
+  type CreateInstanceFrame,
   type InstanceCompletedFrame,
   type JobFrame,
   type PressureFrame,
@@ -128,7 +129,58 @@ export interface CreateInstanceResult {
   body: Record<string, unknown>;
 }
 
-export interface CreateInstanceRequest {
+/**
+ * The REST `createProcessInstance` fields a create carries beyond the stream
+ * fast-path ones (#2619). Derived from the wire frame so the two cannot drift.
+ */
+export const CREATE_INSTANCE_REST_FIELDS = [
+  'businessId',
+  'operationReference',
+  'processDefinitionVersion',
+  'processDefinitionVersionTag',
+  'tags',
+  'tenantId',
+  'startInstructions',
+  'runtimeInstructions',
+] as const satisfies readonly (keyof CreateInstanceFrame)[];
+
+export type CreateInstanceRestFields = Pick<
+  CreateInstanceFrame,
+  (typeof CREATE_INSTANCE_REST_FIELDS)[number]
+>;
+
+/**
+ * Builds the `createInstance` frame. The single builder for
+ * {@link FalconClient.createInstance} and {@link FalconClient.createInstanceAndAwait},
+ * so no request field can be sent on one path and dropped on the other. A
+ * REST-only field is sent only when the caller set it (an absent field keeps
+ * the server's stream fast path).
+ */
+export function createInstanceFrame(
+  corr: number,
+  req: CreateInstanceRequest,
+  await_?: AwaitOptions,
+): CreateInstanceFrame {
+  const frame: CreateInstanceFrame = {
+    type: 'createInstance',
+    corr,
+    processDefinitionId: req.processDefinitionId ?? null,
+    processDefinitionKey: req.processDefinitionKey ?? null,
+    variables: req.variables ?? null,
+  };
+  if (await_) {
+    frame.awaitCompletion = true;
+    frame.fetchVariables = await_.fetchVariables ?? null;
+    frame.requestTimeout = await_.requestTimeout ?? null;
+  }
+  const rest = frame as unknown as Record<string, unknown>;
+  for (const field of CREATE_INSTANCE_REST_FIELDS) {
+    if (req[field] !== undefined) rest[field] = req[field];
+  }
+  return frame;
+}
+
+export interface CreateInstanceRequest extends CreateInstanceRestFields {
   processDefinitionId?: string;
   processDefinitionKey?: string;
   variables?: Record<string, unknown>;
@@ -429,13 +481,7 @@ export class FalconClient extends EventEmitter {
   async createInstance(req: CreateInstanceRequest): Promise<CreateInstanceResult> {
     await this.acquireSubmissionCredit(this.resolveSubmitTimeout(req));
     const corr = this.nextCorr();
-    const body = await this.sendCommand(corr, {
-      type: 'createInstance',
-      corr,
-      processDefinitionId: req.processDefinitionId ?? null,
-      processDefinitionKey: req.processDefinitionKey ?? null,
-      variables: req.variables ?? null,
-    });
+    const body = await this.sendCommand(corr, createInstanceFrame(corr, req));
     return toCreateResult(body);
   }
 
@@ -451,16 +497,7 @@ export class FalconClient extends EventEmitter {
     await this.acquireSubmissionCredit(this.resolveSubmitTimeout(req));
     const corr = this.nextCorr();
     const completion = this.registerAwait(corr);
-    const body = await this.sendCommand(corr, {
-      type: 'createInstance',
-      corr,
-      processDefinitionId: req.processDefinitionId ?? null,
-      processDefinitionKey: req.processDefinitionKey ?? null,
-      variables: req.variables ?? null,
-      awaitCompletion: true,
-      fetchVariables: await_?.fetchVariables ?? null,
-      requestTimeout: await_?.requestTimeout ?? null,
-    });
+    const body = await this.sendCommand(corr, createInstanceFrame(corr, req, await_ ?? {}));
     return { ack: toCreateResult(body), completion: await completion };
   }
 

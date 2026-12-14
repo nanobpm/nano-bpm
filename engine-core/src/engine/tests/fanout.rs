@@ -1609,11 +1609,15 @@ fn snapshot_format_version_orders_the_latches() {
     use crate::{
         snapshot_format_version as v, PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION as V7,
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION as V6,
-        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V8,
+        PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION as V8,
+        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V9,
     };
-    for mask in 0u8..8 {
-        let (sda, fanout, policy) = (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0);
-        let expected = if policy {
+    for mask in 0u8..16 {
+        let (sda, fanout, policy, revision) =
+            (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
+        let expected = if revision {
+            V9
+        } else if policy {
             V8
         } else if fanout {
             V7
@@ -1622,9 +1626,9 @@ fn snapshot_format_version_orders_the_latches() {
         } else {
             V5
         };
-        assert_eq!(v(sda, fanout, policy), expected, "{mask:03b}");
+        assert_eq!(v(sda, fanout, policy, revision), expected, "{mask:04b}");
     }
-    const { assert!(V5 < V6 && V6 < V7 && V7 < V8) };
+    const { assert!(V5 < V6 && V6 < V7 && V7 < V8 && V8 < V9) };
 }
 
 /// #2663: the capped cancel collectors read each phase in key order and stop

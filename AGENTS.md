@@ -724,6 +724,16 @@ not a check run with the read-only CI token.
   reopen <n>` → `reopened` event). Symptom of getting this wrong: Mergify enters
   the queue, validates the batch, then dequeues with "N of N required status
   checks are expected". Nothing merges on its own.
+- **macOS determinism cells are not run on ordinary PR runs** (#3149): macOS
+  runners are the CI bottleneck. The `determinism-cell` matrix schedules its
+  `macos-15` legs only on Mergify batch drafts (`pull_request` runs on
+  `mergify/merge-queue/*` heads), push to `main`, `merge_group` and
+  `workflow_dispatch`; elsewhere the legs are absent from the matrix (not
+  skipped), and the required `determinism (seed/profile/platform/previous-release)`
+  aggregate compares the Linux digests only. Every batch still proves macOS
+  before merge. For a platform-sensitive change, opt a PR in with the
+  **`ci:macos`** label; CI does not re-run on label changes, so add it before
+  marking the PR ready (or close and reopen it).
 - Because a PR stays open until merged, it is **safe to push follow-up commits**
   to an open PR (address review feedback, fix CI, iterate) before you merge it.
 - Still keep each PR focused: land unrelated scope in its own PR rather than

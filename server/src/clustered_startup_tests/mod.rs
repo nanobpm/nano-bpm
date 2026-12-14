@@ -2474,6 +2474,7 @@ async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() 
     let journal = Journal::in_memory_from_events(
         0,
         vec![Event::IdentityChanged {
+            revision: 0,
             record: nanobpmn_engine_core::identity::IdentityRecord::EnforcementPolicySet(
                 nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
                     authorizations_enabled: true,
@@ -13257,6 +13258,7 @@ async fn keyed_create_forward_unknown_outcome_is_500_connect_failure_is_unreacha
             None,
             None,
             None,
+            "rest",
         )
     };
     match create(0).await {
@@ -14489,6 +14491,7 @@ async fn create_forwards_to_a_peer_partition() {
             None,
             None,
             None,
+            "rest",
         )
         .await;
     let result = match resp {
@@ -25456,4 +25459,71 @@ async fn status_is_up_and_license_reports_unlicensed() {
     assert_eq!(license.license_type, "unknown");
     assert!(!license.is_commercial);
     assert_eq!(license.expires_at, types::Nullable::Null);
+}
+
+/// #2619: a FALCON `awaitCompletion` create carrying REST-only fields waits on
+/// THIS node's read store, so its REST-path create must never be forwarded.
+/// `CreatePlacement::Local` keeps every create on a locally-owned partition,
+/// while `Cluster` placement (non-vacuity) round-robins onto the peer.
+#[tokio::test]
+async fn local_placed_rest_create_never_forwards_to_a_peer() {
+    use apis::process_instance::CreateProcessInstanceResponse as R;
+    let node1 = clustered_node(1);
+    node1
+        .install_replicated_deployment(demo_deployment_events().await, None)
+        .await
+        .expect("deployment install");
+    let node1_url = serve_node(&node1).await;
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://unused".into(), node1_url],
+        num_partitions: 4,
+        replication_factor: 1,
+    };
+    let journals: Vec<Journal> = topology
+        .local_partitions()
+        .iter()
+        .map(|p| Journal::in_memory_partition(*p))
+        .collect();
+    let node0 = build_server_in_memory(journals, topology);
+    node0
+        .install_replicated_deployment(demo_deployment_events().await, None)
+        .await
+        .expect("deployment install");
+    let body = models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
+        models::ProcessInstanceCreationInstructionById::new("demo".to_string()),
+    );
+    for _ in 0..8 {
+        let resp = node0
+            .create_process_instance_impl_placed(&body, crate::CreatePlacement::Local, "rest")
+            .await
+            .expect("create returns a response");
+        let R::Status200_TheProcessInstanceWasCreated(created) = resp else {
+            panic!("a local-placed create must succeed locally: {resp:?}");
+        };
+        let key: u64 = created.process_instance_key.0.parse().expect("numeric key");
+        let p = nanobpmn_engine_core::partition_of(key);
+        assert!(
+            p == 0 || p == 2,
+            "local placement must stay on node 0's partitions (0 or 2), got {p}"
+        );
+    }
+    // Non-vacuity: cluster placement does place creates on the peer.
+    let mut forwarded = false;
+    for _ in 0..8 {
+        let resp = node0
+            .create_process_instance_impl_placed(&body, crate::CreatePlacement::Cluster, "rest")
+            .await
+            .expect("create returns a response");
+        let R::Status200_TheProcessInstanceWasCreated(created) = resp else {
+            panic!("a cluster-placed create must succeed: {resp:?}");
+        };
+        let key: u64 = created.process_instance_key.0.parse().expect("numeric key");
+        let p = nanobpmn_engine_core::partition_of(key);
+        forwarded |= p == 1 || p == 3;
+    }
+    assert!(
+        forwarded,
+        "cluster placement must try to forward to the peer"
+    );
 }

@@ -933,6 +933,7 @@ impl PeerLink {
             await_completion: Some(false),
             fetch_variables: None,
             request_timeout: None,
+            rest: Default::default(),
         })
         .await
     }

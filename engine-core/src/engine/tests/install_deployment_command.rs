@@ -853,6 +853,7 @@ fn fragmented(
                 last,
                 identity: false,
                 model_capabilities: Vec::new(),
+                revision: false,
             }),
         })
         .expect("an install is never rejected")
@@ -1045,6 +1046,7 @@ fn staged_identity_latches_identity_ever_used_across_snapshot() {
     let whole = Event::DeploymentInstallStaged {
         records: vec![Event::IdentityChanged {
             record: IdentityRecord::Initialized,
+            revision: 0,
         }],
         unit: 7,
         seq: 0,
@@ -1056,6 +1058,7 @@ fn staged_identity_latches_identity_ever_used_across_snapshot() {
         bytes: "{\"Ident".into(),
         identity: true,
         model_capabilities: Vec::new(),
+        revision: false,
     };
     let other_fragment = Event::DeploymentInstallFragmentStaged {
         unit: 7,
@@ -1063,6 +1066,7 @@ fn staged_identity_latches_identity_ever_used_across_snapshot() {
         bytes: "{\"IdentityChanged\":".into(),
         identity: false,
         model_capabilities: Vec::new(),
+        revision: false,
     };
     // A non-identity fragment never latches, whatever its bytes look like.
     let mut engine = Engine::new();
@@ -1099,9 +1103,11 @@ fn direct_identity_records_latch_identity_ever_used_across_snapshot() {
     engine.apply_replayed_events([
         Event::IdentityChanged {
             record: IdentityRecord::UserCreated(user.clone()),
+            revision: 0,
         },
         Event::IdentityChanged {
             record: IdentityRecord::UserDeleted(user),
+            revision: 0,
         },
     ]);
     assert!(
@@ -1112,4 +1118,87 @@ fn direct_identity_records_latch_identity_ever_used_across_snapshot() {
     let json = serde_json::to_string(&engine.snapshot()).expect("serialize");
     let recovered = Engine::from_snapshot(serde_json::from_str(&json).expect("deserialize"));
     assert!(recovered.identity_ever_used());
+}
+
+/// #2803: identity revisions applied or staged (whole, nested or as a
+/// fragment) latch `identity_revision_required`, which survives a snapshot
+/// round-trip, so the host re-derives the `identity-revision-v1` peer
+/// requirement after the stamped entries are compacted. Unstamped identity
+/// content never latches it.
+#[cfg(feature = "serde")]
+#[test]
+fn identity_revisions_latch_revision_required_across_snapshot() {
+    use crate::identity::IdentityRecord;
+    let stamped = Event::IdentityChanged {
+        record: IdentityRecord::Initialized,
+        revision: 4,
+    };
+    let unstamped = Event::IdentityChanged {
+        record: IdentityRecord::Initialized,
+        revision: 0,
+    };
+    let staged = |records| Event::DeploymentInstallStaged {
+        records,
+        unit: 7,
+        seq: 0,
+        marked: true,
+    };
+    let fragment = |revision| Event::DeploymentInstallFragmentStaged {
+        unit: 7,
+        seq: 0,
+        bytes: "{\"Ident".into(),
+        identity: true,
+        revision,
+        model_capabilities: Vec::new(),
+    };
+    for quiet in [unstamped.clone(), staged(vec![unstamped]), fragment(false)] {
+        let mut engine = Engine::new();
+        engine.apply_replayed_events([quiet.clone()]);
+        assert!(!engine.identity_revision_required(), "{quiet:?}");
+    }
+    for latching in [stamped.clone(), staged(vec![stamped]), fragment(true)] {
+        let mut engine = Engine::new();
+        engine.apply_replayed_events([latching.clone()]);
+        assert!(engine.identity_revision_required(), "{latching:?}");
+        let json = serde_json::to_string(&engine.snapshot()).expect("serialize");
+        let recovered = Engine::from_snapshot(serde_json::from_str(&json).expect("deserialize"));
+        assert!(recovered.identity_revision_required(), "{latching:?}");
+    }
+}
+
+/// #2803: a fragmented stamped record's envelope has no `events`, so the
+/// command classifier reads the fragment's typed revision flag; the staged
+/// fragment event carries the same flag.
+#[test]
+fn fragmented_stamped_records_carry_identity_revision() {
+    let install = |revision| Command::InstallDeployment {
+        events: Vec::new(),
+        stage: crate::InstallStage::MarkedContinue { unit: 1, seq: 1 },
+        fragment: Some(crate::InstallFragment {
+            bytes: "{".into(),
+            last: false,
+            identity: true,
+            revision,
+            model_capabilities: Vec::new(),
+        }),
+    };
+    assert!(install(true).carries_identity_revision());
+    assert!(!install(false).carries_identity_revision());
+    let staged = |revision| Event::DeploymentInstallFragmentStaged {
+        unit: 1,
+        seq: 1,
+        bytes: "{".into(),
+        identity: true,
+        revision,
+        model_capabilities: Vec::new(),
+    };
+    assert!(staged(true).carries_identity_revision());
+    assert!(!staged(false).carries_identity_revision());
+    let nested = Event::DeploymentInstallStaged {
+        records: vec![staged(true)],
+        unit: 1,
+        seq: 0,
+        marked: true,
+    };
+    assert!(nested.carries_identity_revision());
 }

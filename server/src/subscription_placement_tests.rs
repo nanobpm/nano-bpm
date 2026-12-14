@@ -5006,8 +5006,9 @@ fn route_attempt_classification_and_backoff_are_bounded() {
 /// instance. The bounded forward loop (`forward_create_bounded`) surfaces such
 /// an outcome as a retryable-via-client 500 instead of re-driving, mirroring
 /// the REST path (`forward_create_once`), which already maps any transport
-/// `Err` to a non-rerouted 502. A create WITH a business id dedups on retry,
-/// so only the unkeyed case is guarded.
+/// `Err` to a non-rerouted 502. A business id is NOT a dedup key, so keyed
+/// creates are guarded identically (#3077 review; see
+/// `bounded_create_unknown_outcome_ignores_business_id` below).
 ///
 /// This pins the *classification* the guard relies on: a link-closed reply is
 /// distinguishable from a timeout, and BOTH are ambiguous for an unkeyed
@@ -5027,7 +5028,7 @@ fn unkeyed_create_ambiguous_outcomes_are_not_retried() {
     assert!(is_link_closed_result(&link_closed));
     // ... and a transport timeout, which surfaces as `Err(PeerError::Timeout)`
     // (distinct from a link-closed `Ok` reply) and is matched by the
-    // `Err(e) if business_id.is_none()` guard arm.
+    // `bounded_create_unknown_outcome` guard.
     // A deterministic rejection is NOT ambiguous and must keep surfacing
     // directly (the 400/409 short-circuit arms precede the guard).
     let conflict = PeerResult {
@@ -5041,6 +5042,39 @@ fn unkeyed_create_ambiguous_outcomes_are_not_retried() {
         body: None,
     };
     assert!(!is_link_closed_result(&ok) && is_ok_status(ok.status));
+}
+
+/// #3077 review: the bounded forward loop's unknown-outcome guard must not
+/// depend on a business id (it is not a dedup key). The classifier takes no
+/// business id, so a keyed lost-reply create is surfaced as a non-retried 500
+/// exactly like an unkeyed one; only a known-not-applied error retries.
+#[test]
+fn bounded_create_unknown_outcome_ignores_business_id() {
+    use nano_server_raft::peer::{PeerError, PeerResult};
+    let link_closed: Result<PeerResult, PeerError> = Ok(PeerResult {
+        status: 502,
+        body: Some(serde_json::Value::String(
+            nano_server_raft::peer::LINK_CLOSED_BODY.into(),
+        )),
+    });
+    assert!(bounded_create_unknown_outcome(&link_closed).is_some());
+    for e in [PeerError::Timeout, PeerError::Closed] {
+        assert!(
+            bounded_create_unknown_outcome(&Err(e)).is_some(),
+            "a lost reply is an unknown outcome: never re-driven"
+        );
+    }
+    for e in [PeerError::NotSent, PeerError::Connect("refused".into())] {
+        assert!(
+            bounded_create_unknown_outcome(&Err(e)).is_none(),
+            "a never-sent create is known not applied: retryable"
+        );
+    }
+    let transient: Result<PeerResult, PeerError> = Ok(PeerResult {
+        status: 503,
+        body: None,
+    });
+    assert!(bounded_create_unknown_outcome(&transient).is_none());
 }
 
 /// start -> serviceTask "work" with an interrupting message boundary keyed on

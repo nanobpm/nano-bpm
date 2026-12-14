@@ -3585,6 +3585,17 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub enforcement_policy_latched: bool,
+    /// Whether this partition has EVER applied or staged (whole or as a
+    /// fragment) a record carrying partition 0's identity revisions
+    /// (#2803). Never cleared, so the host re-derives the
+    /// `identity-revision-v1` peer requirement after a restart even when
+    /// the stamped entries were compacted into a snapshot. Read through
+    /// [`Self::identity_revision_required`]. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub identity_revision_latched: bool,
     /// Whether this partition has EVER applied or staged a process definition
     /// holding an [`crate::model::ElementKind::ReceiveTask`] (#2751). Never
     /// cleared (a deleted definition still sits in a retained snapshot or log

@@ -509,6 +509,13 @@ impl Engine {
         self.state.enforcement_policy_required()
     }
 
+    /// `identity-revision-v1` (#2803): identity revisions were ever applied
+    /// or staged here, so a snapshot carries them and a pre-#2803 peer
+    /// would drop them. One-way.
+    pub fn identity_revision_required(&self) -> bool {
+        self.state.identity_revision_required()
+    }
+
     /// Whether this partition's retained log/snapshot depends on
     /// `receive-task-v1` (#2751): a process definition holding a receive task
     /// was ever applied or staged here, so the log and snapshot carry an
