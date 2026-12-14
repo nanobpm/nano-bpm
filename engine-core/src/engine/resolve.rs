@@ -1390,10 +1390,12 @@ impl Engine {
     }
 }
 
-/// `true` when writing dotted path `b` replaces (part of) the value at `a`, or
-/// vice versa: equal paths, or one is a dotted ancestor of the other.
 /// The canonical segmentation of an io-mapping target path: the single
 /// interpretation shared by assignment and secret provenance (#1640).
+pub(crate) fn io_target_segments(target: &str) -> Vec<&str> {
+    target.split('.').filter(|p| !p.is_empty()).collect()
+}
+
 /// The value a dotted io-mapping target path addresses inside `node` (the
 /// read counterpart of `Engine::set_io_path`); `None` when a segment is
 /// missing or crosses a non-map value.
@@ -1408,10 +1410,8 @@ pub(crate) fn value_at_io_path<'v>(node: &'v Value, parts: &[&str]) -> Option<&'
     Some(current)
 }
 
-pub(crate) fn io_target_segments(target: &str) -> Vec<&str> {
-    target.split('.').filter(|p| !p.is_empty()).collect()
-}
-
+/// `true` when writing dotted path `b` replaces (part of) the value at `a`, or
+/// vice versa: equal paths, or one is a dotted ancestor of the other.
 fn paths_overlap(a: &str, b: &str) -> bool {
     a.is_empty()
         || b.is_empty()
