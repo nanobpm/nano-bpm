@@ -1757,47 +1757,52 @@ fn decision_deletions<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<(K
         .collect()
 }
 
-/// Per index of a [`Event::DecisionInstanceDeleted`] in `events`, the
-/// evaluation keys and activation identities of its instance evaluated LATER
-/// in `events` (#2478 review): one backward pass, so the export resolves each
-/// deletion in journal order exactly like [`chronological_decision_deletions`].
-type DecisionFutures = std::collections::HashMap<
-    usize,
-    (
-        std::collections::HashSet<Key>,
-        std::collections::HashSet<Key>,
-    ),
->;
+/// For a batch of `events`, the LAST position at which each
+/// `(instance_key, decision_evaluation_key)` and each
+/// `(instance_key, element_instance_key)` activation was evaluated (#2478
+/// review). A deletion at position `i` treats a key or activation as evaluated
+/// LATER iff its last position is `> i`, so export and recovery resolve each
+/// deletion in journal order in O(events) time and memory: no per-deletion
+/// set is cloned (standalone evaluations all share `instance_key = 0`, so a
+/// per-deletion copy would be quadratic).
+#[derive(Default)]
+struct LaterEvaluations {
+    keys: std::collections::HashMap<(Key, Key), usize>,
+    activations: std::collections::HashMap<(Key, Key), usize>,
+}
 
-fn batch_decision_futures(events: &[&Event]) -> DecisionFutures {
-    let mut later: std::collections::HashMap<
-        Key,
-        (
-            std::collections::HashSet<Key>,
-            std::collections::HashSet<Key>,
-        ),
-    > = std::collections::HashMap::new();
-    let mut out = DecisionFutures::new();
-    for (i, event) in events.iter().enumerate().rev() {
-        if let Event::DecisionEvaluated {
-            instance_key,
-            element_instance_key,
-            ..
-        } = event
-            && let Some(k) = event.decision_evaluation_key()
-        {
-            let entry = later.entry(*instance_key).or_default();
-            entry.0.insert(k);
-            if *element_instance_key != 0 {
-                entry.1.insert(*element_instance_key);
+impl LaterEvaluations {
+    fn of(events: &[&Event]) -> Self {
+        let mut out = Self::default();
+        for (i, event) in events.iter().enumerate() {
+            if let Event::DecisionEvaluated {
+                instance_key,
+                element_instance_key,
+                ..
+            } = event
+                && let Some(k) = event.decision_evaluation_key()
+            {
+                out.keys.insert((*instance_key, k), i);
+                if *element_instance_key != 0 {
+                    out.activations
+                        .insert((*instance_key, *element_instance_key), i);
+                }
             }
-        } else if let Event::DecisionInstanceDeleted { instance_key, .. } = event
-            && let Some(f) = later.get(instance_key)
-        {
-            out.insert(i, f.clone());
         }
+        out
     }
-    out
+
+    /// Whether evaluation key `k` of `instance_key` is evaluated after `pos`.
+    fn key_after(&self, instance_key: Key, k: Key, pos: usize) -> bool {
+        self.keys.get(&(instance_key, k)).is_some_and(|&p| p > pos)
+    }
+
+    /// Whether activation `e` of `instance_key` is evaluated after `pos`.
+    fn activation_after(&self, instance_key: Key, e: Key, pos: usize) -> bool {
+        self.activations
+            .get(&(instance_key, e))
+            .is_some_and(|&p| p > pos)
+    }
 }
 
 /// The `(instance_key, decision_evaluation_key)` retractions of the
@@ -1815,37 +1820,13 @@ fn chronological_decision_deletions(
     archive: Option<&Path>,
     events: &[&Event],
 ) -> rusqlite::Result<Vec<(Key, Key)>> {
-    // One backward pass (#2478 review): `later` holds, per instance, the
-    // evaluation keys evaluated after the current position, so each deletion
-    // is resolved in O(1) amortized instead of rescanning the tail.
-    let mut later: std::collections::HashMap<Key, std::collections::HashSet<Key>> =
-        std::collections::HashMap::new();
-    // Per instance, the activation identities (element instance keys)
-    // evaluated after the current position: a later evaluation of the same
-    // activation re-creates the legacy alias's identity, so a retained
-    // legacy row of that activation must survive (#2478 review).
-    let mut later_activations: std::collections::HashMap<Key, std::collections::HashSet<Key>> =
-        std::collections::HashMap::new();
+    // Last evaluation position per key/activation (#2478 review): each
+    // deletion is resolved against evaluations LATER in the tail in O(1).
+    let later = LaterEvaluations::of(events);
     let mut resolved: Vec<Vec<(Key, Key)>> = Vec::new();
     let mut attached = false;
     let result = (|| -> rusqlite::Result<()> {
-        for event in events.iter().rev() {
-            if let Event::DecisionEvaluated {
-                instance_key,
-                element_instance_key,
-                ..
-            } = event
-                && let Some(k) = event.decision_evaluation_key()
-            {
-                later.entry(*instance_key).or_default().insert(k);
-                if *element_instance_key != 0 {
-                    later_activations
-                        .entry(*instance_key)
-                        .or_default()
-                        .insert(*element_instance_key);
-                }
-                continue;
-            }
+        for (pos, event) in events.iter().enumerate().rev() {
             let Event::DecisionInstanceDeleted {
                 decision_evaluation_key,
                 instance_key,
@@ -1853,9 +1834,6 @@ fn chronological_decision_deletions(
             else {
                 continue;
             };
-            let empty = std::collections::HashSet::new();
-            let future = later.get(instance_key).unwrap_or(&empty);
-            let future_activations = later_activations.get(instance_key).unwrap_or(&empty);
             let mut schemas = vec!["main"];
             // An unreadable archive is remembered so the raw key is queued
             // even for a live instance, and the drain fails closed.
@@ -1880,8 +1858,8 @@ fn chronological_decision_deletions(
                 schemas.contains(&"terminal_archive"),
                 *instance_key,
                 *decision_evaluation_key,
-                future,
-                future_activations,
+                &later,
+                pos,
             )?
             .into_iter()
             .map(|k| (*instance_key, k))
@@ -1975,8 +1953,8 @@ fn concrete_decision_keys(
 /// the root definition key) is retracted by it, so every copy of the one
 /// evaluation goes — and only that activation's copies, never a sibling
 /// activation of the same decision. An evaluation whose key or identity is
-/// in `future` (evaluated LATER in the replayed tail) is skipped, and so is
-/// a legacy row whose activation is in `future_activations` (an activation
+/// evaluated after `pos` per `later` (LATER in the replayed tail) is skipped, and so is
+/// a legacy row whose activation `later` evaluates after `pos` (an activation
 /// evaluated LATER, whatever its evaluation key); a modern row is never
 /// skipped for sharing an activation with a later evaluation.
 fn resolve_decision_deletion(
@@ -1984,8 +1962,8 @@ fn resolve_decision_deletion(
     archived: bool,
     instance_key: Key,
     decision_evaluation_key: Key,
-    future: &std::collections::HashSet<Key>,
-    future_activations: &std::collections::HashSet<Key>,
+    later: &LaterEvaluations,
+    pos: usize,
 ) -> rusqlite::Result<Vec<Key>> {
     let mut rows = concrete_decision_keys(conn, "main", instance_key, decision_evaluation_key)?;
     if archived {
@@ -2002,9 +1980,9 @@ fn resolve_decision_deletion(
     let mut seen: std::collections::HashSet<Key> = std::collections::HashSet::new();
     for (k, e, legacy) in rows {
         let identity = instance_key != 0 && e != 0;
-        if future.contains(&k)
-            || (identity && future.contains(&e))
-            || (legacy && identity && future_activations.contains(&e))
+        if later.key_after(instance_key, k, pos)
+            || (identity && later.key_after(instance_key, e, pos))
+            || (legacy && identity && later.activation_after(instance_key, e, pos))
         {
             continue;
         }
@@ -2026,7 +2004,7 @@ fn resolve_decision_deletion(
         // identity here would retract it anyway (#2478 review).
         if identity
             && !seen.contains(&e)
-            && !future_activations.contains(&e)
+            && !later.activation_after(instance_key, e, pos)
             && legacy_copy_exists(conn, archived, instance_key, e)?
         {
             seen.insert(e);
@@ -4983,12 +4961,11 @@ impl ReadStore {
         // activations evaluated LATER in this batch are never retracted by it
         // (a re-export would otherwise resolve an archived later evaluation
         // at the earlier deletion and lose it from the archive).
-        let futures = if enqueue {
-            batch_decision_futures(events)
+        let later = if enqueue {
+            LaterEvaluations::of(events)
         } else {
-            std::collections::HashMap::new()
+            LaterEvaluations::default()
         };
-        let empty = std::collections::HashSet::new();
         for (i, &event) in events.iter().enumerate() {
             let position = base.max(0) as u64 + i as u64 + 1;
             if (archived || enqueue)
@@ -5022,8 +4999,8 @@ impl ReadStore {
                     archived,
                     *instance_key,
                     *decision_evaluation_key,
-                    futures.get(&i).map_or(&empty, |f| &f.0),
-                    futures.get(&i).map_or(&empty, |f| &f.1),
+                    &later,
+                    i,
                 )?;
                 if keys.is_empty() && !live_process_instance(&tx, *instance_key)? {
                     keys.push(*decision_evaluation_key);
@@ -19322,6 +19299,32 @@ mod decision_deletion_tests {
             assert_eq!(keys, vec![101], "re-export lost the later evaluation");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: N standalone deletions followed by N standalone
+    /// evaluations (all `instance_key = 0`) must index each later evaluation
+    /// once, never copy a future set per deletion (quadratic time/memory
+    /// under the read-store locks). Ordering is still chronological.
+    #[test]
+    fn later_evaluations_are_linear_for_standalone_batches() {
+        const N: u64 = 2_000;
+        let mut events: Vec<Event> = (0..N)
+            .map(|k| Event::DecisionInstanceDeleted {
+                instance_key: 0,
+                decision_evaluation_key: 10_000 + k,
+            })
+            .collect();
+        events.extend((0..N).map(|k| evaluated_in(0, 20_000 + k, 0)));
+        let refs: Vec<&Event> = events.iter().collect();
+        let later = super::LaterEvaluations::of(&refs);
+        assert_eq!(later.keys.len(), N as usize, "one entry per evaluated key");
+        assert!(later.activations.is_empty());
+        // Every evaluation follows every deletion ...
+        assert!(later.key_after(0, 20_000, (N - 1) as usize));
+        assert!(later.key_after(0, 20_000 + N - 1, 0));
+        // ... but not a deletion after it, nor another instance's key.
+        assert!(!later.key_after(0, 20_000, N as usize));
+        assert!(!later.key_after(7, 20_000, 0));
     }
 
     /// #2478 review: as above, but the later evaluation of activation 80 is a
