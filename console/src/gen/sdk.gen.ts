@@ -418,6 +418,8 @@ export const runProject = <ThrowOnError extends boolean = false>(options: Option
 
 /**
  * Stop a running project
+ *
+ * Returns 200 only once the project has reached a terminal phase, so a client may save the config, rename or delete the project immediately after a 200. The wait is bounded: a child not reaped in time has its process group hard-killed, and if the project still is not terminal (e.g. startup in flight) the call fails with 400 and the project stays busy. Stopping a project that is not running is a no-op.
  */
 export const stopProject = <ThrowOnError extends boolean = false>(options: Options<StopProjectData, ThrowOnError>): RequestResult<StopProjectResponses, StopProjectErrors, ThrowOnError> => (options.client ?? client).post<StopProjectResponses, StopProjectErrors, ThrowOnError>({ url: '/projects/{name}/stop', ...options });
 

@@ -3161,6 +3161,10 @@ export type StopProjectData = {
 
 export type StopProjectErrors = {
     /**
+     * Invalid request
+     */
+    400: string;
+    /**
      * Not found
      */
     404: string;

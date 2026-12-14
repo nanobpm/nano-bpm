@@ -8,9 +8,10 @@
 //! answer. Only top-level (AND-ed) fields are pushed: an `$or` clause widens
 //! the result and is left entirely to the matcher.
 
+use nanobpmn_engine_core::ProcessInstanceState;
 use nanobpmn_read_model::RowPushdown;
 
-use crate::{models, query};
+use crate::{models, process_instance::process_instance_state_enum, query};
 
 /// `searchProcessInstances`: `processInstanceKey` (row key) and
 /// `processDefinitionKey`.
@@ -21,7 +22,34 @@ pub fn process_instance_pushdown(f: &models::ProcessInstanceFilter) -> RowPushdo
         )),
         instance_keys: None,
         definition_keys: query::process_definition_key_candidates(&f.process_definition_key),
+        states: process_instance_state_pushdown(&f.state),
     }
+}
+
+/// Every engine instance state, so the `state` pushdown is DERIVED from the
+/// one wire mapping ([`process_instance_state_enum`]) rather than restating
+/// it. Kept complete by the exhaustive `all_instance_states_is_complete` test.
+const ALL_INSTANCE_STATES: [ProcessInstanceState; 5] = [
+    ProcessInstanceState::Active,
+    ProcessInstanceState::Completed,
+    ProcessInstanceState::Terminated,
+    ProcessInstanceState::Terminating,
+    ProcessInstanceState::Suspended,
+];
+
+/// The engine states whose wire spelling is one of the filter's `state`
+/// equality candidates (#3103): `TERMINATED` admits `Terminating` too, exactly
+/// as the result projection reports it. `None` when `state` pins no value.
+fn process_instance_state_pushdown(
+    state: &Option<models::ProcessInstanceStateFilterProperty>,
+) -> Option<Vec<ProcessInstanceState>> {
+    let wanted = query::process_instance_state_candidates(state)?;
+    Some(
+        ALL_INSTANCE_STATES
+            .into_iter()
+            .filter(|s| wanted.contains(&process_instance_state_enum(*s).to_string()))
+            .collect(),
+    )
 }
 
 /// `searchElementInstances`: `elementInstanceKey` and `processInstanceKey`
@@ -33,6 +61,7 @@ pub fn element_instance_pushdown(f: &models::ElementInstanceFilter) -> RowPushdo
             f.process_instance_key.as_ref().map(|k| vec![k.0.clone()]),
         ),
         definition_keys: f.process_definition_key.as_ref().map(|k| vec![k.0.clone()]),
+        states: None,
     }
 }
 
@@ -44,6 +73,7 @@ pub fn job_pushdown(f: &models::JobFilter) -> RowPushdown {
             &f.process_instance_key,
         )),
         definition_keys: query::process_definition_key_candidates(&f.process_definition_key),
+        states: None,
     }
 }
 
@@ -55,6 +85,7 @@ pub fn incident_pushdown(f: &models::IncidentFilter) -> RowPushdown {
             &f.process_instance_key,
         )),
         definition_keys: query::process_definition_key_candidates(&f.process_definition_key),
+        states: None,
     }
 }
 
@@ -75,12 +106,43 @@ mod tests {
         assert_eq!(p.keys, Some(vec![42]));
         assert_eq!(p.instance_keys, None);
         assert_eq!(p.definition_keys, Some(vec!["7".into(), "8".into()]));
+        assert_eq!(p.states, None);
+        // `state` pushes the engine states projecting to the wanted spelling:
+        // TERMINATED covers the transient Terminating state, and SUSPENDED is
+        // its own state (the store maps it to the Active base code).
+        use ProcessInstanceState as S;
+        let p = process_instance_pushdown(&de(serde_json::json!({"state": "TERMINATED"})));
+        assert_eq!(p.states, Some(vec![S::Terminated, S::Terminating]));
+        let p = process_instance_pushdown(&de(serde_json::json!({
+            "state": {"$in": ["ACTIVE", "SUSPENDED"]},
+        })));
+        assert_eq!(p.states, Some(vec![S::Active, S::Suspended]));
+        let p = process_instance_pushdown(&de(serde_json::json!({
+            "state": {"$neq": "ACTIVE"},
+        })));
+        assert_eq!(p.states, None);
         // Non-equality operators pin nothing: no pushdown, full matcher.
         let p = process_instance_pushdown(&de(serde_json::json!({
             "processInstanceKey": {"$neq": "42"},
             "$or": [{"processInstanceKey": "1"}],
         })));
         assert_eq!(p, RowPushdown::default());
+    }
+
+    /// A new engine state fails to compile here until it is listed in
+    /// [`ALL_INSTANCE_STATES`] (else a `state` filter could not push it).
+    #[test]
+    fn all_instance_states_is_complete() {
+        for s in ALL_INSTANCE_STATES {
+            match s {
+                ProcessInstanceState::Active
+                | ProcessInstanceState::Completed
+                | ProcessInstanceState::Terminated
+                | ProcessInstanceState::Terminating
+                | ProcessInstanceState::Suspended => {}
+            }
+        }
+        assert_eq!(ALL_INSTANCE_STATES.len(), 5);
     }
 
     #[test]
