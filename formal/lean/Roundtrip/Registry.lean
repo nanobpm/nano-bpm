@@ -138,6 +138,10 @@ def registry : List KindSpec :=
     , attrs := [ { key := "link", required := true, ty := .str } ] }
   , { keyword := "linkIntermediateCatchEvent"
     , attrs := [ { key := "link", required := true, ty := .str } ] }
+  , { keyword := "receiveTask"
+    , attrs :=
+        [ { key := "message", required := true, ty := .str }
+        , { key := "correlationKey", required := true, ty := .str } ] }
   , { keyword := "task", attrs := [] }
   , { keyword := "scriptTask"
     , attrs :=

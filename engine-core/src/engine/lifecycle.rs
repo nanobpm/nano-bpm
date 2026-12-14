@@ -1303,6 +1303,33 @@ impl Engine {
                     )?);
                 }
             }
+            // A message receive task (#2751) opens its message subscription
+            // (shared with the message catch event via `arm_catch_event`) and
+            // arms its attached boundary events, then parks the token until a
+            // matching CorrelateMessage completes it. Zeebe subscribes the task
+            // and its boundaries together; an expression failure in either
+            // raises an incident and leaves nothing armed.
+            Some(ElementKind::ReceiveTask { .. }) => {
+                if let Some(element) = self
+                    .process_of_instance(instance_key)
+                    .and_then(|p| p.element(&element_id))
+                    .cloned()
+                {
+                    events.extend(self.arm_catch_event(
+                        instance_key,
+                        element_instance_key,
+                        &element_vars,
+                        &element,
+                    )?);
+                }
+                self.arm_host_boundaries(
+                    &mut events,
+                    instance_key,
+                    element_instance_key,
+                    scope,
+                    &element_id,
+                )?;
+            }
             // A conditional intermediate catch event evaluates its FEEL condition
             // on arrival: if already `true` the token passes straight through;
             // otherwise it parks on a conditional subscription, re-evaluated on
