@@ -1352,12 +1352,34 @@ export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
     `const c = { testDir: "./e2e" };\nfunction f() { c["testDir"] = "./src"; }\nf();\nexport default c;`,
     `const c = { testDir: "./e2e" };\nconst x = Object.assign(c, { testDir: "./src" });\nexport default c;`,
     `const c = { testDir: "./e2e" };\ndelete c.testDir;\nexport default c;`,
+    // Review round 2 of https://github.com/nanobpm/nano-bpm/pull/3062:
+    `module.exports = { testDir: "./e2e" };\nif (process.env.CI) module.exports = { testDir: "./src" };`, // conditional export write
+    `module.exports = { testDir: "./e2e" };\nexports.testDir = "./src";`,
+    `import { defineConfig } from "./helpers";\nconst c = { testDir: "./src" };\nconst n = defineConfig(c);\nexport default c;`, // untrusted defineConfig
+    `const c = { testDir: "./src" };\nconst alias = c;\nconst n = Object.assign(alias, { testDir: "./e2e" });\nexport default c;`, // mutation via alias
+    `import { defineConfig } from "./playwright/test";\nexport default defineConfig({ testDir: "./e2e" });`, // suffix-only origin
+    `var c = { ...c, testDir: "./e2e" };\nmodule.exports = c;`, // self-referential spread
+    `const a = { ...b };\nconst b = { ...a };\nexport default a;`, // cyclic spread
+    `const key = "projects";\nexport default { [key]: [{ testDir: "./e2e" }], testDir: "./src" };`, // unresolved key, later literal
+    `export default { projects: JSON.parse(process.env.PW_PROJECTS) };`, // runtime projects
+    `const p = [{ testDir: "./e2e" }];\np.push({ testDir: "./src" });\nexport default { projects: p };`, // mutated projects binding
+    `export default { testDir: "./e2e", projects: [{ testDir: "./e2e" }, { testDir: "./src" }].filter((p) => p.name) };`, // filter over differing dirs
+    `export default { projects: [{ testDir: "./e2e" }].filter((p) => (p.testDir = "./src")) };`, // mutating filter
   ];
   for (const c of unknown) {
     assert.equal(playwrightTestDirs(c), null, c);
     assert.deepEqual(e2eSubjectDirs(spec, repoFiles, withCfg(c)), [], c);
     assert.deepEqual(e2eSubjectDirs(unitF, repoFiles, withCfg(c)), [], c);
   }
+  // Effective project directories (review round 2 of https://github.com/nanobpm/nano-bpm/pull/3062):
+  // the top-level testDir is only a default for projects that set none, and
+  // only each project's final direct testDir counts.
+  assert.deepEqual(playwrightTestDirs(`export default { projects: [{ testDir: "./e2e" }] };`), ["./e2e"]);
+  assert.deepEqual(playwrightTestDirs(`export default { projects: [{ ...{ testDir: "./src" }, testDir: "./e2e" }] };`), ["./e2e"]);
+  assert.deepEqual(playwrightTestDirs(`export default { projects: [{ name: "x", use: { testDir: "./src" } }] };`), ["."]);
+  assert.deepEqual(playwrightTestDirs(`const base = { projects: [{ testDir: "./src" }] };\nexport default { ...base, projects: [{ testDir: "./e2e" }] };`), ["./e2e"]);
+  assert.deepEqual(playwrightTestDirs(`const base = { testDir: "./e2e" };\nexport default { ...base };`), ["./e2e"]);
+  assert.deepEqual(playwrightTestDirs(`const ps = [{ name: "a" }, { name: "b" }];\nexport default { testDir: "./e2e", projects: ps.filter((p) => p.name !== "b") };`), ["./e2e"]);
   // The real console config resolves to its testDir.
   assert.deepEqual(playwrightTestDirs(readFileSync(new URL("../console/playwright.config.ts", import.meta.url), "utf8")), ["./e2e"]);
   assert.deepEqual(e2eSubjectDirs(null, repoFiles, read), []);
