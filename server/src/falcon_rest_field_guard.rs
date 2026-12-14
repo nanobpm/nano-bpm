@@ -77,14 +77,6 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "result",
         "the Camunda JobResult union is carried as the typed adhocResult / taskResult fields",
     ),
-    ("createInstance", "businessId", "#2619"),
-    ("createInstance", "operationReference", "#2619"),
-    ("createInstance", "processDefinitionVersion", "#2619"),
-    ("createInstance", "processDefinitionVersionTag", "#2619"),
-    ("createInstance", "runtimeInstructions", "#2619"),
-    ("createInstance", "startInstructions", "#2619"),
-    ("createInstance", "tags", "#2619"),
-    ("createInstance", "tenantId", "#2619"),
 ];
 
 /// Frame tag → its field names, from the schema derived from `ClientFrame`.

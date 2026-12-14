@@ -1294,6 +1294,79 @@ async fn reader_loop(
     }
 }
 
+/// The REST `ProcessInstanceCreationInstruction` a `createInstance` frame
+/// stands for (#2619): the frame's fields, under their REST names, decoded by
+/// the REST request decoder and validator. `awaitCompletion` is left out: the
+/// FALCON completion wait is driven by the frame handler, not the REST call.
+fn rest_create_instruction(
+    process_definition_id: Option<String>,
+    process_definition_key: Option<String>,
+    variables: Option<Map<String, Value>>,
+    rest: CreateInstanceRestFields,
+) -> Result<crate::models::ProcessInstanceCreationInstruction, String> {
+    let mut body = match serde_json::to_value(rest) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) | Err(_) => return Err("createInstance fields do not encode".to_string()),
+    };
+    if let Some(id) = process_definition_id {
+        body.insert("processDefinitionId".into(), Value::String(id));
+    }
+    if let Some(key) = process_definition_key {
+        body.insert("processDefinitionKey".into(), Value::String(key));
+    }
+    if let Some(vars) = variables {
+        body.insert("variables".into(), Value::Object(vars));
+    }
+    let instruction: crate::models::ProcessInstanceCreationInstruction =
+        serde_json::from_value(Value::Object(body)).map_err(|e| e.to_string())?;
+    validator::Validate::validate(&instruction).map_err(|e| e.to_string())?;
+    Ok(instruction)
+}
+
+/// Apply a `createInstance` frame carrying REST-only fields through the REST
+/// `createProcessInstance` implementation (#2619), mapped to the stream
+/// result shape: `(instance key, completed synchronously)` or
+/// `(status, message)`.
+async fn create_via_rest_path(
+    server: &ServerImpl,
+    process_definition_id: Option<String>,
+    process_definition_key: Option<String>,
+    variables: Option<Map<String, Value>>,
+    rest: CreateInstanceRestFields,
+) -> Result<(nanobpmn_engine_core::Key, bool), (u16, String)> {
+    use crate::apis::process_instance::CreateProcessInstanceResponse as Resp;
+    let instruction = rest_create_instruction(
+        process_definition_id,
+        process_definition_key,
+        variables,
+        rest,
+    )
+    .map_err(|e| (400, e))?;
+    let resp = server
+        .create_process_instance_impl(&instruction)
+        .await
+        .map_err(|()| (500, "process instance creation failed".to_string()))?;
+    let problem =
+        |status: u16, p: crate::models::ProblemDetail| -> (u16, String) { (status, p.detail) };
+    match resp {
+        Resp::Status200_TheProcessInstanceWasCreated(r) => r
+            .process_instance_key
+            .0
+            .parse()
+            .map(|key| (key, r.process_completed))
+            .map_err(|_| (500, "created instance key is not numeric".to_string())),
+        Resp::Status400_TheProvidedDataIsNotValid(p) => Err(problem(400, p)),
+        Resp::Status409_TheProcessInstanceCreationWasRejectedDueToABusinessIDUniquenessConflict(
+            p,
+        ) => Err(problem(409, p)),
+        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) => Err(problem(500, p)),
+        Resp::Status503_TheServiceIsCurrentlyUnavailable(p) => Err(problem(503, p)),
+        Resp::Status504_TheProcessInstanceCreationRequestTimedOutInTheGateway(p) => {
+            Err(problem(504, p))
+        }
+    }
+}
+
 /// Decide whether a `CreateInstance` takes the fire-and-forget **spawn** path
 /// (returns `true`) or the inline **serialized** path (`false`).
 ///
@@ -1504,6 +1577,7 @@ async fn handle_client_frame(
             await_completion,
             fetch_variables,
             request_timeout,
+            rest,
         } => {
             // Consume a submission credit (intake metering). The client is
             // expected to hold one; we still account so the top-up pass refills.
@@ -1557,6 +1631,52 @@ async fn handle_client_frame(
             } else {
                 None
             };
+            // A frame carrying any REST-only create field (#2619) is applied
+            // through the REST create path, so businessId, tags,
+            // operationReference, version pinning and the rest behave exactly
+            // as over REST. The completion wait stays FALCON's own.
+            if !rest.is_empty() {
+                let outcome = create_via_rest_path(
+                    server,
+                    process_definition_id,
+                    process_definition_key,
+                    variables,
+                    rest,
+                )
+                .await;
+                match outcome {
+                    Ok((instance_key, sync_completed)) => {
+                        conn.send(ServerFrame::CommandResult {
+                            corr,
+                            status: 200,
+                            body: Some(serde_json::json!({
+                                "processInstanceKey": instance_key.to_string(),
+                                "processCompleted": sync_completed,
+                            })),
+                        });
+                        if let Some(permit) = await_permit {
+                            spawn_await_completion(
+                                permit,
+                                server.clone(),
+                                conn.clone(),
+                                corr,
+                                instance_key,
+                                fetch_variables,
+                                request_timeout,
+                            );
+                        }
+                    }
+                    Err((status, message)) => {
+                        conn.send(ServerFrame::CommandResult {
+                            corr,
+                            status,
+                            body: Some(Value::String(message)),
+                        });
+                    }
+                }
+                grant_submission_credit_if_clear(server, conn, 1);
+                return;
+            }
             let raft_active = server.raft_replicated();
             // Acquire an in-flight-create slot if this create is eligible for the
             // spawn path (non-await, under Raft). The permit is moved into the
@@ -6924,6 +7044,7 @@ mod limits_tests {
                 await_completion: None,
                 fetch_variables: None,
                 request_timeout: None,
+                rest: Default::default(),
             },
             Channel::Client,
         )
@@ -6951,6 +7072,7 @@ mod limits_tests {
             await_completion: None,
             fetch_variables: None,
             request_timeout: None,
+            rest: Default::default(),
         };
         for _ in 0..3 {
             refuse_forbidden_frame(&server, &conn, &create);
@@ -7013,6 +7135,7 @@ mod limits_tests {
                 await_completion: Some(true),
                 fetch_variables: None,
                 request_timeout: None,
+                rest: Default::default(),
             },
             Channel::Client,
         )
@@ -7321,6 +7444,174 @@ mod subscription_caller_tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         assert_eq!(callers, vec![alice], "the activation is attributed");
+    }
+
+    /// The `ProcessInstanceCreated` events in the journal at `path`, with the
+    /// per-instance key and start instant zeroed so two creates compare.
+    fn created_events(path: &std::path::Path) -> Vec<Event> {
+        Journal::read_events(path)
+            .expect("read journal")
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::ProcessInstanceCreated { .. } => Some(e),
+                _ => None,
+            })
+            .map(|mut e| {
+                if let Event::ProcessInstanceCreated {
+                    instance_key,
+                    created_at,
+                    ..
+                } = &mut e
+                {
+                    *instance_key = 0;
+                    *created_at = 0;
+                }
+                e
+            })
+            .collect()
+    }
+
+    /// #2619: a `createInstance` frame carrying the REST-only create fields
+    /// applies them exactly as REST `createProcessInstance` does — same
+    /// created event (business id, tags, pinned version) and the same
+    /// rejections — instead of silently dropping them.
+    #[tokio::test]
+    async fn create_instance_frame_applies_rest_fields_like_rest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("p1.journal");
+        let journal = Journal::open(&path).expect("journal");
+        let server =
+            crate::build_server_in_memory(vec![journal], crate::cluster::Topology::single(1));
+        server
+            .deploy_centralized(
+                vec![("sub-caller.bpmn".into(), SERVICE_TASK_BPMN.into())],
+                "<default>".into(),
+            )
+            .await
+            .expect("deploy");
+        let registry = Registry::new();
+        let (conn, mut rx) = test_connection(9);
+        conn.submission_outstanding.store(16, Ordering::Relaxed);
+        let rest = CreateInstanceRestFields {
+            business_id: Some("order-42".into()),
+            operation_reference: Some(7),
+            process_definition_version: Some(1),
+            tags: Some(vec!["team:alpha".into()]),
+            ..Default::default()
+        };
+        let frame = |corr: u64, rest: CreateInstanceRestFields| ClientFrame::CreateInstance {
+            corr,
+            process_definition_id: Some("sub-caller".into()),
+            process_definition_key: None,
+            variables: None,
+            await_completion: None,
+            fetch_variables: None,
+            request_timeout: None,
+            rest,
+        };
+        let mut send = async |f: ClientFrame| {
+            handle_client_frame(&server, &registry, &conn, "w", f, Channel::Client).await;
+            loop {
+                match rx.recv().await {
+                    Some(ServerFrame::CommandResult { status, body, .. }) => {
+                        break (status, body);
+                    }
+                    Some(_) => continue,
+                    None => panic!("connection closed"),
+                }
+            }
+        };
+
+        // Applied: the FALCON create journals the same instance as REST.
+        let (status, body) = send(frame(1, rest.clone())).await;
+        assert_eq!(status, 200, "{body:?}");
+        let falcon_created = created_events(&path);
+        let body = rest_create_instruction(Some("sub-caller".into()), None, None, rest.clone())
+            .expect("REST instruction");
+        let resp = server
+            .create_process_instance_impl(&body)
+            .await
+            .expect("create");
+        assert!(matches!(
+            resp,
+            crate::apis::process_instance::CreateProcessInstanceResponse::Status200_TheProcessInstanceWasCreated(_)
+        ));
+        let all = created_events(&path);
+        assert_eq!(all.len(), 2);
+        assert_eq!(falcon_created, all[..1], "FALCON create journaled");
+        assert_eq!(all[0], all[1], "FALCON and REST creates are identical");
+        match &all[0] {
+            Event::ProcessInstanceCreated {
+                tags, business_id, ..
+            } => {
+                assert_eq!(tags, &vec!["team:alpha".to_string()]);
+                assert_eq!(business_id.as_deref(), Some("order-42"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Rejected the same way as REST: a version-tag create is a 400.
+        let tagged = CreateInstanceRestFields {
+            process_definition_version_tag: Some("v1".into()),
+            ..Default::default()
+        };
+        let (status, body) = send(frame(2, tagged.clone())).await;
+        assert_eq!(status, 400);
+        let rest_body =
+            rest_create_instruction(Some("sub-caller".into()), None, None, tagged).expect("decode");
+        match server.create_process_instance_impl(&rest_body).await.expect("create") {
+            crate::apis::process_instance::CreateProcessInstanceResponse::Status400_TheProvidedDataIsNotValid(p) => {
+                assert_eq!(body, Some(Value::String(p.detail)));
+            }
+            other => panic!("REST answered {other:?}"),
+        }
+
+        // A malformed REST field is a 400, not silently ignored.
+        let bad = CreateInstanceRestFields {
+            start_instructions: Some(vec![Value::String("not-an-object".into())]),
+            ..Default::default()
+        };
+        let (status, _) = send(frame(3, bad)).await;
+        assert_eq!(status, 400);
+        assert_eq!(created_events(&path).len(), 2, "nothing else created");
+    }
+
+    /// A frame with no REST-only field keeps the stream fast path, and the
+    /// fields round-trip on the wire under their REST names.
+    #[test]
+    fn create_instance_rest_fields_use_rest_wire_names() {
+        let frame: ClientFrame = serde_json::from_value(serde_json::json!({
+            "type": "createInstance",
+            "corr": 1,
+            "processDefinitionId": "p",
+            "businessId": "b",
+            "operationReference": 3,
+            "processDefinitionVersion": 2,
+            "processDefinitionVersionTag": "t",
+            "tags": ["x"],
+            "tenantId": "<default>",
+            "startInstructions": [{"elementId": "a"}],
+            "runtimeInstructions": [],
+        }))
+        .expect("decode");
+        let ClientFrame::CreateInstance { rest, .. } = frame else {
+            panic!("not a create");
+        };
+        assert!(!rest.is_empty());
+        assert_eq!(rest.business_id.as_deref(), Some("b"));
+        assert_eq!(rest.operation_reference, Some(3));
+        assert_eq!(rest.process_definition_version, Some(2));
+        assert_eq!(rest.process_definition_version_tag.as_deref(), Some("t"));
+        assert_eq!(rest.tenant_id.as_deref(), Some("<default>"));
+        assert_eq!(rest.runtime_instructions, Some(vec![]));
+        let plain: ClientFrame = serde_json::from_value(serde_json::json!({
+            "type": "createInstance", "corr": 1, "processDefinitionId": "p"
+        }))
+        .expect("decode");
+        let ClientFrame::CreateInstance { rest, .. } = plain else {
+            panic!("not a create");
+        };
+        assert!(rest.is_empty());
     }
 
     fn test_connection(id: ConnId) -> (Arc<Connection>, mpsc::Receiver<ServerFrame>) {

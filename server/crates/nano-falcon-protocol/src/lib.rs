@@ -783,6 +783,48 @@ pub fn tenant_scope_admits(
     }
 }
 
+/// The REST `createProcessInstance` (`ProcessInstanceCreationInstruction`)
+/// fields a `createInstance` frame carries beyond the stream fast-path ones
+/// (#2619). A frame that sets any of them is decoded as the REST request and
+/// applied through the REST create path, so FALCON and REST share one
+/// behaviour; a frame that sets none keeps the stream fast path.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateInstanceRestFields {
+    /// Business id of the new instance (REST `businessId`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub business_id: Option<String>,
+    /// Caller operation reference stamped on every produced record (REST
+    /// `operationReference`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_reference: Option<i64>,
+    /// Definition version for a by-id create (REST `processDefinitionVersion`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_definition_version: Option<i32>,
+    /// Definition version tag (REST `processDefinitionVersionTag`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_definition_version_tag: Option<String>,
+    /// Instance tags (REST `tags`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    /// Tenant of the new instance (REST `tenantId`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
+    /// REST `startInstructions`, passed to the REST decoder verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_instructions: Option<Vec<Value>>,
+    /// REST `runtimeInstructions`, passed to the REST decoder verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_instructions: Option<Vec<Value>>,
+}
+
+impl CreateInstanceRestFields {
+    /// Whether no REST-only field is set (the stream fast path applies).
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Client → server frames.
 ///
 /// `Serialize` is derived so a node can act as a falcon *client* to its
@@ -837,6 +879,9 @@ pub enum ClientFrame {
         fetch_variables: Option<Vec<String>>,
         #[serde(default)]
         request_timeout: Option<i64>,
+        /// The remaining REST `createProcessInstance` fields (#2619).
+        #[serde(flatten)]
+        rest: CreateInstanceRestFields,
     },
     /// Complete an activated job (unmetered drain).
     #[serde(rename_all = "camelCase")]
