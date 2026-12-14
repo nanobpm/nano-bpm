@@ -716,7 +716,13 @@ export function scheduledPrTriggerViolations(name, text) {
   if (!doc || typeof doc !== 'object') return [];
   // YAML 1.2 keeps `on` a string key; `true` covers a YAML 1.1 decoder.
   const on = Object.hasOwn(doc, 'on') ? doc.on : doc[true];
-  if (!on || typeof on !== 'object' || Array.isArray(on)) return [];
+  // Sequence form (`on: [schedule, pull_request]`): pull_request is untyped.
+  if (Array.isArray(on)) {
+    return on.includes('schedule') && on.includes('pull_request')
+      ? [`${name}: scheduled suite runs on every PR push (pull_request has no types:)`]
+      : [];
+  }
+  if (!on || typeof on !== 'object') return [];
   if (!Object.hasOwn(on, 'schedule') || !Object.hasOwn(on, 'pull_request')) return [];
   const pr = on.pull_request;
   // Null (bare key) or a mapping without types: runs on every push.
@@ -724,7 +730,8 @@ export function scheduledPrTriggerViolations(name, text) {
   if (typeof pr !== 'object' || Array.isArray(pr)) {
     return [`${name}: scheduled suite pull_request must be a mapping with types:`];
   }
-  if (!Object.hasOwn(pr, 'types')) return [`${name}: scheduled suite runs on every PR push (pull_request has no types:)`];
+  // A missing, null or empty types list means GitHub's defaults (incl. synchronize).
+  if (!Object.hasOwn(pr, 'types') || pr.types === null || (Array.isArray(pr.types) && pr.types.length === 0)) return [`${name}: scheduled suite runs on every PR push (pull_request has no types:)`];
   const got = Array.isArray(pr.types) ? pr.types : [pr.types];
   const extra = got.filter((t) => !SCHEDULED_PR_TYPES.includes(t));
   return extra.length ? [`${name}: scheduled suite pull_request types include ${extra.join(', ')}`] : [];
@@ -756,6 +763,11 @@ test('scheduledPrTriggerViolations flags untyped and synchronize triggers', () =
   assert.equal(scheduledPrTriggerViolations('n', `"on":\n  "schedule":\n    - cron: '1'\n  "pull_request":\n    types:\n      - synchronize\n`).length, 1);
   assert.equal(scheduledPrTriggerViolations('o', `${sched}  pull_request:\n    types: synchronize\n`).length, 1);
   assert.equal(scheduledPrTriggerViolations('p', `${sched}  pull_request: [x]\n`).length, 1);
+  // Sequence form and empty/null types mean the default types (incl. synchronize).
+  assert.equal(scheduledPrTriggerViolations('q', 'on: [schedule, pull_request]\n').length, 1);
+  assert.deepEqual(scheduledPrTriggerViolations('q2', 'on: [schedule, push]\n'), []);
+  assert.equal(scheduledPrTriggerViolations('r', `${sched}  pull_request:\n    types: []\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('s', `${sched}  pull_request:\n    types:\n`).length, 1);
   // Comments on the `on:` line or unindented between keys must not bypass (#3068).
   assert.equal(scheduledPrTriggerViolations('i', `on: # nightly\n  schedule:\n    - cron: '1 2 * * *'\n  pull_request:\n    types: [opened, synchronize]\n`).length, 1);
   assert.equal(scheduledPrTriggerViolations('j', `on:\n  schedule:\n    - cron: '1 2 * * *'\n# note\n  pull_request:\n    types: [opened, synchronize]\n`).length, 1);
