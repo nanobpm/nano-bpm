@@ -888,6 +888,9 @@ jobs:
           retention-days: 14
 
   engine-wasm-read-model:
+    # REQUIRED merge gate (#3086): the only run of the read-model search-parity
+    # tests. Every ci.yml job must be in AGENTS.md's merge-protocol
+    # requiredChecks or optionalChecks (console/scripts/merge-gates.test.mjs).
     name: engine-wasm (read-model wasm32 type-check)
     runs-on: ubuntu-24.04
     needs: changes
