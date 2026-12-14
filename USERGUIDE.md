@@ -758,8 +758,10 @@ deleted. While any member lacks the capability:
 
 - identity deletes (and membership removals) are refused with HTTP 503,
   naming the members that still need upgrading; retry after the upgrade;
-- the background identity sync is not sent to the older members, so they
-  receive identity state only after they are upgraded.
+- without Raft, the background identity sync is paused for every member
+  (an unstamped copy that arrives late could overwrite a newer change), and
+  the startup seed never carries identity state; members converge once every
+  member is upgraded and the next identity change is made.
 
 Creates and updates still work during the upgrade.
 

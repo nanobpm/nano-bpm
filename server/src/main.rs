@@ -3828,6 +3828,20 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
     seeded
 }
 
+/// The startup seed a node broadcasts to its PEERS (#2805). Under Raft it is
+/// the whole replication seed. Without Raft identity records are left out:
+/// an out-of-log seed is unguarded by the pump's ordering and may land
+/// after a later change, so identity reaches peers only through the
+/// guarded identity pump ([`ServerImpl::deliver_identity_sync`]).
+fn peer_seed_events(state: &nanobpmn_engine_core::State, raft: bool) -> Vec<Event> {
+    let mut events = deployment_replication_events_from_state(state);
+    if !raft {
+        let identity = identity_sync_events(state).len();
+        events.truncate(events.len().saturating_sub(identity));
+    }
+    events
+}
+
 /// Partition 0's whole identity state as the install records that bring
 /// another partition to it (empty while identity was never used): the
 /// single derivation shared by the startup seed and the non-Raft identity
@@ -24562,15 +24576,18 @@ impl ServerImpl {
             }
             let link = self.peers.link(node).await.map_err(|e| e.to_string())?;
             used = Some(link.clone());
-            // #2805 (fail closed): a legacy peer has no revision guard, so a
-            // delayed unstamped sync could resurrect a deleted identity or
-            // permission there; it is not synced until it is upgraded.
+            // #2805 (fail closed): only a stamped snapshot is sent, and only
+            // to a peer that guards installs by revision. An unstamped one
+            // (mixed-version cluster) installs at revision 0, so a timed-out
+            // copy landing late could overwrite a newer change on ANY peer;
+            // identity waits until every peer is upgraded and stamping starts.
             if !identity_sync_peer_allowed(
+                revision_required,
                 link.supports(nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION),
             ) {
                 return Err(format!(
-                    "identity sync to node {node} refused: it lacks identity-revision-v1; \
-                     upgrade it to receive identity state"
+                    "identity sync to node {node} refused: the snapshot is unstamped or the \
+                     peer lacks identity-revision-v1; upgrade every peer to sync identity state"
                 ));
             }
             let reply = match link.install_deployment(events, None).await {
@@ -24633,7 +24650,7 @@ impl ServerImpl {
                 .deploy_partition()
                 .with(|journal| {
                     (
-                        deployment_replication_events(journal),
+                        peer_seed_events(journal.engine().state(), raft_enabled()),
                         journal.engine().identity_revision_required(),
                     )
                 })
@@ -41998,9 +42015,11 @@ fn identity_stamp_kernel(
 }
 
 /// Whether a non-Raft identity sync may be sent to a peer (#2805, fail
-/// closed): only one that guards installs by revision.
-fn identity_sync_peer_allowed(peer_supports_revisions: bool) -> bool {
-    peer_supports_revisions
+/// closed): only a STAMPED snapshot (an unstamped one installs at revision 0,
+/// so a timed-out copy landing late on any receiver could overwrite a newer
+/// change) and only to a peer that guards installs by revision.
+fn identity_sync_peer_allowed(snapshot_stamped: bool, peer_supports_revisions: bool) -> bool {
+    snapshot_stamped && peer_supports_revisions
 }
 
 /// Whether `command` removes identity state (a delete, or a membership
@@ -42078,8 +42097,30 @@ mod identity_stamp_kernel_tests {
             identity_stamp_kernel(true, Some(false), true, true),
             Ok(true)
         );
-        assert!(!super::identity_sync_peer_allowed(false));
-        assert!(super::identity_sync_peer_allowed(true));
+        assert!(!super::identity_sync_peer_allowed(true, false));
+        assert!(!super::identity_sync_peer_allowed(false, true));
+        assert!(!super::identity_sync_peer_allowed(false, false));
+        assert!(super::identity_sync_peer_allowed(true, true));
+    }
+
+    /// #2805: without Raft the peer startup seed carries no identity record
+    /// (delivery is left to the guarded pump); under Raft it keeps them.
+    #[test]
+    fn peer_seed_excludes_identity_without_raft() {
+        let state = nanobpmn_engine_core::State {
+            staged_identity_ever_used: true,
+            ..Default::default()
+        };
+        let identity = super::identity_sync_events(&state);
+        assert!(!identity.is_empty(), "test needs identity records");
+        let is_identity = |e: &super::Event| matches!(e, super::Event::IdentityChanged { .. });
+        let without = super::peer_seed_events(&state, false);
+        assert!(!without.iter().any(is_identity));
+        assert_eq!(
+            without.len() + identity.len(),
+            super::deployment_replication_events_from_state(&state).len()
+        );
+        assert!(super::peer_seed_events(&state, true).iter().any(is_identity));
     }
 
     #[test]
