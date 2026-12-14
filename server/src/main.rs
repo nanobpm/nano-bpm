@@ -3902,8 +3902,34 @@ mod identity_sync_backoff_tests {
     }
 }
 
-/// Bounds one identity redelivery to one peer (#2805). The dial runs
-/// outside `deploy_pipeline`, so this bounds only the pump's own pass.
+/// Whether a peer's reply to an identity redelivery acknowledges it
+/// (#2805): only a 200 install does. Any other status (e.g. 503 from a
+/// fenced partition or a non-durable install) keeps the peer pending.
+fn identity_sync_reply_outcome(status: u16) -> Result<(), String> {
+    if status == 200 {
+        Ok(())
+    } else {
+        Err(format!(
+            "peer rejected identity install with status {status}"
+        ))
+    }
+}
+
+#[cfg(test)]
+mod identity_sync_reply_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_200_install_acknowledges() {
+        assert!(identity_sync_reply_outcome(200).is_ok());
+        for status in [400, 409, 500, 503] {
+            assert!(identity_sync_reply_outcome(status).is_err(), "{status}");
+        }
+    }
+}
+
+/// Bounds one identity redelivery to one peer (#2805), including how long
+/// a mixed-version dial may hold `deploy_pipeline`.
 const IDENTITY_SYNC_ATTEMPT_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Inline passes of the per-partition resource-deletion fan-out (#1954)
@@ -24426,10 +24452,10 @@ impl ServerImpl {
 
     /// One bounded delivery of partition 0's current identity state to
     /// `node` (#2805). The state is snapshotted under `deploy_pipeline`
-    /// (ordered with every live copy), but the lock is released before the
-    /// dial, so an unreachable peer never stalls deploys, suspensions or
-    /// identity commands; a stale sync landing after a newer copy is a
-    /// no-op on the receiver (revision guard, #2803). `Ok` when acknowledged or
+    /// (ordered with every live copy). Once revisions are required the lock
+    /// is released before the dial, so an unreachable peer never stalls
+    /// deploys; a stale sync landing after a newer copy is a no-op on the
+    /// receiver (revision guard, #2803). Otherwise the dial stays ordered. `Ok` when acknowledged or
     /// when nothing is owed (identity unused, partition 0 not local, or
     /// deployments now go through Raft, whose logs reconcile instead).
     async fn deliver_identity_sync(&self, node: u32) -> Result<(), String> {
@@ -24449,10 +24475,20 @@ impl ServerImpl {
                 )
             })
             .await;
-        drop(_serial);
         if events.is_empty() {
             return Ok(());
         }
+        // Release the lock before the dial only when every peer guards
+        // installs by revision (#2803), so a late stale sync is a no-op. In
+        // mixed-version mode an unstamped peer would accept it and restore a
+        // deleted identity, so the dial stays ordered under the lock there
+        // (bounded by `IDENTITY_SYNC_ATTEMPT_LIMIT`).
+        let _serial = if revision_required {
+            drop(_serial);
+            None
+        } else {
+            Some(_serial)
+        };
         let attempt = async {
             // #2803: a peer that would decode revisions away is refused by
             // the dial itself once the requirement is latched.
@@ -24462,10 +24498,11 @@ impl ServerImpl {
                     .await;
             }
             let link = self.peers.link(node).await.map_err(|e| e.to_string())?;
-            link.install_deployment(events, None)
+            let reply = link
+                .install_deployment(events, None)
                 .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+            identity_sync_reply_outcome(reply.status)
         };
         match tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, attempt).await {
             Ok(outcome) => outcome,
