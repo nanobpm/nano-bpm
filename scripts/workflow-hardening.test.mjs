@@ -13,6 +13,8 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { parse as parseYaml } from 'yaml';
+
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const workflowsDir = join(root, '.github', 'workflows');
 const actionsDir = join(root, '.github', 'actions');
@@ -703,31 +705,27 @@ export const SCHEDULED_PR_TYPES = ['opened', 'reopened', 'ready_for_review'];
 
 /** Violations of the scheduled-suite PR trigger rule in one workflow text. */
 export function scheduledPrTriggerViolations(name, text) {
-  // Strip YAML comments first (whole-line and ` #` trailing) so no comment
-  // placement — `on: # x`, an unindented comment inside the block — can
-  // truncate or hide the trigger block. Fail closed on comment layout.
-  const clean = text
-    .split('\n')
-    .filter((l) => !/^[ \t]*#/.test(l))
-    .map((l) => l.replace(/[ \t]+#.*$/, ''))
-    .join('\n');
-  const on = clean.match(/^["']?on["']?:[ \t]*\n((?:[ \t]+.*\n|[ \t]*\n)*)/m);
-  if (!on) return [];
-  const block = on[1];
-  if (!/^  schedule:/m.test(block)) return [];
-  // Fail closed: any `pull_request` key that is not a plain block mapping
-  // (inline `{}` / `{types: [...]}` flow form, a scalar) is rejected rather
-  // than read as absent. A trailing comment on the key line is allowed.
-  const decl = block.match(/^  pull_request:(.*)\n/m);
-  if (!decl) return [];
-  if (!/^[ \t]*(#.*)?$/.test(decl[1])) {
-    return [`${name}: scheduled suite pull_request must be a block mapping with types: (inline form unsupported)`];
+  // Decode with the real YAML parser so no indentation, quoting or comment
+  // layout can hide the trigger (#3068). A parse failure fails closed.
+  let doc;
+  try {
+    doc = parseYaml(text);
+  } catch (e) {
+    return [`${name}: workflow is not valid YAML (${e.message})`];
   }
-  const pr = block.match(/^  pull_request:[ \t]*(?:#.*)?\n((?:    .*\n|[ \t]*#.*\n|\n)*)/m);
-  if (!pr) return [];
-  const types = pr[1].match(/^    types:\s*\[([^\]]*)\]/m);
-  if (!types) return [`${name}: scheduled suite runs on every PR push (pull_request has no types:)`];
-  const got = types[1].split(',').map((s) => s.trim()).filter(Boolean);
+  if (!doc || typeof doc !== 'object') return [];
+  // YAML 1.2 keeps `on` a string key; `true` covers a YAML 1.1 decoder.
+  const on = Object.hasOwn(doc, 'on') ? doc.on : doc[true];
+  if (!on || typeof on !== 'object' || Array.isArray(on)) return [];
+  if (!Object.hasOwn(on, 'schedule') || !Object.hasOwn(on, 'pull_request')) return [];
+  const pr = on.pull_request;
+  // Null (bare key) or a mapping without types: runs on every push.
+  if (pr === null || pr === undefined) return [`${name}: scheduled suite runs on every PR push (pull_request has no types:)`];
+  if (typeof pr !== 'object' || Array.isArray(pr)) {
+    return [`${name}: scheduled suite pull_request must be a mapping with types:`];
+  }
+  if (!Object.hasOwn(pr, 'types')) return [`${name}: scheduled suite runs on every PR push (pull_request has no types:)`];
+  const got = Array.isArray(pr.types) ? pr.types : [pr.types];
   const extra = got.filter((t) => !SCHEDULED_PR_TYPES.includes(t));
   return extra.length ? [`${name}: scheduled suite pull_request types include ${extra.join(', ')}`] : [];
 }
@@ -751,7 +749,13 @@ test('scheduledPrTriggerViolations flags untyped and synchronize triggers', () =
   // Inline flow forms are rejected, not treated as absent.
   assert.equal(scheduledPrTriggerViolations('f', `${sched}  pull_request: {}\npermissions: {}\n`).length, 1);
   assert.equal(scheduledPrTriggerViolations('g', `${sched}  pull_request: {types: [opened, synchronize]}\n`).length, 1);
-  assert.equal(scheduledPrTriggerViolations('h', `${sched}  pull_request: {types: [opened]}\n`).length, 1);
+  assert.deepEqual(scheduledPrTriggerViolations('h', `${sched}  pull_request: {types: [opened]}\n`), []);
+  // Any valid YAML layout must be seen: deeper indentation, quoted keys, block-list types.
+  assert.equal(scheduledPrTriggerViolations('l', "on:\n    schedule:\n        - cron: '1 2 * * *'\n    pull_request:\n        paths: ['x']\n").length, 1);
+  assert.equal(scheduledPrTriggerViolations('m', `${sched}  'pull_request':\n    paths: ['x']\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('n', `"on":\n  "schedule":\n    - cron: '1'\n  "pull_request":\n    types:\n      - synchronize\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('o', `${sched}  pull_request:\n    types: synchronize\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('p', `${sched}  pull_request: [x]\n`).length, 1);
   // Comments on the `on:` line or unindented between keys must not bypass (#3068).
   assert.equal(scheduledPrTriggerViolations('i', `on: # nightly\n  schedule:\n    - cron: '1 2 * * *'\n  pull_request:\n    types: [opened, synchronize]\n`).length, 1);
   assert.equal(scheduledPrTriggerViolations('j', `on:\n  schedule:\n    - cron: '1 2 * * *'\n# note\n  pull_request:\n    types: [opened, synchronize]\n`).length, 1);
