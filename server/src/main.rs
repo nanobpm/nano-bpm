@@ -11781,7 +11781,7 @@ impl ServerImpl {
     /// Health of the default physical tenant (Zeebe `getStatus`, #2863): 204
     /// when at least one partition has a leader that can commit, else 503.
     /// The decision is [`cluster_status_up_decision`] over every configured
-    /// partition's locally hosted Raft group, classified by
+    /// partition, classified by
     /// [`PartitionLeaderHealth`]. A known leader never counts on its own:
     /// openraft keeps a leader that lost its quorum in `Leader` state, and it
     /// keeps heartbeating the followers it still reaches, so neither the
@@ -11789,7 +11789,9 @@ impl ServerImpl {
     /// review). A group this node LEADS counts once a local quorum round-trip
     /// (`ensure_linearizable`) confirms a live majority; a group this node
     /// FOLLOWS counts once its leader answers the same check over the
-    /// `ConfirmLeaderQuorum` peer probe. All probes run concurrently under ONE
+    /// `ConfirmLeaderQuorum` peer probe. A partition this node does not host
+    /// is probed at each of its configured replicas (`replicas_of`), so the
+    /// answer does not depend on which gateway is asked. All probes run concurrently under ONE
     /// shared [`write_forward_timeout`] deadline, so a call is bounded by one
     /// forward timeout however many partitions are hosted, and the call returns
     /// 204 at the first confirmed probe (Camunda `StatusController`: UP once any
@@ -11799,12 +11801,33 @@ impl ServerImpl {
         let n = self.engine.topology().num_partitions;
         let me = u64::from(self.engine.topology().node_id);
         let mut hosted: Vec<PartitionLeaderHealth> = Vec::with_capacity(n as usize);
-        // (index into `hosted`, partition, leader node) of every group with a
-        // live leader; each must be quorum-confirmed before it counts.
+        // (index into `hosted`, partition, candidate leader node) of every
+        // hosted group with a live leader and every replica of an unhosted
+        // partition; each must be quorum-confirmed before it counts.
         let mut pending: Vec<(usize, u64, u64)> = Vec::new();
         for p in 0..n {
             let Some(part) = self.raft.get(p) else {
-                hosted.push(PartitionLeaderHealth::NotHosted);
+                // Not hosted here: the tenant-wide contract is "any partition
+                // has a healthy leader", so ask the partition's configured
+                // replicas. Only the one that leads with a live majority
+                // answers 200; the rest (followers, down nodes) leave it
+                // unconfirmed (#2925 review).
+                let remote: Vec<u64> = self
+                    .engine
+                    .topology()
+                    .replicas_of(p)
+                    .into_iter()
+                    .map(u64::from)
+                    .filter(|&r| r != me)
+                    .collect();
+                if remote.is_empty() {
+                    hosted.push(PartitionLeaderHealth::NotHosted);
+                } else {
+                    for r in remote {
+                        pending.push((hosted.len(), p, r));
+                    }
+                    hosted.push(PartitionLeaderHealth::LeaderUnconfirmed);
+                }
                 continue;
             };
             let leader = live_current_leader(&part.raft.metrics().borrow());
@@ -38200,6 +38223,7 @@ async fn main() {
     // touching dispatch.
     // Built before `server` is moved into the REST router below.
     let mcp_server = server.clone();
+    let alias_server = server.clone();
     // The console's read-only MCP processes view (issue #1612) reads the same
     // tool catalog the `/mcp/processes` server lists.
     #[cfg(feature = "console")]
@@ -38208,6 +38232,7 @@ async fn main() {
     let mut app =
         nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), RestCaller>(server)
             .merge(cs_router)
+            .merge(default_tenant_public_alias_router(alias_server))
             .route(
                 "/debug/raft",
                 axum::routing::get(move || {
@@ -41258,6 +41283,47 @@ fn msg_sub_type_str(e: &MsgSubEntry) -> String {
 }
 
 /// The license Nano reports: a Camunda cluster without a license key.
+/// The default-physical-tenant aliases of the public routes
+/// (`security_gate::PUBLIC_API_ROUTES`): `GET /physical-tenants/default/v2/status`
+/// and `.../v2/license` answer exactly like their unprefixed `/v2` twins
+/// (`spec/cluster.yaml` getStatus). The generated router only mounts the `/v2`
+/// prefix, so without these the security gate's alias exemption would guard a
+/// 404 (#2925 review). Both delegate to the same `*_impl` as the `/v2` route.
+fn default_tenant_public_alias_router(server: ServerImpl) -> axum::Router {
+    use axum::response::IntoResponse;
+    let status_server = server.clone();
+    axum::Router::new()
+        .route(
+            "/physical-tenants/default/v2/status",
+            axum::routing::get(move || {
+                let srv = status_server.clone();
+                async move {
+                    use apis::cluster::GetStatusResponse as Resp;
+                    match srv.get_status_impl().await {
+                        Ok(Resp::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader) => {
+                            axum::http::StatusCode::NO_CONTENT
+                        }
+                        _ => axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                    }
+                }
+            }),
+        )
+        .route(
+            "/physical-tenants/default/v2/license",
+            axum::routing::get(move || {
+                let srv = server.clone();
+                async move {
+                    match srv.get_license_impl().await {
+                        Ok(apis::license::GetLicenseResponse::Status200_ObtainsTheCurrentStatusOfTheCamundaLicense(body)) => {
+                            axum::Json(body).into_response()
+                        }
+                        _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    }
+                }
+            }),
+        )
+}
+
 fn unlicensed_license_response() -> models::LicenseResponse {
     models::LicenseResponse {
         valid_license: false,

@@ -24701,6 +24701,153 @@ async fn message_subscription_statistics_group_open_subscriptions_by_definition(
     ));
 }
 
+/// #2925 review: the statistics kernel counts every subscription row but only
+/// DISTINCT non-null instance keys. Repeated instance keys (two catch events of
+/// one instance) and definition-scoped START_EVENT rows without an instance
+/// (the inbound-connector case) must not inflate the instance count.
+#[test]
+fn message_subscription_statistics_count_distinct_instances_and_instance_less_rows() {
+    use crate::{MessageSubscriptionStatistics as S, message_subscription_statistics as stats};
+    let rows = vec![
+        (20, "b".to_string(), None),
+        (10, "a".to_string(), Some(7)),
+        (10, "a".to_string(), Some(7)),
+        (10, "a".to_string(), Some(8)),
+        (10, "a".to_string(), None),
+        (20, "b".to_string(), None),
+    ];
+    assert_eq!(
+        stats(rows),
+        vec![
+            S {
+                process_definition_key: 10,
+                process_definition_id: "a".into(),
+                subscriptions: 4,
+                instances: 2,
+            },
+            S {
+                process_definition_key: 20,
+                process_definition_id: "b".into(),
+                subscriptions: 2,
+                instances: 0,
+            },
+        ]
+    );
+    assert!(stats(Vec::new()).is_empty());
+}
+
+/// #2925 review: the default-physical-tenant aliases of the public routes are
+/// mounted (not just exempted by the security gate) and answer like `/v2`.
+#[tokio::test]
+async fn default_tenant_public_aliases_are_mounted() {
+    use tower::ServiceExt;
+    let app = crate::default_tenant_public_alias_router(ServerImpl::default());
+    let get = |path: &str| {
+        axum::http::Request::builder()
+            .uri(path)
+            .body(axum::body::Body::empty())
+            .expect("request")
+    };
+    let status = app
+        .clone()
+        .oneshot(get("/physical-tenants/default/v2/status"))
+        .await
+        .expect("status");
+    assert_eq!(status.status(), axum::http::StatusCode::NO_CONTENT);
+    let license = app
+        .clone()
+        .oneshot(get("/physical-tenants/default/v2/license"))
+        .await
+        .expect("license");
+    assert_eq!(license.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(license.into_body(), 1 << 16)
+        .await
+        .expect("body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(json["licenseType"], "unknown");
+    let other = app
+        .oneshot(get("/physical-tenants/other/v2/status"))
+        .await
+        .expect("other");
+    assert_eq!(other.status(), axum::http::StatusCode::NOT_FOUND);
+}
+
+/// #2925 review: tenant status is "any partition has a healthy leader",
+/// whichever gateway is asked. Two nodes, two partitions, RF=1: once node 0's
+/// own partition stops, node 0 must still report UP because node 1's
+/// partition (which node 0 does not host) has a quorum-backed leader.
+#[tokio::test]
+async fn status_probes_replicas_of_unhosted_partitions() {
+    let mut listeners = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..2 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind node");
+        peers.push(crate::test_peer_url::peer_url(
+            l.local_addr().expect("addr").port(),
+        ));
+        listeners.push(l);
+    }
+    let nodes: Vec<_> = (0..2u32)
+        .map(|node_id| {
+            let topology = cluster::Topology {
+                node_id,
+                peers: peers.clone(),
+                num_partitions: 2,
+                replication_factor: 1,
+            };
+            let journals: Vec<Journal> = topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect();
+            build_server_in_memory(journals, topology)
+        })
+        .collect();
+    for (server, listener) in nodes.iter().cloned().zip(listeners) {
+        let registry = falcon::Registry::new();
+        falcon::spawn_dispatcher(server.clone(), registry.clone());
+        let app = peer_facing_app(server.clone(), registry);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+    }
+    futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
+    let up = Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader);
+    for (i, node) in nodes.iter().enumerate() {
+        let mut healthy = false;
+        for _ in 0..200 {
+            if node.get_status_impl().await == up {
+                healthy = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(healthy, "node {i} is UP while both partitions lead");
+    }
+    // Stop node 0's only hosted group (partition 0).
+    for p in 0..2u64 {
+        if let Some(part) = nodes[0].raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        assert_eq!(
+            node.get_status_impl().await,
+            up,
+            "node {i}: partition 1 still has a healthy leader, so the tenant is UP"
+        );
+    }
+    for node in &nodes {
+        for p in 0..2u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
 /// #2925 review: `getStatus` reads live Raft leadership, not static topology,
 /// and a leader without a quorum never counts as healthy.
 #[test]
