@@ -3902,6 +3902,18 @@ mod identity_sync_backoff_tests {
     }
 }
 
+/// Whether a failed identity install proves the used link's socket is dead or
+/// stalled, so it must be retired and the next pass redials (#2805 review).
+/// `NotSent` never reached the socket (lane down or queue admission failed),
+/// so it says nothing about the socket itself.
+fn identity_sync_retires_link(error: &nano_server_raft::peer::PeerError) -> bool {
+    use nano_server_raft::peer::PeerError;
+    match error {
+        PeerError::Timeout | PeerError::Closed => true,
+        PeerError::Connect(_) | PeerError::NotSent => false,
+    }
+}
+
 /// Whether a peer's reply to an identity redelivery acknowledges it
 /// (#2805): only a 200 install does. Any other status (e.g. 503 from a
 /// fenced partition or a non-durable install) keeps the peer pending.
@@ -3925,6 +3937,15 @@ mod identity_sync_reply_tests {
         for status in [400, 409, 500, 503] {
             assert!(identity_sync_reply_outcome(status).is_err(), "{status}");
         }
+    }
+
+    #[test]
+    fn only_a_dead_or_stalled_socket_retires_the_link() {
+        use nano_server_raft::peer::PeerError;
+        assert!(identity_sync_retires_link(&PeerError::Timeout));
+        assert!(identity_sync_retires_link(&PeerError::Closed));
+        assert!(!identity_sync_retires_link(&PeerError::NotSent));
+        assert!(!identity_sync_retires_link(&PeerError::Connect("x".into())));
     }
 }
 
@@ -24466,15 +24487,26 @@ impl ServerImpl {
         let Some(handle) = self.engine_handle_for(0) else {
             return Ok(());
         };
-        let (events, revision_required) = handle
-            .with(|journal| {
-                let engine = journal.engine();
-                (
-                    identity_sync_events(engine.state()),
-                    engine.identity_revision_required(),
-                )
-            })
-            .await;
+        // Bounded and fallible: a stalled engine actor must not hold
+        // `deploy_pipeline` indefinitely, and a dead one must fail this pass
+        // (the pump retries) rather than panic and end the only pump.
+        let read = handle.try_with(|journal| {
+            let engine = journal.engine();
+            (
+                identity_sync_events(engine.state()),
+                engine.identity_revision_required(),
+            )
+        });
+        let (events, revision_required) =
+            match tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, read).await {
+                Ok(Some(snapshot)) => snapshot,
+                Ok(None) => return Err("partition 0 engine actor is not running".to_string()),
+                Err(_) => {
+                    return Err(format!(
+                        "identity snapshot read timed out after {IDENTITY_SYNC_ATTEMPT_LIMIT:?}"
+                    ));
+                }
+            };
         if events.is_empty() {
             return Ok(());
         }
@@ -24489,6 +24521,11 @@ impl ServerImpl {
         } else {
             Some(_serial)
         };
+        // The link this attempt used, so a transport error or an outer
+        // timeout retires exactly it (`drop_link_if_same`, as
+        // `forward_route_subscription` does): a connected-but-stalled link left
+        // cached would be reused by every retry and never converge.
+        let mut used: Option<nano_server_raft::peer::PeerLink> = None;
         let attempt = async {
             // #2803: a peer that would decode revisions away is refused by
             // the dial itself once the requirement is latched.
@@ -24498,15 +24535,27 @@ impl ServerImpl {
                     .await;
             }
             let link = self.peers.link(node).await.map_err(|e| e.to_string())?;
-            let reply = link
-                .install_deployment(events, None)
-                .await
-                .map_err(|e| e.to_string())?;
+            used = Some(link.clone());
+            let reply = match link.install_deployment(events, None).await {
+                Ok(reply) => reply,
+                Err(e) => {
+                    if identity_sync_retires_link(&e) {
+                        self.peers.drop_link_if_same(node, &link).await;
+                    }
+                    return Err(e.to_string());
+                }
+            };
             identity_sync_reply_outcome(reply.status)
         };
-        match tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, attempt).await {
+        let outcome = tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, attempt).await;
+        match outcome {
             Ok(outcome) => outcome,
-            Err(_) => Err(format!("timed out after {IDENTITY_SYNC_ATTEMPT_LIMIT:?}")),
+            Err(_) => {
+                if let Some(link) = used.as_ref() {
+                    self.peers.drop_link_if_same(node, link).await;
+                }
+                Err(format!("timed out after {IDENTITY_SYNC_ATTEMPT_LIMIT:?}"))
+            }
         }
     }
 
