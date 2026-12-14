@@ -4623,6 +4623,23 @@ impl ReadStore {
         Ok(pending || start_pending)
     }
 
+    /// Restores the process definitions an adopted snapshot retains (#2589
+    /// review), and nothing else: no deletions, tombstones or runtime rows.
+    /// Boot calls it before replaying the journal interval below an adoption's
+    /// fence, so an event in that interval referencing a snapshot-only
+    /// deployment (a migration to it, an instance of it) finds its target
+    /// definition even when the shard was reset since the adoption.
+    pub fn restore_definition_prerequisites(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> rusqlite::Result<()> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        project_process_definitions(&tx, state)?;
+        tx.commit()
+    }
+
     /// Rebuilds this (reset) shard's rows from a boot engine [`State`] snapshot,
     /// WITHOUT advancing `exported_position` — the caller then plants the cursor
     /// at the absolute event count this `State` already reflects (typically
@@ -7748,32 +7765,15 @@ fn reconcile_incidents_and_message_waits(
     Ok(())
 }
 
-fn project_engine_state(
+/// Upserts every process definition `state` retains, with its element
+/// metadata (#2589 review). Upsert-only: it never deletes a row nor touches
+/// runtime rows, so it can restore an adopted snapshot's definition
+/// prerequisites ahead of the journal events that reference them.
+fn project_process_definitions(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
-    now_ms: u64,
 ) -> rusqlite::Result<()> {
-    // 0) Deletion tombstones (#2278), so a deploy record replayed after the
-    //    reseed cannot resurrect a version the engine already deleted.
-    insert_deletion_tombstones(tx, state)?;
-    // 0b) A marker-published unit still staging (#2423): its records project
-    //     on the commit marker the journal tail may still carry. The snapshot's
-    //     buffer is the whole unit, so it REPLACES any rows this store already
-    //     staged from earlier batches: keeping them would collide with the
-    //     snapshot's `(unit, seq, idx)` keys (silently ignored) and project the
-    //     earlier batches twice. Cleared even when not marked, so stale rows
-    //     never survive a reseed.
-    tx.cexecute("DELETE FROM staged_deployment_install", [])?;
-    if state.staged_deployment_install_marked {
-        stage_install_records(
-            tx,
-            state.staged_deployment_install_unit,
-            state.staged_deployment_install_seq,
-            &state.staged_deployment_install,
-        )?;
-    }
-    // 1) Process definitions + their element metadata. `state.process_versions`
-    //    retains EVERY deployed version keyed by process-definition key, while
+    // `state.process_versions` retains EVERY deployed version keyed by process-definition key, while
     //    `state.processes` is only the latest-by-id index over it. Project the
     //    full version-retention map so superseded definitions survive a
     //    compaction-floor recovery — matching the read model's "every version is
@@ -7819,6 +7819,35 @@ fn project_engine_state(
             )?;
         }
     }
+    Ok(())
+}
+
+fn project_engine_state(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    now_ms: u64,
+) -> rusqlite::Result<()> {
+    // 0) Deletion tombstones (#2278), so a deploy record replayed after the
+    //    reseed cannot resurrect a version the engine already deleted.
+    insert_deletion_tombstones(tx, state)?;
+    // 0b) A marker-published unit still staging (#2423): its records project
+    //     on the commit marker the journal tail may still carry. The snapshot's
+    //     buffer is the whole unit, so it REPLACES any rows this store already
+    //     staged from earlier batches: keeping them would collide with the
+    //     snapshot's `(unit, seq, idx)` keys (silently ignored) and project the
+    //     earlier batches twice. Cleared even when not marked, so stale rows
+    //     never survive a reseed.
+    tx.cexecute("DELETE FROM staged_deployment_install", [])?;
+    if state.staged_deployment_install_marked {
+        stage_install_records(
+            tx,
+            state.staged_deployment_install_unit,
+            state.staged_deployment_install_seq,
+            &state.staged_deployment_install,
+        )?;
+    }
+    // 1) Process definitions + their element metadata.
+    project_process_definitions(tx, state)?;
 
     // 2) Decision requirements graphs (before decisions: the decision row's
     //    denormalized DRG identity is resolved from this table).

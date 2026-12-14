@@ -4178,11 +4178,14 @@ pub fn mark_reseed_pending(
     // generation one past every marker of this partition still on disk. Both
     // survive a restart and neither depends on the wall clock, so a clock
     // stepping backwards can never reorder two adoptions.
-    let generation = pending_reseed_entries(dir, partition)?
-        .last()
-        .map_or(0, |(_, g, _)| g.saturating_add(1));
+    // Surviving `.based` sidecars count too (#2589 review): a crash between
+    // removing a marker and its sidecar leaves a confirmation behind, and a
+    // new marker reusing that name would look checkpointed prematurely.
+    let generation = next_reseed_generation(dir, partition)?;
     let name = format!("{RESEED_PENDING_PREFIX}{partition}-{fence:020}-{generation:020}");
     let path = dir.join(&name);
+    // Defence in depth: never inherit a confirmation for this pathname.
+    remove_if_present(&based_path(&path))?;
     let tmp = dir.join(format!(".{name}.tmp"));
     let written = (|| {
         let file = fs::File::create(&tmp)?;
@@ -4275,6 +4278,34 @@ fn pending_reseed_entries(dir: &Path, partition: u64) -> io::Result<Vec<(u64, u6
     }
     found.sort_by_key(|(fence, generation, _)| (*generation, *fence));
     Ok(found)
+}
+
+/// The generation for `partition`'s next marker (#2589 review): one past the
+/// highest generation any marker OR leftover `.based` sidecar of the partition
+/// still on disk carries, so a fresh marker never reuses a pathname whose
+/// orphaned confirmation survived a crash.
+fn next_reseed_generation(dir: &Path, partition: u64) -> io::Result<u64> {
+    let prefix = format!("{RESEED_PENDING_PREFIX}{partition}-");
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut next = 0u64;
+    for entry in entries {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let rest = rest.strip_suffix(RESEED_BASED_SUFFIX).unwrap_or(rest);
+        let Some((fence, generation)) = rest.split_once('-') else {
+            continue;
+        };
+        if let (Ok(_), Ok(generation)) = (fence.parse::<u64>(), generation.parse::<u64>()) {
+            next = next.max(generation.saturating_add(1));
+        }
+    }
+    Ok(next)
 }
 
 /// Reads the adopted state and fence a pending marker carries (#2589). An
@@ -4409,6 +4440,15 @@ pub fn restore_pending_reseeds_before_tail(
         let from = cursor.max(floor);
         let to = marker.fence.min(end);
         if from == cursor && from < to {
+            // #2589 review: an event in the interval may reference a
+            // deployment only an earlier adoption supplied (a migration to
+            // it); after a shard reset that definition exists nowhere but in
+            // this marker's state. Restore the definitions first -- upserts
+            // only, so no snapshot deletion or runtime row lands before its
+            // adoption boundary.
+            shard
+                .restore_definition_prerequisites(&marker.state)
+                .map_err(io::Error::other)?;
             let lo = usize::try_from(from - floor).map_err(io::Error::other)?;
             let hi = usize::try_from(to - floor).map_err(io::Error::other)?;
             shard.export(&surviving[lo..hi]).map_err(io::Error::other)?;
@@ -8302,6 +8342,85 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), n, "no duplicate element instance rows");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589 review: the journal interval below a marker's fence is replayed
+    /// before the marker's state is reconciled. When the shard was reset after
+    /// an earlier adoption supplied a snapshot-only deployment, a migration to
+    /// it in that interval must still find its target definition: boot restores
+    /// the marker's definitions first instead of failing.
+    #[test]
+    fn boot_replays_a_migration_to_a_snapshot_only_definition() {
+        use nanobpmn_engine_core::{Command, ProcessInstanceState};
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-migrate-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let mut tail = journal_events(&mut leader, vec![Command::DeployProcess(demo())]);
+        // The target deployment reached this node only inside an earlier
+        // adopted snapshot (whose marker already cleared), and the shard was
+        // reset since: its deploy events are in no journal this boot reads.
+        let mut target_def = demo();
+        target_def.id = "demo-v2".into();
+        let _snapshot_only = journal_events(&mut leader, vec![Command::DeployProcess(target_def)]);
+        let target = leader.engine_state().processes["demo-v2"].key;
+        tail.extend(journal_events(
+            &mut leader,
+            vec![Command::create_instance("demo")],
+        ));
+        let instance = *leader.engine_state().instances.keys().next().unwrap();
+        tail.extend(journal_events(
+            &mut leader,
+            vec![Command::migrate_instance(
+                instance,
+                target,
+                vec![("work".into(), "work".into())],
+            )],
+        ));
+        let adopted = leader.engine_state().clone();
+        let marker = mark_reseed_pending(&dir, 0, tail.len() as u64, &adopted).unwrap();
+        confirm_reseed_based(&marker).unwrap();
+
+        let store = ReadStore::open(None).expect("read store");
+        let surviving: Vec<&Event> = tail.iter().collect();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+            .expect("the interval replays over the restored target definition");
+        assert_eq!(store.exported_position(), tail.len());
+        let row = store.process_instance(instance).expect("migrated instance");
+        assert_eq!(row.state, ProcessInstanceState::Active);
+        assert_eq!(row.process_definition_key, target.to_string());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589 review: a crash between removing a marker and its `.based`
+    /// sidecar leaves an orphaned confirmation. A later adoption at the same
+    /// fence must not reuse that pathname, or it would look checkpointed
+    /// before its adoption became the recovery base.
+    #[test]
+    fn a_new_marker_never_inherits_an_orphaned_confirmation() {
+        let dir = temp_dir("pending-reseed-orphan-based-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let state = nanobpmn_engine_core::State::default();
+        let first = mark_reseed_pending(&dir, 0, 7, &state).unwrap();
+        confirm_reseed_based(&first).unwrap();
+        // Crash mid-`remove_marker`: the marker is gone, its sidecar is not.
+        fs::remove_file(&first).unwrap();
+        assert!(based_path(&first).exists());
+        assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
+
+        let second = mark_reseed_pending(&dir, 0, 7, &state).unwrap();
+        assert_ne!(
+            second, first,
+            "the orphaned sidecar's generation is skipped"
+        );
+        assert!(
+            !reseed_is_based(&second),
+            "an unconfirmed adoption never looks checkpointed"
+        );
+        assert_eq!(pending_reseeds(&dir, 0).unwrap(), vec![second.clone()]);
         let _ = fs::remove_dir_all(&dir);
     }
 
