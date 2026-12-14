@@ -301,90 +301,190 @@ impl DirArchive {
     }
 }
 
-enum SealMsg {
-    Seal(PathBuf, Option<u64>),
-    Flush(std::sync::mpsc::Sender<()>),
+/// Upper bound on the memory held by pending seal requests. A request costs
+/// its segment path plus a fixed overhead (`seal_request_cost`). When
+/// sealing falls behind rotations and the backlog reaches this cap,
+/// [`Sealer::queue`] blocks the rotating writer until the sealer frees room
+/// (backpressure), so the backlog can never grow without bound.
+const SEAL_BACKLOG_MAX_BYTES: usize = 1 << 20;
+
+/// The memory one pending request for `seg` is accounted at.
+fn seal_request_cost(seg: &Path) -> usize {
+    seg.as_os_str()
+        .len()
+        .saturating_add(std::mem::size_of::<(PathBuf, Option<u64>)>())
+}
+
+/// The sealer's shared queue. Requests are coalesced per segment: a later
+/// request for a segment already pending supersedes it in place (its newer
+/// `expected` count wins), so repeated rotations of one segment hold one slot.
+#[derive(Default)]
+struct SealQueue {
+    pending: std::collections::VecDeque<(PathBuf, Option<u64>)>,
+    /// Sum of `seal_request_cost` over `pending`.
+    bytes: usize,
+    /// A seal is running on the sealer thread.
+    busy: bool,
+    /// The owner is dropping: abandon the backlog.
+    stop: bool,
+    /// The sealer thread is gone: nothing will drain the queue.
+    dead: bool,
+}
+
+struct SealShared {
+    queue: std::sync::Mutex<SealQueue>,
+    changed: std::sync::Condvar,
+}
+
+impl SealShared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SealQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait<'a>(
+        &self,
+        g: std::sync::MutexGuard<'a, SealQueue>,
+    ) -> std::sync::MutexGuard<'a, SealQueue> {
+        self.changed.wait(g).unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Marks the queue dead when the sealer thread exits for any reason
+/// (including a panicking seal), so a writer blocked on backpressure or a
+/// flush wakes instead of waiting forever.
+struct SealerExit(std::sync::Arc<SealShared>);
+
+impl Drop for SealerExit {
+    fn drop(&mut self) {
+        let mut q = self.0.lock();
+        q.dead = true;
+        q.busy = false;
+        q.pending.clear();
+        q.bytes = 0;
+        drop(q);
+        self.0.changed.notify_all();
+    }
 }
 
 /// A thread sealing closed segments one at a time, off the append path.
 /// Best effort: a failed seal leaves the gzip segment, which stays
-/// authoritative and readable. Dropping it finishes the seal in progress,
-/// abandons the rest of the queue and joins: an abandoned segment stays
-/// unsealed and `unsealed_segments` queues it again on the next open, so
-/// shutdown (with the writer lock held) never waits on a backlog.
+/// authoritative and readable. The backlog is bounded (coalesced per segment,
+/// capped at `cap` bytes with backpressure on the writer). Dropping it
+/// finishes the seal in progress, abandons the rest of the queue and joins:
+/// an abandoned segment stays unsealed and `unsealed_segments` queues it again
+/// on the next open, so shutdown (with the writer lock held) never waits on a
+/// backlog.
 struct Sealer {
-    tx: Option<std::sync::mpsc::Sender<SealMsg>>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    shared: std::sync::Arc<SealShared>,
+    cap: usize,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Sealer {
     fn spawn() -> Self {
-        Self::spawn_with(|seg, expected| {
-            if let Err(e) = crate::history_seal::seal_segment(seg, expected) {
-                tracing::warn!(segment = %seg.display(), error = %e, "history segment not sealed");
-            }
-        })
+        Self::spawn_with(
+            |seg, expected| {
+                if let Err(e) = crate::history_seal::seal_segment(seg, expected) {
+                    tracing::warn!(segment = %seg.display(), error = %e, "history segment not sealed");
+                }
+            },
+            SEAL_BACKLOG_MAX_BYTES,
+        )
     }
 
-    fn spawn_with(seal: fn(&Path, Option<u64>)) -> Self {
-        let (tx, rx) = std::sync::mpsc::channel::<SealMsg>();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let thread_stop = std::sync::Arc::clone(&stop);
+    fn spawn_with(seal: fn(&Path, Option<u64>), cap: usize) -> Self {
+        let shared = std::sync::Arc::new(SealShared {
+            queue: std::sync::Mutex::new(SealQueue::default()),
+            changed: std::sync::Condvar::new(),
+        });
+        let worker = std::sync::Arc::clone(&shared);
         let handle = std::thread::Builder::new()
             .name("history-sealer".into())
             .spawn(move || {
-                for msg in rx {
-                    match msg {
-                        SealMsg::Seal(seg, expected) => {
-                            if thread_stop.load(std::sync::atomic::Ordering::Acquire) {
-                                continue;
-                            }
-                            seal(&seg, expected);
-                        }
-                        SealMsg::Flush(done) => {
-                            let _ = done.send(());
-                        }
+                let exit = SealerExit(worker);
+                let shared = &exit.0;
+                loop {
+                    let mut q = shared.lock();
+                    while !q.stop && q.pending.is_empty() {
+                        q = shared.wait(q);
                     }
+                    if q.stop {
+                        return;
+                    }
+                    let Some((seg, expected)) = q.pending.pop_front() else {
+                        continue;
+                    };
+                    q.bytes = q.bytes.saturating_sub(seal_request_cost(&seg));
+                    q.busy = true;
+                    drop(q);
+                    shared.changed.notify_all();
+                    seal(&seg, expected);
+                    shared.lock().busy = false;
+                    shared.changed.notify_all();
                 }
             });
         match handle {
             Ok(h) => Self {
-                tx: Some(tx),
-                stop,
+                shared,
+                cap,
                 handle: Some(h),
             },
             Err(e) => {
                 // No thread, no sealing: the gzip segments serve every read.
                 tracing::warn!(error = %e, "history sealer not started");
+                shared.lock().dead = true;
                 Self {
-                    tx: None,
-                    stop,
+                    shared,
+                    cap,
                     handle: None,
                 }
             }
         }
     }
 
+    /// Queues `seg` for sealing. Coalesces with a pending request for the
+    /// same segment; otherwise blocks while the backlog is at its byte cap
+    /// (a request larger than the cap is admitted into an empty queue, so a
+    /// writer is never wedged by one long path).
     fn queue(&self, seg: PathBuf, expected: Option<u64>) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(SealMsg::Seal(seg, expected));
+        let mut q = self.shared.lock();
+        if let Some(slot) = q.pending.iter_mut().find(|(p, _)| *p == seg) {
+            slot.1 = expected;
+            return;
+        }
+        let cost = seal_request_cost(&seg);
+        while !q.dead && !q.stop && !q.pending.is_empty() && q.bytes.saturating_add(cost) > self.cap
+        {
+            q = self.shared.wait(q);
+        }
+        if q.dead || q.stop {
+            return;
+        }
+        q.bytes = q.bytes.saturating_add(cost);
+        q.pending.push_back((seg, expected));
+        drop(q);
+        self.shared.changed.notify_all();
+    }
+
+    /// Blocks until the backlog is drained and no seal is running.
+    fn flush(&self) {
+        let mut q = self.shared.lock();
+        while !q.dead && !q.stop && (q.busy || !q.pending.is_empty()) {
+            q = self.shared.wait(q);
         }
     }
 
-    fn flush(&self) {
-        let Some(tx) = &self.tx else { return };
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        if tx.send(SealMsg::Flush(done_tx)).is_ok() {
-            let _ = done_rx.recv();
-        }
+    #[cfg(test)]
+    fn backlog(&self) -> (usize, usize) {
+        let q = self.shared.lock();
+        (q.pending.len(), q.bytes)
     }
 }
 
 impl Drop for Sealer {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
-        self.tx = None;
+        self.shared.lock().stop = true;
+        self.shared.changed.notify_all();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -1970,7 +2070,7 @@ mod tests {
 
     #[test]
     fn dropping_sealer_abandons_queued_backlog() {
-        let sealer = Sealer::spawn_with(slow_seal);
+        let sealer = Sealer::spawn_with(slow_seal, SEAL_BACKLOG_MAX_BYTES);
         for i in 0..200 {
             sealer.queue(PathBuf::from(format!("seg-{i}")), None);
         }
@@ -1980,5 +2080,70 @@ mod tests {
         // the one seal in progress.
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
         assert!(SLOW_SEALS.load(std::sync::atomic::Ordering::SeqCst) < 200);
+    }
+
+    static GATE: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    static GATE_CV: std::sync::Condvar = std::sync::Condvar::new();
+    static STALLED_SEALS: std::sync::Mutex<Vec<(PathBuf, Option<u64>)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    /// A seal that stalls until `GATE` opens, recording what it sealed.
+    fn stalled_seal(seg: &Path, expected: Option<u64>) {
+        let mut open = GATE.lock().unwrap();
+        while !*open {
+            open = GATE_CV.wait(open).unwrap();
+        }
+        drop(open);
+        STALLED_SEALS
+            .lock()
+            .unwrap()
+            .push((seg.to_path_buf(), expected));
+    }
+
+    /// Sealing stalls while rotations continue: the backlog stays within its
+    /// byte cap (the rotating writer is held back), repeated rotations of one
+    /// segment coalesce, and everything seals once the stall clears.
+    #[test]
+    fn seal_backlog_stays_bounded_while_sealing_is_stalled() {
+        let cost = seal_request_cost(Path::new("seg-0000"));
+        let cap = cost * 4;
+        let sealer = std::sync::Arc::new(Sealer::spawn_with(stalled_seal, cap));
+        // Coalescing: the same segment queued repeatedly holds one slot and
+        // the latest `expected` wins.
+        sealer.queue(PathBuf::from("seg-head"), None);
+        // Wait until the worker took seg-head and is stalled in the seal.
+        while sealer.backlog().0 != 0 {
+            std::thread::yield_now();
+        }
+        for n in 0..50 {
+            sealer.queue(PathBuf::from("seg-dupe"), Some(n));
+        }
+        assert_eq!(sealer.backlog().0, 1, "same-segment requests coalesce");
+        let rotations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = {
+            let (sealer, rotations) = (sealer.clone(), rotations.clone());
+            std::thread::spawn(move || {
+                for i in 0..1000 {
+                    sealer.queue(PathBuf::from(format!("seg-{i:04}")), Some(1));
+                    rotations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let (len, bytes) = sealer.backlog();
+        assert!(bytes <= cap, "backlog {bytes} B over cap {cap} B");
+        assert!(len <= 4, "backlog of {len} requests");
+        assert!(
+            rotations.load(std::sync::atomic::Ordering::SeqCst) < 1000,
+            "the writer must be held back while sealing is stalled"
+        );
+        *GATE.lock().unwrap() = true;
+        GATE_CV.notify_all();
+        writer.join().unwrap();
+        sealer.flush();
+        assert_eq!(sealer.backlog(), (0, 0));
+        let sealed = STALLED_SEALS.lock().unwrap();
+        assert_eq!(sealed.len(), 1002, "head + coalesced dupe + 1000 rotations");
+        assert!(sealed.contains(&(PathBuf::from("seg-dupe"), Some(49))));
     }
 }
