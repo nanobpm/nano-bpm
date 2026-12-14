@@ -213,6 +213,44 @@ test('an unknown --scenario name is rejected, even mixed with valid ones', async
   assert.ok(lines.some((l) => l.includes('unknown --scenario no-such')));
 });
 
+test('deploy steps upload step.bpmn, else scenario.bpmn, else the bpmn option, with ${run} substituted', async () => {
+  const { playScenario } = await import('./lib.mjs');
+  const uploaded = [];
+  const backend = {
+    baseUrl: 'http://x',
+    fetch: async (_url, init) => {
+      const files = init.body.getAll('resources');
+      uploaded.push(await files[0].text());
+      return new Response('{}', { status: 200 });
+    },
+  };
+  const deploy = { method: 'POST', path: '/v2/deployments', deploy: true, compare: false, expect: 200 };
+  const opts = { run: 'r1', actors: { admin: { username: 'a', password: 'b' } }, bpmn: 'option-${run}', pollMs: 0, pollLimit: 1 };
+  await playScenario({ name: 's', bpmn: 'scenario-${run}', steps: [{ ...deploy, bpmn: 'step-${run}' }, deploy] }, backend, opts);
+  await playScenario({ name: 't', steps: [deploy, { ...deploy, bpmn: 'other-${run}' }] }, backend, opts);
+  assert.deepEqual(uploaded, ['step-r1', 'scenario-r1', 'option-r1', 'other-r1']);
+});
+
+test('the cross-process leak scenario deploys two distinct processes', async () => {
+  const { playScenario } = await import('./lib.mjs');
+  const leak = SCENARIOS.find((s) => s.name === 'search-does-not-leak-across-processes');
+  const uploaded = [];
+  const backend = {
+    baseUrl: 'http://x',
+    fetch: async (_url, init) => {
+      if (init.body instanceof FormData) uploaded.push(await init.body.get('resources').text());
+      return new Response('{}', { status: 500 });
+    },
+  };
+  // Play only the deploy steps (every other step would stop on the 500).
+  const scenario = { ...leak, steps: leak.steps.filter((st) => st.deploy).map((st) => ({ ...st, expect: 500 })) };
+  await playScenario(scenario, backend, { run: 'r1', actors: { admin: { username: 'a', password: 'b' } }, bpmn: BPMN, pollMs: 0, pollLimit: 1 });
+  assert.equal(uploaded.length, 2);
+  const ids = uploaded.map((x) => /<bpmn:process id="([^"]+)"/.exec(x)?.[1]);
+  assert.deepEqual(new Set(ids).size, 2);
+  for (const id of ids) assert.ok(id && id.includes('r1') && !id.includes('${run}'), id);
+});
+
 test('a poll that exhausts its limit with the condition unmet is a setup failure', async () => {
   const { playScenario } = await import('./lib.mjs');
   const backend = {
@@ -432,4 +470,15 @@ test('the task-worker probe activates and completes a job, with a negative probe
   // bob tries first, so a wrongly allowed activation would take the job and mismatch.
   assert.ok(s.steps.indexOf(byActor('bob', '/v2/jobs/activation')) < s.steps.indexOf(byActor('alice', '/v2/jobs/activation')));
   assert.ok(s.steps.indexOf(byActor('bob', '/completion')) < s.steps.indexOf(byActor('alice', '/completion')));
+});
+
+test('completion authorization and cross-process search leaks are covered', () => {
+  const byName = (n) => SCENARIOS.find((s) => s.name === n);
+  const job = byName('job-completion-needs-grant');
+  assert.ok(job.steps.some((st) => st.compare !== false && st.as === 'alice' && /\/v2\/jobs\/.*\/completion$/.test(st.path)));
+  const task = byName('user-task-completion-needs-grant');
+  assert.ok(task.steps.some((st) => st.compare !== false && st.as === 'alice' && /\/completion$/.test(st.path)));
+  const leak = byName('search-does-not-leak-across-processes');
+  assert.equal(leak.steps.filter((st) => st.deploy).length, 2);
+  assert.ok(leak.steps.filter((st) => st.compare !== false && st.as === 'alice' && st.path.endsWith('/search')).length >= 2);
 });
