@@ -41,7 +41,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 36;
+const SCHEMA_VERSION: i64 = 37;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -140,7 +140,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -4566095621737171000;
+const SCHEMA_FINGERPRINT: i64 = 3636815021102418345;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -681,6 +681,15 @@ CREATE INDEX idx_jobs_instance ON jobs(instance_key);
 CREATE INDEX idx_incidents_instance ON incidents(instance_key);
 CREATE INDEX idx_user_tasks_instance ON user_tasks(instance_key);
 CREATE INDEX idx_decision_instances_instance ON decision_instances(instance_key);
+-- Decision-instance deletion (#2478): the by-evaluation lookup, the
+-- per-evaluation retraction (including standalone `instance_key = 0` rows,
+-- which all share one instance key) and the DRD history enumeration are
+-- indexed, never decision-table scans. Pinned by
+-- `decision_instance_deletion_paths_are_indexed`.
+CREATE INDEX idx_decision_instances_evaluation ON decision_instances(decision_evaluation_key);
+CREATE INDEX idx_decision_instances_instance_root ON decision_instances(instance_key, root_decision_key);
+CREATE INDEX idx_decision_instances_instance_element ON decision_instances(instance_key, element_instance_key);
+CREATE INDEX idx_decision_instances_requirements ON decision_instances(decision_requirements_key);
 CREATE INDEX idx_agent_history_process_instance ON agent_history(process_instance_key);
 -- The user-operations audit log (#2705, Camunda 8.9 AuditLogResult). One row
 -- per audited command: `key` is the journal position of its CallerAttributed
@@ -1458,6 +1467,23 @@ mod commit_or_rollback_tests {
     }
 }
 
+/// Whether the terminal archive file at `archive` exists (#2478 review),
+/// failing closed: a metadata error (e.g. `EACCES` on its directory) is an
+/// error, never "no archive". `Path::exists()` folds such errors into
+/// `false`, which would let a deletion path skip the archive and later
+/// replay resurrect deleted history.
+fn archive_present(archive: &Path) -> rusqlite::Result<bool> {
+    archive.try_exists().map_err(|e| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+            Some(format!(
+                "terminal archive {} metadata unreadable: {e}",
+                archive.display()
+            )),
+        )
+    })
+}
+
 /// Attaches the terminal-audit archive database at `archive` to `conn` under the
 /// schema name `terminal_archive`. The filename is bound as a parameter so no
 /// path escaping is needed.
@@ -1592,6 +1618,501 @@ fn enqueue_archive_retractions(conn: &Connection, keys: &[Key]) -> rusqlite::Res
     Ok(())
 }
 
+/// `meta` key prefix of the decision-evaluation half of the archive-retraction
+/// outbox (#2478): `{prefix}{instance_key}:{decision_evaluation_key}`. A
+/// [`Event::DecisionInstanceDeleted`] removes the live rows and queues its
+/// evaluation here in the SAME main-store transaction that advances the
+/// cursor, so [`drain_archive_retractions`] retracts the archived copy (rows
+/// captured when the owning instance turned terminal) before anything can
+/// replay the archive. Without it, archive recovery resurrected deleted
+/// evaluations.
+const ARCHIVE_DECISION_RETRACTION_PREFIX: &str = "pending_archive_decision_retraction:";
+
+/// Deletes one decision evaluation's rows from `{schema}.decision_instances`
+/// (#2478): the single canonical retraction shared by the live projection of
+/// [`Event::DecisionInstanceDeleted`] and the archive drain, so the two can
+/// never disagree on which rows an evaluation owns.
+///
+/// Scoped to the owning instance (`0` for a standalone evaluation). Records
+/// written before #1292 carry the evaluation's root decision *definition* key
+/// rather than an evaluation key, so the second statement retracts that
+/// instance's rows of that decision. Evaluation keys and definition keys come
+/// from one key space, so the arms never cross-match. Two statements, not one
+/// `OR`, so each is a single indexed lookup
+/// (`idx_decision_instances_evaluation`, `idx_decision_instances_instance_root`)
+/// — the standalone rows share `instance_key = 0`, so an instance-keyed scan
+/// would visit all of them.
+fn retract_decision_evaluation(
+    conn: &Connection,
+    schema: &str,
+    instance_key: Key,
+    decision_evaluation_key: Key,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(&format!(
+        "DELETE FROM {schema}.decision_instances \
+         WHERE decision_evaluation_key = ?1 AND instance_key = ?2"
+    ))?
+    .execute(params![decision_evaluation_key as i64, instance_key as i64])?;
+    conn.prepare_cached(&format!(
+        "DELETE FROM {schema}.decision_instances \
+         WHERE instance_key = ?2 AND root_decision_key = ?1"
+    ))?
+    .execute(params![decision_evaluation_key as i64, instance_key as i64])?;
+    Ok(())
+}
+
+/// Retracts one RESOLVED (concrete) evaluation key exactly: never the
+/// legacy root-definition wildcard of [`retract_decision_evaluation`], so a
+/// resolved legacy key (equal to its root definition key) cannot erase a
+/// newer evaluation of the same decision (#2478 review). Used for every key
+/// that went through [`concrete_decision_keys`] resolution (the outbox
+/// drain and the tail retraction).
+fn retract_resolved_decision_evaluation(
+    conn: &Connection,
+    schema: &str,
+    instance_key: Key,
+    decision_evaluation_key: Key,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(&format!(
+        "DELETE FROM {schema}.decision_instances \
+         WHERE decision_evaluation_key = ?1 AND instance_key = ?2"
+    ))?
+    .execute(params![decision_evaluation_key as i64, instance_key as i64])?;
+    // A legacy-keyed row (pre-#1292: keyed by its root definition key) is
+    // identified by its element instance key, the same key a legacy journal
+    // replay derives for that evaluation (#2478 review). Exactly one
+    // activation, so a sibling activation of the same decision is spared.
+    if instance_key != 0 {
+        conn.prepare_cached(&format!(
+            "DELETE FROM {schema}.decision_instances \
+             WHERE instance_key = ?2 AND element_instance_key = ?1 \
+               AND decision_evaluation_key = root_decision_key"
+        ))?
+        .execute(params![decision_evaluation_key as i64, instance_key as i64])?;
+    }
+    Ok(())
+}
+
+/// The outbox's queued decision-evaluation retractions, as
+/// `(instance_key, decision_evaluation_key)` (see
+/// [`ARCHIVE_DECISION_RETRACTION_PREFIX`]). An entry whose key does not parse
+/// is skipped (it was never written by this binary).
+fn pending_archive_decision_retractions(conn: &Connection) -> rusqlite::Result<Vec<(Key, Key)>> {
+    let mut stmt =
+        conn.prepare_cached("SELECT k FROM main.meta WHERE substr(k, 1, ?1) = ?2 ORDER BY k")?;
+    let keys = stmt
+        .query_map(
+            params![
+                ARCHIVE_DECISION_RETRACTION_PREFIX.len() as i64,
+                ARCHIVE_DECISION_RETRACTION_PREFIX
+            ],
+            |r| r.get::<_, String>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(keys
+        .iter()
+        .filter_map(|k| {
+            let (i, e) = k
+                .strip_prefix(ARCHIVE_DECISION_RETRACTION_PREFIX)?
+                .split_once(':')?;
+            Some((i.parse().ok()?, e.parse().ok()?))
+        })
+        .collect())
+}
+
+fn archive_decision_retraction_key(instance_key: Key, decision_evaluation_key: Key) -> String {
+    format!("{ARCHIVE_DECISION_RETRACTION_PREFIX}{instance_key}:{decision_evaluation_key}")
+}
+
+/// Queues decision-evaluation retractions in the outbox on `conn` (idempotent).
+fn enqueue_archive_decision_retractions(
+    conn: &Connection,
+    evaluations: &[(Key, Key)],
+) -> rusqlite::Result<()> {
+    for &(instance_key, evaluation) in evaluations {
+        conn.execute(
+            "INSERT INTO main.meta (k, v) VALUES (?1, ?2) \
+             ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![
+                archive_decision_retraction_key(instance_key, evaluation),
+                evaluation as i64
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Every `(instance_key, decision_evaluation_key)` of a
+/// [`Event::DecisionInstanceDeleted`] in `events` (#2478).
+fn decision_deletions<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<(Key, Key)> {
+    events
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::DecisionInstanceDeleted {
+                decision_evaluation_key,
+                instance_key,
+            } => Some((*instance_key, *decision_evaluation_key)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// For a batch of `events`, the LAST position at which each
+/// `(instance_key, decision_evaluation_key)` and each
+/// `(instance_key, element_instance_key)` activation was evaluated (#2478
+/// review). A deletion at position `i` treats a key or activation as evaluated
+/// LATER iff its last position is `> i`, so export and recovery resolve each
+/// deletion in journal order in O(events) time and memory: no per-deletion
+/// set is cloned (standalone evaluations all share `instance_key = 0`, so a
+/// per-deletion copy would be quadratic).
+#[derive(Default)]
+struct LaterEvaluations {
+    keys: std::collections::HashMap<(Key, Key), usize>,
+    activations: std::collections::HashMap<(Key, Key), usize>,
+}
+
+impl LaterEvaluations {
+    fn of(events: &[&Event]) -> Self {
+        let mut out = Self::default();
+        for (i, event) in events.iter().enumerate() {
+            if let Event::DecisionEvaluated {
+                instance_key,
+                element_instance_key,
+                ..
+            } = event
+                && let Some(k) = event.decision_evaluation_key()
+            {
+                out.keys.insert((*instance_key, k), i);
+                if *element_instance_key != 0 {
+                    out.activations
+                        .insert((*instance_key, *element_instance_key), i);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether evaluation key `k` of `instance_key` is evaluated after `pos`.
+    fn key_after(&self, instance_key: Key, k: Key, pos: usize) -> bool {
+        self.keys.get(&(instance_key, k)).is_some_and(|&p| p > pos)
+    }
+
+    /// Whether activation `e` of `instance_key` is evaluated after `pos`.
+    fn activation_after(&self, instance_key: Key, e: Key, pos: usize) -> bool {
+        self.activations
+            .get(&(instance_key, e))
+            .is_some_and(|&p| p > pos)
+    }
+}
+
+/// The `(instance_key, decision_evaluation_key)` retractions of the
+/// [`Event::DecisionInstanceDeleted`]s in a surviving journal tail `events`,
+/// resolved as chronological replay would (#2478 review). A deletion with no
+/// later `DecisionEvaluated` of the same instance in the tail is kept as-is.
+/// Otherwise its rows are resolved to concrete evaluation keys (live store
+/// and, when present, the archive) and every key evaluated LATER in the tail
+/// is dropped: a legacy definition-keyed deletion (pre-#1292) matches every
+/// evaluation of that decision in the instance, including a re-evaluation
+/// that followed it. Concrete evaluation keys never match the
+/// definition-keyed arm of [`retract_decision_evaluation`] (one key space).
+fn chronological_decision_deletions(
+    conn: &Connection,
+    archive: Option<&Path>,
+    events: &[&Event],
+) -> rusqlite::Result<Vec<(Key, Key)>> {
+    // Last evaluation position per key/activation (#2478 review): each
+    // deletion is resolved against evaluations LATER in the tail in O(1).
+    let later = LaterEvaluations::of(events);
+    let mut resolved: Vec<Vec<(Key, Key)>> = Vec::new();
+    let mut attached = false;
+    let result = (|| -> rusqlite::Result<()> {
+        for (pos, event) in events.iter().enumerate().rev() {
+            let Event::DecisionInstanceDeleted {
+                decision_evaluation_key,
+                instance_key,
+            } = event
+            else {
+                continue;
+            };
+            let mut schemas = vec!["main"];
+            // An unreadable archive is remembered so the raw key is queued
+            // even for a live instance, and the drain fails closed.
+            let mut archive_unreadable = false;
+            if let Some(a) = archive
+                && match archive_present(a) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        archive_unreadable = true;
+                        false
+                    }
+                }
+            {
+                if !attached {
+                    attach_archive(conn, a)?;
+                    attached = true;
+                }
+                schemas.push("terminal_archive");
+            }
+            let resolution = resolve_decision_deletion(
+                conn,
+                schemas.contains(&"terminal_archive"),
+                *instance_key,
+                *decision_evaluation_key,
+                &later,
+                pos,
+            )?;
+            let mut here: Vec<(Key, Key)> = resolution
+                .keys
+                .into_iter()
+                .map(|k| (*instance_key, k))
+                .collect();
+            // Nothing matched: keep the raw key only for an instance the live
+            // store no longer holds (cannot be re-evaluated); retraction of a
+            // resolved key is exact, never a wildcard (#2478 review).
+            if !resolution.matched
+                && (archive_unreadable || !live_process_instance(conn, *instance_key)?)
+            {
+                here.push((*instance_key, *decision_evaluation_key));
+            }
+            resolved.push(here);
+        }
+        Ok(())
+    })();
+    let mut seen: std::collections::HashSet<(Key, Key)> = std::collections::HashSet::new();
+    let out: Vec<(Key, Key)> = resolved
+        .into_iter()
+        .rev()
+        .flatten()
+        .filter(|p| seen.insert(*p))
+        .collect();
+    if attached {
+        let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+    }
+    result.map(|()| out)
+}
+
+/// The lookup behind [`concrete_decision_keys`]: two index-backed branches
+/// (plus the legacy activation-identity branch, a deletion naming a legacy
+/// row's element instance key — #2478 review) joined by UNION, never an `OR` that falls back to the instance-only index
+/// (standalone evaluations all share `instance_key = 0`, so that would make
+/// deleting N of them quadratic — #2478 review). The unary `+` keeps the
+/// planner off the instance-only index in the first branch. Yields each
+/// matched evaluation's `(decision_evaluation_key, element_instance_key)`.
+fn concrete_decision_keys_sql(schema: &str) -> String {
+    format!(
+        "SELECT decision_evaluation_key, element_instance_key, root_decision_key \
+         FROM {schema}.decision_instances \
+         WHERE decision_evaluation_key = ?2 AND +instance_key = ?1 \
+         UNION \
+         SELECT decision_evaluation_key, element_instance_key, root_decision_key \
+         FROM {schema}.decision_instances \
+         WHERE instance_key = ?1 AND root_decision_key = ?2 \
+         UNION \
+         SELECT decision_evaluation_key, element_instance_key, root_decision_key \
+         FROM {schema}.decision_instances \
+         WHERE instance_key = ?1 AND element_instance_key = ?2 AND ?1 <> 0 \
+           AND decision_evaluation_key = root_decision_key"
+    )
+}
+
+/// The `(decision_evaluation_key, element_instance_key)` of every evaluation
+/// in `schema` that a deletion of `decision_evaluation_key` (a concrete
+/// evaluation key, or a legacy definition key) matches for `instance_key`
+/// (#2478 review).
+fn concrete_decision_keys(
+    conn: &Connection,
+    schema: &str,
+    instance_key: Key,
+    decision_evaluation_key: Key,
+) -> rusqlite::Result<Vec<(Key, Key, bool)>> {
+    let mut stmt = conn.prepare_cached(&concrete_decision_keys_sql(schema))?;
+    let keys = stmt
+        .query_map(
+            params![instance_key as i64, decision_evaluation_key as i64],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<(i64, i64, i64)>>>()?;
+    Ok(keys
+        .into_iter()
+        .map(|(k, e, root)| (k as Key, e as Key, k == root))
+        .collect())
+}
+
+/// The single canonical resolution of a deletion to the exact keys
+/// [`retract_resolved_decision_evaluation`] retracts (#2478 review), shared by
+/// the live projection and the surviving-tail recovery so they cannot drift.
+///
+/// Every matched evaluation (live store and, with `archived`, the attached
+/// archive) contributes its evaluation key AND, inside a process instance,
+/// its element instance key: the stable evaluation identity. A legacy journal
+/// replay derives exactly that key, and a pre-#1292 archived copy (keyed by
+/// the root definition key) is retracted by it, so every copy of the one
+/// evaluation goes — and only that activation's copies, never a sibling
+/// activation of the same decision. An evaluation whose key or identity is
+/// evaluated after `pos` per `later` (LATER in the replayed tail) is skipped, and so is
+/// a legacy row whose activation `later` evaluates after `pos` (an activation
+/// evaluated LATER, whatever its evaluation key); a modern row is never
+/// skipped for sharing an activation with a later evaluation.
+fn resolve_decision_deletion(
+    conn: &Connection,
+    archived: bool,
+    instance_key: Key,
+    decision_evaluation_key: Key,
+    later: &LaterEvaluations,
+    pos: usize,
+) -> rusqlite::Result<DeletionResolution> {
+    let mut rows = concrete_decision_keys(conn, "main", instance_key, decision_evaluation_key)?;
+    if archived {
+        rows.extend(concrete_decision_keys(
+            conn,
+            "terminal_archive",
+            instance_key,
+            decision_evaluation_key,
+        )?);
+    }
+    // Membership set beside the ordered output: dedup in expected O(1), so a
+    // legacy deletion matching N evaluations stays linear (#2478 review).
+    let mut keys = Vec::new();
+    let mut seen: std::collections::HashSet<Key> = std::collections::HashSet::new();
+    let matched = !rows.is_empty();
+    for (k, e, legacy) in rows {
+        let identity = instance_key != 0 && e != 0;
+        if later.key_after(instance_key, k, pos)
+            || (identity && later.key_after(instance_key, e, pos))
+            || (legacy && identity && later.activation_after(instance_key, e, pos))
+        {
+            continue;
+        }
+        // A legacy row's key is its shared root DEFINITION key: queuing it
+        // would retract every activation of that decision, including one
+        // re-evaluated later (#2478 review). Queue its activation identity
+        // instead, which retracts exactly this activation's copies.
+        if legacy && identity {
+            if seen.insert(e) {
+                keys.push(e);
+            }
+            continue;
+        }
+        if seen.insert(k) {
+            keys.push(k);
+        }
+        // The later-activation filter applies to the alias too: a legacy
+        // copy of an activation evaluated LATER is protected, so queuing its
+        // identity here would retract it anyway (#2478 review).
+        if identity
+            && !seen.contains(&e)
+            && !later.activation_after(instance_key, e, pos)
+            && legacy_copy_exists(conn, archived, instance_key, e)?
+        {
+            seen.insert(e);
+            keys.push(e);
+        }
+    }
+    Ok(DeletionResolution { keys, matched })
+}
+
+/// A resolved decision deletion (#2478 review): the concrete keys to
+/// retract, and whether the deletion matched ANY row. A deletion whose
+/// matches were all protected as LATER evaluations resolves to no keys but
+/// `matched`; only an unmatched deletion may fall back to its raw key, or the
+/// fallback would retract the very rows the chronological filter protected.
+struct DeletionResolution {
+    keys: Vec<Key>,
+    matched: bool,
+}
+
+/// Whether a legacy-keyed copy (pre-#1292: keyed by its root definition
+/// key) of the activation `element_instance_key` of `instance_key` exists in
+/// the live store or, with `archived`, the attached archive (#2478 review).
+fn legacy_copy_exists(
+    conn: &Connection,
+    archived: bool,
+    instance_key: Key,
+    element_instance_key: Key,
+) -> rusqlite::Result<bool> {
+    let schemas: &[&str] = if archived {
+        &["main", "terminal_archive"]
+    } else {
+        &["main"]
+    };
+    for schema in schemas {
+        let found = conn
+            .prepare_cached(&format!(
+                "SELECT 1 FROM {schema}.decision_instances \
+                 WHERE instance_key = ?1 AND element_instance_key = ?2 \
+                   AND decision_evaluation_key = root_decision_key"
+            ))?
+            .exists(params![instance_key as i64, element_instance_key as i64])?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether an archived decision row is already queued for retraction
+/// (#2478 review): by its `(instance, evaluation)` pair or, for a legacy row
+/// (keyed by its root definition key, inside a process instance), by the
+/// activation identity `(instance, element_instance_key)` that a resolved
+/// legacy deletion queues instead. The one predicate every archive read
+/// shares, so the read filters cannot drift from the drain.
+fn archived_row_pending(
+    pending: &PendingRetractions,
+    instance_key: Key,
+    decision_evaluation_key: Key,
+    element_instance_key: Key,
+    root_decision_key: Key,
+) -> bool {
+    (instance_key != 0 && pending.instances.contains(&instance_key))
+        || pending
+            .evaluations
+            .contains(&(instance_key, decision_evaluation_key))
+        || (instance_key != 0
+            && element_instance_key != 0
+            && decision_evaluation_key == root_decision_key
+            && pending
+                .evaluations
+                .contains(&(instance_key, element_instance_key)))
+}
+
+/// Everything queued in the archive-retraction outbox (#2478 review): the
+/// decision-evaluation retractions AND the whole-instance history
+/// retractions. Once a history deletion is accepted its archived rows are
+/// deleted history even while the drain is pending (Zeebe parity: reads
+/// never return them), so every archive read filters by both.
+#[derive(Default)]
+struct PendingRetractions {
+    evaluations: std::collections::HashSet<(Key, Key)>,
+    instances: std::collections::HashSet<Key>,
+}
+
+impl PendingRetractions {
+    fn load(conn: &Connection) -> rusqlite::Result<Self> {
+        Ok(Self {
+            evaluations: pending_archive_decision_retractions(conn)?
+                .into_iter()
+                .collect(),
+            instances: pending_archive_retractions(conn)?.into_iter().collect(),
+        })
+    }
+}
+
+/// Whether the live store holds process instance `instance_key` (standalone
+/// evaluations, `instance_key = 0`, have none).
+fn live_process_instance(conn: &Connection, instance_key: Key) -> rusqlite::Result<bool> {
+    if instance_key == 0 {
+        return Ok(false);
+    }
+    conn.prepare_cached("SELECT 1 FROM main.process_instances WHERE key = ?1")?
+        .exists(params![instance_key as i64])
+}
+
 /// Drains the archive-retraction outbox: deletes every queued key's rows from
 /// the archive in ONE archive-only transaction, then clears the queued
 /// entries from the main store. Idempotent; a failure (or crash) leaves the
@@ -1599,10 +2120,15 @@ fn enqueue_archive_retractions(conn: &Connection, keys: &[Key]) -> rusqlite::Res
 /// to retract and the entries are simply cleared.
 fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
     let keys = pending_archive_retractions(conn)?;
-    if keys.is_empty() {
+    let evaluations = pending_archive_decision_retractions(conn)?;
+    if keys.is_empty() && evaluations.is_empty() {
         return Ok(());
     }
-    if let Some(a) = archive.filter(|a| a.exists()) {
+    let present = match archive {
+        Some(a) => archive_present(a)?,
+        None => false,
+    };
+    if let Some(a) = archive.filter(|_| present) {
         attach_archive(conn, a)?;
         let result = (|| -> rusqlite::Result<()> {
             conn.execute_batch("BEGIN IMMEDIATE")?;
@@ -1621,6 +2147,14 @@ fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusql
                         params![k as i64],
                     )?;
                 }
+                for &(instance_key, evaluation) in &evaluations {
+                    retract_resolved_decision_evaluation(
+                        conn,
+                        "terminal_archive",
+                        instance_key,
+                        evaluation,
+                    )?;
+                }
                 #[cfg(test)]
                 if FAIL_ARCHIVE_DRAIN.with(|f| f.get()) {
                     return Err(rusqlite::Error::InvalidQuery);
@@ -1636,6 +2170,12 @@ fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusql
         conn.execute(
             "DELETE FROM main.meta WHERE k = ?1",
             params![format!("{ARCHIVE_RETRACTION_PREFIX}{k}")],
+        )?;
+    }
+    for &(instance_key, evaluation) in &evaluations {
+        conn.execute(
+            "DELETE FROM main.meta WHERE k = ?1",
+            params![archive_decision_retraction_key(instance_key, evaluation)],
         )?;
     }
     Ok(())
@@ -1672,6 +2212,7 @@ fn rebuild_schema_preserving_retractions(
     let body = (|| -> rusqlite::Result<()> {
         // A meta table that cannot be read (legacy/corrupt) has no outbox to keep.
         let pending = pending_archive_retractions(conn).unwrap_or_default();
+        let pending_evaluations = pending_archive_decision_retractions(conn).unwrap_or_default();
         // #2045: a consumption-time definition snapshot is an immutable fact the
         // engine state does not carry, so a reseed from the engine snapshot
         // cannot rebuild it. Its correlation row may live on (and survive in)
@@ -1744,7 +2285,8 @@ fn rebuild_schema_preserving_retractions(
         if FAIL_SCHEMA_REBUILD.with(|f| f.get()) {
             return Err(rusqlite::Error::InvalidQuery);
         }
-        enqueue_archive_retractions(conn, &pending)
+        enqueue_archive_retractions(conn, &pending)?;
+        enqueue_archive_decision_retractions(conn, &pending_evaluations)
     })();
     commit_or_rollback(conn, body)
 }
@@ -1927,7 +2469,7 @@ fn delete_history_from_archive(
         return Ok(());
     }
     let archived = match archive {
-        Some(a) if a.exists() => {
+        Some(a) if archive_present(a)? => {
             attach_archive(conn, a)?;
             true
         }
@@ -4332,9 +4874,13 @@ impl ReadStore {
         // that advances the cursor — one file, so crash-atomic. The archive is
         // attached (read-only, for the union walk) only for batches that carry
         // a deletion, and is retracted by the outbox drain after the commit.
-        let has_deletion = !history_deletions(events.iter().copied()).is_empty();
+        let has_history_deletion = !history_deletions(events.iter().copied()).is_empty();
+        let has_deletion =
+            has_history_deletion || !decision_deletions(events.iter().copied()).is_empty();
         let archived = match self.archive_path.as_deref() {
-            Some(a) if a.exists() && has_deletion => {
+            // #2478 review: decision deletions attach it too, so their
+            // concrete keys are resolved in the archive as well as live.
+            Some(a) if has_deletion && archive_present(a)? => {
                 attach_archive(&conn, a)?;
                 true
             }
@@ -4352,9 +4898,10 @@ impl ReadStore {
             self.active_count_snapshot
                 .store(n, std::sync::atomic::Ordering::Relaxed);
         }
-        if has_deletion
-            && let Err(e) = drain_archive_retractions(&conn, self.archive_path.as_deref())
-        {
+        // #2478 review: drained on EVERY export, not only one carrying a
+        // deletion, so a retraction whose drain failed is retried promptly
+        // (a no-op on an empty outbox) instead of waiting for a restart.
+        if let Err(e) = drain_archive_retractions(&conn, self.archive_path.as_deref()) {
             // The deletion is committed and queued; the outbox is drained again
             // before anything can restore archived history (open / reset /
             // archive replay), so this is retried, never lost.
@@ -4423,12 +4970,63 @@ impl ReadStore {
             )
             .optional()?
             .unwrap_or(0);
+        // #2478 review: a deletion is resolved chronologically — keys and
+        // activations evaluated LATER in this batch are never retracted by it
+        // (a re-export would otherwise resolve an archived later evaluation
+        // at the earlier deletion and lose it from the archive).
+        let later = if enqueue {
+            LaterEvaluations::of(events)
+        } else {
+            LaterEvaluations::default()
+        };
         for (i, &event) in events.iter().enumerate() {
             let position = base.max(0) as u64 + i as u64 + 1;
             if (archived || enqueue)
                 && let Event::ProcessInstanceHistoryDeleted { instance_key } = event
             {
                 retract_history_tree(&tx, archived, enqueue, *instance_key)?;
+            }
+            // #2478: queue the archived copy of a deleted evaluation for
+            // retraction in the same transaction that projects the deletion.
+            if enqueue
+                && let Event::DecisionInstanceDeleted {
+                    decision_evaluation_key,
+                    instance_key,
+                } = event
+            {
+                // #2478 review: queue the CONCRETE evaluation keys the deletion
+                // matches now, never a raw (possibly legacy definition) key: a
+                // failed drain must not later retract a re-evaluation that
+                // chronologically followed this deletion. A deletion matching
+                // nothing live is queued as-is ONLY when its instance is gone
+                // from the live store (evicted terminal instance, which cannot
+                // be re-evaluated); for a live instance it is a true no-op and
+                // queues nothing, so a failed drain can never later retract a
+                // re-evaluation archived after it.
+                // With the archive attached, its rows are resolved too: after a
+                // legacy journal replay the live rows can carry derived
+                // evaluation keys while the preserved archive still carries
+                // the root definition key (#2478 review).
+                let resolution = resolve_decision_deletion(
+                    &tx,
+                    archived,
+                    *instance_key,
+                    *decision_evaluation_key,
+                    &later,
+                    i,
+                )?;
+                let mut keys = resolution.keys;
+                if !resolution.matched && !live_process_instance(&tx, *instance_key)? {
+                    keys.push(*decision_evaluation_key);
+                }
+                // Retract every resolved identity from the live store too: after
+                // an archive replay a live legacy alias of the deleted
+                // evaluation must not stay searchable (#2478 review).
+                for k in &keys {
+                    retract_resolved_decision_evaluation(&tx, "main", *instance_key, *k)?;
+                }
+                let pairs: Vec<(Key, Key)> = keys.into_iter().map(|k| (*instance_key, k)).collect();
+                enqueue_archive_decision_retractions(&tx, &pairs)?;
             }
             let d = project(&tx, event, position, now)?;
             inflight_delta += d;
@@ -4543,13 +5141,39 @@ impl ReadStore {
         &self,
         events: impl IntoIterator<Item = &'a Event>,
     ) -> rusqlite::Result<()> {
-        let deleted = history_deletions(events);
-        if deleted.is_empty() {
+        let events: Vec<&Event> = events.into_iter().collect();
+        let deleted = history_deletions(events.iter().copied());
+        let has_evaluations = !decision_deletions(events.iter().copied()).is_empty();
+        if deleted.is_empty() && !has_evaluations {
             return Ok(());
         }
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        delete_history_from_archive(&conn, self.archive_path.as_deref(), &deleted)
+        // #2478 review: resolve each deletion in journal order, so a legacy
+        // definition-keyed deletion never retracts an evaluation the tail
+        // re-created after it (chronological replay keeps that one).
+        let evaluations =
+            chronological_decision_deletions(&conn, self.archive_path.as_deref(), &events)?;
+        // #2478: a deleted decision evaluation is retracted from the live store
+        // and queued for the archive in one transaction, then drained below.
+        if !evaluations.is_empty() {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let body = evaluations
+                .iter()
+                .try_for_each(|&(instance_key, evaluation)| {
+                    retract_resolved_decision_evaluation(&conn, "main", instance_key, evaluation)
+                });
+            let body = body.and_then(|()| {
+                if self.archive_path.is_some() {
+                    enqueue_archive_decision_retractions(&conn, &evaluations)
+                } else {
+                    Ok(())
+                }
+            });
+            commit_or_rollback(&conn, body)?;
+        }
+        delete_history_from_archive(&conn, self.archive_path.as_deref(), &deleted)?;
+        drain_archive_retractions(&conn, self.archive_path.as_deref())
     }
 
     /// Replays the durable terminal-audit archive (issue #831) into this shard,
@@ -4563,7 +5187,7 @@ impl ReadStore {
         let Some(archive) = &self.archive_path else {
             return Ok(0);
         };
-        if !archive.exists() {
+        if !archive_present(archive)? {
             return Ok(0);
         }
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -6136,6 +6760,150 @@ impl ReadStore {
             )
             .or_corrupt("query decision_instances_by_evaluation_key");
         rows.filter_map(Result::ok).collect()
+    }
+
+    /// The distinct decision evaluation keys with any decision instance
+    /// evaluated from `decision_requirements_key`, ascending (#2306, #2478):
+    /// the items of a DRD `deleteHistory` batch. An indexed lookup
+    /// (`idx_decision_instances_requirements`), never a decision-table scan.
+    pub fn decision_evaluation_keys_by_requirements(
+        &self,
+        decision_requirements_key: Key,
+    ) -> Vec<Key> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
+                 WHERE decision_requirements_key = ?1",
+            )
+            .or_corrupt("prepare decision_evaluation_keys_by_requirements");
+        let rows = stmt
+            .query_map(params![decision_requirements_key as i64], |r| {
+                r.get::<_, i64>(0)
+            })
+            .or_corrupt("query decision_evaluation_keys_by_requirements");
+        let mut keys: Vec<Key> = rows.filter_map(Result::ok).map(|k| k as Key).collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Archive-aware [`Self::decision_instances_by_evaluation_key`] (#2478
+    /// review): the live rows, or — once retention pruned the owning
+    /// instance — the rows retained in the terminal archive. An evaluation
+    /// already queued for archive retraction (its deletion projected, the
+    /// drain pending) is deleted history and yields no rows. An unreadable
+    /// archive is an error, never an empty (not-found) answer.
+    pub fn try_decision_instances_by_evaluation_key(
+        &self,
+        decision_evaluation_key: Key,
+    ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
+        // #2478 review: the union of live and archived rows, never live-only
+        // when live has some: legacy archived rows of OTHER instances can
+        // share a root-definition-keyed evaluation key, and each owning
+        // instance must be deleted. Archived rows queued for retraction are
+        // excluded per (instance, key), not per key alone.
+        let mut live = self.decision_instances_by_evaluation_key(decision_evaluation_key);
+        let Some(archive) = self.archive_path.as_deref() else {
+            return Ok(live);
+        };
+        if !archive_present(archive)? {
+            return Ok(live);
+        }
+        let pending = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            PendingRetractions::load(&conn)?
+        };
+        let live_instances: std::collections::HashSet<Key> =
+            live.iter().map(|r| r.instance_key).collect();
+        let conn =
+            Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let sql = format!(
+            "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances \
+             WHERE decision_evaluation_key = ?1 ORDER BY idx"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(
+                params![decision_evaluation_key as i64],
+                map_decision_instance,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        live.extend(rows.into_iter().filter(|r| {
+            !live_instances.contains(&r.instance_key)
+                && !archived_row_pending(
+                    &pending,
+                    r.instance_key,
+                    r.decision_evaluation_key,
+                    r.element_instance_key,
+                    r.root_decision_key,
+                )
+        }));
+        Ok(live)
+    }
+
+    /// Archive-aware [`Self::decision_evaluation_keys_by_requirements`]
+    /// (#2478 review): the union of the live store and the terminal archive,
+    /// so a DRD `deleteHistory` also covers evaluations whose owning instance
+    /// retention already pruned (archive replay would otherwise restore
+    /// them). Evaluations queued for archive retraction are already deleted
+    /// and excluded. Both sides are indexed
+    /// (`idx_decision_instances_requirements`; the archive shares the
+    /// schema). An unreadable archive is an error, never a partial answer.
+    pub fn try_decision_evaluation_keys_by_requirements(
+        &self,
+        decision_requirements_key: Key,
+    ) -> rusqlite::Result<Vec<Key>> {
+        let mut keys: std::collections::BTreeSet<Key> = self
+            .decision_evaluation_keys_by_requirements(decision_requirements_key)
+            .into_iter()
+            .collect();
+        let archive = match self.archive_path.as_deref() {
+            Some(a) if archive_present(a)? => Some(a),
+            _ => None,
+        };
+        if let Some(archive) = archive {
+            let pending = {
+                let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                PendingRetractions::load(&conn)?
+            };
+            let conn =
+                Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            // Filter by the full (instance, evaluation) pair BEFORE collapsing
+            // to keys (#2478 review): legacy evaluations of several instances
+            // can share one key, and a pending retraction of one instance's
+            // rows must not hide another instance's undeleted rows.
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT instance_key, decision_evaluation_key, element_instance_key, \
+                 root_decision_key FROM decision_instances \
+                 WHERE decision_requirements_key = ?1",
+            )?;
+            for row in stmt.query_map(params![decision_requirements_key as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as Key,
+                    r.get::<_, i64>(1)? as Key,
+                    r.get::<_, i64>(2)? as Key,
+                    r.get::<_, i64>(3)? as Key,
+                ))
+            })? {
+                let (instance, evaluation, element, root) = row?;
+                if !archived_row_pending(&pending, instance, evaluation, element, root) {
+                    keys.insert(evaluation);
+                }
+            }
+        }
+        Ok(keys.into_iter().collect())
+    }
+
+    /// `(instance_key, decision_evaluation_key)` pairs queued in the
+    /// archive-retraction outbox (#2478).
+    #[cfg(test)]
+    fn pending_decision_retraction_evaluations(
+        &self,
+    ) -> rusqlite::Result<std::collections::HashSet<(Key, Key)>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(pending_archive_decision_retractions(&conn)?
+            .into_iter()
+            .collect())
     }
 
     pub fn process_definitions(&self) -> Vec<ProcessDefinitionRow> {
@@ -11574,10 +12342,11 @@ fn project_event(
             // projected under the legacy definition-keyed scheme or re-projected
             // under the per-evaluation scheme. Evaluation keys and definition
             // keys come from one key space, so the arms never cross-match.
-            tx.cexecute(
-                "DELETE FROM decision_instances WHERE instance_key = ?2 \
-                 AND (decision_evaluation_key = ?1 OR root_decision_key = ?1)",
-                params![*decision_evaluation_key as i64, *instance_key as i64],
+            retract_decision_evaluation(
+                tx,
+                "main",
+                *instance_key,
+                *decision_evaluation_key,
             )?;
         }
 
@@ -17984,6 +18753,1315 @@ mod decision_deletion_tests {
             .unwrap();
 
         assert!(store.decision_instances_by_evaluation_key(100).is_empty());
+    }
+
+    /// Process-instance lifecycle events for the archive tests (#2478).
+    fn instance(key: u64) -> [Event; 2] {
+        [
+            Event::ProcessInstanceCreated {
+                instance_key: key,
+                process_id: "p".to_string(),
+                variables: std::collections::BTreeMap::new(),
+                created_at: 1,
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: 1,
+                version: 1,
+                parent_process_instance_key: None,
+                parent_element_instance_key: None,
+            },
+            Event::ProcessInstanceCompleted { instance_key: key },
+        ]
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpm-decision-del-{tag}-{}-{n}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// #2478 (2): an evaluation archived with its completed instance (and a
+    /// standalone evaluation, whichever way it reached the archive) must not
+    /// come back on archive recovery after its deletion; an unrelated
+    /// evaluation of the same instance still does.
+    #[test]
+    fn deleted_evaluation_is_not_resurrected_by_archive_replay() {
+        let dir = temp_dir("replay");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[
+                    &created,
+                    &evaluated_event(5, 100, 2),
+                    &evaluated_event(5, 200, 1),
+                    &completed,
+                ])
+                .unwrap();
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: 100,
+                }])
+                .unwrap();
+            assert!(store.decision_instances_by_evaluation_key(100).is_empty());
+
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            assert!(
+                store.decision_instances_by_evaluation_key(100).is_empty(),
+                "deleted evaluation resurrected from the archive"
+            );
+            assert_eq!(
+                store.decision_instances_by_evaluation_key(200).len(),
+                1,
+                "unrelated archived evaluation must still be restored"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: after a legacy journal replay the live rows carry a
+    /// derived evaluation key while the preserved archive still carries the
+    /// root definition key. A deletion by that definition key must retract
+    /// the differently keyed archive rows too, or archive recovery
+    /// resurrects them.
+    #[test]
+    fn legacy_keyed_archive_rows_are_retracted_alongside_reprojected_live_rows() {
+        let dir = temp_dir("legacy-archive");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_event(5, 100, 1), &completed])
+                .unwrap();
+            // The preserved archive predates #1292: its rows are keyed by the
+            // root definition key, unlike the reprojected live rows.
+            {
+                let conn = store.conn.lock().unwrap();
+                super::attach_archive(&conn, store.archive_path.as_deref().unwrap()).unwrap();
+                let n = conn
+                    .execute(
+                        "UPDATE terminal_archive.decision_instances \
+                         SET decision_evaluation_key = ?1 WHERE instance_key = 5",
+                        rusqlite::params![ROOT_DECISION_KEY as i64],
+                    )
+                    .unwrap();
+                assert!(n > 0, "the evaluation must have been archived");
+                conn.execute_batch("DETACH DATABASE terminal_archive")
+                    .unwrap();
+            }
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: ROOT_DECISION_KEY,
+                }])
+                .unwrap();
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            assert!(
+                store
+                    .decision_instances_by_evaluation_key(ROOT_DECISION_KEY)
+                    .is_empty()
+                    && store.decision_instances_by_evaluation_key(100).is_empty(),
+                "legacy-keyed archive rows resurrected after their deletion"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: the same legacy-keyed archive, but the deletion names
+    /// the LIVE derived evaluation key: its archived alias (keyed by the root
+    /// definition key) must be retracted too, or archive replay resurrects it.
+    #[test]
+    fn legacy_archive_alias_is_retracted_when_live_evaluation_key_is_deleted() {
+        let dir = temp_dir("legacy-alias");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_event(5, 100, 1), &completed])
+                .unwrap();
+            {
+                let conn = store.conn.lock().unwrap();
+                super::attach_archive(&conn, store.archive_path.as_deref().unwrap()).unwrap();
+                let n = conn
+                    .execute(
+                        "UPDATE terminal_archive.decision_instances \
+                         SET decision_evaluation_key = ?1 WHERE instance_key = 5",
+                        rusqlite::params![ROOT_DECISION_KEY as i64],
+                    )
+                    .unwrap();
+                assert!(n > 0, "the evaluation must have been archived");
+                conn.execute_batch("DETACH DATABASE terminal_archive")
+                    .unwrap();
+            }
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: 100,
+                }])
+                .unwrap();
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            assert!(
+                store
+                    .decision_instances_by_evaluation_key(ROOT_DECISION_KEY)
+                    .is_empty()
+                    && store.decision_instances_by_evaluation_key(100).is_empty(),
+                "legacy archived alias resurrected after its live key was deleted"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Runs `sql` against the attached terminal archive of `store` and returns
+    /// the changed row count (#2478 review: fabricates pre-#1292 archives).
+    fn mutate_archive(store: &ReadStore, sql: &str) -> usize {
+        let conn = store.conn.lock().unwrap();
+        super::attach_archive(&conn, store.archive_path.as_deref().unwrap()).unwrap();
+        let n = conn
+            .execute(sql, rusqlite::params![ROOT_DECISION_KEY as i64])
+            .unwrap();
+        conn.execute_batch("DETACH DATABASE terminal_archive")
+            .unwrap();
+        n
+    }
+
+    /// `evaluated_event` for another activation (element instance) of the
+    /// same decision in the same process instance.
+    fn evaluated_in(instance_key: u64, eval_key: u64, element_instance: u64) -> Event {
+        let mut e = evaluated_event(instance_key, eval_key, 1);
+        if let Event::DecisionEvaluated {
+            element_instance_key,
+            ..
+        } = &mut e
+        {
+            *element_instance_key = element_instance;
+        }
+        e
+    }
+
+    /// Rows of `instance_key` with `element_instance_key` after a reset and
+    /// archive replay.
+    fn restored_rows(store: &ReadStore, instance_key: u64, element_instance: u64) -> usize {
+        store.reset().unwrap();
+        store.replay_terminal_archive().unwrap();
+        store
+            .decision_instances()
+            .iter()
+            .filter(|r| {
+                r.instance_key == instance_key && r.element_instance_key == element_instance
+            })
+            .count()
+    }
+
+    /// #2478 review: two legacy-keyed archived activations of one decision
+    /// share the root definition key; deleting ONE live evaluation must
+    /// retract only its own archived copy, never the sibling activation's.
+    #[test]
+    fn legacy_archive_alias_spares_a_sibling_activation() {
+        let dir = temp_dir("legacy-sibling");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[
+                    &created,
+                    &evaluated_in(5, 100, 60),
+                    &evaluated_in(5, 101, 80),
+                    &completed,
+                ])
+                .unwrap();
+            let n = mutate_archive(
+                &store,
+                "UPDATE terminal_archive.decision_instances \
+                 SET decision_evaluation_key = ?1 WHERE instance_key = 5",
+            );
+            assert_eq!(n, 2, "both activations must have been archived");
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: 101,
+                }])
+                .unwrap();
+            assert_eq!(restored_rows(&store, 5, 80), 0, "deleted alias resurrected");
+            assert_eq!(
+                restored_rows(&store, 5, 60),
+                1,
+                "a sibling activation's archived history was erased"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: after an archive replay restores coexisting modern and
+    /// legacy copies live, deleting the modern key removes the live legacy
+    /// alias too.
+    #[test]
+    fn deletion_after_archive_replay_retracts_the_live_legacy_alias() {
+        let dir = temp_dir("legacy-coexist-live");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_in(5, 100, 60), &completed])
+                .unwrap();
+            let n = mutate_archive(
+                &store,
+                "INSERT INTO terminal_archive.decision_instances \
+                 SELECT business_id, 'legacy-' || eval_instance_key, ?1, idx, decision_id, \
+                 decision_key, decision_name, decision_type, version, \
+                 decision_requirements_id, decision_requirements_key, root_decision_key, \
+                 instance_key, element_instance_key, process_definition_key, state, \
+                 evaluation_failure, evaluation_date_ms, result_json, inputs_json, \
+                 rules_json, tenant_id FROM terminal_archive.decision_instances \
+                 WHERE instance_key = 5",
+            );
+            assert_eq!(n, 1, "the evaluation must have been archived");
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: 100,
+                }])
+                .unwrap();
+            let live = store
+                .decision_instances()
+                .iter()
+                .filter(|r| r.instance_key == 5 && r.element_instance_key == 60)
+                .count();
+            assert_eq!(
+                live, 0,
+                "a live legacy alias of the deleted evaluation stayed"
+            );
+            assert_eq!(restored_rows(&store, 5, 60), 0, "archived copy resurrected");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: compacted-gap recovery whose surviving deletion names the
+    /// canonical element-instance key of a retained legacy-only row (no
+    /// canonical-keyed copy anywhere) retracts it.
+    #[test]
+    fn retract_deleted_history_resolves_a_legacy_only_row_by_activation_identity() {
+        let dir = temp_dir("legacy-identity-recovery");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_in(5, 100, 60), &completed])
+                .unwrap();
+            let n = mutate_archive(
+                &store,
+                "UPDATE terminal_archive.decision_instances \
+                 SET decision_evaluation_key = ?1 WHERE instance_key = 5",
+            );
+            assert_eq!(n, 1, "the evaluation must have been archived");
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            let tail = [Event::DecisionInstanceDeleted {
+                instance_key: 5,
+                decision_evaluation_key: 60,
+            }];
+            store.retract_deleted_history(tail.iter()).unwrap();
+            assert_eq!(
+                store
+                    .decision_instances()
+                    .iter()
+                    .filter(|r| r.instance_key == 5 && r.element_instance_key == 60)
+                    .count(),
+                0,
+                "deleted legacy row kept live"
+            );
+            assert_eq!(
+                restored_rows(&store, 5, 60),
+                0,
+                "deleted legacy row resurrected"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: a modern archived copy and a legacy-keyed copy of the
+    /// SAME evaluation coexist; deleting the evaluation retracts both.
+    #[test]
+    fn coexisting_legacy_and_modern_archive_copies_are_both_retracted() {
+        let dir = temp_dir("legacy-coexist");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_in(5, 100, 60), &completed])
+                .unwrap();
+            let n = mutate_archive(
+                &store,
+                "INSERT INTO terminal_archive.decision_instances \
+                 SELECT business_id, 'legacy-' || eval_instance_key, ?1, idx, decision_id, \
+                 decision_key, decision_name, decision_type, version, \
+                 decision_requirements_id, decision_requirements_key, root_decision_key, \
+                 instance_key, element_instance_key, process_definition_key, state, \
+                 evaluation_failure, evaluation_date_ms, result_json, inputs_json, \
+                 rules_json, tenant_id FROM terminal_archive.decision_instances \
+                 WHERE instance_key = 5",
+            );
+            assert_eq!(n, 1, "the evaluation must have been archived");
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: 100,
+                }])
+                .unwrap();
+            assert_eq!(
+                restored_rows(&store, 5, 60),
+                0,
+                "a coexisting archived copy of the deleted evaluation resurrected"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: recovery of a tail holding a legacy definition-keyed
+    /// deletion followed by a LEGACY re-evaluation (no evaluation key; its
+    /// identity is its element instance key) whose archived copy is
+    /// legacy-keyed must keep that later evaluation.
+    #[test]
+    fn retract_deleted_history_keeps_a_later_legacy_evaluation_with_a_legacy_archive() {
+        let dir = temp_dir("legacy-later-legacy");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            let later = legacy_evaluated_event(5, 1);
+            store.export(&[&created, &later, &completed]).unwrap();
+            let n = mutate_archive(
+                &store,
+                "UPDATE terminal_archive.decision_instances \
+                 SET decision_evaluation_key = ?1 WHERE instance_key = 5",
+            );
+            assert_eq!(n, 1, "the evaluation must have been archived");
+            let tail = [
+                Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: ROOT_DECISION_KEY,
+                },
+                later,
+            ];
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            store.retract_deleted_history(tail.iter()).unwrap();
+            assert_eq!(
+                restored_rows(&store, 5, 6),
+                1,
+                "a later legacy evaluation was erased by an earlier deletion"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: legacy archived rows of two activations (60, 80) share
+    /// the root definition key; a deletion followed by a re-evaluation of
+    /// activation 80 must retract only activation 60, never queue the shared
+    /// definition key that would also erase activation 80.
+    #[test]
+    fn retract_deleted_history_keeps_a_reevaluated_sibling_legacy_activation() {
+        let dir = temp_dir("legacy-straddle");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[
+                    &created,
+                    &evaluated_in(5, 100, 60),
+                    &evaluated_in(5, 101, 80),
+                    &completed,
+                ])
+                .unwrap();
+            let n = mutate_archive(
+                &store,
+                "UPDATE terminal_archive.decision_instances \
+                 SET decision_evaluation_key = ?1 WHERE instance_key = 5",
+            );
+            assert_eq!(n, 2, "both activations must have been archived");
+            let mut later = legacy_evaluated_event(5, 1);
+            if let Event::DecisionEvaluated {
+                element_instance_key,
+                ..
+            } = &mut later
+            {
+                *element_instance_key = 80;
+            }
+            let tail = [
+                Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: ROOT_DECISION_KEY,
+                },
+                later,
+            ];
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            store.retract_deleted_history(tail.iter()).unwrap();
+            assert_eq!(restored_rows(&store, 5, 60), 0, "deleted activation kept");
+            assert_eq!(
+                restored_rows(&store, 5, 80),
+                1,
+                "a re-evaluated sibling activation was erased by the shared definition key"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: a modern copy (100) and a legacy copy (root definition
+    /// key) of activation 80 coexist; a recovery tail deleting the root key
+    /// then re-evaluating activation 80 retracts the modern copy but must not
+    /// retract the protected legacy alias through the modern row's identity.
+    #[test]
+    fn retract_deleted_history_keeps_a_protected_legacy_alias_beside_a_modern_copy() {
+        let dir = temp_dir("legacy-alias-coexisting");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[
+                    &created,
+                    &evaluated_in(5, 100, 80),
+                    &evaluated_in(5, 101, 80),
+                    &completed,
+                ])
+                .unwrap();
+            // Coexisting copies of activation 80: modern (100) and legacy
+            // (keyed by the root definition key).
+            let n = mutate_archive(
+                &store,
+                "UPDATE terminal_archive.decision_instances \
+                 SET decision_evaluation_key = ?1 \
+                 WHERE instance_key = 5 AND decision_evaluation_key = 101",
+            );
+            assert_eq!(n, 1);
+            let tail = [
+                Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: ROOT_DECISION_KEY,
+                },
+                evaluated_in(5, 102, 80),
+            ];
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            store.retract_deleted_history(tail.iter()).unwrap();
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            let keys: Vec<u64> = store
+                .decision_instances()
+                .iter()
+                .filter(|r| r.instance_key == 5)
+                .map(|r| r.decision_evaluation_key)
+                .collect();
+            assert_eq!(
+                keys,
+                vec![ROOT_DECISION_KEY],
+                "the protected legacy alias was retracted through the modern copy"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: after retention evicted the process row, re-exporting
+    /// `[delete(root), evaluate(activation 80), complete]` against a
+    /// legacy-only archive row of activation 80 must NOT fall back to the raw
+    /// key: the row matched and was protected as a later evaluation, so
+    /// nothing may be queued (the repeated completion cannot re-archive it).
+    #[test]
+    fn re_export_keeps_a_protected_legacy_archive_row_after_retention() {
+        let dir = temp_dir("re-export-legacy-retention");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            let mut later = legacy_evaluated_event(5, 1);
+            if let Event::DecisionEvaluated {
+                element_instance_key,
+                ..
+            } = &mut later
+            {
+                *element_instance_key = 80;
+            }
+            store.export(&[&created, &later, &completed]).unwrap();
+            let n = mutate_archive(
+                &store,
+                "UPDATE terminal_archive.decision_instances \
+                 SET decision_evaluation_key = ?1 WHERE instance_key = 5",
+            );
+            assert_eq!(n, 1, "the evaluation must have been archived");
+            // Retention: the live store no longer holds the instance.
+            store.reset().unwrap();
+            let deleted = Event::DecisionInstanceDeleted {
+                instance_key: 5,
+                decision_evaluation_key: ROOT_DECISION_KEY,
+            };
+            store.export(&[&deleted, &later, &completed]).unwrap();
+            assert_eq!(
+                restored_rows(&store, 5, 80),
+                1,
+                "the raw-key fallback erased a protected later legacy evaluation"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: re-exporting a batch whose deletion precedes a later
+    /// evaluation must not resolve the archived later evaluation at the
+    /// earlier deletion (it would leave the archive for good: the repeated
+    /// completion is no terminal transition).
+    #[test]
+    fn re_export_keeps_an_archived_evaluation_created_after_a_deletion() {
+        let dir = temp_dir("re-export-chronological");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            let deleted = Event::DecisionInstanceDeleted {
+                instance_key: 5,
+                decision_evaluation_key: ROOT_DECISION_KEY,
+            };
+            let e100 = evaluated_in(5, 100, 60);
+            let e101 = evaluated_in(5, 101, 80);
+            let batch = [&created, &e100, &deleted, &e101, &completed];
+            store.export(&batch).unwrap();
+            store.export(&batch).unwrap();
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            let keys: Vec<u64> = store
+                .decision_instances()
+                .iter()
+                .filter(|r| r.instance_key == 5)
+                .map(|r| r.decision_evaluation_key)
+                .collect();
+            assert_eq!(keys, vec![101], "re-export lost the later evaluation");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: N standalone deletions followed by N standalone
+    /// evaluations (all `instance_key = 0`) must index each later evaluation
+    /// once, never copy a future set per deletion (quadratic time/memory
+    /// under the read-store locks). Ordering is still chronological.
+    #[test]
+    fn later_evaluations_are_linear_for_standalone_batches() {
+        const N: u64 = 2_000;
+        let mut events: Vec<Event> = (0..N)
+            .map(|k| Event::DecisionInstanceDeleted {
+                instance_key: 0,
+                decision_evaluation_key: 10_000 + k,
+            })
+            .collect();
+        events.extend((0..N).map(|k| evaluated_in(0, 20_000 + k, 0)));
+        let refs: Vec<&Event> = events.iter().collect();
+        let later = super::LaterEvaluations::of(&refs);
+        assert_eq!(later.keys.len(), N as usize, "one entry per evaluated key");
+        assert!(later.activations.is_empty());
+        // Every evaluation follows every deletion ...
+        assert!(later.key_after(0, 20_000, (N - 1) as usize));
+        assert!(later.key_after(0, 20_000 + N - 1, 0));
+        // ... but not a deletion after it, nor another instance's key.
+        assert!(!later.key_after(0, 20_000, N as usize));
+        assert!(!later.key_after(7, 20_000, 0));
+    }
+
+    /// #2478 review: as above, but the later evaluation of activation 80 is a
+    /// MODERN one (its own evaluation key, 102): the retained legacy alias of
+    /// activation 80 must survive recovery, since its activation identity
+    /// was evaluated after the deletion.
+    #[test]
+    fn retract_deleted_history_keeps_a_legacy_alias_reevaluated_by_a_modern_event() {
+        let dir = temp_dir("legacy-straddle-modern");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[
+                    &created,
+                    &evaluated_in(5, 100, 60),
+                    &evaluated_in(5, 101, 80),
+                    &completed,
+                ])
+                .unwrap();
+            let n = mutate_archive(
+                &store,
+                "UPDATE terminal_archive.decision_instances \
+                 SET decision_evaluation_key = ?1 WHERE instance_key = 5",
+            );
+            assert_eq!(n, 2, "both activations must have been archived");
+            let tail = [
+                Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: ROOT_DECISION_KEY,
+                },
+                evaluated_in(5, 102, 80),
+            ];
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            store.retract_deleted_history(tail.iter()).unwrap();
+            assert_eq!(restored_rows(&store, 5, 60), 0, "deleted activation kept");
+            assert_eq!(
+                restored_rows(&store, 5, 80),
+                1,
+                "a legacy alias re-evaluated by a later modern event was retracted"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: a FAILED archive drain after a whole-instance history
+    /// deletion keeps the retraction queued; meanwhile neither archive-aware
+    /// lookup returns the instance's archived evaluations (a DRD batch skips
+    /// them instead of answering 404 per item), and the next export retries
+    /// the drain.
+    #[test]
+    fn failed_drain_of_an_instance_history_deletion_hides_its_evaluations() {
+        let dir = temp_dir("instance-failed-drain");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_event(5, 100, 2), &completed])
+                .unwrap();
+            super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
+            store
+                .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 5 }])
+                .unwrap();
+            let queued = || {
+                let conn = store.conn.lock().unwrap();
+                super::pending_archive_retractions(&conn).unwrap()
+            };
+            assert_eq!(queued(), vec![5], "retraction not kept pending");
+            assert!(
+                store
+                    .try_decision_instances_by_evaluation_key(100)
+                    .unwrap()
+                    .is_empty(),
+                "pending-retracted evaluation returned by lookup"
+            );
+            assert!(
+                store
+                    .try_decision_evaluation_keys_by_requirements(77)
+                    .unwrap()
+                    .is_empty(),
+                "pending-retracted evaluation listed for a DRD batch"
+            );
+            // Still failing: a later export keeps it queued, never drops it.
+            let [other, _] = instance(6);
+            store.export(&[&other]).unwrap();
+            assert_eq!(queued(), vec![5], "failed retry dropped the retraction");
+            super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(false));
+            let [other2, _] = instance(7);
+            store.export(&[&other2]).unwrap();
+            assert!(queued().is_empty(), "next export did not retry the drain");
+            assert!(
+                store
+                    .try_decision_instances_by_evaluation_key(100)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: after a FAILED drain of a resolved legacy deletion (queued
+    /// by activation identity `(5, 60)`, not by its definition-keyed
+    /// evaluation key), neither archive-aware lookup returns the deleted row.
+    #[test]
+    fn failed_drain_of_a_legacy_deletion_hides_the_row_from_archive_lookups() {
+        let dir = temp_dir("legacy-failed-drain");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_in(5, 100, 60), &completed])
+                .unwrap();
+            let n = mutate_archive(
+                &store,
+                "UPDATE terminal_archive.decision_instances \
+                 SET decision_evaluation_key = ?1 WHERE instance_key = 5",
+            );
+            assert_eq!(n, 1, "the activation must have been archived");
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute("DELETE FROM decision_instances", [])
+                .unwrap();
+            super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: ROOT_DECISION_KEY,
+                }])
+                .unwrap();
+            super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(false));
+            assert_eq!(pending(&store), vec![(5, 60)], "not queued by identity");
+            assert!(
+                store
+                    .try_decision_instances_by_evaluation_key(ROOT_DECISION_KEY)
+                    .unwrap()
+                    .is_empty(),
+                "deleted legacy history returned by evaluation-key lookup"
+            );
+            assert!(
+                store
+                    .try_decision_evaluation_keys_by_requirements(77)
+                    .unwrap()
+                    .is_empty(),
+                "deleted legacy history listed for a DRD deleteHistory batch"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: a queued retraction of a RESOLVED legacy key (equal to
+    /// its root definition key) is exact: draining it must not treat the key
+    /// as a `root_decision_key` wildcard and erase a newer archived
+    /// evaluation of the same decision.
+    #[test]
+    fn resolved_legacy_retraction_spares_newer_archived_evaluation() {
+        let dir = temp_dir("legacy-exact");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[
+                    &created,
+                    &evaluated_event(5, 100, 1),
+                    &evaluated_event(5, 101, 1),
+                    &completed,
+                ])
+                .unwrap();
+            let conn = store.conn.lock().unwrap();
+            super::attach_archive(&conn, store.archive_path.as_deref().unwrap()).unwrap();
+            let n = conn
+                .execute(
+                    "UPDATE terminal_archive.decision_instances \
+                     SET decision_evaluation_key = ?1 \
+                     WHERE instance_key = 5 AND decision_evaluation_key = 100",
+                    rusqlite::params![ROOT_DECISION_KEY as i64],
+                )
+                .unwrap();
+            assert!(n > 0, "the evaluation must have been archived");
+            conn.execute_batch("DETACH DATABASE terminal_archive")
+                .unwrap();
+            super::enqueue_archive_decision_retractions(&conn, &[(5, ROOT_DECISION_KEY)]).unwrap();
+        }
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert!(pending(&store).is_empty(), "open did not drain");
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            assert!(
+                store
+                    .decision_instances_by_evaluation_key(ROOT_DECISION_KEY)
+                    .is_empty()
+            );
+            assert_eq!(
+                store.decision_instances_by_evaluation_key(101).len(),
+                1,
+                "newer evaluation erased by a resolved legacy key"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: legacy archived rows of several instances can share a
+    /// root-definition-keyed evaluation key; the by-key lookup must surface
+    /// every owning instance (live and archived together), so a deletion can
+    /// cover them all instead of only the first row's instance.
+    #[test]
+    fn legacy_shared_evaluation_key_lookup_spans_every_instance() {
+        let dir = temp_dir("legacy-shared");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            for (i, k) in [(5u64, 100u64), (6, 200)] {
+                let [created, completed] = instance(i);
+                store
+                    .export(&[&created, &evaluated_event(i, k, 1), &completed])
+                    .unwrap();
+            }
+            {
+                let conn = store.conn.lock().unwrap();
+                super::attach_archive(&conn, store.archive_path.as_deref().unwrap()).unwrap();
+                conn.execute(
+                    "UPDATE terminal_archive.decision_instances SET decision_evaluation_key = ?1",
+                    rusqlite::params![ROOT_DECISION_KEY as i64],
+                )
+                .unwrap();
+                conn.execute_batch("DETACH DATABASE terminal_archive")
+                    .unwrap();
+            }
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            // Instance 6's row lives only in the archive; instance 5's stays
+            // live, so a live-only early return would drop owner 6.
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute("DELETE FROM decision_instances WHERE instance_key = 6", [])
+                .unwrap();
+            let mut owners: Vec<u64> = store
+                .try_decision_instances_by_evaluation_key(ROOT_DECISION_KEY)
+                .unwrap()
+                .iter()
+                .map(|r| r.instance_key)
+                .collect();
+            owners.sort_unstable();
+            owners.dedup();
+            assert_eq!(owners, vec![5, 6], "an owning instance was dropped");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: a pending archive retraction of one instance's legacy
+    /// evaluation must not hide another instance's undeleted archived rows
+    /// that share the same definition-keyed evaluation key from the DRD
+    /// `deleteHistory` listing.
+    #[test]
+    fn pending_retraction_does_not_hide_a_sibling_owner_of_a_shared_key() {
+        let dir = temp_dir("legacy-shared-pending");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            for (i, k) in [(5u64, 100u64), (6, 200)] {
+                let [created, completed] = instance(i);
+                store
+                    .export(&[&created, &evaluated_event(i, k, 1), &completed])
+                    .unwrap();
+            }
+            let conn = store.conn.lock().unwrap();
+            super::attach_archive(&conn, store.archive_path.as_deref().unwrap()).unwrap();
+            conn.execute(
+                "UPDATE terminal_archive.decision_instances SET decision_evaluation_key = ?1",
+                rusqlite::params![ROOT_DECISION_KEY as i64],
+            )
+            .unwrap();
+            conn.execute_batch("DETACH DATABASE terminal_archive")
+                .unwrap();
+            // Both owners are archive-only; only instance 5's deletion is
+            // pending (a failed drain).
+            conn.execute("DELETE FROM decision_instances", []).unwrap();
+            super::enqueue_archive_decision_retractions(&conn, &[(5, ROOT_DECISION_KEY)]).unwrap();
+            drop(conn);
+            assert_eq!(
+                store
+                    .try_decision_evaluation_keys_by_requirements(77)
+                    .unwrap(),
+                vec![ROOT_DECISION_KEY],
+                "instance 6's undeleted history was hidden by instance 5's pending deletion"
+            );
+            // With both owners pending, the key is fully deleted.
+            let conn = store.conn.lock().unwrap();
+            super::enqueue_archive_decision_retractions(&conn, &[(6, ROOT_DECISION_KEY)]).unwrap();
+            drop(conn);
+            assert!(
+                store
+                    .try_decision_evaluation_keys_by_requirements(77)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pending(store: &ReadStore) -> Vec<(u64, u64)> {
+        let conn = store.conn.lock().unwrap();
+        super::pending_archive_decision_retractions(&conn).unwrap()
+    }
+
+    /// #2478 (2) crash-consistency: the deletion and its archive-retraction
+    /// outbox entry commit with the cursor; a failed archive drain leaves the
+    /// entry queued across a reset (replay then fails closed), and a restart
+    /// drains it, so the evaluation is never resurrected.
+    #[test]
+    fn crash_before_decision_archive_retraction_is_consistent_after_restart() {
+        let dir = temp_dir("crash");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_event(5, 100, 2), &completed])
+                .unwrap();
+            super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: 100,
+                }])
+                .unwrap();
+            assert_eq!(pending(&store), vec![(5, 100)], "outbox not queued");
+            store.reset().unwrap();
+            assert_eq!(pending(&store), vec![(5, 100)], "reset lost the outbox");
+            assert!(store.replay_terminal_archive().is_err());
+            assert!(store.decision_instances_by_evaluation_key(100).is_empty());
+            super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(false));
+        }
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert!(pending(&store).is_empty(), "open did not drain");
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            assert!(
+                store.decision_instances_by_evaluation_key(100).is_empty(),
+                "deleted evaluation resurrected"
+            );
+            assert!(store.process_instance(5).is_some());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: a legacy definition-keyed deletion whose archive drain
+    /// fails must queue the CONCRETE evaluation keys it matched, not the raw
+    /// definition key; else a later re-evaluation archived before the next
+    /// drain would be retracted by `root_decision_key`.
+    #[test]
+    fn failed_legacy_deletion_drain_keeps_later_reevaluation() {
+        let dir = temp_dir("legacy-drain");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_event(5, 100, 1)])
+                .unwrap();
+            super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: ROOT_DECISION_KEY,
+                }])
+                .unwrap();
+            assert_eq!(pending(&store), vec![(5, 100)], "raw legacy key queued");
+            // A repeated legacy deletion now matches nothing live on the
+            // still-active instance: it must queue nothing.
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: ROOT_DECISION_KEY,
+                }])
+                .unwrap();
+            assert_eq!(pending(&store), vec![(5, 100)], "no-op deletion queued");
+            super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(false));
+            store
+                .export(&[&evaluated_event(5, 101, 1), &completed])
+                .unwrap();
+        }
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert!(pending(&store).is_empty(), "open did not drain");
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            assert!(store.decision_instances_by_evaluation_key(100).is_empty());
+            assert_eq!(
+                store.decision_instances_by_evaluation_key(101).len(),
+                1,
+                "re-evaluation after the legacy deletion was lost"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 (2): a deletion committed but never exported (compacted-gap
+    /// recovery) is retracted from the live store AND the archive by
+    /// `retract_deleted_history`.
+    #[test]
+    fn retract_deleted_history_covers_decision_deletions() {
+        let dir = temp_dir("unexported");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_event(5, 100, 1), &completed])
+                .unwrap();
+            let tail = [Event::DecisionInstanceDeleted {
+                instance_key: 5,
+                decision_evaluation_key: 100,
+            }];
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            assert_eq!(store.decision_instances_by_evaluation_key(100).len(), 1);
+            store.retract_deleted_history(tail.iter()).unwrap();
+            assert!(store.decision_instances_by_evaluation_key(100).is_empty());
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            assert!(
+                store.decision_instances_by_evaluation_key(100).is_empty(),
+                "archive still holds the deleted evaluation"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: compacted-gap recovery restores the archive, then
+    /// retracts the surviving tail's deletions. A legacy definition-keyed
+    /// deletion followed IN THE TAIL by a re-evaluation of the same decision
+    /// must keep the re-evaluation (live and archived), as chronological
+    /// replay would; without a later re-evaluation it retracts every match.
+    #[test]
+    fn retract_deleted_history_keeps_evaluations_created_after_a_legacy_deletion() {
+        for reevaluated in [true, false] {
+            let dir = temp_dir(if reevaluated {
+                "legacy-later"
+            } else {
+                "legacy-all"
+            });
+            let path = dir.join("read-model.sqlite");
+            {
+                let store = ReadStore::open(Some(&path)).unwrap();
+                let [created, completed] = instance(5);
+                let first = evaluated_event(5, 100, 1);
+                let second = evaluated_event(5, 101, 1);
+                store
+                    .export(&[&created, &first, &second, &completed])
+                    .unwrap();
+                let deletion = Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: ROOT_DECISION_KEY,
+                };
+                let tail: Vec<Event> = if reevaluated {
+                    vec![deletion, second.clone()]
+                } else {
+                    vec![deletion]
+                };
+                store.reset().unwrap();
+                store.replay_terminal_archive().unwrap();
+                store.retract_deleted_history(tail.iter()).unwrap();
+                for round in ["live", "archive"] {
+                    assert!(
+                        store.decision_instances_by_evaluation_key(100).is_empty(),
+                        "{round}: the evaluation before the deletion must be retracted"
+                    );
+                    assert_eq!(
+                        store.decision_instances_by_evaluation_key(101).len(),
+                        usize::from(reevaluated),
+                        "{round}: re-evaluated={reevaluated}"
+                    );
+                    store.reset().unwrap();
+                    store.replay_terminal_archive().unwrap();
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #2478 review: once retention prunes a completed instance, its
+    /// evaluations live only in the terminal archive. The DRD `deleteHistory`
+    /// enumeration and the per-evaluation lookup must still find them (else
+    /// the batch completes and archive replay restores the history), and must
+    /// stop finding them once their deletion is projected.
+    #[cfg(feature = "native")]
+    #[test]
+    fn archive_aware_decision_lookups_cover_pruned_instances() {
+        let dir = temp_dir("pruned");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [c5, d5] = instance(5);
+            let [c6, d6] = instance(6);
+            store
+                .export(&[&c5, &evaluated_event(5, 100, 2), &d5])
+                .unwrap();
+            store
+                .export(&[&c6, &evaluated_event(6, 200, 1), &d6])
+                .unwrap();
+            store.prune_terminal_instances(1, 0).unwrap();
+            assert!(
+                store.decision_instances_by_evaluation_key(100).is_empty(),
+                "precondition: instance 5 pruned from the live store"
+            );
+            assert_eq!(
+                store
+                    .try_decision_evaluation_keys_by_requirements(77)
+                    .unwrap(),
+                vec![100, 200],
+                "pruned evaluation missing from the DRD history enumeration"
+            );
+            let rows = store.try_decision_instances_by_evaluation_key(100).unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].instance_key, 5);
+
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: 100,
+                }])
+                .unwrap();
+            assert!(
+                store
+                    .try_decision_instances_by_evaluation_key(100)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                store
+                    .try_decision_evaluation_keys_by_requirements(77)
+                    .unwrap(),
+                vec![200]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: an archive whose metadata cannot be read (here: a path
+    /// under a regular file, ENOTDIR; EACCES behaves the same) is an error on
+    /// every deletion-related archive path, never "no archive" — else the
+    /// outbox drain clears without retracting, lookups answer a false 404 and
+    /// the DRD batch omits archived evaluations.
+    #[cfg(feature = "native")]
+    #[test]
+    fn unreadable_archive_metadata_fails_closed() {
+        let dir = temp_dir("archive-meta");
+        let path = dir.join("read-model.sqlite");
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        let bad = blocker.join("archive.sqlite");
+        assert!(super::archive_present(&bad).is_err());
+        assert!(!super::archive_present(&dir.join("absent.sqlite")).unwrap());
+        {
+            let mut store = ReadStore::open(Some(&path)).unwrap();
+            store.archive_path = Some(bad);
+            assert!(store.try_decision_instances_by_evaluation_key(100).is_err());
+            assert!(
+                store
+                    .try_decision_evaluation_keys_by_requirements(77)
+                    .is_err()
+            );
+            assert!(store.replay_terminal_archive().is_err());
+            let deleted = [Event::DecisionInstanceDeleted {
+                instance_key: 5,
+                decision_evaluation_key: 100,
+            }];
+            assert!(store.retract_deleted_history(deleted.iter()).is_err());
+            assert_eq!(
+                store
+                    .pending_decision_retraction_evaluations()
+                    .unwrap()
+                    .len(),
+                1,
+                "outbox cleared although the archive was never retracted"
+            );
+            // A LIVE instance with no matching live evaluation: the archive
+            // may still hold it, so the deletion must still queue and fail.
+            let [created, _] = instance(6);
+            store.export(&[&created]).unwrap();
+            let live = [Event::DecisionInstanceDeleted {
+                instance_key: 6,
+                decision_evaluation_key: 999,
+            }];
+            assert!(store.retract_deleted_history(live.iter()).is_err());
+            assert!(
+                store
+                    .pending_decision_retraction_evaluations()
+                    .unwrap()
+                    .contains(&(6, 999)),
+                "unreadable archive silently skipped for a live instance"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 (4): every decision-instance deletion path is an indexed lookup,
+    /// never a scan of the decision table — the by-evaluation lookup, both
+    /// retraction statements (standalone rows share `instance_key = 0`, so an
+    /// instance-keyed scan visits all of them) and the DRD enumeration.
+    #[test]
+    fn decision_instance_deletion_paths_are_indexed() {
+        let store = ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let plans = [
+            "SELECT * FROM decision_instances WHERE decision_evaluation_key = 1 ORDER BY idx",
+            "DELETE FROM main.decision_instances \
+             WHERE decision_evaluation_key = 1 AND instance_key = 0",
+            "DELETE FROM main.decision_instances \
+             WHERE instance_key = 0 AND root_decision_key = 1",
+            "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
+             WHERE decision_requirements_key = 1",
+            // Activation-identity lookup + legacy alias retraction (#2478).
+            "SELECT 1 FROM main.decision_instances \
+             WHERE instance_key = 5 AND element_instance_key = 60 \
+               AND decision_evaluation_key = root_decision_key",
+            "DELETE FROM main.decision_instances \
+             WHERE instance_key = 5 AND element_instance_key = 60 \
+               AND decision_evaluation_key = root_decision_key",
+        ];
+        let lookup = super::concrete_decision_keys_sql("main")
+            .replace("?1", "0")
+            .replace("?2", "1");
+        for sql in plans.iter().copied().chain([lookup.as_str()]) {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let detail: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                detail
+                    .iter()
+                    .any(|d| d.contains("USING INDEX") || d.contains("USING COVERING INDEX"))
+                    && !detail
+                        .iter()
+                        .any(|d| d.starts_with("SCAN decision_instances")),
+                "{sql} is not an indexed lookup: {detail:?}"
+            );
+            // The instance-only index would visit every standalone row.
+            assert!(
+                !detail
+                    .iter()
+                    .any(|d| d.contains("idx_decision_instances_instance (")),
+                "{sql} scans every row of its instance: {detail:?}"
+            );
+        }
+    }
+
+    /// #2478 (4): the DRD enumeration returns each evaluation once, sorted.
+    #[test]
+    fn decision_evaluation_keys_by_requirements_is_distinct_and_sorted() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &evaluated_event(0, 300, 2),
+                &evaluated_event(5, 100, 3),
+                &evaluated_event(0, 200, 1),
+            ])
+            .unwrap();
+        assert_eq!(
+            store.decision_evaluation_keys_by_requirements(77),
+            vec![100, 200, 300]
+        );
+        assert!(
+            store
+                .decision_evaluation_keys_by_requirements(78)
+                .is_empty()
+        );
     }
 }
 
