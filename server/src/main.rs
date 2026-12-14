@@ -15,6 +15,7 @@ mod console_api;
 mod identity_api;
 mod identity_forward;
 mod identity_init;
+mod route_metrics;
 // Always built (not console-gated): the REST poll registry feeds the published
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
 // that render the data stay feature-gated (issue #1294).
@@ -36110,6 +36111,8 @@ async fn metrics_handler(server: ServerImpl) -> Response {
     // Security counters (epic #2533): auth failures by provider and reason,
     // admitted requests per principal (bounded cardinality).
     body.push_str(&nano_server_net::security::metrics::render());
+    // Per-route request counts and durations (#3103).
+    body.push_str(&route_metrics::render());
     Response::builder()
         .status(StatusCode::OK)
         .header(
@@ -38501,6 +38504,12 @@ async fn main() {
             }
         }
     }
+
+    // Per-route request count + duration for `/metrics` (#3103). Installed
+    // after the whole router is assembled and outside the auth/CORS layers,
+    // so every route (health, metrics, console, MCP) and every early
+    // auth/CORS response is recorded; labelled by route template.
+    app = app.layer(axum::middleware::from_fn(route_metrics::layer));
 
     // Background "tick": drives the host clock into the engine so timers fire and
     // activation locks expire without an inbound request. Timer firing is durable
