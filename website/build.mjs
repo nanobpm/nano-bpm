@@ -1724,6 +1724,54 @@ function harnessDesignPostBody() {
   turn routing and crash recovery. Small and boring underneath is what lets the top be
   ambitious.</p>
 
+  <h2>What is deliberately not in the harness</h2>
+  <p>Just as important is what nano-coder leaves out. A coding agent is a poor place to keep
+  anything that has to outlive a process: a laptop sleeps, a model call fails, a worker gets
+  restarted. So everything that is about <em>coordinating</em> work, rather than doing it, lives
+  in the orchestration layer, Nano Workforce, running on the <a href="/architecture/">Nano
+  engine</a>:</p>
+  <ul>
+    <li><strong>Durability and retries.</strong> If a worker dies mid-job, the process instance
+    is still at the same step, and the next worker picks the job up.</li>
+    <li><strong>The shape of the work.</strong> Plan, implement, review, fix, merge, as explicit
+    graphs, including loops that run until review converges and features that wait on other
+    features.</li>
+    <li><strong>Waiting.</strong> Waiting for CI, for a review, for another branch to land.
+    That is why timers are off when nano-coder runs as a worker: the engine does the waiting, at
+    no cost in tokens.</li>
+    <li><strong>People.</strong> When an agent reports <code>blocked</code> or
+    <code>needs_input</code>, the engine turns it into an escalation that a human, or another
+    agent, answers.</li>
+    <li><strong>The fleet.</strong> Which machines run how many workers, and on which job types.</li>
+  </ul>
+  <p>The contract between the two layers is small. The engine hands nano-coder one job over the
+  Agent Client Protocol. nano-coder works in a sandbox and finishes with an explicit outcome:
+  completed, blocked or needs input. Redelivering a job that already finished returns its
+  recorded outcome instead of running it again.</p>
+
+  <h2>Agents on both sides of the engine</h2>
+  <p>The interesting part is that agents sit on <em>both</em> sides of that contract. Inside
+  the engine, nano-coder is a disposable worker: one job, one outcome, and if it fails, the
+  engine retries it. Outside, the long-running interactive sessions treat the engine as a tool
+  they can use and a system they look after:</p>
+  <ul>
+    <li><strong>Delegating.</strong> A session that finds a bug, or decides a feature is
+    needed, files the issue and starts a feature process for it, with review convergence and
+    auto-merge, and goes back to what it was doing. It doesn’t write every fix itself; it
+    hands work to the workforce.</li>
+    <li><strong>Stewarding.</strong> An escalation steward is a nano-coder session whose job is
+    the engine’s own processes. It watches for escalations, answers the ones it can (merge a
+    green PR whose loop stalled, resolve a conflict, retry a blocked feature), cancels or
+    changes jobs that went wrong, and leaves the real decisions for a person. Its timers decide
+    when to look again, and its memory holds what it has learned about the fleet.</li>
+  </ul>
+  <p>That split is why nano-coder has some features most coding agents don’t need. A steward
+  stays open for days, so it needs compaction that loses nothing, history it can search, timers,
+  and memory of hosts and services. Stewards and other sessions coordinate, so they need to
+  message each other by name. A worker, on the other hand, needs none of that: it needs to be
+  small, sandboxed, and honest about how the job ended. The same binary does both, and the
+  engine sits in between holding everything durable.</p>
+
   <h2>Measuring the absence of something</h2>
   <p>Every reminder the harness injects is a bet that the model needs it. So nano-coder tags
   each reminder by kind, counts it, and lets you switch each kind off
