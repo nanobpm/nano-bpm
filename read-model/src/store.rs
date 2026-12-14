@@ -1754,9 +1754,6 @@ fn chronological_decision_deletions(
             let empty = std::collections::HashSet::new();
             let future = later.get(instance_key).unwrap_or(&empty);
             let mut schemas = vec!["main"];
-            // An unreadable archive is not resolved here: the deletion still
-            // resolves against the live store (raw key kept for a gone
-            // instance) and is queued, and the drain then fails closed.
             // An unreadable archive is remembered so the raw key is queued
             // even for a live instance, and the drain fails closed.
             let mut archive_unreadable = false;
@@ -1811,7 +1808,8 @@ fn chronological_decision_deletions(
 }
 
 /// The lookup behind [`concrete_decision_keys`]: two index-backed branches
-/// joined by UNION, never an `OR` that falls back to the instance-only index
+/// (plus the legacy activation-identity branch, a deletion naming a legacy
+/// row's element instance key — #2478 review) joined by UNION, never an `OR` that falls back to the instance-only index
 /// (standalone evaluations all share `instance_key = 0`, so that would make
 /// deleting N of them quadratic — #2478 review). The unary `+` keeps the
 /// planner off the instance-only index in the first branch. Yields each
@@ -1824,7 +1822,12 @@ fn concrete_decision_keys_sql(schema: &str) -> String {
          UNION \
          SELECT decision_evaluation_key, element_instance_key, root_decision_key \
          FROM {schema}.decision_instances \
-         WHERE instance_key = ?1 AND root_decision_key = ?2"
+         WHERE instance_key = ?1 AND root_decision_key = ?2 \
+         UNION \
+         SELECT decision_evaluation_key, element_instance_key, root_decision_key \
+         FROM {schema}.decision_instances \
+         WHERE instance_key = ?1 AND element_instance_key = ?2 AND ?1 <> 0 \
+           AND decision_evaluation_key = root_decision_key"
     )
 }
 
@@ -1885,7 +1888,10 @@ fn resolve_decision_deletion(
             decision_evaluation_key,
         )?);
     }
+    // Membership set beside the ordered output: dedup in expected O(1), so a
+    // legacy deletion matching N evaluations stays linear (#2478 review).
     let mut keys = Vec::new();
+    let mut seen: std::collections::HashSet<Key> = std::collections::HashSet::new();
     for (k, e, legacy) in rows {
         let identity = instance_key != 0 && e != 0;
         if future.contains(&k) || (identity && future.contains(&e)) {
@@ -1896,15 +1902,16 @@ fn resolve_decision_deletion(
         // re-evaluated later (#2478 review). Queue its activation identity
         // instead, which retracts exactly this activation's copies.
         if legacy && identity {
-            if !keys.contains(&e) {
+            if seen.insert(e) {
                 keys.push(e);
             }
             continue;
         }
-        if !keys.contains(&k) {
+        if seen.insert(k) {
             keys.push(k);
         }
-        if identity && !keys.contains(&e) && legacy_copy_exists(conn, archived, instance_key, e)? {
+        if identity && !seen.contains(&e) && legacy_copy_exists(conn, archived, instance_key, e)? {
+            seen.insert(e);
             keys.push(e);
         }
     }
@@ -4779,6 +4786,12 @@ impl ReadStore {
                 )?;
                 if keys.is_empty() && !live_process_instance(&tx, *instance_key)? {
                     keys.push(*decision_evaluation_key);
+                }
+                // Retract every resolved identity from the live store too: after
+                // an archive replay a live legacy alias of the deleted
+                // evaluation must not stay searchable (#2478 review).
+                for k in &keys {
+                    retract_resolved_decision_evaluation(&tx, "main", *instance_key, *k)?;
                 }
                 let pairs: Vec<(Key, Key)> = keys.into_iter().map(|k| (*instance_key, k)).collect();
                 enqueue_archive_decision_retractions(&tx, &pairs)?;
@@ -18109,6 +18122,97 @@ mod decision_deletion_tests {
                 restored_rows(&store, 5, 60),
                 1,
                 "a sibling activation's archived history was erased"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: after an archive replay restores coexisting modern and
+    /// legacy copies live, deleting the modern key removes the live legacy
+    /// alias too.
+    #[test]
+    fn deletion_after_archive_replay_retracts_the_live_legacy_alias() {
+        let dir = temp_dir("legacy-coexist-live");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_in(5, 100, 60), &completed])
+                .unwrap();
+            let n = mutate_archive(
+                &store,
+                "INSERT INTO terminal_archive.decision_instances \
+                 SELECT business_id, 'legacy-' || eval_instance_key, ?1, idx, decision_id, \
+                 decision_key, decision_name, decision_type, version, \
+                 decision_requirements_id, decision_requirements_key, root_decision_key, \
+                 instance_key, element_instance_key, process_definition_key, state, \
+                 evaluation_failure, evaluation_date_ms, result_json, inputs_json, \
+                 rules_json, tenant_id FROM terminal_archive.decision_instances \
+                 WHERE instance_key = 5",
+            );
+            assert_eq!(n, 1, "the evaluation must have been archived");
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: 100,
+                }])
+                .unwrap();
+            let live = store
+                .decision_instances()
+                .iter()
+                .filter(|r| r.instance_key == 5 && r.element_instance_key == 60)
+                .count();
+            assert_eq!(
+                live, 0,
+                "a live legacy alias of the deleted evaluation stayed"
+            );
+            assert_eq!(restored_rows(&store, 5, 60), 0, "archived copy resurrected");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: compacted-gap recovery whose surviving deletion names the
+    /// canonical element-instance key of a retained legacy-only row (no
+    /// canonical-keyed copy anywhere) retracts it.
+    #[test]
+    fn retract_deleted_history_resolves_a_legacy_only_row_by_activation_identity() {
+        let dir = temp_dir("legacy-identity-recovery");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_in(5, 100, 60), &completed])
+                .unwrap();
+            let n = mutate_archive(
+                &store,
+                "UPDATE terminal_archive.decision_instances \
+                 SET decision_evaluation_key = ?1 WHERE instance_key = 5",
+            );
+            assert_eq!(n, 1, "the evaluation must have been archived");
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            let tail = [Event::DecisionInstanceDeleted {
+                instance_key: 5,
+                decision_evaluation_key: 60,
+            }];
+            store.retract_deleted_history(tail.iter()).unwrap();
+            assert_eq!(
+                store
+                    .decision_instances()
+                    .iter()
+                    .filter(|r| r.instance_key == 5 && r.element_instance_key == 60)
+                    .count(),
+                0,
+                "deleted legacy row kept live"
+            );
+            assert_eq!(
+                restored_rows(&store, 5, 60),
+                0,
+                "deleted legacy row resurrected"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
