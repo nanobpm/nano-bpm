@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { decide, parseLockfile, isNative, DARWIN_PATHS, LOCKFILE } from './darwin-dry-run-gate.mjs';
+import { decide, decideBetween, parseLockfile, isNative, DARWIN_PATHS, LOCKFILE } from './darwin-dry-run-gate.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const pkg = (name, version, deps = []) =>
@@ -121,4 +121,21 @@ test('run-unless-superseded stops with success once the PR head moves', () => {
   const out2 = execFileSync(script, ['bash', '-c', flip], { env, encoding: 'utf8' });
   assert.match(out2, /stopping this superseded build/);
   assert.throws(() => readFileSync(marker2));
+});
+
+test('lockfile changes main made after the PR branched are not blamed on the PR', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gate-mb-'));
+  const g = (...a) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { cwd: dir, encoding: 'utf8' }).trim();
+  const lockPath = join(dir, LOCKFILE);
+  execFileSync('mkdir', ['-p', dirname(lockPath)]);
+  g('init', '-q', '-b', 'main');
+  writeFileSync(lockPath, lock(pkg('serde', '1.0.0'), pkg('ring', '0.17.8', ['cc'])));
+  g('add', '-A'); g('commit', '-qm', 'base');
+  g('checkout', '-qb', 'pr');
+  writeFileSync(lockPath, lock(pkg('serde', '1.0.1'), pkg('ring', '0.17.8', ['cc'])));
+  g('commit', '-qam', 'pr bumps serde');
+  g('checkout', '-q', 'main');
+  writeFileSync(lockPath, lock(pkg('serde', '1.0.0'), pkg('ring', '0.17.9', ['cc'])));
+  g('commit', '-qam', 'main bumps ring');
+  assert.equal(decideBetween('main', 'pr', dir).darwin, false);
 });

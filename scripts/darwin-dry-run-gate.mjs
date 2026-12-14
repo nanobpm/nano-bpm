@@ -75,15 +75,30 @@ export function decide(changedFiles, baseLock, headLock) {
 }
 
 function git(...args) {
-  return execFileSync('git', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  return gitIn(undefined, ...args);
 }
 
-function show(sha, path) {
+function gitIn(cwd, ...args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+}
+
+function show(sha, path, cwd) {
   try {
-    return git('show', `${sha}:${path}`);
+    return gitIn(cwd, 'show', `${sha}:${path}`);
   } catch {
     return '';
   }
+}
+
+/**
+ * Decide for the PR `base...head`. Both the changed-file list and the base
+ * lockfile come from the merge base, so changes main made after the PR
+ * branched are never attributed to the PR.
+ */
+export function decideBetween(base, head, cwd) {
+  const mergeBase = gitIn(cwd, 'merge-base', base, head).trim();
+  const files = gitIn(cwd, 'diff', '--name-only', `${mergeBase}..${head}`).split('\n').filter(Boolean);
+  return decide(files, show(mergeBase, LOCKFILE, cwd), show(head, LOCKFILE, cwd));
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
@@ -92,8 +107,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     console.error('usage: darwin-dry-run-gate.mjs <base-sha> <head-sha>');
     process.exit(2);
   }
-  const files = git('diff', '--name-only', `${base}...${head}`).split('\n').filter(Boolean);
-  const { darwin, reason } = decide(files, show(base, LOCKFILE), show(head, LOCKFILE));
+  const { darwin, reason } = decideBetween(base, head);
   console.log(`darwin=${darwin}: ${reason}`);
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `darwin=${darwin}\n`);
 }
