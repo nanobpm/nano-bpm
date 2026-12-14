@@ -1280,12 +1280,6 @@ pub(super) struct PendingSignalDelivery {
     claimed_gateways: BTreeSet<(Key, Key)>,
 }
 
-/// The journal bytes `events` occupy (#2584): each record's serialized JSON
-/// body plus its per-record framing. An unserializable record counts as the
-/// whole budget, so measurement fails closed. Without `serde` the engine
-/// journals nothing, so there is no frame to bound: every record measures
-/// zero bytes. (One function with a gated block, not a `not(feature)` twin:
-/// the clippy matrix lints only the `serde` build, #1368.)
 /// A writer that only counts (saturating) the bytes written to it.
 #[cfg(feature = "serde")]
 struct CountingSink(u64);
@@ -1302,6 +1296,12 @@ impl std::io::Write for CountingSink {
     }
 }
 
+/// The journal bytes `events` occupy (#2584): each record's serialized JSON
+/// body plus its per-record framing. An unserializable record counts as the
+/// whole budget, so measurement fails closed. Without `serde` the engine
+/// journals nothing, so there is no frame to bound: every record measures
+/// zero bytes. (One function with a gated block, not a `not(feature)` twin:
+/// the clippy matrix lints only the `serde` build, #1368.)
 pub(crate) fn journal_bytes(events: &[Event]) -> u64 {
     let total = 0u64;
     #[cfg(feature = "serde")]
