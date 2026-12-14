@@ -782,6 +782,9 @@ export function playwrightTestDirs(text) {
     const moduleRefs = [...(refsOf.get("module") ?? []), ...(refsOf.get("exports") ?? [])];
     const topWrite = sf.statements.some((st) => ts.isExpressionStatement(st) && ts.isBinaryExpression(st.expression) && isModuleExports(st.expression.left));
     if (moduleRefs.length > (topWrite ? 1 : 0)) fail();
+    // Dynamic code (`eval("c.testDir = …")`, `new Function(…)`) can mutate a
+    // followed binding without any identifier reference to it: unknown.
+    if (refsOf.has("eval") || refsOf.has("Function")) fail();
 
     const unwrap = (e) => {
       while (e && (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e) || ts.isNonNullExpression(e))) e = e.expression;
@@ -869,7 +872,17 @@ export function playwrightTestDirs(text) {
     };
     // The effective own properties of an object literal, in property order (a
     // later property or spread overrides an earlier one): name → value node.
-    const effective = (obj) =>
+    // Memoized per literal node: a binding spread repeatedly (`{ ...c, ...c }`
+    // nested N deep) is expanded once, not 2^N times. Cycle detection stays in
+    // `enter`, which runs before a result is cached.
+    const effectiveMemo = new Map();
+    const effective = (obj) => {
+      if (effectiveMemo.has(obj)) return effectiveMemo.get(obj);
+      const r = effectiveUncached(obj);
+      effectiveMemo.set(obj, r);
+      return r;
+    };
+    const effectiveUncached = (obj) =>
       enter(obj, () => {
         visited.add(obj);
         const out = new Map();
@@ -882,14 +895,17 @@ export function playwrightTestDirs(text) {
           const name = propName(p);
           if (ts.isPropertyAssignment(p)) out.set(name, p.initializer);
           else if (ts.isShorthandPropertyAssignment(p)) out.set(name, p.name);
-          else if (name === "testDir" || name === "projects") fail(); // getter / method
+          else if (ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p)) fail(); // any accessor runs code on spread/read (`this.testDir = …`)
+          else if (name === "testDir" || name === "projects") fail(); // method
           else out.set(name, null);
         }
         return out;
       });
     // An expression → the array of element expressions it denotes.
+    const elementsMemo = new Map();
     const toElements = (e) => {
       e = unwrap(e);
+      if (ts.isArrayLiteralExpression(e) && elementsMemo.has(e)) return elementsMemo.get(e);
       if (ts.isArrayLiteralExpression(e))
         return enter(e, () => {
           visited.add(e);
@@ -897,7 +913,9 @@ export function playwrightTestDirs(text) {
           for (const el of e.elements) {
             if (ts.isSpreadElement(el)) out.push(...toElements(el.expression));
             else out.push(el);
+            if (out.length > 10000) fail(); // `[...a, ...a]` nested: a genuinely exponential list is unknown, not a stall
           }
+          elementsMemo.set(e, out);
           return out;
         });
       if (ts.isIdentifier(e)) return enter(e, () => toElements(followObject(e.text)));

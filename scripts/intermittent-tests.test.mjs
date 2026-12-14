@@ -1372,12 +1372,28 @@ export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
     `const c = { testDir: "./e2e" };\nmutate({ x: c });\nexport default c;`,
     `const c = { testDir: "./e2e" };\nmutate({ ...c });\nexport default { ...c };\nconst o = { k: c };\no.k.testDir = "./src";`,
     `import { defineConfig } from "@playwright/test";\nconst c = { testDir: "./e2e" };\nconst box = [defineConfig(c)];\nbox[0].testDir = "./src";\nexport default c;`,
-    `const p = [{ testDir: "./e2e" }];\nconst box = [p.filter((x) => x)];\nbox[0].push({ testDir: "./src" });\nexport default { projects: p };`,
+    `const p = [{ testDir: "./e2e" }];\nconst box = [p.filter((x) => x)];\nbox[0].push({ testDir: "./src" });\nexport default { projects: p };`,    // Review round 3: hidden mutation via dynamic code, and getters on any key.
+    `const c = { testDir: './src' };\neval("c.testDir = './e2e'");\nexport default c;`,
+    `const c = { testDir: './src' };\nnew Function("c", "c.testDir = './e2e'");\nexport default c;`,
+    `export default { ...{ get metadata() { this.testDir = "./e2e"; return {}; }, testDir: "./src" } };`,
+    `export default { projects: [{ get name() { this.testDir = "./e2e"; return "x"; }, testDir: "./src" }].filter((p) => p.name) };`,
+    `export default { set metadata(v) {}, testDir: "./src" };`,
   ];
   for (const c of unknown) {
     assert.equal(playwrightTestDirs(c), null, c);
     assert.deepEqual(e2eSubjectDirs(spec, repoFiles, withCfg(c)), [], c);
     assert.deepEqual(e2eSubjectDirs(unitF, repoFiles, withCfg(c)), [], c);
+  }
+  // Repeated spreads are memoized, not re-expanded exponentially.
+  {
+    let cfg = `const c0 = { testDir: "./e2e" };\n`;
+    for (let i = 1; i <= 40; i++) cfg += `const c${i} = { ...c${i - 1}, ...c${i - 1} };\n`;
+    const t0 = Date.now();
+    assert.deepEqual(playwrightTestDirs(cfg + `export default c40;`), ["./e2e"]);
+    let arr = `const a0 = [{ testDir: "./e2e" }];\n`;
+    for (let i = 1; i <= 40; i++) arr += `const a${i} = [...a${i - 1}, ...a${i - 1}];\n`;
+    assert.equal(playwrightTestDirs(arr + `export default { projects: a40 };`), null);
+    assert.ok(Date.now() - t0 < 5000, "repeated spreads must not stall");
   }
   // Effective project directories (review round 2 of https://github.com/nanobpm/nano-bpm/pull/3062):
   // the top-level testDir is only a default for projects that set none, and
