@@ -665,3 +665,36 @@ fn per_recipient_conditional_reevaluation_is_not_quadratic() {
         "conditional candidate visits must be linear in recipients: {visits}"
     );
 }
+
+/// A signal catch that leads into a conditional catch which never fires: each
+/// recipient opens a new conditional subscription during the drain.
+fn signal_then_conditional() -> ProcessDefinition {
+    ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .signal_intermediate_catch_event("await", "all-clear")
+        .conditional_intermediate_catch_event("gate", "=approved = true")
+        .end_event("end")
+        .connect("start", "await")
+        .connect("await", "gate")
+        .connect("gate", "end")
+        .build()
+        .unwrap()
+}
+
+/// Subscriptions opened during the drain must enter the index once: a fixed
+/// watermark would re-visit all of them for every later recipient (N^2).
+#[test]
+fn drain_opened_conditional_subscriptions_are_not_revisited() {
+    const N: usize = 300;
+    let mut engine = engine_with(&signal_then_conditional(), N, u64::MAX / 4);
+    let payload: BTreeMap<String, Value> = [("ping".to_string(), Value::Int(1))].into();
+    crate::engine::resolve::reset_conditional_candidate_visits();
+    let commands = drive(&mut engine, &payload);
+    let visits = crate::engine::resolve::conditional_candidate_visits();
+    let fired: usize = commands.iter().map(|c| correlated(c)).sum();
+    assert_eq!(fired, N, "every recipient is delivered");
+    assert!(
+        visits <= 4 * N as u64,
+        "conditional candidate visits must be linear in recipients: {visits}"
+    );
+}

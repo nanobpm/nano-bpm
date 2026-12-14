@@ -354,6 +354,13 @@ impl Engine {
                 &self.state.conditional_subscriptions,
             )));
         }
+        // Fold subscriptions opened since the last evaluation into the index and
+        // advance the watermark, so each one enters the index exactly once: a
+        // fixed watermark would re-visit every drain-opened subscription for
+        // every later recipient, making signal -> conditional catch quadratic.
+        if let Some(index) = self.conditional_index.as_deref_mut() {
+            index.absorb_fresh(&self.state.conditional_subscriptions);
+        }
         let scope: Option<Vec<Key>> = self.conditional_index.as_deref().map(|index| {
             let mut keys: BTreeSet<Key> = opened.iter().copied().collect();
             for instance_key in changed.keys() {
@@ -361,14 +368,6 @@ impl Engine {
                     keys.extend(subs.iter().copied());
                 }
             }
-            let fresh = match index.watermark {
-                Some(w) => self
-                    .state
-                    .conditional_subscriptions
-                    .range((std::ops::Bound::Excluded(w), std::ops::Bound::Unbounded)),
-                None => self.state.conditional_subscriptions.range(..),
-            };
-            keys.extend(fresh.map(|(k, _)| *k));
             keys.into_iter().collect()
         });
         let subs: Box<dyn Iterator<Item = &state::ConditionalSubscription>> = match &scope {
@@ -1797,6 +1796,25 @@ impl ConditionalIndex {
         Self {
             watermark: subs.keys().next_back().copied(),
             by_instance,
+        }
+    }
+
+    /// Index every subscription keyed above the watermark, then move the
+    /// watermark to the current maximum key. Keys are minted monotonically, so
+    /// each subscription is absorbed exactly once.
+    pub(super) fn absorb_fresh(&mut self, subs: &BTreeMap<Key, state::ConditionalSubscription>) {
+        let fresh = match self.watermark {
+            Some(w) => subs.range((std::ops::Bound::Excluded(w), std::ops::Bound::Unbounded)),
+            None => subs.range(..),
+        };
+        for (key, sub) in fresh {
+            if sub.state == state::MessageSubscriptionState::Open {
+                self.by_instance
+                    .entry(sub.instance_key)
+                    .or_default()
+                    .push(*key);
+            }
+            self.watermark = Some(*key);
         }
     }
 }
