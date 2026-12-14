@@ -404,7 +404,7 @@ fn upload_body_limit_covers_only_the_upload_routes() {
 fn link_path_is_exempt_from_the_security_gate() {
     let headers = axum::http::HeaderMap::new();
     let exempt = |path| {
-        crate::remote_auth_exempt(&nano_server_net::security::RequestParts::new(
+        crate::security_gate::remote_auth_exempt(&nano_server_net::security::RequestParts::new(
             &headers, None, path, None,
         ))
     };
