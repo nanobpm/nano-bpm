@@ -1135,12 +1135,21 @@ fn is_checkpoint_entry(dir: &std::path::Path, path: &std::path::Path) -> bool {
 
 /// Whether `bytes` are a project config, so a checkpoint copy of a config
 /// alias is redacted on export even though its name says nothing (#3085).
-/// Keyed on the whole config shape (it deserializes as [`ProjectConfig`]),
-/// never on one optional field: secrets can live in the project `env` or in
-/// any `toolchain.runConfigs[*].env`, and an empty project `env` is omitted
-/// on write, so a single-key check would miss a run-config-only config.
+/// It must deserialize as [`ProjectConfig`] AND carry at least one env entry
+/// (project `env` or any `toolchain.runConfigs[*].env`) — the only thing
+/// redaction rewrites. A lenient parse alone is not enough: `name` is the only
+/// required field, so e.g. a checkpointed `package.json` would match and be
+/// clobbered on export. A config with no env entry holds nothing to redact,
+/// so exporting it verbatim is safe.
 fn looks_like_config(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<ProjectConfig>(bytes).is_ok()
+    let Ok(cfg) = serde_json::from_slice::<ProjectConfig>(bytes) else {
+        return false;
+    };
+    !cfg.env.is_empty()
+        || cfg
+            .toolchain
+            .as_ref()
+            .is_some_and(|tc| tc.run_configs.iter().any(|rc| !rc.env.is_empty()))
 }
 
 /// Whether two existing paths are the same file, by file identity
@@ -12942,6 +12951,9 @@ mod tests {
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("config-alias.json"), &json).unwrap();
         std::fs::write(old.join("plain.txt"), "PLAIN-CKPT-KEPT").unwrap();
+        // A name-bearing non-config JSON must not be mistaken for a config.
+        let pkg = r#"{"name":"x","dependencies":{"a":"1"}}"#;
+        std::fs::write(old.join("package.json"), pkg).unwrap();
         // A config alias whose only secret is in a run-config env (the empty
         // project env is omitted on write).
         let mut rc_cfg = read_config("zckal").unwrap();
@@ -12998,6 +13010,10 @@ mod tests {
         assert!(
             blob.contains("PLAIN-CKPT-KEPT"),
             "ordinary checkpoint file was replaced on export"
+        );
+        assert!(
+            blob.contains(r#"{"name":"x","dependencies":{"a":"1"}}"#),
+            "checkpoint package.json was mistaken for a config on export"
         );
     }
 
