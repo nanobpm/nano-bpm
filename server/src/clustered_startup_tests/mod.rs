@@ -25005,6 +25005,19 @@ async fn status_probes_remote_replicas_when_local_group_is_leaderless() {
     }
 }
 
+/// #2925 review: a known local leader must not stop `getStatus` probing the
+/// partition's other replicas — an isolated former leader keeps a stale
+/// `current_leader = Some(me)` while the others elect a healthy replacement.
+#[test]
+fn status_probe_targets_include_other_replicas_beside_known_leader() {
+    use crate::status_probe_targets as t;
+    assert_eq!(t(Some(0), &[0, 1, 2], 0), vec![0, 1, 2], "minority leader");
+    assert_eq!(t(Some(1), &[0, 1, 2], 0), vec![1, 2], "follower");
+    assert_eq!(t(None, &[0, 1, 2], 0), vec![1, 2], "leaderless local group");
+    assert_eq!(t(None, &[0], 0), Vec::<u64>::new(), "RF=1, sole replica");
+    assert_eq!(t(None, &[1], 0), vec![1], "unhosted partition");
+}
+
 /// #2925 review: `getStatus` reads live Raft leadership, not static topology,
 /// and a leader without a quorum never counts as healthy.
 #[test]

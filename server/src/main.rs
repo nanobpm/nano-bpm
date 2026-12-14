@@ -11806,42 +11806,38 @@ impl ServerImpl {
         let n = self.engine.topology().num_partitions;
         let me = u64::from(self.engine.topology().node_id);
         let mut hosted: Vec<PartitionLeaderHealth> = Vec::with_capacity(n as usize);
-        // (index into `hosted`, partition, candidate leader node) of every
-        // hosted group with a live leader and every replica of an unhosted
-        // partition; each must be quorum-confirmed before it counts.
+        // (index into `hosted`, partition, candidate leader node): the local
+        // group's live leader plus every other configured replica
+        // (`status_probe_targets`); each must be quorum-confirmed to count.
         let mut pending: Vec<(usize, u64, u64)> = Vec::new();
-        // A partition this node cannot vouch for locally — not hosted here, or
-        // hosted but leaderless (e.g. its local core stopped) — is asked at
-        // its configured remote replicas: the tenant-wide contract is "any
+        // Every partition is also asked at its configured remote replicas —
+        // even when a local leader is known, since an isolated former leader
+        // can keep a stale `Some(me)` while the others elect a healthy
+        // replacement. The tenant-wide contract is "any
         // partition has a healthy leader", so only the replica that leads with
         // a live majority answers 200; followers and down nodes leave it
         // unconfirmed (#2925 review).
-        let remote_replicas = |p: u64| -> Vec<u64> {
-            self.engine
+        for p in 0..n {
+            let replicas: Vec<u64> = self
+                .engine
                 .topology()
                 .replicas_of(p)
                 .into_iter()
                 .map(u64::from)
-                .filter(|&r| r != me)
-                .collect()
-        };
-        for p in 0..n {
-            let (fallback, remote) = match self.raft.get(p) {
-                None => (PartitionLeaderHealth::NotHosted, remote_replicas(p)),
-                Some(part) => match live_current_leader(&part.raft.metrics().borrow()) {
-                    Some(l) => {
-                        pending.push((hosted.len(), p, l));
-                        hosted.push(PartitionLeaderHealth::LeaderUnconfirmed);
-                        continue;
-                    }
-                    None => (PartitionLeaderHealth::Leaderless, remote_replicas(p)),
-                },
+                .collect();
+            let (fallback, local_leader) = match self.raft.get(p) {
+                None => (PartitionLeaderHealth::NotHosted, None),
+                Some(part) => (
+                    PartitionLeaderHealth::Leaderless,
+                    live_current_leader(&part.raft.metrics().borrow()),
+                ),
             };
-            if remote.is_empty() {
+            let targets = status_probe_targets(local_leader, &replicas, me);
+            if targets.is_empty() {
                 hosted.push(fallback);
             } else {
-                for r in remote {
-                    pending.push((hosted.len(), p, r));
+                for t in targets {
+                    pending.push((hosted.len(), p, t));
                 }
                 hosted.push(PartitionLeaderHealth::LeaderUnconfirmed);
             }
@@ -34612,6 +34608,31 @@ where
         }
     }
     None
+}
+
+/// Pure kernel behind `getStatus`'s probe fan-out (#2925 review): which nodes
+/// to ask to confirm a quorum-backed leader of one partition. The locally
+/// known live leader (if any) is asked first, then every OTHER configured
+/// replica except this node (`me`). A known leader never short-circuits the
+/// remote probes: an isolated former leader can keep `current_leader =
+/// Some(me)` while the other replicas elect a healthy replacement, and only
+/// a remote probe can find it. Only the replica that actually leads with a
+/// live majority answers 200, so extra targets cannot make the check pass
+/// wrongly. Duplicates are dropped.
+fn status_probe_targets(local_leader: Option<u64>, replicas: &[u64], me: u64) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::with_capacity(replicas.len().saturating_add(1));
+    if let Some(l) = local_leader {
+        out.push(l);
+    }
+    let mut i = 0;
+    while i < replicas.len() {
+        let r = replicas[i];
+        if r != me && !out.contains(&r) {
+            out.push(r);
+        }
+        i += 1;
+    }
+    out
 }
 
 /// How one partition's locally hosted Raft group vouches for a leader, as
