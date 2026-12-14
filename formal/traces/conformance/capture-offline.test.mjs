@@ -61,8 +61,11 @@ test('offline harvest builds processos with cargo --offline', () => {
 })
 
 // The defect class: any workflow that runs capture.sh with the read/write
-// cache action (or without NANO_TRACES_OFFLINE) brings the network back into
-// the check. Only the warmer may save the zeebe-traces cache.
+// cache action (or without NANO_TRACES_OFFLINE on a hit) brings the network
+// back into the check. Only the warmer may save the zeebe-traces cache. A
+// consumer sets NANO_TRACES_OFFLINE on a cache hit or when the warm job handed
+// it a run-scoped artifact (a PR warming a new pin), and only otherwise falls
+// back to the cold build (#3087). The warmer saves the persistent cache on main only.
 test('only zeebe-traces-cache.yml writes the zeebe-traces cache; capture runs offline elsewhere', () => {
   const dir = path.join(repo, '.github/workflows')
   const warmer = 'zeebe-traces-cache.yml'
@@ -73,11 +76,20 @@ test('only zeebe-traces-cache.yml writes the zeebe-traces cache; capture runs of
     const writers = [...y.matchAll(/uses: actions\/cache(\/save)?@[^\n]*\n\s+with:\n\s+path: \|\n\s+~\/\.cache\/nano-zeebe-traces/g)]
     if (f === warmer) {
       assert.ok(writers.length > 0, `${f} must save the cache`)
+      assert.match(y, /if: steps\.restore\.outputs\.cache-hit != 'true' && github\.ref == 'refs\/heads\/main'\n\s+uses: actions\/cache\/save@/, `${f} must save the persistent cache on main only`)
+      assert.match(y, /github\.ref != 'refs\/heads\/main'\n\s+uses: actions\/upload-artifact@/, `${f} must hand a PR warm-up over as a run-scoped artifact`)
       continue
     }
     consumers++
     assert.equal(writers.length, 0, `${f} must only restore the zeebe-traces cache (actions/cache/restore)`)
-    assert.match(y, /NANO_TRACES_OFFLINE: '1'/, `${f} must run capture.sh offline`)
+    assert.match(
+      y,
+      /NANO_TRACES_OFFLINE: \$\{\{ \(steps\.traces-cache\.outputs\.cache-hit == 'true' \|\| steps\.traces-artifact\.outcome == 'success'\) && '1' \|\| '' \}\}/,
+      `${f} must run capture.sh offline on a cache hit or with the run-scoped warm-up (and only then)`
+    )
+    assert.match(y, /id: traces-artifact\n\s+if: [^\n]*needs\.warm\.outputs\.artifact[^\n]*\n\s+uses: actions\/download-artifact@/, `${f} must download the run-scoped warm-up on a miss`
+    )
+    assert.match(y, /id: traces-cache\n\s+uses: actions\/cache\/restore@/, `${f} must restore the cache as step traces-cache`)
     assert.match(y, /uses: \.\/\.github\/workflows\/zeebe-traces-cache\.yml/, `${f} must warm via the warmer job`)
   }
   assert.ok(consumers >= 2, 'expected the conformance and fuzz workflows')

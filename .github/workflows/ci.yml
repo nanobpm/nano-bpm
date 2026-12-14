@@ -129,6 +129,10 @@ jobs:
               # `gen:api` preloads this hook, so a hook-only change must rerun
               # the API regeneration + generated-client drift check.
               - 'scripts/ts6-api-hook.mjs'
+              # The CI cache-budget guard and what it checks (#3087).
+              - 'scripts/ci-cache-budget.test.mjs'
+              - 'scripts/cache-usage.mjs'
+              - 'formal/feel-scala/fetch-feel-scala.sh'
               # The merge-gate tests compare these with CI job names.
               - 'AGENTS.md'
               - '.mergify.yml'
@@ -420,6 +424,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine-core
       - name: Install mold linker
         uses: ./.github/actions/build-tools
@@ -488,6 +495,9 @@ jobs:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine-core
           key: determinism-${{ matrix.profile }}
       - name: Install mold linker
@@ -531,6 +541,9 @@ jobs:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine-core
           key: determinism-debug
       - name: Install mold linker
@@ -635,6 +648,8 @@ jobs:
         # Fails if any workflow installs an unpinned/other Rust toolchain
         # (`@stable` let Rust 1.99 break clippy + the armv6 release link).
         run: node --test scripts/rust-toolchain-pin.test.mjs
+      - name: CI cache budget (main-only big caches, dependency keepalive, #3087)
+        run: node --test scripts/ci-cache-budget.test.mjs
       - name: Cargo build-dir layout (no pre-1.100-only globs, #2540)
         run: node --test scripts/cargo-build-dir-layout.test.mjs
       - name: Codegen postprocess fails closed on infallible FromStr
@@ -759,6 +774,9 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             engine-core
             engine-wasm
@@ -922,6 +940,9 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine-wasm
           # Cache-key rider so this job doesn't fight the feature-off wasm caches
           # (same crate, different feature set + a C toolchain build).
@@ -1055,6 +1076,8 @@ jobs:
       - name: Sync wasm into resources
         run: bash scripts/sync-wasm.sh
       - name: Verify + test
+        # Cold-Central fallback (#3087): the retry/back-off policy lives in
+        # clients/nano-bernd-jvm/.mvn/maven.config (single source of truth).
         run: mvn --batch-mode --no-transfer-progress verify
       - name: Upload JUnit on failure
         # Read by the intermittent-test watcher (#2528); `junit*` by name.
@@ -1432,7 +1455,9 @@ jobs:
           echo "${ELAN_INIT_SHA256}  $RUNNER_TEMP/elan-init.sh" | sha256sum -c -
           sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # lean/aeneas are multi-GB: restore everywhere, save only on main (#3087).
+      - id: lean-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           # elan installs the toolchain pinned in formal/lean/lean-toolchain on
           # first `lake` invocation; cache it plus the Lake build outputs. Key on
@@ -1460,7 +1485,8 @@ jobs:
       # then build the proof that the extracted `join_ready` equals
       # `ZeebeJoinReady` for all graphs. A separate Lake package with its own
       # Lean/Mathlib pin (the Aeneas library's), so its own cache.
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - id: aeneas-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cache/nanobpm-aeneas
@@ -1473,6 +1499,22 @@ jobs:
         run: |
           lake exe cache get
           lake build
+      - name: Save Lean cache (main only, #3087)
+        if: github.ref == 'refs/heads/main' && steps.lean-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.elan
+            formal/lean/.lake
+          key: ${{ steps.lean-cache.outputs.cache-primary-key }}
+      - name: Save Aeneas cache (main only, #3087)
+        if: github.ref == 'refs/heads/main' && steps.aeneas-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/nanobpm-aeneas
+            formal/lean/Refinement/.lake
+          key: ${{ steps.aeneas-cache.outputs.cache-primary-key }}
 
   # Two-backend runtime parity runner (#1260, slice 5 of #1240). DISTINCT from
   # the `formal` (tlc) job above and deliberately NON-REQUIRED: it is not in
@@ -1571,6 +1613,9 @@ jobs:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine-core
       - name: Install mold linker
         # .cargo/config.toml sets `-fuse-ld=mold` for x86_64-unknown-linux-gnu;
@@ -1633,6 +1678,9 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: processos
       - name: Install mold linker
         uses: ./.github/actions/build-tools
@@ -1715,6 +1763,9 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: server
       - name: Install mold linker
         uses: ./.github/actions/build-tools
@@ -1809,6 +1860,9 @@ jobs:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: server
       - name: Install mold linker
         uses: ./.github/actions/build-tools
