@@ -782,8 +782,12 @@ pub struct IdentityState {
     /// Mapping rules by id.
     #[cfg_attr(feature = "serde", serde(default))]
     pub mapping_rules: BTreeMap<String, MappingRule>,
-    /// Authorizations by key.
-    #[cfg_attr(feature = "serde", serde(default))]
+    /// Authorizations by key. Decoded with [`authorizations_by_key`] so the
+    /// state also decodes when a tagged envelope buffers it (#2805).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, deserialize_with = "authorizations_by_key")
+    )]
     pub authorizations: BTreeMap<Key, Authorization>,
     /// Every membership.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -827,6 +831,44 @@ pub struct IdentityState {
         serde(default, skip_serializing_if = "revision_is_unstamped")
     )]
     pub sync_baseline: u64,
+}
+
+/// Decodes [`IdentityState::authorizations`], accepting each map key as a
+/// number or as its decimal string (#2805). The encoding is unchanged (JSON
+/// object keys are always strings), but serde's buffered decoding inside an
+/// internally tagged enum (e.g. the falcon `installDeployment` frame) hands
+/// the keys over as strings, which a plain `u64` key refuses.
+#[cfg(feature = "serde")]
+fn authorizations_by_key<'de, D>(d: D) -> Result<BTreeMap<Key, Authorization>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    /// A map key given as a number or as its decimal string.
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct LenientKey(Key);
+    impl<'de> serde::Deserialize<'de> for LenientKey {
+        fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+            struct V;
+            impl serde::de::Visitor<'_> for V {
+                type Value = LenientKey;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("an authorization key (u64 or decimal string)")
+                }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<LenientKey, E> {
+                    Ok(LenientKey(v))
+                }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<LenientKey, E> {
+                    Key::try_from(v).map(LenientKey).map_err(E::custom)
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<LenientKey, E> {
+                    v.parse::<Key>().map(LenientKey).map_err(E::custom)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    let raw: BTreeMap<LenientKey, Authorization> = serde::Deserialize::deserialize(d)?;
+    Ok(raw.into_iter().map(|(k, v)| (k.0, v)).collect())
 }
 
 #[cfg(feature = "serde")]

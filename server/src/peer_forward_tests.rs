@@ -1676,7 +1676,7 @@ async fn stamping_latches_the_identity_revision_requirement() {
         .seed_link_with_features(1, &[FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION])
         .await;
     assert!(!owner.peers.requires_feature(FEATURE_IDENTITY_REVISION));
-    assert_eq!(owner.identity_stamp_decision().await, Ok(true));
+    assert_eq!(owner.identity_stamp_decision(false).await, Ok(true));
     assert!(owner.peers.requires_feature(FEATURE_IDENTITY_REVISION));
     // The peer restarts on an identity-v1-only binary: its link is refused.
     owner
@@ -1734,4 +1734,29 @@ async fn forwarded_refused_deploy_is_audited_with_the_forwarded_caller() {
         items[0].actor_id,
         types::Nullable::Present("alice".to_string())
     );
+}
+
+/// #2805 (fail closed): in a mixed-version cluster an unstamped identity
+/// delete is refused 503 naming the legacy peer, since its unguarded
+/// receiver could resurrect the deleted state from a delayed sync; a
+/// non-removal still proceeds unstamped.
+#[tokio::test]
+async fn mixed_version_identity_delete_is_refused_naming_legacy_peer() {
+    use nano_falcon_protocol::cluster_join::FEATURE_IDENTITY;
+    let (_base, owner) = serve_cluster_node(
+        cluster_topology(vec!["http://n0".into(), "http://127.0.0.1:9".into()]),
+        0,
+    )
+    .await;
+    owner
+        .peers
+        .seed_link_with_features(1, &[FEATURE_IDENTITY])
+        .await;
+    let (status, message) = owner
+        .identity_stamp_decision(true)
+        .await
+        .expect_err("a delete to a legacy peer must be refused");
+    assert_eq!(status, 503);
+    assert!(message.contains("node 1"), "{message}");
+    assert_eq!(owner.identity_stamp_decision(false).await, Ok(false));
 }
