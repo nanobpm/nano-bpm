@@ -931,6 +931,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
             last: false,
             identity: false,
             model_capabilities: Vec::new(),
+            revision: false,
         }),
     });
     g.push(Command::InstallDeployment {
@@ -941,6 +942,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
             last: true,
             identity: false,
             model_capabilities: Vec::new(),
+            revision: false,
         }),
     });
     g.push(Command::InstallDeployment {
@@ -1436,6 +1438,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     g.push(Command::Identity {
         command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default()),
         local_users_enabled: false,
+        stamp_revisions: true,
     });
     let alice = || nanobpmn_engine_core::identity::IdentityCommand::CreateUser {
         username: "alice".into(),
@@ -1446,10 +1449,12 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     g.push(Command::Identity {
         command: alice(),
         local_users_enabled: false,
+        stamp_revisions: true,
     });
     g.push(Command::Identity {
         command: alice(),
         local_users_enabled: false,
+        stamp_revisions: true,
     });
     g.scenario("suspend-then-cancel");
     let sc = g.push(create(

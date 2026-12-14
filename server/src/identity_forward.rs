@@ -118,6 +118,7 @@ mod tests {
     #[test]
     fn committed_events_round_trip() {
         let events = vec![Event::IdentityChanged {
+            revision: 0,
             record: nanobpmn_engine_core::identity::IdentityRecord::Initialized,
         }];
         let body = serde_json::to_value(&events).expect("encodes");

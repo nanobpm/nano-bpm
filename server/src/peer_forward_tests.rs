@@ -1629,6 +1629,66 @@ async fn deploy_admission_waits_for_every_peer_to_support_a_new_model_shape() {
         .expect("admitted once every peer supports the shape");
 }
 
+/// #2803 review: the non-Raft startup seed restores the sticky
+/// identity-revision requirement before any peer link is used, so a cached
+/// link to an identity-v1-only peer is dropped (and its redial refused)
+/// instead of acknowledging a seed while discarding its revisions.
+#[tokio::test]
+async fn seed_requirements_drop_a_peer_lacking_identity_revisions() {
+    use nano_falcon_protocol::cluster_join::{FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION};
+    let (_base, owner) = serve_cluster_node(
+        cluster_topology(vec!["http://n0".into(), "http://127.0.0.1:9".into()]),
+        0,
+    )
+    .await;
+    owner
+        .peers
+        .seed_link_with_features(1, &[FEATURE_IDENTITY])
+        .await;
+    assert!(owner.peers.peer_advertises(1, FEATURE_IDENTITY).await);
+    owner.restore_seed_requirements(true).await;
+    assert!(owner.peers.requires_feature(FEATURE_IDENTITY_REVISION));
+    assert!(
+        !owner.peers.peer_advertises(1, FEATURE_IDENTITY).await,
+        "the identity-v1-only link is dropped"
+    );
+    assert!(
+        owner.peers.link(1).await.is_err(),
+        "no seed link is handed out"
+    );
+}
+
+/// #2803 review: deciding to stamp latches the identity-revision
+/// requirement first, so a peer that later redials on an identity-v1-only
+/// binary is refused instead of acknowledging a stamped broadcast while
+/// discarding its revision (the non-Raft live-write path runs no
+/// requirement sync before `broadcast_deployment`).
+#[tokio::test]
+async fn stamping_latches_the_identity_revision_requirement() {
+    use nano_falcon_protocol::cluster_join::{FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION};
+    let (_base, owner) = serve_cluster_node(
+        cluster_topology(vec!["http://n0".into(), "http://127.0.0.1:9".into()]),
+        0,
+    )
+    .await;
+    owner
+        .peers
+        .seed_link_with_features(1, &[FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION])
+        .await;
+    assert!(!owner.peers.requires_feature(FEATURE_IDENTITY_REVISION));
+    assert_eq!(owner.identity_stamp_decision().await, Ok(true));
+    assert!(owner.peers.requires_feature(FEATURE_IDENTITY_REVISION));
+    // The peer restarts on an identity-v1-only binary: its link is refused.
+    owner
+        .peers
+        .seed_link_with_features(1, &[FEATURE_IDENTITY])
+        .await;
+    assert!(
+        owner.peers.link(1).await.is_err(),
+        "a redial to a peer lacking revisions is refused"
+    );
+}
+
 /// #2815 review: a deployment refused on the deployment-partition owner after
 /// a non-owner gateway forwarded it is still audited, with the ORIGINAL
 /// caller: the peer link carries the caller on the `Deploy` frame (#2700)

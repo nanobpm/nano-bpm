@@ -921,10 +921,10 @@ pub fn required_features_for_with(
         FEATURE_CALLER_ATTRIBUTION, FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
-        FEATURE_FANOUT_BYTE_BOUNDS, FEATURE_IDENTITY, FEATURE_MESSAGE_BUFFERING,
-        FEATURE_MESSAGE_CORRELATION_ACK, FEATURE_MESSAGE_CORRELATION_ACK_V2,
-        FEATURE_PROCESS_INSTANCE_HISTORY_DELETION, FEATURE_RECEIVE_TASK,
-        FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
+        FEATURE_FANOUT_BYTE_BOUNDS, FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION,
+        FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
+        FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
+        FEATURE_RECEIVE_TASK, FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
         FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
         FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
@@ -1048,6 +1048,13 @@ pub fn required_features_for_with(
                 && !required.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY)
             {
                 required.push(FEATURE_AUTHZ_ENFORCEMENT_POLICY);
+            }
+            // #2803: identity revisions (a stamping command, or an install
+            // carrying a stamped record) are dropped by a peer without them.
+            if item.command.carries_identity_revision()
+                && !required.contains(&FEATURE_IDENTITY_REVISION)
+            {
+                required.push(FEATURE_IDENTITY_REVISION);
             }
             // #2751: a receive-task definition (deploy command or install
             // record) is undecodable on a peer without it.
@@ -1420,6 +1427,7 @@ mod codec_tests {
                 last: false,
                 identity: false,
                 model_capabilities: caps,
+                revision: false,
             }),
         };
         let unknown = nanobpmn_engine_core::model_capability::MODEL_CAPABILITY_UNKNOWN;
@@ -1940,6 +1948,7 @@ mod codec_tests {
                     last: false,
                     identity: false,
                     model_capabilities: Vec::new(),
+                    revision: false,
                 }),
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_INSTALL_FRAGMENT]
@@ -2021,6 +2030,7 @@ mod codec_tests {
             use nanobpmn_engine_core::Event;
             use nanobpmn_engine_core::identity::{IdentityCommand, IdentityRecord};
             let id_event = Event::IdentityChanged {
+                revision: 0,
                 record: IdentityRecord::Initialized,
             };
             let install = |events: Vec<Event>, fragment| Command::InstallDeployment {
@@ -2032,6 +2042,7 @@ mod codec_tests {
                 Command::Identity {
                     command: IdentityCommand::Initialize(Default::default()),
                     local_users_enabled: false,
+                    stamp_revisions: false,
                 },
                 install(vec![id_event.clone()], None),
                 install(
@@ -2046,6 +2057,42 @@ mod codec_tests {
             ] {
                 assert_eq!(required_features_for(&req(vec![entry(command)])), vec![ID]);
             }
+            // #2803: identity revisions (a stamping command or a stamped
+            // installed record, top-level or nested) also need the revision
+            // feature; unstamped identity content does not.
+            {
+                use nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION as REV;
+                let stamped = Event::IdentityChanged {
+                    record: IdentityRecord::Initialized,
+                    revision: 3,
+                };
+                for command in [
+                    Command::Identity {
+                        command: IdentityCommand::Initialize(Default::default()),
+                        local_users_enabled: false,
+                        stamp_revisions: true,
+                    },
+                    install(vec![stamped.clone()], None),
+                    install(
+                        vec![Event::DeploymentInstallStaged {
+                            records: vec![stamped.clone()],
+                            unit: 1,
+                            seq: 0,
+                            marked: true,
+                        }],
+                        None,
+                    ),
+                ] {
+                    assert!(required_features_for(&req(vec![entry(command)])).contains(&REV));
+                }
+                assert!(
+                    !required_features_for(&req(vec![entry(install(
+                        vec![id_event.clone()],
+                        None
+                    ))]))
+                    .contains(&REV)
+                );
+            }
             let first_fragment = serde_json::to_string(&id_event).unwrap();
             let fragment = install(
                 Vec::new(),
@@ -2054,9 +2101,46 @@ mod codec_tests {
                     last: false,
                     identity: true,
                     model_capabilities: Vec::new(),
+                    revision: false,
                 }),
             );
-            assert!(required_features_for(&req(vec![entry(fragment)])).contains(&ID));
+            assert!(required_features_for(&req(vec![entry(fragment.clone())])).contains(&ID));
+            // #2803: a fragmented stamped record has no `events`, so its
+            // typed revision flag (on the fragment, or on a nested staged
+            // fragment record) is what requires the revision feature.
+            {
+                use nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION as REV;
+                assert!(!required_features_for(&req(vec![entry(fragment)])).contains(&REV));
+                let stamped_fragment = install(
+                    Vec::new(),
+                    Some(nanobpmn_engine_core::InstallFragment {
+                        bytes: "{".to_string(),
+                        last: false,
+                        identity: true,
+                        revision: true,
+                        model_capabilities: Vec::new(),
+                    }),
+                );
+                let nested_fragment = install(
+                    vec![Event::DeploymentInstallStaged {
+                        records: vec![Event::DeploymentInstallFragmentStaged {
+                            unit: 1,
+                            seq: 1,
+                            bytes: "{".to_string(),
+                            identity: true,
+                            model_capabilities: Vec::new(),
+                            revision: true,
+                        }],
+                        unit: 1,
+                        seq: 0,
+                        marked: true,
+                    }],
+                    None,
+                );
+                for command in [stamped_fragment, nested_fragment] {
+                    assert!(required_features_for(&req(vec![entry(command)])).contains(&REV));
+                }
+            }
             // #2827: the enforcement policy, as a command or an installed
             // record (top-level or nested), also needs the policy feature;
             // other identity content does not.
@@ -2067,12 +2151,14 @@ mod codec_tests {
                     multi_tenancy_checks_enabled: false,
                 };
                 let policy_event = Event::IdentityChanged {
+                    revision: 0,
                     record: IdentityRecord::EnforcementPolicySet(policy),
                 };
                 for command in [
                     Command::Identity {
                         command: IdentityCommand::SetEnforcementPolicy(policy),
                         local_users_enabled: false,
+                        stamp_revisions: false,
                     },
                     install(vec![policy_event.clone()], None),
                     install(
@@ -2113,6 +2199,7 @@ mod codec_tests {
                         last: false,
                         identity: false,
                         model_capabilities: Vec::new(),
+                        revision: false,
                     }),
                 ))]))
                 .contains(&ID)
@@ -2128,6 +2215,7 @@ mod codec_tests {
                         last: false,
                         identity: false,
                         model_capabilities: Vec::new(),
+                        revision: false,
                     }),
                 ))]))
                 .contains(&ID)
@@ -2140,6 +2228,7 @@ mod codec_tests {
                         bytes: decoy.to_string(),
                         identity: false,
                         model_capabilities: Vec::new(),
+                        revision: false,
                     }],
                     None,
                 ))]))
@@ -2156,6 +2245,7 @@ mod codec_tests {
                         bytes: r#"{"IdentityChanged":{"id":"x"}}"#.to_string(),
                         identity: false,
                         model_capabilities: Vec::new(),
+                        revision: false,
                     }],
                     None,
                 ))]))
@@ -2171,6 +2261,7 @@ mod codec_tests {
                         bytes: "\"tail\"}".to_string(),
                         identity: true,
                         model_capabilities: Vec::new(),
+                        revision: false,
                     }],
                     None,
                 ))]))
@@ -2184,6 +2275,7 @@ mod codec_tests {
                         bytes: first_fragment[..first_fragment.len() / 2].to_string(),
                         identity: true,
                         model_capabilities: Vec::new(),
+                        revision: false,
                     }],
                     None,
                 ))]))
