@@ -298,25 +298,51 @@ pub(crate) async fn archived_instance_detail(
         return Ok(None);
     }
     let store = server.store().clone();
+    // Decoding the archived child rows (per-row binding) runs on the admitted
+    // blocking task under the read's deadline too, not on the async worker
+    // after it (#2734).
     let (found, coverage) = run_cold(ColdBudget::default(), move |b| {
-        history_cold::find_instance(&dir, &|p| store.owns_partition(p), key, b)
+        let (found, coverage) =
+            history_cold::find_instance(&dir, &|p| store.owns_partition(p), key, b);
+        (found.map(|(rec, at)| (decode_archived(key, &rec, &at), at)), coverage)
     })
     .await
     .unwrap_or_else(|f| (None, f.coverage()));
     if !coverage.complete() {
         tracing::warn!(key, ?coverage, "archive lookup incomplete");
     }
-    let Some((rec, at)) = lookup_verdict(found, &coverage)? else {
+    let Some((decoded, at)) = lookup_verdict(found, &coverage)? else {
         return Ok(None);
     };
+    let (row, variables, incidents) = decoded?;
+    let mut instance = InstanceDto::from(&row);
+    instance.archived = Some(ArchiveLocationDto::from(&at));
+    Ok(Some(InstanceDetailDto {
+        instance,
+        variables,
+        // An archived instance is terminal: no live jobs or token positions.
+        jobs: Vec::new(),
+        incidents,
+        active_elements: Vec::new(),
+        called_instances: Vec::new(),
+    }))
+}
+
+/// An archived record decoded for the detail view: its instance row,
+/// variables and incidents. Runs inside the admitted cold read.
+type DecodedArchived = (ProcessInstanceRow, Vec<VariableDto>, Vec<IncidentDto>);
+
+fn decode_archived(
+    key: u64,
+    rec: &nanobpmn_read_model::ArchivedInstance,
+    at: &ArchivedAt,
+) -> Result<DecodedArchived, ArchiveLookupIncomplete> {
     let Some(row) = rec.process_instance_row() else {
         return Err(ArchiveLookupIncomplete(format!(
             "archived record for instance {key} in {} has no readable process instance row",
             at.segment
         )));
     };
-    let mut instance = InstanceDto::from(&row);
-    instance.archived = Some(ArchiveLocationDto::from(&at));
     let undecodable = |e: nanobpmn_read_model::UndecodableRows| {
         ArchiveLookupIncomplete(format!(
             "archived record for instance {key} in {} has {} unreadable {} row(s)",
@@ -339,15 +365,7 @@ pub(crate) async fn archived_instance_detail(
         .into_iter()
         .map(|i| IncidentDto::from(&i))
         .collect();
-    Ok(Some(InstanceDetailDto {
-        instance,
-        variables,
-        // An archived instance is terminal: no live jobs or token positions.
-        jobs: Vec::new(),
-        incidents,
-        active_elements: Vec::new(),
-        called_instances: Vec::new(),
-    }))
+    Ok((row, variables, incidents))
 }
 
 /// Whether `key`'s history was explicitly deleted (#1783). Every cold read
@@ -504,15 +522,23 @@ fn merge_page(
     cold.sort_by_key(|(r, _)| std::cmp::Reverse(r.key));
     let end = offset.saturating_add(limit);
     let mut all: Vec<(usize, InstanceDto)> = Vec::new();
+    // Both sides are newest first, so each "newer rows on the other side"
+    // count only grows: one pointer per side keeps the merge linear (#2734).
+    let mut newer_cold = 0usize;
     for (w, r) in hot.iter().enumerate() {
-        let newer_cold = cold.iter().take_while(|(c, _)| c.key > r.key).count();
+        while newer_cold < cold.len() && cold[newer_cold].0.key > r.key {
+            newer_cold += 1;
+        }
         let pos = hot_start.saturating_add(w).saturating_add(newer_cold);
         if pos >= offset && pos < end {
             all.push((pos, InstanceDto::from(r)));
         }
     }
+    let mut newer_hot = 0usize;
     for (j, (r, at)) in cold.iter().enumerate() {
-        let newer_hot = hot.iter().take_while(|h| h.key > r.key).count();
+        while newer_hot < hot.len() && hot[newer_hot].key > r.key {
+            newer_hot += 1;
+        }
         let pos = j.saturating_add(hot_start).saturating_add(newer_hot);
         if pos >= offset && pos < end {
             let mut dto = InstanceDto::from(r);
