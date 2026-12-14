@@ -174,8 +174,10 @@ test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
     // No checkout, no action at all: nothing that could run PR code.
     for (const step of job.steps) assert.equal(step.uses, undefined);
   }
-  // Serialize per PR branch, not per triggering SHA (duplicate queue race).
-  assert.match(queue_group(wf), /workflow_run\.head_branch/);
+  // One shared group serializes the hourly sweep and every per-PR run, so
+  // they cannot race to post duplicate queue comments (#3089).
+  assert.doesNotMatch(queue_group(wf), /\$\{\{/);
+  assert.doesNotMatch(queue_group(wf), /head_sha/);
   assert.match(queue.if, /workflow_run\.event == 'pull_request'/);
   const run = queue.steps.map((s) => s.run ?? "").join("\n");
   assert.match(run, /node scripts\/dependabot-auto-queue\.mjs/);

@@ -115,7 +115,13 @@ export function decide(pr, requiredChecks, queueBot) {
   // hide a failure. A not-yet-finished run is always newest (a queued re-run
   // has no real startedAt: null or "0001-01-01T00:00:00Z").
   const latest = new Map();
-  const newer = (a, b) => (a.done !== b.done ? !a.done : a.startedAt >= b.startedAt);
+  // Between two Actions checks, the later run id wins (run ids are monotonic;
+  // an older run's late-starting job must not hide the newest run's result).
+  const newer = (a, b) => {
+    if (a.done !== b.done) return !a.done;
+    if (a.run != null && b.run != null && a.run !== b.run) return a.run > b.run;
+    return a.startedAt >= b.startedAt;
+  };
   for (const c of dropSupersededRuns((pr.statusCheckRollup ?? []).map(checkState))) {
     const key = `${c.workflow ?? ""}\u0000${c.name}`;
     const prev = latest.get(key);

@@ -282,3 +282,15 @@ test("the queue job also sweeps open Dependabot PRs on a schedule", () => {
   const groups = [...job.matchAll(/^\s*group:\s*(.+)$/gm)].map((m) => m[1].trim());
   assert.deepEqual(groups, ["dependabot-auto-queue"]);
 });
+
+test("an older run's late-starting success does not hide the newest run's failure", () => {
+  const pr = green();
+  const at = (c, t) => ({ ...c, startedAt: t });
+  pr.statusCheckRollup.push(
+    at(job(1, "build", "CANCELLED"), "2026-01-01T00:00:00Z"),
+    at(job(2, "build", "SUCCESS"), "2026-01-01T00:10:00Z"),
+    at(job(3, "build", "FAILURE"), "2026-01-01T00:05:00Z"));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.match(d.reason, /failing: build/);
+});
