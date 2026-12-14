@@ -152,7 +152,7 @@ test('fetch-feel-scala.sh stops with one clear error when a download fails', () 
   });
   assert.notEqual(r.status, 0);
   assert.equal(r.stdout, '');
-  assert.match(r.stderr, /FAIL: download failed: https:\/\/repo1\.maven\.org\/.*feel-engine-1\.2\.3-complete\.jar\.sha1/);
+  assert.match(r.stderr, /FAIL: could not download org\/camunda\/feel\/feel-engine\/1\.2\.3\/feel-engine-1\.2\.3-complete\.jar\.sha1 from any mirror/);
   assert.doesNotMatch(r.stderr, /No such file|cut:/);
   assert.equal((r.stderr.match(/FAIL:/g) || []).length, 1);
   assert.equal(existsSync(join(cache, 'feel-engine-1.2.3-complete.jar.sha1')), false);
