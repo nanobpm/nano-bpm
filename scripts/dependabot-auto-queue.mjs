@@ -115,11 +115,22 @@ export function decide(pr, requiredChecks, queueBot) {
   // hide a failure. A not-yet-finished run is always newest (a queued re-run
   // has no real startedAt: null or "0001-01-01T00:00:00Z").
   const latest = new Map();
-  // Between two Actions checks, the later run id wins (run ids are monotonic;
-  // an older run's late-starting job must not hide the newest run's result).
+  // Between two finished Actions checks of different runs, recency is
+  // ambiguous: run ids are monotonic per *run*, but a rerun keeps its original
+  // id (so a later rerun of an older run can carry the smaller id), while an
+  // older run's late-starting job can carry the later startedAt. When the id
+  // order and the startedAt order agree, that order wins; when they disagree,
+  // fail closed: the non-passing check wins, so neither a rerun's failure nor
+  // the newest run's failure can be hidden (#3089).
   const newer = (a, b) => {
     if (a.done !== b.done) return !a.done;
-    if (a.run != null && b.run != null && a.run !== b.run) return a.run > b.run;
+    if (a.run != null && b.run != null && a.run !== b.run) {
+      const byId = a.run > b.run;
+      if (a.startedAt === b.startedAt || a.startedAt > b.startedAt === byId) return byId;
+      const aOk = PASSING.has(a.conclusion), bOk = PASSING.has(b.conclusion);
+      if (aOk !== bOk) return !aOk;
+      return byId;
+    }
     return a.startedAt >= b.startedAt;
   };
   for (const c of dropSupersededRuns((pr.statusCheckRollup ?? []).map(checkState))) {

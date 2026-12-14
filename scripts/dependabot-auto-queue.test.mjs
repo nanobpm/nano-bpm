@@ -294,3 +294,23 @@ test("an older run's late-starting success does not hide the newest run's failur
   assert.equal(d.queue, false);
   assert.match(d.reason, /failing: build/);
 });
+
+test("a later rerun of an older run id that fails is not hidden by a newer id's success", () => {
+  const pr = green();
+  const at = (c, t) => ({ ...c, startedAt: t });
+  pr.statusCheckRollup.push(
+    at(job(2, "build", "SUCCESS"), "2026-01-01T00:05:00Z"),
+    at(job(1, "build", "FAILURE"), "2026-01-01T00:10:00Z"));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.match(d.reason, /failing: build/);
+});
+
+test("a later rerun of an older run id that passes supersedes a newer id's failure only when orders agree", () => {
+  const pr = green();
+  const at = (c, t) => ({ ...c, startedAt: t });
+  pr.statusCheckRollup.push(
+    at(job(1, "build", "FAILURE"), "2026-01-01T00:00:00Z"),
+    at(job(2, "build", "SUCCESS"), "2026-01-01T00:10:00Z"));
+  assert.equal(decide(pr, required, BOT).queue, true);
+});
