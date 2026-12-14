@@ -2990,6 +2990,10 @@ export type SaveProjectConfigErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Already exists
+     */
+    409: string;
 };
 
 export type SaveProjectConfigError = SaveProjectConfigErrors[keyof SaveProjectConfigErrors];

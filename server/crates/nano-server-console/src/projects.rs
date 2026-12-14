@@ -1073,7 +1073,12 @@ pub fn is_project_config_path(name: &str, path: &std::path::Path) -> bool {
     if path.parent() == Some(dir.as_path()) && is_config_name(path) {
         return true;
     }
-    if is_checkpoint_config(&dir, path) {
+    // The whole checkpoint tree (#3085): a checkpoint copies every authored
+    // file, so a config alias (a hard link such as `config-alias.json`) lands
+    // there as an independent copy with the same plaintext secrets that no
+    // name or identity check can recognise. Checkpoints are internal restore
+    // points, so the file API refuses all of them.
+    if is_checkpoint_entry(&dir, path) {
         return true;
     }
     // Aliases: an in-project file or directory symlink (`alias.json ->
@@ -1087,7 +1092,7 @@ pub fn is_project_config_path(name: &str, path: &std::path::Path) -> bool {
         if resolved.parent() == Some(dir_c.as_path()) && is_config_name(&resolved) {
             return true;
         }
-        if is_checkpoint_config(&dir_c, &resolved) {
+        if is_checkpoint_entry(&dir_c, &resolved) {
             return true;
         }
         return same_file(&resolved, &dir_c.join(CONFIG_FILE));
@@ -1115,6 +1120,26 @@ fn is_checkpoint_config(dir: &std::path::Path, path: &std::path::Path) -> bool {
             .is_some_and(|c| c.eq_ignore_ascii_case(want))
     };
     parts.len() == 4 && eq(0, ".nano") && eq(1, "checkpoints") && eq(3, CONFIG_FILE)
+}
+
+/// Whether `path` is anything under `<dir>/.nano/checkpoints/` (the
+/// checkpoint root itself included), case-insensitively (#3085).
+fn is_checkpoint_entry(dir: &std::path::Path, path: &std::path::Path) -> bool {
+    let Ok(rel) = path.strip_prefix(dir) else {
+        return false;
+    };
+    let mut parts = rel.iter().map(|c| c.to_str());
+    matches!(parts.next(), Some(Some(a)) if a.eq_ignore_ascii_case(".nano"))
+        && matches!(parts.next(), Some(Some(b)) if b.eq_ignore_ascii_case("checkpoints"))
+}
+
+/// Whether `bytes` look like a project config (a JSON object with an `env`
+/// key), so a checkpoint copy of a config alias is redacted on export even
+/// though its name says nothing (#3085).
+fn looks_like_config(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .is_some_and(|v| v.get("env").is_some())
 }
 
 /// Whether two existing paths are the same file, by file identity
@@ -6608,6 +6633,14 @@ fn checkpoint_before_update(dir: &Path) -> Result<String, String> {
             Ok(md) if md.file_type().is_file() => {}
             _ => continue,
         }
+        // A hard-link alias of the config (#3085) is the config itself, which
+        // is already snapshotted under its own name; copying it would mint an
+        // unrecognisable plaintext-secret copy.
+        if !relf.as_os_str().eq_ignore_ascii_case(CONFIG_FILE)
+            && same_file(&src, &dir.join(CONFIG_FILE))
+        {
+            continue;
+        }
         let dst = dest_root.join(relf);
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)
@@ -7285,10 +7318,11 @@ fn redact_exported_config(name: &str, entries: &mut [(String, Vec<u8>)]) {
             .and_then(|rel| project_dir(name).map(|d| (d.join(rel), d)));
         // A checkpoint copy (#3085) is redacted from its OWN bytes, so the
         // export stays a faithful (but secret-free) restore point.
-        if fs_path
-            .as_ref()
-            .is_some_and(|(fs, d)| is_checkpoint_config(d, fs))
-        {
+        // So is any other checkpoint file that carries a config `env` (a
+        // copied hard-link alias of the config).
+        if fs_path.as_ref().is_some_and(|(fs, d)| {
+            is_checkpoint_config(d, fs) || (is_checkpoint_entry(d, fs) && looks_like_config(bytes))
+        }) {
             *bytes = match serde_json::from_slice::<ProjectConfig>(bytes)
                 .ok()
                 .and_then(|cfg| serde_json::to_string_pretty(&redacted_config(&cfg)).ok())
@@ -12869,6 +12903,61 @@ mod tests {
         assert!(
             !blob.contains("HARDLINK-PLAINTEXT"),
             "hard-linked config leaked"
+        );
+    }
+
+    /// #3085: a checkpoint taken after a hard-link config alias exists must
+    /// not mint an unprotected plaintext copy; and a pre-existing checkpoint
+    /// copy of an alias (from an older build) is refused by the file API and
+    /// redacted on a dotfile export.
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_config_alias_copies_are_protected() {
+        let _g = lock();
+        let root = temp_root();
+        create_project("zckal", "", "starter").unwrap();
+        let dir = root.join("zckal");
+        let mut cfg = read_config("zckal").unwrap();
+        cfg.env
+            .insert("NANO_AGENTIC_SECRET".into(), "CKPT-ALIAS-PLAINTEXT".into());
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        std::fs::write(dir.join(CONFIG_FILE), &json).unwrap();
+        std::fs::hard_link(dir.join(CONFIG_FILE), dir.join("config-alias.json")).unwrap();
+        // New checkpoints skip the alias (the config itself is snapshotted).
+        let rel = checkpoint_before_update(&dir).unwrap();
+        assert!(!dir.join(&rel).join("config-alias.json").exists());
+        assert!(dir.join(&rel).join(CONFIG_FILE).is_file());
+        // An older checkpoint that already holds an alias copy.
+        let old = dir.join(".nano/checkpoints/1/sub");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("config-alias.json"), &json).unwrap();
+        std::fs::write(old.join("plain.txt"), "kept").unwrap();
+        for p in [
+            ".nano/checkpoints/1/sub/config-alias.json",
+            ".nano/checkpoints/1/sub/plain.txt",
+            ".NANO/Checkpoints/1/sub/config-alias.json",
+        ] {
+            assert_eq!(
+                file_api_path("zckal", p),
+                Err(FileApiPathError::ConfigFile),
+                "{p}"
+            );
+        }
+        let blob = String::from_utf8_lossy(
+            &export_zip(
+                "zckal",
+                ExportOptions {
+                    include_dotfiles: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+        .to_string();
+        assert!(blob.contains("zckal/.nano/checkpoints/1/sub/config-alias.json"));
+        assert!(
+            !blob.contains("CKPT-ALIAS-PLAINTEXT"),
+            "checkpoint alias copy leaked"
         );
     }
 

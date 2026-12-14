@@ -2128,6 +2128,40 @@ impl nano_server_console::ConsoleServer for ServerImpl {
 mod tests {
     use super::*;
 
+    /// #3085: serialises every test here that points the process-global
+    /// `NANOBPMN_PROJECTS_DIR` at its own fixture, so in-process `cargo test`
+    /// cannot race them. Held across the awaits; restores the prior value on
+    /// drop.
+    static PROJECTS_DIR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct ProjectsDirGuard {
+        prev: Option<std::ffi::OsString>,
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ProjectsDirGuard {
+        async fn set(root: &std::path::Path) -> Self {
+            let lock = PROJECTS_DIR_LOCK.lock().await;
+            let prev = std::env::var_os("NANOBPMN_PROJECTS_DIR");
+            // SAFETY: every env-mutating test in this module holds
+            // PROJECTS_DIR_LOCK, so no sibling test mutates it concurrently.
+            unsafe { std::env::set_var("NANOBPMN_PROJECTS_DIR", root) };
+            Self { prev, _lock: lock }
+        }
+    }
+
+    impl Drop for ProjectsDirGuard {
+        fn drop(&mut self) {
+            // SAFETY: still holding PROJECTS_DIR_LOCK (field dropped after this).
+            unsafe {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("NANOBPMN_PROJECTS_DIR", v),
+                    None => std::env::remove_var("NANOBPMN_PROJECTS_DIR"),
+                }
+            }
+        }
+    }
+
     /// #3085: the generic file API's config-file deny is a 403 on the wire
     /// for every mutating route (save, create, delete), not a 400.
     #[tokio::test]
@@ -2140,9 +2174,7 @@ mod tests {
             "{\"name\":\"p\"}",
         )
         .unwrap();
-        // SAFETY: nextest runs each test in its own process; no other thread
-        // reads the environment concurrently in this test.
-        unsafe { std::env::set_var("NANOBPMN_PROJECTS_DIR", &root) };
+        let _env = ProjectsDirGuard::set(&root).await;
         let srv = crate::build_server_in_memory(
             vec![crate::Journal::in_memory()],
             crate::cluster::Topology::single(1),
@@ -2218,9 +2250,7 @@ mod tests {
         std::fs::create_dir_all(root.join("p")).unwrap();
         let stored = "{\"name\":\"p\",\"env\":{\"DB_URL\":\"postgres://u:pw@h/db\"}}";
         std::fs::write(root.join("p").join("nanobpm.project.json"), stored).unwrap();
-        // SAFETY: nextest runs each test in its own process; no other thread
-        // reads the environment concurrently in this test.
-        unsafe { std::env::set_var("NANOBPMN_PROJECTS_DIR", &root) };
+        let _env = ProjectsDirGuard::set(&root).await;
         let srv = crate::build_server_in_memory(
             vec![crate::Journal::in_memory()],
             crate::cluster::Topology::single(1),
