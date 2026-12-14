@@ -700,6 +700,10 @@ impl Engine {
             | ElementKind::MessageIntermediateCatchEvent {
                 message_name,
                 correlation_key,
+            }
+            | ElementKind::ReceiveTask {
+                message_name,
+                correlation_key,
             } => Some(TriggerFingerprint::Message(
                 self.resolve_event_name(vars, message_name)?,
                 self.resolve_correlation_value(vars, correlation_key)?,
@@ -867,12 +871,12 @@ impl Engine {
             // child (duplicating a non-interrupting side path, or interrupting
             // one child instead of the loop). Skip boundary reconciliation for
             // a child — its other migration work above (flow scope, kept
-            // call-activity child) still runs.
-            if self.multi_instance_of(instance_key, &source_id).is_some()
-                && !self.is_multi_instance_body_structural(instance_key, eik)
-            {
-                continue;
-            }
+            // call-activity child) still runs. A child's OWN wait (a
+            // multi-instance receive task's per-item message subscription,
+            // #2751 review) is still reconciled below, against the child's
+            // local view (its `inputElement`); only boundary work is skipped.
+            let mi_child = self.multi_instance_of(instance_key, &source_id).is_some()
+                && !self.is_multi_instance_body_structural(instance_key, eik);
             let scope = self.scope_of(instance_key, eik);
             // Boundaries evaluate against the enclosing scope (as at activation);
             // an intermediate catch evaluates against its own element-instance
@@ -895,6 +899,9 @@ impl Engine {
                 )
                 .collect();
             for armed in armed_by_host.remove(&eik).unwrap_or_default() {
+                if mi_child && armed.interrupting.is_some() {
+                    continue;
+                }
                 let vars = if armed.interrupting.is_some() {
                     &boundary_vars
                 } else {
@@ -982,7 +989,7 @@ impl Engine {
             // duplicate them. A host completing (end listeners / completion
             // incident) has already had its boundaries cancelled, so arming
             // here would leave triggers outliving the host.
-            if not_armable.contains(&eik) {
+            if mi_child || not_armable.contains(&eik) {
                 continue;
             }
             // An event-based gateway's target catch events with no mapped
