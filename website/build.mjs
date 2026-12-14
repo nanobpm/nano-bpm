@@ -1779,7 +1779,7 @@ function harnessDesignPostBody() {
   each reminder by kind, counts it, and lets you switch each kind off
   (<code>nano-coder stats reminders</code> reports them). Then we look at what the model did
   next. Here is what our own session logs said this week, across about six thousand sessions:</p>
-  <div class="table-scroll"><table>
+  <div class="table-scroll" role="region" aria-label="Reminder paths and how often they were used, horizontally scrollable table" tabindex="0"><table>
     <thead><tr><th>Path</th><th>Started by</th><th>Volume</th><th>Used afterwards</th></tr></thead>
     <tbody>
       <tr><td>Memory notes attached to tool results</td><td>harness</td><td>15,939</td><td>~4%</td></tr>
