@@ -8765,6 +8765,20 @@ impl ServerImpl {
         &self,
         body: &models::ProcessInstanceCreationInstruction,
     ) -> Result<apis::process_instance::CreateProcessInstanceResponse, ()> {
+        self.create_process_instance_impl_placed(body, CreatePlacement::Cluster, "rest")
+            .await
+    }
+
+    /// [`Self::create_process_instance_impl`] with an explicit placement policy.
+    /// [`CreatePlacement::Local`] never forwards the create to a peer: a caller
+    /// that then waits on THIS node's read store (FALCON `awaitCompletion`,
+    /// #2619) needs the instance to live here.
+    pub(crate) async fn create_process_instance_impl_placed(
+        &self,
+        body: &models::ProcessInstanceCreationInstruction,
+        placement: CreatePlacement,
+        protocol: &'static str,
+    ) -> Result<apis::process_instance::CreateProcessInstanceResponse, ()> {
         use apis::process_instance::CreateProcessInstanceResponse as Resp;
 
         // Backpressure (latency-preservation gate): reject new work once the
@@ -8913,6 +8927,12 @@ impl ServerImpl {
             }
         };
 
+        // The create-forwarding seam (`ForwardCreate`) carries no definition
+        // version, so a version-pinned create must never leave this node: a peer
+        // would resolve it with `by_version = None` and start the LATEST version
+        // (#2619).
+        let placement = placement.pinned_to(by_version);
+
         // ADR-0020 Tier-1: shed if the engine's shared write path (raft-log fsync)
         // is saturated — the global bottleneck that hits every definition at once,
         // which per-definition Tier-2 cannot see. Checked first (cheaper, global).
@@ -8970,7 +8990,7 @@ impl ServerImpl {
             // through the reroute loop: a saturated owner sheds the create back
             // and it is re-placed onto an owner with headroom; `None` means fall
             // through to a local Raft create.
-            if self.placement_mode.protects() {
+            if placement.may_forward() && self.placement_mode.protects() {
                 let first = if self.placement_mode.balances() {
                     self.next_create_placement_weighted(&[])
                 } else {
@@ -8988,12 +9008,15 @@ impl ServerImpl {
                         fetch_variables.cloned(),
                         request_timeout,
                         operation_reference,
+                        protocol,
                     )
                     .await
                 {
                     return Ok(resp);
                 }
-            } else if let Some(node) = self.next_create_placement_leader_aware() {
+            } else if placement.may_forward()
+                && let Some(node) = self.next_create_placement_leader_aware()
+            {
                 return Ok(self
                     .forward_create(
                         node,
@@ -9006,6 +9029,7 @@ impl ServerImpl {
                         fetch_variables.cloned(),
                         request_timeout,
                         operation_reference,
+                        protocol,
                     )
                     .await);
             }
@@ -9022,6 +9046,7 @@ impl ServerImpl {
                     fetch_variables.cloned(),
                     request_timeout,
                     operation_reference,
+                    protocol,
                 )
                 .await);
         }
@@ -9047,7 +9072,7 @@ impl ServerImpl {
         // the reroute loop: a saturated owner sheds the create back and it is
         // re-placed onto an owner with headroom (weighted by gossiped load in
         // `balanced`); `None` falls through to the local in-process create.
-        if self.placement_mode.protects() {
+        if placement.may_forward() && self.placement_mode.protects() {
             let wire_vars = match body {
                 models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(b) => {
                     b.variables.as_ref()
@@ -9077,12 +9102,15 @@ impl ServerImpl {
                     fetch_variables.cloned(),
                     request_timeout,
                     operation_reference,
+                    protocol,
                 )
                 .await
             {
                 return Ok(resp);
             }
-        } else if let Some(node) = self.engine.next_create_placement() {
+        } else if placement.may_forward()
+            && let Some(node) = self.engine.next_create_placement()
+        {
             let wire_vars = match body {
                 models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(b) => {
                     b.variables.as_ref()
@@ -9107,6 +9135,7 @@ impl ServerImpl {
                     fetch_variables.cloned(),
                     request_timeout,
                     operation_reference,
+                    protocol,
                 )
                 .await);
         }
@@ -9170,8 +9199,9 @@ impl ServerImpl {
             ..
         } = created;
 
-        // Record REST create
-        crate::metrics::record_create("rest");
+        // Record the create under the client's transport (#2619: a FALCON
+        // create carrying REST fields runs this path but is `stream` traffic).
+        crate::metrics::record_create(protocol);
 
         // The detached owner blocked on durability before answering (#1582) and
         // routes afterwards: a returned 200 means the create is fsynced, and a
@@ -16187,6 +16217,7 @@ impl ServerImpl {
         fetch_variables: Option<Vec<String>>,
         request_timeout: Option<i64>,
         operation_reference: Option<i64>,
+        protocol: &'static str,
     ) -> apis::process_instance::CreateProcessInstanceResponse {
         use apis::process_instance::CreateProcessInstanceResponse as Resp;
         let outcome = self
@@ -16201,6 +16232,7 @@ impl ServerImpl {
                 fetch_variables,
                 request_timeout,
                 operation_reference,
+                protocol,
             )
             .await;
         match outcome {
@@ -16257,6 +16289,7 @@ impl ServerImpl {
         fetch_variables: Option<Vec<String>>,
         request_timeout: Option<i64>,
         operation_reference: Option<i64>,
+        protocol: &'static str,
     ) -> ForwardCreateOutcome {
         let res = match self.peer_link(node).await {
             Ok(link) => {
@@ -16269,7 +16302,7 @@ impl ServerImpl {
                     await_completion,
                     fetch_variables,
                     request_timeout,
-                    "rest",
+                    protocol,
                     operation_reference,
                 )
                 .await
@@ -16429,6 +16462,7 @@ impl ServerImpl {
         fetch_variables: Option<Vec<String>>,
         request_timeout: Option<i64>,
         operation_reference: Option<i64>,
+        protocol: &'static str,
     ) -> Option<apis::process_instance::CreateProcessInstanceResponse> {
         use apis::process_instance::CreateProcessInstanceResponse as Resp;
         let mut tried: Vec<u32> = Vec::new();
@@ -16451,6 +16485,7 @@ impl ServerImpl {
                     fetch_variables.clone(),
                     request_timeout,
                     operation_reference,
+                    protocol,
                 )
                 .await;
             match outcome {
@@ -16518,6 +16553,7 @@ impl ServerImpl {
         fetch_variables: Option<Vec<String>>,
         request_timeout: Option<i64>,
         operation_reference: Option<i64>,
+        protocol: &'static str,
     ) -> apis::process_instance::CreateProcessInstanceResponse {
         use apis::process_instance::CreateProcessInstanceResponse as Resp;
         let started = std::time::Instant::now();
@@ -16559,10 +16595,20 @@ impl ServerImpl {
                     business_id.clone(),
                     fetch_variables.clone(),
                     request_timeout,
-                    "stream",
+                    protocol,
                     operation_reference,
                 )
                 .await;
+            // An unknown-outcome reply is never re-driven, with or without a
+            // business id (#1582, #3077 review): see
+            // [`bounded_create_unknown_outcome`].
+            if let Some(detail) = bounded_create_unknown_outcome(&res) {
+                return Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                    "Peer error",
+                    500,
+                    detail,
+                ));
+            }
 
             match res {
                 Ok(r) if is_ok_status(r.status) => {
@@ -16591,43 +16637,11 @@ impl ServerImpl {
                         rejection(ProblemKind::InvalidState, peer_detail(&r)),
                     );
                 }
-                // The link closed (or was retired after an unrelated routing
-                // timeout) AFTER the create was sent: the peer may already have
-                // committed it. Without a business id a retry is not
-                // idempotent and could mint a duplicate instance, so surface
-                // the ambiguous outcome instead of re-driving (#1582).
-                Ok(r)
-                    if business_id.is_none()
-                        && nano_server_raft::peer::is_link_closed_result(&r) =>
-                {
-                    return Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Peer error",
-                        500,
-                        "the peer link closed before the forwarded create was acknowledged; its outcome is unknown, so it was not retried".into(),
-                    ));
-                }
                 // Transient peer 5xx (not link-closed, handled above): re-resolve
                 // the leader & retry.
                 Ok(r) => last_detail = peer_detail(&r),
-                // A transport error (timeout / closed) AFTER the create may have
-                // been sent is ambiguous — the peer may already have committed it.
-                // Without a business id a retry is not idempotent and could mint a
-                // duplicate instance, so surface the ambiguous outcome instead of
-                // re-driving (#1582). This mirrors the link-closed guard above and
-                // the REST path ([`forward_create_once`]), which already refuses to
-                // reroute a transport-errored create. A create WITH a business id
-                // dedups on retry, so it stays retryable.
-                Err(e) if business_id.is_none() => {
-                    return Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        problem(
-                            "Peer error",
-                            500,
-                            format!(
-                                "the forwarded create's outcome is unknown ({e}); it was not retried, so no duplicate instance is minted"
-                            ),
-                        ),
-                    );
-                }
+                // A known-not-applied transport error (`NotSent` / `Connect`;
+                // unknown outcomes returned above): re-resolve & retry.
                 Err(e) => last_detail = e.to_string(),
             }
 
@@ -30055,6 +30069,7 @@ impl ServerImpl {
         fetch_variables: Option<Vec<String>>,
         request_timeout: Option<i64>,
         operation_reference: Option<i64>,
+        protocol: &'static str,
     ) -> apis::process_instance::CreateProcessInstanceResponse {
         use apis::process_instance::CreateProcessInstanceResponse as Resp;
         // Non-await creates use the bounded, leader-re-resolving forward so a
@@ -30073,6 +30088,7 @@ impl ServerImpl {
                     fetch_variables,
                     request_timeout,
                     operation_reference,
+                    protocol,
                 )
                 .await;
         }
@@ -30090,6 +30106,7 @@ impl ServerImpl {
                     fetch_variables,
                     request_timeout,
                     operation_reference,
+                    protocol,
                 )
                 .await
             }
@@ -30129,11 +30146,17 @@ impl ServerImpl {
         fetch_variables: Option<Vec<String>>,
         request_timeout: Option<i64>,
         operation_reference: Option<i64>,
+        protocol: &'static str,
     ) -> apis::process_instance::CreateProcessInstanceResponse {
         use apis::process_instance::CreateProcessInstanceResponse as Resp;
 
-        // This node leads nothing right now: forward instead of shedding a 503.
+        // This node leads nothing right now: forward instead of shedding a 503 —
+        // unless the create is version-pinned, which the forward seam cannot
+        // carry (#2619): shed a retryable 503 rather than start the latest version.
         if self.led_partitions().is_empty() {
+            if !CreatePlacement::Cluster.pinned_to(by_version).may_forward() {
+                return version_pinned_unplaceable();
+            }
             return self
                 .forward_rest_create_to_leader(
                     by_id,
@@ -30145,6 +30168,7 @@ impl ServerImpl {
                     fetch_variables,
                     request_timeout,
                     operation_reference,
+                    protocol,
                 )
                 .await;
         }
@@ -30166,6 +30190,9 @@ impl ServerImpl {
                 // Stale leadership / leads-nothing-now: forward to the current
                 // leader rather than surface a retryable error.
                 Err(e) if Self::create_should_forward(&e) => {
+                    if !CreatePlacement::Cluster.pinned_to(by_version).may_forward() {
+                        return version_pinned_unplaceable();
+                    }
                     return self
                         .forward_rest_create_to_leader(
                             by_id,
@@ -30177,6 +30204,7 @@ impl ServerImpl {
                             fetch_variables,
                             request_timeout,
                             operation_reference,
+                            protocol,
                         )
                         .await;
                 }
@@ -30199,7 +30227,7 @@ impl ServerImpl {
                 }
             };
 
-        crate::metrics::record_create("rest");
+        crate::metrics::record_create(protocol);
         // Routing runs before the answer inside `raft_create_core`'s detached
         // task via `answer_and_route_create` (#1582 cancellation safety, #1604);
         // nothing further to route here.
@@ -30445,7 +30473,17 @@ impl ServerImpl {
             )
         };
         match self
-            .forward_create_bounded(by_id, by_key, wire_vars, Vec::new(), None, None, None, None)
+            .forward_create_bounded(
+                by_id,
+                by_key,
+                wire_vars,
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                "stream",
+            )
             .await
         {
             R::Status200_TheProcessInstanceWasCreated(result) => result
@@ -36530,6 +36568,32 @@ fn raft_enabled() -> bool {
         .unwrap_or(false)
 }
 
+/// Decide whether a forwarded create's reply has an UNKNOWN outcome — the
+/// peer may already have committed it — so the bounded forward loop must
+/// surface a non-retried 500 instead of re-driving (#1582). A link closed
+/// after the send, or a transport error whose `outcome_unknown()` holds
+/// (`Closed` / `Timeout`), is ambiguous.
+///
+/// Deliberately takes NO business id (#3077 review): a `businessId` is not a
+/// dedup key — uniqueness enforcement is optional and covers only ACTIVE root
+/// instances — so a keyed retry after a lost reply can mint a duplicate too.
+fn bounded_create_unknown_outcome(
+    res: &Result<crate::peer::PeerResult, crate::peer::PeerError>,
+) -> Option<String> {
+    match res {
+        Ok(r) if nano_server_raft::peer::is_link_closed_result(r) => Some(
+            "the peer link closed before the forwarded create was acknowledged; its outcome is unknown, so it was not retried".into(),
+        ),
+        Ok(_) => None,
+        // `NotSent` / `Connect` never reached the owner: known not applied, so
+        // the loop may re-resolve the leader and retry.
+        Err(e) if !e.outcome_unknown() => None,
+        Err(e) => Some(format!(
+            "the forwarded create's outcome is unknown ({e}); it was not retried, so no duplicate instance is minted"
+        )),
+    }
+}
+
 /// Per-attempt deadline for forwarding a (non-`await_completion`) create to a
 /// partition leader, env `NANOBPMN_WRITE_FORWARD_TIMEOUT_MS` (default 2500ms).
 /// Deliberately a little above the Raft election ceiling (election_timeout_max
@@ -41610,4 +41674,55 @@ fn message_subscription_statistics(
             },
         )
         .collect()
+}
+/// Where a REST-shaped create may be placed (#2619).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CreatePlacement {
+    /// Round-robin across the whole cluster, forwarding to peers.
+    Cluster,
+    /// Stay on this node (never forwarded to a peer).
+    Local,
+}
+
+impl CreatePlacement {
+    /// Whether a create under this policy may be forwarded to a peer.
+    pub(crate) fn may_forward(self) -> bool {
+        matches!(self, Self::Cluster)
+    }
+
+    /// The placement for a create pinned to `by_version`: a pinned create is
+    /// [`Self::Local`], because the create-forwarding seam carries no version
+    /// and a peer would start the latest version instead (#2619).
+    pub(crate) fn pinned_to(self, by_version: Option<i32>) -> Self {
+        if by_version.is_some() {
+            Self::Local
+        } else {
+            self
+        }
+    }
+}
+
+/// The retryable 503 for a version-pinned create this node cannot commit
+/// locally (it leads no partition): forwarding would drop the version (#2619).
+fn version_pinned_unplaceable() -> apis::process_instance::CreateProcessInstanceResponse {
+    apis::process_instance::CreateProcessInstanceResponse::Status503_TheServiceIsCurrentlyUnavailable(
+        problem(
+            "Service unavailable",
+            503,
+            "this node leads no partition for a version-pinned create; retry".to_string(),
+        ),
+    )
+}
+
+#[cfg(test)]
+mod create_placement_tests {
+    use super::CreatePlacement;
+
+    #[test]
+    fn version_pinned_create_never_forwards() {
+        assert!(!CreatePlacement::Cluster.pinned_to(Some(1)).may_forward());
+        assert!(!CreatePlacement::Local.pinned_to(Some(2)).may_forward());
+        assert!(CreatePlacement::Cluster.pinned_to(None).may_forward());
+        assert!(!CreatePlacement::Local.pinned_to(None).may_forward());
+    }
 }
