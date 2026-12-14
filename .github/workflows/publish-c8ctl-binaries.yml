@@ -44,6 +44,39 @@
 # competed with determinism cells and tag releases for macOS runners. None of
 # these jobs is a Mergify queue condition, and a job-level skip reports as
 # skipped (passing) anyway, so the queue still merges the batch.
+#
+# Darwin dry run on pull requests (#2974)
+# ---------------------------------------
+# The darwin legs hold the org's macOS runners for 40-70 min, and PR dry runs
+# of them once took 54% of all macOS minutes and stalled the Mergify queue
+# behind its required macOS determinism cells. So, on pull_request only:
+#
+# 1. The Linux and Windows cross-build legs run on every matching PR, as before.
+# 2. The `darwin-gate` job (ubuntu, seconds) runs
+#    scripts/darwin-dry-run-gate.mjs, which says the darwin legs must run only
+#    when the change can break a darwin build: this workflow file,
+#    rust-toolchain.toml, server/crates/nano-tls/**, or a server/Cargo.lock diff
+#    that adds or changes a crate with native code (a `*-sys` crate, cc, cmake,
+#    bindgen, or a crate depending on them, e.g. aws-lc-sys or ring).
+# 3. When it does, ONE `macos-15` job (`build-darwin-dry-run`) builds both
+#    darwin targets in a single cargo invocation, sharing the host-side build
+#    scripts and proc macros. It keeps `--release`: the tag links with the
+#    release profile (fat LTO, codegen-units=1) and cc builds the C deps with
+#    the profile's opt-level, so LTO-stage link failures and optimisation-
+#    dependent C build failures appear only in a release build; a debug build
+#    would pass a PR whose tag build then fails, which is what this dry run
+#    exists to catch (#2451). Nothing is uploaded: a PR run never publishes.
+# 4. A superseded run stops itself: scripts/run-unless-superseded.sh polls the
+#    PR head and, once a newer push moves it, kills the build and exits 0.
+#    `cancel-in-progress` is not used because it leaves a CANCELLED check on
+#    the PR, which blocks the merge (#2768).
+# 5. Skipped work reports as skipped (passing), never missing: the darwin
+#    matrix legs are excluded from `build` on pull_request (no check is created
+#    for them), and `build-darwin-dry-run` is skipped by a job-level `if`. None
+#    of these jobs is a required check or a Mergify queue condition.
+#
+# Tag pushes and workflow_dispatch keep the full seven-leg release matrix,
+# unchanged (the `exclude` is empty for them and the gate job does not run).
 
 name: Publish c8ctl binaries
 
@@ -236,6 +269,27 @@ jobs:
             server/src/response_contract_schema.json
             console/dist/
 
+  # Decides whether this pull_request run needs the darwin dry run (#2974):
+  # see the header comment. Not run on tags or workflow_dispatch.
+  darwin-gate:
+    name: Darwin dry run needed?
+    if: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'mergify/merge-queue/') }}
+    runs-on: ubuntu-24.04
+    outputs:
+      darwin: ${{ steps.gate.outputs.darwin }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - id: gate
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/darwin-dry-run-gate.mjs "$BASE_SHA" "$HEAD_SHA"
+
   build:
     name: Build ${{ matrix.asset }}
     # Skip the dry run on Mergify batch drafts (#3150): see the header comment.
@@ -253,6 +307,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # On pull_request the darwin legs move to `build-darwin-dry-run` (one
+        # gated macOS job, #2974); tags and workflow_dispatch exclude nothing.
+        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"macos-15"}]' || '[]') }}
         include:
           - target: aarch64-apple-darwin
             os: macos-15
@@ -439,6 +496,51 @@ jobs:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
           retention-days: 1
+
+  # ---------------------------------------------------------------------------
+  # PR-only darwin dry run (#2974): both darwin targets in ONE macos-15 job,
+  # only when `darwin-gate` says the change can break a darwin build, and
+  # stopped (with success, never CANCELLED) once a newer push supersedes it.
+  # See the header comment for why it keeps `--release`.
+  # ---------------------------------------------------------------------------
+  build-darwin-dry-run:
+    name: Build darwin (PR dry run)
+    needs: [prepare, darwin-gate]
+    if: ${{ github.event_name == 'pull_request' && needs.darwin-gate.outputs.darwin == 'true' }}
+    runs-on: macos-15
+    # Both targets back to back; the single-target cap is 90 min (#1309).
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      pull-requests: read   # run-unless-superseded.sh reads the PR head
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download prebuilt sources
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: prebuilt-sources
+          path: .
+          digest-mismatch: error
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Build gateway (release, both darwin targets, unless superseded)
+        shell: bash
+        working-directory: server
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          ../scripts/run-unless-superseded.sh \
+            cargo build --release --target aarch64-apple-darwin --target x86_64-apple-darwin \
+            --features console --bin "$BIN_NAME"
 
   # ---------------------------------------------------------------------------
   # Post-tag housekeeping (#1801): the previous-release determinism gate

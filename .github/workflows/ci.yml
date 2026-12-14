@@ -617,6 +617,11 @@ jobs:
         run: node --test scripts/deploy-guards.test.mjs
       - name: Pages deploy-failure alert opens, updates and closes one issue (#2592)
         run: node --test scripts/pages-deploy-alert.test.mjs
+      - name: Gateway darwin dry run is gated and supersedable (#2974)
+        # scripts/darwin-dry-run-gate.mjs decides when a PR runs the macOS
+        # build; run-unless-superseded.sh stops a superseded one without a
+        # CANCELLED check. Pins both and their workflow wiring.
+        run: node --test scripts/darwin-dry-run-gate.test.mjs
       - name: Operator docs name only env vars the code reads (#2438)
         # README.md, docs/upgrading.md and docs/releases/*.md document
         # settings; a renamed or misspelled variable there is silently ignored
