@@ -455,7 +455,7 @@ impl Sealed {
 
     /// Streams every record in append order to `on_row(ord, row)`; stops
     /// when it returns `Break`. Every row is handed over, including an
-    /// undecodable one or one over `max_record_bytes` (as [`Row::Corrupt`],
+    /// one over `max_record_bytes` (as [`Row::Corrupt`],
     /// never decoded or copied), so the caller's per-record budget and
     /// deadline see it. An `Err` means the sidecar could not be read: treat
     /// it as unusable and read the gzip segment instead.
@@ -530,7 +530,15 @@ impl Sealed {
                         )));
                     }
                     Ok(rec) => Row::Record(rec),
-                    Err(_) => Row::Corrupt,
+                    // The seal admits only decodable records, so a row
+                    // within the size cap that no longer decodes is damage
+                    // (#2677): refuse the sidecar and let the caller read
+                    // the gzip segment, rather than skip the record.
+                    Err(e) => {
+                        return Err(invalid(format!(
+                            "sidecar row {ord}: undecodable record: {e}"
+                        )));
+                    }
                 }
             };
             if on_row(ord, item).is_break() {

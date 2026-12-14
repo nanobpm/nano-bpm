@@ -2506,6 +2506,19 @@ mod tests {
         }
     }
 
+    /// A row whose key reads correctly but whose payload no longer decodes
+    /// passes validation; reads must then fall back to gzip, never skip it.
+    #[test]
+    fn undecodable_row_with_matching_key_never_skips_a_record() {
+        let (d, seg) = sealed_dir(&[&[1, 2], &[3]]);
+        sidecar_exec(
+            &seg,
+            "UPDATE records SET record = '{\"instanceKey\":2}' WHERE instance_key = 2;",
+        );
+        let obs = assert_parity(d.path(), &seg, &[1, 2, 3], &ColdBudget::default());
+        assert!(obs.3[1].0.is_some_and(|(k, _)| k == 2), "{obs:?}");
+    }
+
     /// A sidecar's validation and every later read share one snapshot
     /// (#2677): another connection cannot delete or move a row between
     /// validation and a lookup, so a lookup never trusts a complete miss for
