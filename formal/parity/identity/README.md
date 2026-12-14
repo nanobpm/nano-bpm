@@ -49,7 +49,11 @@ role, direct grants, grants through a group, a role or a mapping rule, the `*`
 wildcard, creating process instances, job operations, user-task grants by
 property, search filtering, `/v2/authentication/me`, identity CRUD validation
 errors, audit-log entries, and unauthenticated access. The registry check fails
-if an area has no scenario.
+if an area has no scenario. Completion is probed on its own: completing a job or
+a user task without the grant (`job-completion-needs-grant`,
+`user-task-completion-needs-grant`), and searches over a second, ungranted
+process (`search-does-not-leak-across-processes`) must not return its instances,
+definitions or counts.
 
 Mapping rules apply to token claims, which Basic authentication does not carry,
 so the mapping-rule scenario checks the entity wiring (rule, role assignment,
