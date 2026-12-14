@@ -272,6 +272,9 @@ fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Upper bound on a sidecar read's wait for a lock (SQLite's default).
+const SEAL_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// An open, validated sidecar.
 pub struct Sealed {
     conn: Connection,
@@ -309,6 +312,15 @@ pub fn open_sealed_until(segment: &Path, deadline: Option<std::time::Instant>) -
     // turn a lookup into a trusted complete miss. A deferred transaction
     // takes its snapshot at the first read below and holds it until the
     // connection drops (which rolls it back).
+    // SQLite waits out a lock in its busy handler, which the progress
+    // handler below never interrupts: cap that wait by the remaining budget
+    // (never above the five-second default) so lock contention falls back to
+    // gzip within the deadline (#2677).
+    let busy = deadline.map_or(SEAL_BUSY_TIMEOUT, |d| {
+        d.saturating_duration_since(std::time::Instant::now())
+            .min(SEAL_BUSY_TIMEOUT)
+    });
+    conn.busy_timeout(busy).ok()?;
     conn.execute_batch("BEGIN DEFERRED").ok()?;
     if let Some(deadline) = deadline {
         if std::time::Instant::now() >= deadline {
