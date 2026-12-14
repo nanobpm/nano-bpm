@@ -41282,7 +41282,6 @@ fn msg_sub_type_str(e: &MsgSubEntry) -> String {
     }
 }
 
-/// The license Nano reports: a Camunda cluster without a license key.
 /// The default-physical-tenant aliases of the public routes
 /// (`security_gate::PUBLIC_API_ROUTES`): `GET /physical-tenants/default/v2/status`
 /// and `.../v2/license` answer exactly like their unprefixed `/v2` twins
@@ -41324,6 +41323,7 @@ fn default_tenant_public_alias_router(server: ServerImpl) -> axum::Router {
         )
 }
 
+/// The license Nano reports: a Camunda cluster without a license key.
 fn unlicensed_license_response() -> models::LicenseResponse {
     models::LicenseResponse {
         valid_license: false,
