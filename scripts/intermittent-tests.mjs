@@ -39,6 +39,7 @@
 //   node scripts/intermittent-tests.mjs gate --repo OWNER/NAME [--pr N] [--event NAME] [--head-ref REF] [--max-age-days 3] [--enforce true|false]
 // `gh` must be authenticated (GH_TOKEN) with actions:read and issues:write.
 import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -686,6 +687,391 @@ function resolveRel(d, rel) {
   return parts.join("/");
 }
 const inDir = (d, name) => (d === "" ? name : `${d}/${name}`);
+let tsModule;
+/** The TypeScript 6 compiler API (`@typescript/typescript6`, pinned in scripts/package.json; TypeScript 7 ships no JS API), or null when not installed. */
+function typescript() {
+  if (tsModule === undefined) {
+    try {
+      tsModule = createRequire(import.meta.url)("@typescript/typescript6");
+    } catch {
+      tsModule = null;
+    }
+  }
+  return tsModule;
+}
+
+/** The exact module specifiers whose `defineConfig` / `devices` we trust (no suffix match: `./playwright/test` is a local helper). */
+const PLAYWRIGHT_MODULES = new Set(["@playwright/test", "playwright/test"]);
+
+/**
+ * Every `testDir` a Playwright config can select specs from (paths relative to
+ * the config's directory), or null when that cannot be determined with
+ * certainty. The config is parsed with the TypeScript compiler API, never
+ * scanned as text: a regex literal, string or comment that merely mentions
+ * `testDir` is not the setting.
+ *
+ * The reader is an allow-list, not a deny-list: it resolves only a small,
+ * fully understood subset (object/array literals, string literals, `const`
+ * bindings, spreads of those, the real Playwright `defineConfig`, `devices[…]`
+ * spreads, and a side-effect-free `.filter(arrow)` over a projects array whose
+ * members all share one directory set). Anything else that can affect the
+ * effective `testDir`/`projects` — an import, a call, a computed key, a getter,
+ * a `let`/`var`, an alias, any reference to a followed object outside a
+ * read-only position (mutation, helper call), a second or nested write to
+ * `module.exports`, a cyclic spread — yields null, so the caller fails safe
+ * and never suppresses a failure (#2888, #2889).
+ */
+export function playwrightTestDirs(text) {
+  if (typeof text !== "string") return null;
+  const ts = typescript();
+  if (!ts) return null;
+  const sf = ts.createSourceFile("playwright.config.ts", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  if ((sf.parseDiagnostics ?? []).length > 0) return null;
+  class Unknown extends Error {}
+  const fail = () => {
+    throw new Unknown();
+  };
+  try {
+    return evaluate();
+  } catch (e) {
+    if (e instanceof Unknown || e instanceof RangeError) return null;
+    throw e;
+  }
+  function evaluate() {
+    const consts = new Map(); // top-level `const x = …` → initializer
+    const trusted = new Map(); // local name → "defineConfig" | "devices" (from an exact Playwright module)
+    let exported;
+    let exportCount = 0;
+    for (const st of sf.statements) {
+      if (ts.isImportDeclaration(st)) {
+        const from = ts.isStringLiteral(st.moduleSpecifier) ? st.moduleSpecifier.text : "";
+        const nb = st.importClause?.namedBindings;
+        if (PLAYWRIGHT_MODULES.has(from) && nb && ts.isNamedImports(nb) && !st.importClause.isTypeOnly)
+          for (const e of nb.elements) {
+            const orig = (e.propertyName ?? e.name).text;
+            if (!e.isTypeOnly && (orig === "defineConfig" || orig === "devices")) trusted.set(e.name.text, orig);
+          }
+      } else if (ts.isVariableStatement(st)) {
+        const isConst = (st.declarationList.flags & ts.NodeFlags.Const) !== 0;
+        for (const d of st.declarationList.declarations)
+          if (isConst && ts.isIdentifier(d.name) && d.initializer) consts.set(d.name.text, d.initializer);
+      } else if (ts.isExportAssignment(st)) {
+        if (st.isExportEquals) fail();
+        exported = st.expression;
+        exportCount++;
+      } else if (ts.isExportDeclaration(st)) {
+        if (!st.isTypeOnly) fail(); // `export { x as default }` / re-exports
+      } else if (ts.isExpressionStatement(st) && ts.isBinaryExpression(st.expression) && st.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken && isModuleExports(st.expression.left)) {
+        exported = st.expression.right;
+        exportCount++;
+      }
+    }
+    if (exportCount !== 1) fail();
+    // Every reference to `module`/`exports` must be that single top-level write:
+    // a nested or conditional `module.exports = …`, `exports.x = …` or
+    // `Object.assign(module.exports, …)` makes the export unknown.
+    const refsOf = new Map(); // name → identifier reference nodes (anywhere in the file)
+    const collect = (n) => {
+      if (ts.isIdentifier(n) && isReference(n)) {
+        if (!refsOf.has(n.text)) refsOf.set(n.text, []);
+        refsOf.get(n.text).push(n);
+      }
+      ts.forEachChild(n, collect);
+    };
+    collect(sf);
+    const moduleRefs = [...(refsOf.get("module") ?? []), ...(refsOf.get("exports") ?? [])];
+    const topWrite = sf.statements.some((st) => ts.isExpressionStatement(st) && ts.isBinaryExpression(st.expression) && isModuleExports(st.expression.left));
+    if (moduleRefs.length > (topWrite ? 1 : 0)) fail();
+    // Dynamic code (`eval("c.testDir = …")`, `new Function(…)`) can mutate a
+    // followed binding without any identifier reference to it: unknown.
+    // The same holds when it is reached through a property or computed access
+    // (`globalThis.eval`, `globalThis["ev" + "al"]`): fail on any mention of
+    // `eval`/`Function` as an identifier or property name, and on any
+    // reference to a global object at all.
+    if (["eval", "Function", "globalThis", "global", "window", "self"].some((g) => refsOf.has(g))) fail();
+    const dynamicName = (n) => {
+      if ((ts.isIdentifier(n) || ts.isPrivateIdentifier(n) || ts.isStringLiteralLike(n)) && (n.text === "eval" || n.text === "Function")) fail();
+      ts.forEachChild(n, dynamicName);
+    };
+    dynamicName(sf);
+
+    const unwrap = (e) => {
+      while (e && (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e) || ts.isNonNullExpression(e))) e = e.expression;
+      return e;
+    };
+    // A followed object/array binding is trusted only when every reference to
+    // it, anywhere in the file, is a read-only position (spread, property
+    // value, array element, the export itself). Anything else — a call
+    // argument (mutating helper), member access (`c.x = …`), alias
+    // (`const a = c`), delete — may change it.
+    const readOnlyRef = (ref) => {
+      let cur = ref;
+      while (cur.parent && (ts.isParenthesizedExpression(cur.parent) || ts.isAsExpression(cur.parent) || ts.isSatisfiesExpression(cur.parent) || ts.isNonNullExpression(cur.parent))) cur = cur.parent;
+      const q = cur.parent;
+      if (!q) return false;
+      // A position inside a containing literal/call is read-only only when that
+      // container is itself on the followed path (visited while evaluating the
+      // export); otherwise the binding escapes into an unchecked container
+      // (`const box = [c]; box[0].testDir = …`, `mutate({ c })`) — fail.
+      const onPath = (container) => visited.has(container);
+      if (ts.isExportAssignment(q)) return true;
+      if (ts.isSpreadAssignment(q) || ts.isSpreadElement(q)) return onPath(q.parent);
+      if (ts.isArrayLiteralExpression(q)) return onPath(q);
+      if (ts.isPropertyAssignment(q) && q.initializer === cur) return onPath(q.parent);
+      if (ts.isShorthandPropertyAssignment(q)) return onPath(q.parent);
+      // `x.filter(pureArrow)` reads x and returns a new array.
+      if (ts.isPropertyAccessExpression(q) && q.expression === cur && q.name.text === "filter" && ts.isCallExpression(q.parent) && q.parent.expression === q && q.parent.arguments.length === 1 && pureArrow(q.parent.arguments[0])) return onPath(q.parent);
+      if (ts.isBinaryExpression(q) && q.right === cur && isModuleExports(q.left) && ts.isExpressionStatement(q.parent) && q.parent.parent === sf) return true;
+      if (ts.isCallExpression(q) && q.arguments.length === 1 && q.arguments[0] === cur && ts.isIdentifier(q.expression) && trusted.get(q.expression.text) === "defineConfig") return onPath(q);
+      return false;
+    };
+    const constRef = (name) => {
+      if (!consts.has(name) || trusted.has(name)) fail();
+      // Shadowing or redeclaration anywhere makes the binding ambiguous.
+      if (declCount(name) !== 1) fail();
+      return consts.get(name);
+    };
+    const followObject = (name) => {
+      const init = constRef(name);
+      followed.add(name); // refs are checked once evaluation has marked the followed path
+      return init;
+    };
+    const followed = new Set(); // const bindings the evaluation followed
+    const visited = new Set(); // literal/call nodes the evaluation read (the followed path)
+    const active = new Set(); // nodes being expanded: a cycle is unknown, never a RangeError
+    const enter = (node, f) => {
+      if (active.has(node)) fail();
+      active.add(node);
+      try {
+        return f();
+      } finally {
+        active.delete(node);
+      }
+    };
+    const str = (e) => {
+      e = unwrap(e);
+      if (e && (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e))) return e.text;
+      if (e && ts.isIdentifier(e)) return enter(e, () => str(constRef(e.text))); // strings are immutable; `const` cannot be reassigned
+      return fail();
+    };
+    const isDevicesEntry = (e) => {
+      e = unwrap(e);
+      return ts.isElementAccessExpression(e) && ts.isIdentifier(e.expression) && trusted.get(e.expression.text) === "devices" && declCount(e.expression.text) === 1;
+    };
+    // An expression → the object literal it denotes.
+    const toObject = (e) => {
+      e = unwrap(e);
+      if (!e) fail();
+      if (ts.isObjectLiteralExpression(e)) return e;
+      if (ts.isIdentifier(e)) return enter(e, () => toObject(followObject(e.text)));
+      if (ts.isCallExpression(e) && ts.isIdentifier(e.expression) && trusted.get(e.expression.text) === "defineConfig" && e.arguments.length === 1) {
+        visited.add(e);
+        return toObject(e.arguments[0]);
+      }
+      return fail();
+    };
+    const propName = (p) => {
+      const n = p.name;
+      if (ts.isIdentifier(n) || ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) || ts.isNumericLiteral(n)) return n.text;
+      if (ts.isComputedPropertyName(n)) {
+        const x = unwrap(n.expression);
+        if (ts.isStringLiteral(x) || ts.isNoSubstitutionTemplateLiteral(x)) return x.text;
+      }
+      return fail(); // unresolved key: it may be `testDir` or `projects`
+    };
+    // The effective own properties of an object literal, in property order (a
+    // later property or spread overrides an earlier one): name → value node.
+    // Memoized per literal node: a binding spread repeatedly (`{ ...c, ...c }`
+    // nested N deep) is expanded once, not 2^N times. Cycle detection stays in
+    // `enter`, which runs before a result is cached.
+    const effectiveMemo = new Map();
+    const effective = (obj) => {
+      if (effectiveMemo.has(obj)) return effectiveMemo.get(obj);
+      const r = effectiveUncached(obj);
+      effectiveMemo.set(obj, r);
+      return r;
+    };
+    const effectiveUncached = (obj) =>
+      enter(obj, () => {
+        visited.add(obj);
+        const out = new Map();
+        for (const p of obj.properties) {
+          if (ts.isSpreadAssignment(p)) {
+            if (isDevicesEntry(p.expression)) continue; // device descriptors carry no testDir/projects
+            for (const [k, v] of effective(toObject(p.expression))) out.set(k, v);
+            continue;
+          }
+          const name = propName(p);
+          if (ts.isPropertyAssignment(p)) out.set(name, p.initializer);
+          else if (ts.isShorthandPropertyAssignment(p)) out.set(name, p.name);
+          else if (ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p)) fail(); // any accessor runs code on spread/read (`this.testDir = …`)
+          else if (name === "testDir" || name === "projects") fail(); // method
+          else out.set(name, null);
+        }
+        return out;
+      });
+    // An expression → the array of element expressions it denotes.
+    const elementsMemo = new Map();
+    const toElements = (e) => {
+      e = unwrap(e);
+      if (ts.isArrayLiteralExpression(e) && elementsMemo.has(e)) return elementsMemo.get(e);
+      if (ts.isArrayLiteralExpression(e))
+        return enter(e, () => {
+          visited.add(e);
+          const out = [];
+          for (const el of e.elements) {
+            if (ts.isSpreadElement(el)) out.push(...toElements(el.expression));
+            else out.push(el);
+            if (out.length > 10000) fail(); // `[...a, ...a]` nested: a genuinely exponential list is unknown, not a stall
+          }
+          elementsMemo.set(e, out);
+          return out;
+        });
+      if (ts.isIdentifier(e)) return enter(e, () => toElements(followObject(e.text)));
+      return fail();
+    };
+    // Every reference to a followed binding, anywhere in the file, must be a
+    // read-only position on the followed path.
+    const checkFollowed = () => {
+      for (const name of followed) for (const r of refsOf.get(name) ?? []) if (!readOnlyRef(r)) fail();
+    };
+    const top = effective(toObject(exported));
+    const topDir = top.has("testDir") ? str(top.get("testDir")) : ".";
+    if (!top.has("projects")) {
+      checkFollowed();
+      return [topDir];
+    }
+    // projects: each project's own effective testDir, inheriting the top-level
+    // one only when it sets none (the top-level dir is a default, not a project).
+    const projectDirs = (elements) => {
+      const dirs = new Set();
+      for (const el of elements) {
+        const p = effective(toObject(el));
+        dirs.add(p.has("testDir") ? str(p.get("testDir")) : topDir);
+      }
+      return dirs;
+    };
+    let pv = unwrap(top.get("projects"));
+    let predicate = null;
+    if (pv && ts.isCallExpression(pv) && ts.isPropertyAccessExpression(pv.expression) && pv.expression.name.text === "filter" && pv.arguments.length === 1 && pureArrow(pv.arguments[0])) {
+      visited.add(pv);
+      predicate = pv.arguments[0];
+      pv = pv.expression.expression;
+    }
+    const elements = toElements(pv);
+    const dirs = projectDirs(elements);
+    if (predicate) {
+      // A filter keeps an unknown subset — possibly none, in which case no
+      // project selects any spec and the unfiltered dirs would tie an
+      // unrelated failure to the change. So it is resolved only when every
+      // project agrees on one dir AND at least one project provably survives
+      // the predicate; otherwise unresolved (fail safe; review of
+      // https://github.com/nanobpm/nano-bpm/pull/3062).
+      if (dirs.size !== 1) fail();
+      let survivor = false;
+      for (const el of elements) if (predicateTruth(predicate, effective(toObject(el)), str) === true) survivor = true;
+      if (!survivor) fail();
+    }
+    checkFollowed();
+    return [...dirs];
+  }
+  function isModuleExports(e) {
+    return ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "module" && e.name.text === "exports";
+  }
+  function isReference(n) {
+    const p = n.parent;
+    if (!p) return false;
+    if ((ts.isPropertyAccessExpression(p) || ts.isQualifiedName(p)) && p.name === n) return false;
+    if ((ts.isPropertyAssignment(p) || ts.isMethodDeclaration(p) || ts.isPropertyDeclaration(p) || ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p) || ts.isPropertySignature(p)) && p.name === n) return false;
+    if ((ts.isVariableDeclaration(p) || ts.isFunctionDeclaration(p) || ts.isParameter(p) || ts.isBindingElement(p) || ts.isClassDeclaration(p) || ts.isImportSpecifier(p) || ts.isImportClause(p) || ts.isNamespaceImport(p) || ts.isTypeAliasDeclaration(p) || ts.isInterfaceDeclaration(p)) && (p.name === n || p.propertyName === n)) return false;
+    if (ts.isTypeReferenceNode(p)) return false;
+    return true;
+  }
+  function declCount(name) {
+    let c = 0;
+    const walk = (n) => {
+      if ((ts.isVariableDeclaration(n) || ts.isFunctionDeclaration(n) || ts.isParameter(n) || ts.isBindingElement(n) || ts.isClassDeclaration(n) || ts.isImportSpecifier(n) || ts.isImportClause(n) || ts.isNamespaceImport(n) || ts.isImportEqualsDeclaration(n)) && n.name && ts.isIdentifier(n.name) && n.name.text === name) c++;
+      ts.forEachChild(n, walk);
+    };
+    walk(sf);
+    return c;
+  }
+  /**
+   * Three-valued truth of a pure filter predicate for one project (its
+   * effective literal properties): true / false when provable, undefined when
+   * not. Only literals, `param.key` reads of a literal string property, `!`,
+   * `===`/`!==`/`==`/`!=` and `&&`/`||` are understood; anything else (free
+   * identifiers such as env flags, calls) is unknown.
+   */
+  function predicateTruth(f, project, str) {
+    if (f.parameters.length !== 1 || !ts.isIdentifier(f.parameters[0].name)) return undefined;
+    const param = f.parameters[0].name.text;
+    let body = f.body;
+    if (ts.isBlock(body)) {
+      if (body.statements.length !== 1 || !ts.isReturnStatement(body.statements[0]) || !body.statements[0].expression) return undefined;
+      body = body.statements[0].expression;
+    }
+    const UNKNOWN = Symbol("unknown");
+    const val = (e) => {
+      while (ts.isParenthesizedExpression(e)) e = e.expression;
+      if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text;
+      if (e.kind === ts.SyntaxKind.TrueKeyword) return true;
+      if (e.kind === ts.SyntaxKind.FalseKeyword) return false;
+      if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === param) {
+        const k = e.name.text;
+        if (!project.has(k)) return undefined; // provably absent on a literal project
+        const v = project.get(k);
+        if (v === null) return UNKNOWN;
+        try {
+          return str(v);
+        } catch (err) {
+          if (err instanceof Unknown) return UNKNOWN;
+          throw err;
+        }
+      }
+      if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
+        const v = val(e.operand);
+        return v === UNKNOWN ? UNKNOWN : !v;
+      }
+      if (ts.isBinaryExpression(e)) {
+        const op = e.operatorToken.kind;
+        if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.AmpersandAmpersandToken) {
+          const or = op === ts.SyntaxKind.BarBarToken;
+          const a = val(e.left);
+          const b = val(e.right);
+          const ta = a === UNKNOWN ? UNKNOWN : Boolean(a);
+          const tb = b === UNKNOWN ? UNKNOWN : Boolean(b);
+          if (or) return ta === true || tb === true ? true : ta === false && tb === false ? false : UNKNOWN;
+          return ta === false || tb === false ? false : ta === true && tb === true ? true : UNKNOWN;
+        }
+        const eq = op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken;
+        const ne = op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken;
+        if (eq || ne) {
+          const a = val(e.left);
+          const b = val(e.right);
+          if (a === UNKNOWN || b === UNKNOWN) return UNKNOWN;
+          return eq ? a === b : a !== b;
+        }
+      }
+      return UNKNOWN;
+    };
+    const v = val(body);
+    return v === UNKNOWN ? undefined : Boolean(v);
+  }
+  /** An arrow/function whose body assigns, deletes, updates and calls nothing (cannot mutate a project). */
+  function pureArrow(f) {
+    if (!ts.isArrowFunction(f) && !ts.isFunctionExpression(f)) return false;
+    let pure = true;
+    const walk = (n) => {
+      if (ts.isCallExpression(n) || ts.isNewExpression(n) || ts.isDeleteExpression(n) || ts.isTaggedTemplateExpression(n)) pure = false;
+      else if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) pure = false;
+      else if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) pure = false;
+      if (pure) ts.forEachChild(n, walk);
+    };
+    ts.forEachChild(f, walk);
+    return pure;
+  }
+}
 export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   if (!srcPath) return [];
   const files = new Set(repoFiles ?? []);
@@ -696,16 +1082,21 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   if (!config) return [];
   // Only a spec Playwright selects is a browser test: a package's node:test or
   // vitest junit failures share it but are not (review of PR 2919). The spec
-  // must lie under the config's `testDir` (default: the config's directory).
-  // An unreadable config or a non-literal testDir fails closed to [].
-  const cfgText = readFile(config);
-  if (typeof cfgText !== "string") return [];
-  const td = cfgText.match(/\btestDir\s*:\s*(?:(["'`])([^"'`$]*)\1(?=\s*(?:[,}\n]|\/\/|$))|(\S))/);
-  // A literal followed by anything but `,`/`}`/EOL (e.g. `"./a" + x`) is an
-  // expression we cannot evaluate: fail closed.
-  if (td && td[3] !== undefined) return [];
-  const testDir = resolveRel(d, td ? td[2] : ".");
-  if (testDir === null || !(testDir === "" || srcPath.startsWith(`${testDir}/`))) return [];
+  // must lie under one of the config's `testDir`s (default: the config's
+  // directory). The config is read with a real parser (playwrightTestDirs);
+  // when its testDirs cannot be determined with certainty (unreadable,
+  // unparseable, computed, or possibly overridden by an imported spread) we
+  // fail SAFE: we THROW (to failSafe: a real red). Collapsing the unknown to
+  // `[]` would be a known non-match, and classify would then still call the
+  // failure intermittent when the change touches nothing else — uncertainty
+  // must stay a real red (never suppress a failure; #2888, #2889, #2991).
+  const testDirs = playwrightTestDirs(readFile(config));
+  if (testDirs === null) throw new Error(`cannot determine the Playwright testDirs of ${config}: classification is uncertain`);
+  const under = testDirs.some((rel) => {
+    const td = resolveRel(d, rel);
+    return td !== null && (td === "" || srcPath.startsWith(`${td}/`));
+  });
+  if (!under) return [];
   const dirs = [d];
   // A failed lookup THROWS out (to failSafe: a real red); only a missing or
   // malformed manifest degrades to the spec's own package (#2744).

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import {
   e2eSubjectDirs,
   rustPathDepDirs,
+  playwrightTestDirs,
   parseCargoDeps,
   harnessSource,
   changeSource,
@@ -1269,7 +1270,7 @@ test("classify: a change to the app or a bundled file: package ties its Playwrig
   };
   const repoFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/call-activity-nav.spec.ts", "process-explorer/package.json", "website/package.json"];
   const manifest = JSON.stringify({ dependencies: { "@nanobpm/process-explorer": "file:../process-explorer", react: "^19" }, devDependencies: { "@nanobpm/engine-wasm": "file:../engine-wasm/pkg" } });
-  const cfg = `export default defineConfig({ testDir: "./e2e" });`;
+  const cfg = `import { defineConfig } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e" });`;
   const read = (p) => (p === "console/package.json" ? manifest : p === "console/playwright.config.ts" ? cfg : null);
   const subjectDirs = e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, read);
   assert.deepEqual(subjectDirs, ["console", "process-explorer", "engine-wasm/pkg"]);
@@ -1281,18 +1282,148 @@ test("classify: a change to the app or a bundled file: package ties its Playwrig
   assert.equal(classify({ ...t, framework: "vitest" }, ["process-explorer/src/Explorer.tsx"], ctx).intermittent, true);
   // An unreadable manifest still ties the spec's own package.
   assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, (p) => (p.endsWith("playwright.config.ts") ? cfg : null)), ["console"]);
-  // An unreadable config fails closed.
-  assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, () => null), []);
+  // An unreadable config fails safe: the lookup throws (to failSafe: a real red).
+  assert.throws(() => e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, () => null), /cannot determine/);
   // A same-package non-browser junit test (node:test outside testDir) is not tied.
   assert.deepEqual(e2eSubjectDirs("console/src/lib/chunkReload.test.ts", repoFiles, read), []);
   const unit = { name: "chunkReload.test.ts > x", framework: "junit", file: "console/src/lib/chunkReload.test.ts" };
   const unitDirs = e2eSubjectDirs(unit.file, repoFiles, read);
   assert.equal(classify(unit, ["process-explorer/src/Explorer.tsx"], { repoFiles, subjectDirs: unitDirs }).intermittent, true);
-  // A non-literal testDir cannot be evaluated: fail closed.
-  for (const expr of [`{ testDir: "./e2e" + suffix }`, `{ testDir: './' + 'e2e' }`, "{ testDir: `./e2e`.concat(x) }"]) {
-    assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, (p) => (p.endsWith(".ts") ? expr : null)), [], expr);
+  // The config is parsed (TypeScript compiler API), never scanned as text.
+  const spec = "console/e2e/call-activity-nav.spec.ts";
+  const unitF = "console/src/lib/chunkReload.test.ts";
+  const withCfg = (c) => (p) => (p === "console/playwright.config.ts" ? c : p === "console/package.json" ? null : null);
+  const tiedOnly = [
+    `export default { // testDir: "./src",\n testDir: "./e2e" };`,
+    `export default { /* testDir: "./src" */ testDir: "./e2e" };`,
+    `export default { 'testDir': './e2e' };`,
+    `export default { ["testDir"]: "./e2e" };`,
+    `export default { "testDir": "./e2e", x: "// not a comment" };`,
+    `const testDir = "./e2e";\nexport default { testDir };`,
+    `const base = { testDir: "./src" };\nexport default { ...base, testDir: "./e2e" };`,
+    String.raw`export default { testIgnore: /mobile\//, testDir: './e2e' };`,
+    String.raw`export default { testMatch: [/a\/b/, /[/]x/], testDir: './e2e' };`,
+    `export default { testDir: './e2e', metadata: { note: "testDir: ./src" } };`,
+    "export default { testDir: './e2e', note: `testDir: './src'` };",
+    // Review of PR 2920: a regex literal after `return` is not a string or a
+    // comment; a scanner that mistook it lost track of the real testDir.
+    String.raw`import { defineConfig } from "@playwright/test";
+function ignored(p) { return /testDir: "\.\/src", '/.test(p); }
+export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
+    "const re = (x) => { return /[\"'`]/g.test(x) };\nexport default { testDir: \"./e2e\" };",
+    `export default {\n  testDir: "./e2e"\n};`,
+    `module.exports = { testDir: "./e2e" };`,
+    `import { defineConfig, devices } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e", projects: [{ name: "c", use: { ...devices["Desktop Chrome"] } }] });`,
+  ];
+  for (const c of tiedOnly) {
+    assert.deepEqual(e2eSubjectDirs(spec, repoFiles, withCfg(c)), ["console"], c);
+    assert.deepEqual(e2eSubjectDirs(unitF, repoFiles, withCfg(c)), [], c);
   }
-  assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, (p) => (p.endsWith(".ts") ? "{ testDir: path.join(__dirname, 'e2e') }" : null)), []);
+  // No testDir at all: Playwright's default is the config's directory.
+  assert.deepEqual(e2eSubjectDirs(unitF, repoFiles, withCfg(`export default { // testDir: "./e2e"\n };`)), ["console"]);
+  // Per-project testDirs each select specs.
+  const projects = `export default { testDir: "./e2e", projects: [{ name: "a" }, { name: "u", testDir: "./src" }] };`;
+  assert.deepEqual(e2eSubjectDirs(unitF, repoFiles, withCfg(projects)), ["console"]);
+  // Fail safe: a config whose testDir provenance is uncertain ties nothing,
+  // so the failure is still reported (never suppressed as the change's own).
+  const unknown = [
+    // Review of PR 2920: a literal testDir overridden by a later imported spread.
+    `import { defineConfig } from "@playwright/test";\nimport shared from "./shared.config";\nexport default defineConfig({ testDir: "./e2e", ...shared });`,
+    `import { base } from "./base";\nexport default { ...base, testDir: "./e2e" };`, // base may carry projects[].testDir
+    `export default { ...base };`,
+    `import dirs from "./dirs";\nexport default { testDir: "./e2e", projects: [{ testDir: dirs.unit }] };`,
+    `import p from "./projects";\nexport default { testDir: "./e2e", projects: p };`,
+    // Unresolvable configs: computed, non-object, or not a module we can read.
+    `export default { testDir: "./e2e" + suffix };`,
+    `export default { testDir: './' + 'e2e' };`,
+    "export default { testDir: `./e2e`.concat(x) };",
+    `export default { testDir: path.join(__dirname, 'e2e') };`,
+    `export default { testDir: process.env.DIR ?? "./e2e" };`,
+    `export default { testDir: dir };`,
+    `export default { [key]: "./e2e" };`,
+    `export default { get testDir() { return "./e2e"; } };`,
+    `export default makeConfig();`,
+    `export default defineConfig({ testDir: "./e2e" });`, // defineConfig of unknown origin
+    `import { defineConfig } from "@playwright/test";\nexport default defineConfig(base, { testDir: "./e2e" });`,
+    `export { default } from "./real.config";`,
+    `{ testDir: "./e2e" }`, // no export at all
+    `export default { testDir: "./e2e"`, // syntax error
+    `const c = require("./c");\nmodule.exports = { ...c, testDir: "./e2e" };`,
+    // Mutation or reassignment after the initializer: the initializer is not the value.
+    `const c = { testDir: "./e2e" };\nc.testDir = "./src";\nexport default c;`,
+    `let dir = "./e2e";\ndir = "./src";\nexport default { testDir: dir };`,
+    `import shared from "./shared";\nconst c = { testDir: "./e2e" };\nObject.assign(c, shared);\nexport default c;`,
+    `const c = { testDir: "./e2e" };\nif (x) { c.testDir = "./src"; }\nexport default c;`,
+    `const c = { testDir: "./e2e" };\nconst d = mutate(c);\nexport default c;`,
+    `const c = { testDir: "./e2e" };\nfunction f() { c["testDir"] = "./src"; }\nf();\nexport default c;`,
+    `const c = { testDir: "./e2e" };\nconst x = Object.assign(c, { testDir: "./src" });\nexport default c;`,
+    `const c = { testDir: "./e2e" };\ndelete c.testDir;\nexport default c;`,
+    // Review round 2 of https://github.com/nanobpm/nano-bpm/pull/3062:
+    `module.exports = { testDir: "./e2e" };\nif (process.env.CI) module.exports = { testDir: "./src" };`, // conditional export write
+    `module.exports = { testDir: "./e2e" };\nexports.testDir = "./src";`,
+    `import { defineConfig } from "./helpers";\nconst c = { testDir: "./src" };\nconst n = defineConfig(c);\nexport default c;`, // untrusted defineConfig
+    `const c = { testDir: "./src" };\nconst alias = c;\nconst n = Object.assign(alias, { testDir: "./e2e" });\nexport default c;`, // mutation via alias
+    `import { defineConfig } from "./playwright/test";\nexport default defineConfig({ testDir: "./e2e" });`, // suffix-only origin
+    `var c = { ...c, testDir: "./e2e" };\nmodule.exports = c;`, // self-referential spread
+    `const a = { ...b };\nconst b = { ...a };\nexport default a;`, // cyclic spread
+    `const key = "projects";\nexport default { [key]: [{ testDir: "./e2e" }], testDir: "./src" };`, // unresolved key, later literal
+    `export default { projects: JSON.parse(process.env.PW_PROJECTS) };`, // runtime projects
+    `const p = [{ testDir: "./e2e" }];\np.push({ testDir: "./src" });\nexport default { projects: p };`, // mutated projects binding
+    `export default { testDir: "./e2e", projects: [{ testDir: "./e2e" }, { testDir: "./src" }].filter((p) => p.name) };`, // filter over differing dirs
+    `export default { projects: [{ testDir: "./e2e" }].filter((p) => (p.testDir = "./src")) };`, // mutating filter
+    // A followed binding escaping through an unfollowed container literal:
+    `import { defineConfig } from "@playwright/test";\nconst c = { testDir: "./e2e" };\nconst box = [c];\nbox[0].testDir = "./elsewhere";\nexport default defineConfig(c);`,
+    `const c = { testDir: "./e2e" };\nmutate({ c });\nexport default c;`,
+    `const c = { testDir: "./e2e" };\nmutate([c]);\nexport default c;`,
+    `const c = { testDir: "./e2e" };\nmutate({ x: c });\nexport default c;`,
+    `const c = { testDir: "./e2e" };\nmutate({ ...c });\nexport default { ...c };\nconst o = { k: c };\no.k.testDir = "./src";`,
+    `import { defineConfig } from "@playwright/test";\nconst c = { testDir: "./e2e" };\nconst box = [defineConfig(c)];\nbox[0].testDir = "./src";\nexport default c;`,
+    `const p = [{ testDir: "./e2e" }];\nconst box = [p.filter((x) => x)];\nbox[0].push({ testDir: "./src" });\nexport default { projects: p };`,    // Review round 3: hidden mutation via dynamic code, and getters on any key.
+    `const c = { testDir: './src' };\neval("c.testDir = './e2e'");\nexport default c;`,
+    `const c = { testDir: './src' };\nnew Function("c", "c.testDir = './e2e'");\nexport default c;`,
+    `const c = { testDir: './src' };\nglobalThis.eval("c.testDir = './e2e'");\nexport default c;`,
+    `const c = { testDir: './src' };\nglobalThis["ev" + "al"]("c.testDir = './e2e'");\nexport default c;`,
+    `const c = { testDir: './src' };\nconst g = global;\ng["ev" + "al"]("c.testDir = './e2e'");\nexport default c;`,
+    `const c = { testDir: './src' };\nconst o = { eval };\nexport default c;`,
+    `export default { ...{ get metadata() { this.testDir = "./e2e"; return {}; }, testDir: "./src" } };`,
+    `export default { projects: [{ get name() { this.testDir = "./e2e"; return "x"; }, testDir: "./src" }].filter((p) => p.name) };`,
+    `export default { set metadata(v) {}, testDir: "./src" };`,
+  ];
+  for (const c of unknown) {
+    assert.equal(playwrightTestDirs(c), null, c);
+    assert.throws(() => e2eSubjectDirs(spec, repoFiles, withCfg(c)), /cannot determine/, c);
+    assert.throws(() => e2eSubjectDirs(unitF, repoFiles, withCfg(c)), /cannot determine/, c);
+  }
+  // Repeated spreads are memoized, not re-expanded exponentially.
+  {
+    let cfg = `const c0 = { testDir: "./e2e" };\n`;
+    for (let i = 1; i <= 40; i++) cfg += `const c${i} = { ...c${i - 1}, ...c${i - 1} };\n`;
+    const t0 = Date.now();
+    assert.deepEqual(playwrightTestDirs(cfg + `export default c40;`), ["./e2e"]);
+    let arr = `const a0 = [{ testDir: "./e2e" }];\n`;
+    for (let i = 1; i <= 40; i++) arr += `const a${i} = [...a${i - 1}, ...a${i - 1}];\n`;
+    assert.equal(playwrightTestDirs(arr + `export default { projects: a40 };`), null);
+    assert.ok(Date.now() - t0 < 5000, "repeated spreads must not stall");
+  }
+  // Effective project directories (review round 2 of https://github.com/nanobpm/nano-bpm/pull/3062):
+  // the top-level testDir is only a default for projects that set none, and
+  // only each project's final direct testDir counts.
+  assert.deepEqual(playwrightTestDirs(`export default { projects: [{ testDir: "./e2e" }] };`), ["./e2e"]);
+  assert.deepEqual(playwrightTestDirs(`export default { projects: [{ ...{ testDir: "./src" }, testDir: "./e2e" }] };`), ["./e2e"]);
+  assert.deepEqual(playwrightTestDirs(`export default { projects: [{ name: "x", use: { testDir: "./src" } }] };`), ["."]);
+  assert.deepEqual(playwrightTestDirs(`const base = { projects: [{ testDir: "./src" }] };\nexport default { ...base, projects: [{ testDir: "./e2e" }] };`), ["./e2e"]);
+  assert.deepEqual(playwrightTestDirs(`const base = { testDir: "./e2e" };\nexport default { ...base };`), ["./e2e"]);
+  // A filter resolves only when a project provably survives ("a" here); one
+  // that may drop every project is unresolved, never the unfiltered dirs (review of PR 3062).
+  assert.deepEqual(playwrightTestDirs(`const ps = [{ name: "a" }, { name: "b" }];\nexport default { testDir: "./e2e", projects: ps.filter((p) => p.name !== "b") };`), ["./e2e"]);
+  assert.equal(playwrightTestDirs(`export default { projects: [{ testDir: "./src" }].filter(() => false) };`), null);
+  assert.throws(() => e2eSubjectDirs(unitF, repoFiles, withCfg(`export default { projects: [{ testDir: "./src" }].filter(() => false) };`)), /cannot determine/);
+  assert.equal(playwrightTestDirs(`export default { projects: [{ name: "a", testDir: "./src" }].filter((p) => FLAG && p.name !== "b") };`), null); // all may be dropped
+  assert.equal(playwrightTestDirs(`export default { projects: [{ name: "a", testDir: "./src" }].filter((p) => p.name === "b") };`), null); // provably none survive
+  // A project that provably survives resolves (the real console config's shape).
+  assert.deepEqual(playwrightTestDirs(`export default { testDir: "./e2e", projects: [{ name: "a" }, { name: "o" }].filter((p) => FLAG || p.name !== "o") };`), ["./e2e"]);
+  // The real console config resolves to its testDir.
+  assert.deepEqual(playwrightTestDirs(readFileSync(new URL("../console/playwright.config.ts", import.meta.url), "utf8")), ["./e2e"]);
   assert.deepEqual(e2eSubjectDirs(null, repoFiles, read), []);
   // A package without a playwright.config is not a browser e2e app.
   assert.deepEqual(e2eSubjectDirs("process-explorer/src/x.test.ts", repoFiles, read), []);
@@ -1303,7 +1434,7 @@ test("classify: a real Playwright junit report flows through parseJunit and is t
   const [t] = parseJunit(xml);
   assert.equal(t.framework, "junit");
   const repoFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/call-activity-nav.spec.ts", "process-explorer/package.json"];
-  const read = (p) => (p === "console/package.json" ? JSON.stringify({ dependencies: { pe: "file:../process-explorer" } }) : p === "console/playwright.config.ts" ? `{ testDir: './e2e' }` : null);
+  const read = (p) => (p === "console/package.json" ? JSON.stringify({ dependencies: { pe: "file:../process-explorer" } }) : p === "console/playwright.config.ts" ? `export default { testDir: './e2e' };` : null);
   const subjectDirs = e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, read);
   assert.equal(classify(t, ["process-explorer/src/Explorer.tsx"], { repoFiles, subjectDirs }).intermittent, false);
 });
@@ -1328,7 +1459,7 @@ test("classify: a spec in a testDir subfolder resolves to its source and is tied
   const repoFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/explorer.spec.ts", "console/e2e/mobile/explorer.spec.ts", "process-explorer/package.json"];
   const srcPath = testSourcePath(inferredIdentity(t, null), repoFiles);
   assert.equal(srcPath, "console/e2e/mobile/explorer.spec.ts");
-  const read = (p) => (p === "console/package.json" ? JSON.stringify({ dependencies: { pe: "file:../process-explorer" } }) : p === "console/playwright.config.ts" ? `{ testDir: "./e2e" }` : null);
+  const read = (p) => (p === "console/package.json" ? JSON.stringify({ dependencies: { pe: "file:../process-explorer" } }) : p === "console/playwright.config.ts" ? `export default { testDir: "./e2e" };` : null);
   const subjectDirs = e2eSubjectDirs(srcPath, repoFiles, read);
   assert.deepEqual(subjectDirs, ["console", "process-explorer"]);
   const changed = ["process-explorer/src/Explorer.tsx", "console/src/lib/explorerSource.ts", "console/e2e/fixtures.ts"];
@@ -1367,7 +1498,7 @@ test("classify: the #2899 journeys spec is tied to the Explorer change that brok
     p === "console/package.json"
       ? JSON.stringify({ dependencies: { "@nanobpm/process-explorer": "file:../process-explorer", react: "^19" } })
       : p === "console/playwright.config.ts"
-        ? `export default defineConfig({ testDir: "./e2e" });`
+        ? `import { defineConfig } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e" });`
         : null;
   const srcPath = testSourcePath(inferredIdentity(t, null), repoFiles);
   assert.equal(srcPath, "console/e2e/journeys.spec.ts");
@@ -1509,7 +1640,7 @@ test("fail-safe: unavailable attribution lookups report a real red, never a susp
   assert.equal(workflowContext(undefined, down, () => "x")({}).excerpt, "x");
   // A failed manifest lookup in e2eSubjectDirs propagates (never a silent drop of dependency dirs).
   const e2eFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/a.spec.ts"];
-  const cfg = `export default defineConfig({ testDir: "./e2e" });`;
+  const cfg = `import { defineConfig } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e" });`;
   const pkgDown = (p) => { if (p.endsWith("package.json")) throw new Error("HTTP 502"); return cfg; };
   assert.throws(() => e2eSubjectDirs("console/e2e/a.spec.ts", e2eFiles, pkgDown), /HTTP 502/);
   assert.deepEqual(e2eSubjectDirs("console/e2e/a.spec.ts", e2eFiles, (p) => (p.endsWith("package.json") ? "{not json" : cfg)), ["console"]);
@@ -1742,6 +1873,34 @@ test("rustPathDepDirs: workspace-root inheritance and effective root patches (#2
   assert.deepEqual([...dirs].sort(), ["app", "h2", "helper", "vendor/openraft"]);
 });
 
+test("classify: PR 2887's app change ties the agent-session-scrubber spec, not intermittent (#2888-#2892)", () => {
+  // The real misfiling: every agent-session-scrubber test failed on PR 2887
+  // (feat/issue-2875), whose process-explorer/console change crashed the
+  // Explorer view; its own commit fixed the e2e stubs before merge, so the
+  // spec was never intermittent. Replays that PR's changed files, with the
+  // real console Playwright config read through the parser.
+  const repoFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/agent-session-scrubber.spec.ts", "process-explorer/package.json"];
+  const read = (p) =>
+    p === "console/package.json"
+      ? JSON.stringify({ dependencies: { "@nanobpm/process-explorer": "file:../process-explorer" } })
+      : p === "console/playwright.config.ts"
+        ? readFileSync(new URL("../console/playwright.config.ts", import.meta.url), "utf8")
+        : null;
+  const subjectDirs = e2eSubjectDirs("console/e2e/agent-session-scrubber.spec.ts", repoFiles, read);
+  assert.deepEqual(subjectDirs, ["console", "process-explorer"]);
+  const changed = ["console/e2e/fixtures.ts", "console/src/lib/explorerSource.ts", "process-explorer/src/Explorer.tsx", "process-explorer/src/dataSource.tsx", "server/src/resource_deletion_tests.rs"];
+  for (const name of [
+    "badge opens the session; the playhead steps through the turn log",
+    "clicking the element itself opens its session",
+    "live at turn: a following playhead takes the new turn",
+    "live at turn: a parked playhead stays put while turns arrive",
+    "run picker loads only the selected run's transcript",
+  ]) {
+    const t = { name: `agent-session-scrubber.spec.ts > agent session scrubber › ${name}`, framework: "playwright", file: "agent-session-scrubber.spec.ts" };
+    assert.equal(classify(t, changed, { repoFiles, subjectDirs }).intermittent, false, name);
+  }
+});
+
 test("test diagnostics quoting cargo-like `error:` text are never build failures (#2744)", () => {
   // Cargo prints its diagnostics at column 0; a test's diagnostics (TAP YAML
   // blocks, spec-reporter output, indented panic messages) are always indented.
@@ -1764,4 +1923,30 @@ test("test diagnostics quoting cargo-like `error:` text are never build failures
   assert.deepEqual(parseBuildFailures(log), []);
   const v = runVerdicts(log, parseLog(log), () => ({ intermittent: true, reason: "suspect" }));
   assert.equal(v.filter((x) => !x.c.intermittent).length, 0);
+});
+
+// Review of https://github.com/nanobpm/nano-bpm/pull/3062 (#2991): an
+// unresolved Playwright config must never collapse to "ties nothing" and let
+// an unrelated change file the failure as intermittent — uncertainty is red.
+test("fail-safe: an unresolved Playwright config keeps an e2e failure a real red (#2991)", () => {
+  const repoFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/scrubber.spec.ts", "process-explorer/package.json", "process-explorer/src/Explorer.tsx"];
+  const t = { name: "scrubber.spec.ts > scrubs", framework: "junit", file: "console/e2e/scrubber.spec.ts" };
+  const verdict = (cfg) =>
+    failSafe(
+      suspectClassifier({
+        changed: ["process-explorer/src/Explorer.tsx"],
+        ctxFor: () => ({}),
+        repoFiles: () => repoFiles,
+        fileAt: (p) => (p === "console/playwright.config.ts" ? cfg : p === "console/package.json" ? "{}" : null),
+      }),
+    )(t);
+  for (const cfg of [
+    `import shared from "./shared.config";\nexport default { testDir: "./e2e", ...shared };`,
+    `export default { projects: [{ testDir: "./e2e" }].filter(() => false) };`,
+    `export default makeConfig();`,
+  ]) {
+    const c = verdict(cfg);
+    assert.equal(c.intermittent, false, cfg);
+    assert.match(c.reason, /cannot determine/, cfg);
+  }
 });
