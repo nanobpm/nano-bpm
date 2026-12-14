@@ -79,6 +79,21 @@ test('the workflow wires the gate, the single darwin job and the supersede guard
   assert.match(wf, /cancel-in-progress: false/);
 });
 
+test('the build matrix keeps darwin out of build on pull_request only', async () => {
+  const { buildMatrix, MATRIX_FILE, isDarwin } = await import('./c8ctl-build-matrix.mjs');
+  const legs = JSON.parse(readFileSync(MATRIX_FILE, 'utf8'));
+  assert.equal(legs.filter(isDarwin).length, 2);
+  assert.deepEqual(buildMatrix(legs, 'pull_request').filter(isDarwin), []);
+  assert.equal(buildMatrix(legs, 'pull_request').length, legs.length - 2);
+  for (const ev of ['push', 'workflow_dispatch']) assert.deepEqual(buildMatrix(legs, ev), legs);
+  const wf = readFileSync(join(root, '.github/workflows/publish-c8ctl-binaries.yml'), 'utf8');
+  // `exclude` cannot remove `include` entries, so the matrix must come from prepare.
+  assert.match(wf, /include: \$\{\{ fromJSON\(needs\.prepare\.outputs\.matrix\) \}\}/);
+  assert.match(wf, /node scripts\/c8ctl-build-matrix\.mjs/);
+  assert.doesNotMatch(wf, /^\s*exclude:/m);
+  assert.doesNotMatch(wf, /^\s*- target: /m);
+});
+
 test('run-unless-superseded stops with success once the PR head moves', () => {
   const dir = mkdtempSync(join(tmpdir(), 'supersede-'));
   const gh = join(dir, 'gh');

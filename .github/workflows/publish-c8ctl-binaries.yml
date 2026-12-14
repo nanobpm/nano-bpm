@@ -95,6 +95,8 @@ on:
       - server/Cargo.lock
       - server/crates/nano-tls/**
       - .github/workflows/publish-c8ctl-binaries.yml
+      - .github/c8ctl-build-matrix.json
+      - scripts/c8ctl-build-matrix.mjs
       # A toolchain-only bump must cross-build every release target too: the
       # 1.99 bump broke the armv6 link (`__aeabi_uread4`) at the tag (#2540).
       - rust-toolchain.toml
@@ -131,6 +133,8 @@ jobs:
     # Skip the dry run on Mergify batch drafts (#3150): see the header comment.
     if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
     runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       # Full history + tags (#2807): console/scripts/build-changelog.mjs derives
       # the embedded "What's new" (console/dist/changelog.json) from the v* tags
@@ -139,6 +143,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+
+      # The `build` matrix (#2974): no darwin legs on pull_request.
+      - id: matrix
+        run: node scripts/c8ctl-build-matrix.mjs
 
       # Fail fast if the pushed tag and the gateway crate version disagree. The
       # tag is the source of truth for the stamped binary (NANOBPM_VERSION in
@@ -307,74 +315,51 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # On pull_request the darwin legs move to `build-darwin-dry-run` (one
-        # gated macOS job, #2974); tags and workflow_dispatch exclude nothing.
-        exclude: ${{ fromJSON(github.event_name == 'pull_request' && '[{"os":"macos-15"}]' || '[]') }}
-        include:
-          - target: aarch64-apple-darwin
-            os: macos-15
-            asset: nanobpm-gateway-rest-server-darwin-arm64
-          - target: x86_64-apple-darwin
-            os: macos-15
-            asset: nanobpm-gateway-rest-server-darwin-x64
-          # Linux legs cross-compile with cargo-zigbuild, pinning a glibc floor
-          # (`.2.31` = Ubuntu 20.04) so the dynamically-linked `-gnu` binaries run
-          # on older distros. Building natively on ubuntu-24.04 (glibc 2.39) would
-          # bake in GLIBC_2.39 symbol refs that fail on anything older with
-          # "version `GLIBC_2.39' not found". zig also provides the cross C
-          # compiler/linker for the bundled C deps (rusqlite, jemalloc-sys), so no
-          # per-target gcc/mold plumbing is needed.
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
-            asset: nanobpm-gateway-rest-server-linux-x64
-            zig: true
-            glibc: '2.31'
-          - target: aarch64-unknown-linux-gnu
-            # Cross-compiled from x64 with cargo-zigbuild (like the other Linux
-            # legs), NOT a native `ubuntu-24.04-arm` runner. The native-arm
-            # experiment (#635) intermittently SIGTERM-killed this leg (exit 143 at
-            # ~20 min, the hosted arm runner being preempted/OOM'd), wedging the
-            # publish job on v0.0.13. The x64 zigbuild path shipped arm64 cleanly
-            # for every release v0.0.5–v0.0.11, so it's the reliable default. zig
-            # cross-compiles the target regardless of host arch and pins the 2.31
-            # glibc floor.
-            #
-            # `lto_fast` (thin LTO + 16 codegen-units, see the build steps and
-            # #634): since v0.0.11 the `console` feature grew (portable-pty #496,
-            # reqwest `stream`), and the enlarged final crate pushed fat LTO's
-            # single-threaded, whole-graph codegen past this leg's time/memory
-            # budget — the exact wedge that hung v0.0.13 (stuck on the final crate,
-            # not `dunce`). Thin LTO parallelizes the final stage and caps peak
-            # memory; the arm64 gateway plugin binary tolerates the ~2–8% size
-            # bump. Mirrors the armv6/armv7 legs below.
-            os: ubuntu-24.04
-            asset: nanobpm-gateway-rest-server-linux-arm64
-            zig: true
-            glibc: '2.31'
-            lto_fast: true
-          # 32-bit ARM legs relax the release profile's fat LTO (see `lto_fast`
-          # handling in the build steps). `[profile.release]` uses `lto = true` +
-          # `codegen-units = 1`, which collapses every crate into one LLVM module
-          # optimized single-threaded — tolerable on 64-bit but pathological when
-          # cross-compiling to 32-bit ARM (armv7 wedged for 60+ min in run
-          # 31142202870, blocking the whole `publish` job). These are the least
-          # performance-critical binaries, so thin LTO + 16 codegen-units is an
-          # acceptable trade for builds that finish in minutes. See issue #634.
-          - target: armv7-unknown-linux-gnueabihf
-            os: ubuntu-24.04
-            asset: nanobpm-gateway-rest-server-linux-armv7
-            zig: true
-            glibc: '2.31'
-            lto_fast: true
-          - target: arm-unknown-linux-gnueabihf
-            os: ubuntu-24.04
-            asset: nanobpm-gateway-rest-server-linux-armv6
-            zig: true
-            glibc: '2.31'
-            lto_fast: true
-          - target: x86_64-pc-windows-msvc
-            os: windows-2022
-            asset: nanobpm-gateway-rest-server-win32-x64.exe
+        # The legs live in .github/c8ctl-build-matrix.json; `prepare` emits them
+        # via scripts/c8ctl-build-matrix.mjs, dropping the darwin legs on
+        # pull_request (they move to the gated `build-darwin-dry-run`, #2974).
+        # A matrix `exclude` cannot do this: GitHub applies `include` after
+        # `exclude`. Notes on the legs (data in the JSON file):
+        # target: aarch64-apple-darwin
+        # target: x86_64-apple-darwin
+        # Linux legs cross-compile with cargo-zigbuild, pinning a glibc floor
+        # (`.2.31` = Ubuntu 20.04) so the dynamically-linked `-gnu` binaries run
+        # on older distros. Building natively on ubuntu-24.04 (glibc 2.39) would
+        # bake in GLIBC_2.39 symbol refs that fail on anything older with
+        # "version `GLIBC_2.39' not found". zig also provides the cross C
+        # compiler/linker for the bundled C deps (rusqlite, jemalloc-sys), so no
+        # per-target gcc/mold plumbing is needed.
+        # target: x86_64-unknown-linux-gnu
+        # target: aarch64-unknown-linux-gnu
+        # Cross-compiled from x64 with cargo-zigbuild (like the other Linux
+        # legs), NOT a native `ubuntu-24.04-arm` runner. The native-arm
+        # experiment (#635) intermittently SIGTERM-killed this leg (exit 143 at
+        # ~20 min, the hosted arm runner being preempted/OOM'd), wedging the
+        # publish job on v0.0.13. The x64 zigbuild path shipped arm64 cleanly
+        # for every release v0.0.5–v0.0.11, so it's the reliable default. zig
+        # cross-compiles the target regardless of host arch and pins the 2.31
+        # glibc floor.
+        #
+        # `lto_fast` (thin LTO + 16 codegen-units, see the build steps and
+        # #634): since v0.0.11 the `console` feature grew (portable-pty #496,
+        # reqwest `stream`), and the enlarged final crate pushed fat LTO's
+        # single-threaded, whole-graph codegen past this leg's time/memory
+        # budget — the exact wedge that hung v0.0.13 (stuck on the final crate,
+        # not `dunce`). Thin LTO parallelizes the final stage and caps peak
+        # memory; the arm64 gateway plugin binary tolerates the ~2–8% size
+        # bump. Mirrors the armv6/armv7 legs below.
+        # 32-bit ARM legs relax the release profile's fat LTO (see `lto_fast`
+        # handling in the build steps). `[profile.release]` uses `lto = true` +
+        # `codegen-units = 1`, which collapses every crate into one LLVM module
+        # optimized single-threaded — tolerable on 64-bit but pathological when
+        # cross-compiling to 32-bit ARM (armv7 wedged for 60+ min in run
+        # 31142202870, blocking the whole `publish` job). These are the least
+        # performance-critical binaries, so thin LTO + 16 codegen-units is an
+        # acceptable trade for builds that finish in minutes. See issue #634.
+        # target: armv7-unknown-linux-gnueabihf
+        # target: arm-unknown-linux-gnueabihf
+        # target: x86_64-pc-windows-msvc
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

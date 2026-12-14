@@ -21,6 +21,8 @@ import { pathToFileURL } from 'node:url';
 
 export const DARWIN_PATHS = [
   '.github/workflows/publish-c8ctl-binaries.yml',
+  '.github/c8ctl-build-matrix.json',
+  'scripts/c8ctl-build-matrix.mjs',
   'rust-toolchain.toml',
 ];
 export const DARWIN_PREFIXES = ['server/crates/nano-tls/'];
