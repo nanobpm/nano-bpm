@@ -1092,20 +1092,12 @@ pub fn is_project_config_path(name: &str, path: &std::path::Path) -> bool {
     }
 }
 
-/// Whether two existing paths are the same file (hard links included).
-#[cfg(unix)]
+/// Whether two existing paths are the same file, by file identity
+/// (device+inode on Unix, volume serial+file index on Windows), so a hard-link
+/// alias of the config file is detected on every platform (#3085). Any error
+/// (e.g. a missing path) means "not the same".
 fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (std::fs::metadata(a), std::fs::metadata(b)) {
-        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
-        _ => false,
-    }
-}
-
-/// Whether two existing paths are the same file (by resolved path).
-#[cfg(not(unix))]
-fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
-    matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+    same_file::is_same_file(a, b).unwrap_or(false)
 }
 
 /// Why the generic file API refused a path.
