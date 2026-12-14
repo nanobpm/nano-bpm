@@ -25527,3 +25527,161 @@ async fn local_placed_rest_create_never_forwards_to_a_peer() {
         "cluster placement must try to forward to the peer"
     );
 }
+
+/// #2804 review: on a non-Raft multi-partition server the log reconcile
+/// never runs, so the bootstrap's no-op `Initialize` retry must itself
+/// re-distribute partition 0's identity — a partition that missed the
+/// original fan-out (an ambiguous 500) must not stay uninitialized.
+#[tokio::test]
+async fn identity_bootstrap_repair_redistributes_without_raft() {
+    let j0 = Journal::in_memory_partition(0);
+    let server = build_server_in_memory(
+        vec![j0, Journal::in_memory_partition(1)],
+        cluster::Topology::single(2),
+    );
+    assert!(!server.deploys_through_raft());
+    // Partition 0 alone commits (the original fan-out was lost).
+    server
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| {
+            j.apply_synced(Command::Identity {
+                command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(
+                    Default::default(),
+                ),
+                local_users_enabled: false,
+                stamp_revisions: false,
+            })
+            .map(|_| ())
+        })
+        .await
+        .expect("partition 0 initializes");
+    let unused = |p: u64| {
+        let handle = server.engine_handle_for(p).expect("hosted");
+        async move {
+            handle
+                .with(|j| Ok::<_, ()>(j.engine().state().identity.is_unused()))
+                .await
+                .expect("read")
+        }
+    };
+    assert!(!unused(0).await);
+    assert!(unused(1).await, "partition 1 missed the distribution");
+    // The no-op retry the bootstrap takes after an ambiguous refusal.
+    let retry = server
+        .apply_identity_command(nanobpmn_engine_core::identity::IdentityCommand::Initialize(
+            Default::default(),
+        ))
+        .await
+        .expect("no-op retry");
+    assert_eq!(
+        identity_init::bootstrap_step(Ok(retry.len())),
+        identity_init::BootstrapStep::RepairThenDone
+    );
+    server
+        .repair_identity_distribution()
+        .await
+        .expect("repair establishes distribution");
+    assert!(!unused(1).await, "the repair reached partition 1");
+}
+
+/// #2804 adversarial review: the non-Raft repair must fail closed when a
+/// local partition refuses the redistributed identity (a fenced journal),
+/// rather than reporting success with that partition still uninitialized.
+#[tokio::test]
+async fn identity_bootstrap_repair_fails_closed_on_a_fenced_partition() {
+    let server = build_server_in_memory(
+        vec![
+            Journal::in_memory_partition(0),
+            Journal::in_memory_partition(1),
+        ],
+        cluster::Topology::single(2),
+    );
+    assert!(!server.deploys_through_raft());
+    server
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| {
+            j.apply_synced(Command::Identity {
+                command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(
+                    Default::default(),
+                ),
+                local_users_enabled: false,
+                stamp_revisions: false,
+            })
+            .map(|_| ())
+        })
+        .await
+        .expect("partition 0 initializes");
+    server
+        .engine_handle_for(1)
+        .expect("hosted")
+        .with(|j| {
+            j.abort_raft_entry();
+            Ok::<_, ()>(())
+        })
+        .await
+        .expect("fence partition 1");
+    let err = server
+        .repair_identity_distribution()
+        .await
+        .expect_err("a fenced partition must fail the repair");
+    assert!(err.contains("partition 1"), "{err}");
+}
+
+/// #2804 review: if partition 0's writer died, its identity state may be
+/// non-durable; the repair must not distribute it (nor report success).
+#[tokio::test]
+async fn identity_bootstrap_repair_refuses_non_durable_seed() {
+    let dir = std::env::temp_dir().join(format!(
+        "nanobpmn-2804-repair-durable-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let topology = cluster::Topology::single(2);
+    let owned = topology.local_partitions();
+    let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+    let (writer, recovery) =
+        SharedWriter::open_segmented(&dir, &owned, 2, Some(&varstore)).unwrap();
+    let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+        recovery.engines.into_iter().collect();
+    let journals: Vec<Journal> = owned
+        .iter()
+        .map(|&p| {
+            let engine = engines
+                .remove(&p)
+                .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+            Journal::from_engine_shared(p, engine, true, &writer)
+        })
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    assert!(!server.deploys_through_raft());
+    let p0 = server.engine_handle_for(0).expect("hosted");
+    p0.with(|j| j.kill_writer()).await;
+    let _ = p0
+        .with(|j| {
+            j.apply_synced(Command::Identity {
+                command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(
+                    Default::default(),
+                ),
+                local_users_enabled: false,
+                stamp_revisions: false,
+            })
+            .map(|_| ())
+        })
+        .await;
+    let err = server
+        .repair_identity_distribution()
+        .await
+        .expect_err("a non-durable seed must fail the repair");
+    assert!(err.contains("not durable"), "{err}");
+    let p1_unused = server
+        .engine_handle_for(1)
+        .expect("hosted")
+        .with(|j| Ok::<_, ()>(j.engine().state().identity.is_unused()))
+        .await
+        .expect("read");
+    assert!(p1_unused, "non-durable identity must not reach partition 1");
+    let _ = std::fs::remove_dir_all(&dir);
+}
