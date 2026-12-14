@@ -1765,6 +1765,7 @@ impl TestEngine {
             .map(|j| JobDto {
                 key: j.key.to_string(),
                 instance_key: j.instance_key.to_string(),
+                element_instance_key: j.element_instance_key.to_string(),
                 element_id: j.element_id.clone(),
                 job_type: j.job_type.clone(),
                 state: job_state(&j.state),
@@ -1794,6 +1795,7 @@ impl TestEngine {
             .map(|t| TimerDto {
                 key: t.key.to_string(),
                 instance_key: t.instance_key.to_string(),
+                element_instance_key: t.element_instance_key.to_string(),
                 element_id: t.element_id.clone(),
                 due_at: t.due_at,
                 due_in_ms: t.due_at.saturating_sub(self.now),
@@ -1837,6 +1839,7 @@ impl TestEngine {
             .map(|s| MessageSubscriptionDto {
                 key: s.key.to_string(),
                 instance_key: s.instance_key.to_string(),
+                element_instance_key: s.element_instance_key.to_string(),
                 element_id: s.element_id.clone(),
                 message_name: s.message_name.clone(),
                 correlation_key: s.correlation_key.clone(),
@@ -1859,6 +1862,7 @@ impl TestEngine {
             .map(|s| SignalSubscriptionDto {
                 key: s.key.to_string(),
                 instance_key: s.instance_key.to_string(),
+                element_instance_key: s.element_instance_key.to_string(),
                 element_id: s.element_id.clone(),
                 signal_name: s.signal_name.clone(),
                 kind: subscription_kind_tag(&s.kind).to_string(),
@@ -1996,6 +2000,10 @@ struct ActiveEl {
 struct JobDto {
     key: String,
     instance_key: String,
+    /// The element instance that owns this wait (#3107). For a wait an
+    /// event-based gateway opened it is the GATEWAY's element instance
+    /// (Zeebe parity), not the target catch named by `element_id`.
+    element_instance_key: String,
     element_id: String,
     job_type: String,
     state: String,
@@ -2017,6 +2025,10 @@ struct IncidentDto {
 struct TimerDto {
     key: String,
     instance_key: String,
+    /// The element instance that owns this wait (#3107). For a wait an
+    /// event-based gateway opened it is the GATEWAY's element instance
+    /// (Zeebe parity), not the target catch named by `element_id`.
+    element_instance_key: String,
     element_id: String,
     due_at: u64,
     due_in_ms: u64,
@@ -2046,6 +2058,10 @@ struct UserTaskDto {
 struct MessageSubscriptionDto {
     key: String,
     instance_key: String,
+    /// The element instance that owns this wait (#3107). For a wait an
+    /// event-based gateway opened it is the GATEWAY's element instance
+    /// (Zeebe parity), not the target catch named by `element_id`.
+    element_instance_key: String,
     element_id: String,
     message_name: String,
     correlation_key: String,
@@ -2057,6 +2073,10 @@ struct MessageSubscriptionDto {
 struct SignalSubscriptionDto {
     key: String,
     instance_key: String,
+    /// The element instance that owns this wait (#3107). For a wait an
+    /// event-based gateway opened it is the GATEWAY's element instance
+    /// (Zeebe parity), not the target catch named by `element_id`.
+    element_instance_key: String,
     element_id: String,
     signal_name: String,
     kind: String,
@@ -4056,6 +4076,90 @@ mod tests {
         ));
         assert!(!resource_looks_like_dmn(SERVICE_TASK_XML));
         assert!(!resource_looks_like_dmn(BUSINESS_RULE_TASK_XML));
+    }
+
+    /// #3107: an event-based gateway owns its subscriptions (Zeebe parity,
+    /// #2006): the token rests on the GATEWAY, not on its catch events. Every
+    /// wait row in the snapshot (jobs, timers, message and signal
+    /// subscriptions) must therefore carry the element instance that owns it,
+    /// so a consumer (the urban-testkit `searchElementInstanceWaitStates`
+    /// emulation) can key the wait to the gateway instead of joining the
+    /// catch element id to an active element that does not exist.
+    #[test]
+    fn snapshot_wait_rows_carry_their_owning_element_instance_key() {
+        const EBG_XML: &str = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:message id="m1" name="reply">
+          <bpmn:extensionElements>
+            <zeebe:subscription correlationKey="=key" />
+          </bpmn:extensionElements>
+        </bpmn:message>
+        <bpmn:signal id="s1" name="sig" />
+        <bpmn:process id="ebg" isExecutable="true">
+          <bpmn:startEvent id="start" />
+          <bpmn:sequenceFlow id="f0" sourceRef="start" targetRef="gw" />
+          <bpmn:eventBasedGateway id="gw" />
+          <bpmn:sequenceFlow id="f1" sourceRef="gw" targetRef="onMsg" />
+          <bpmn:sequenceFlow id="f2" sourceRef="gw" targetRef="onTimer" />
+          <bpmn:sequenceFlow id="f3" sourceRef="gw" targetRef="onSig" />
+          <bpmn:intermediateCatchEvent id="onMsg">
+            <bpmn:messageEventDefinition messageRef="m1" />
+          </bpmn:intermediateCatchEvent>
+          <bpmn:intermediateCatchEvent id="onTimer">
+            <bpmn:timerEventDefinition>
+              <bpmn:timeDuration>PT1H</bpmn:timeDuration>
+            </bpmn:timerEventDefinition>
+          </bpmn:intermediateCatchEvent>
+          <bpmn:intermediateCatchEvent id="onSig">
+            <bpmn:signalEventDefinition signalRef="s1" />
+          </bpmn:intermediateCatchEvent>
+          <bpmn:sequenceFlow id="f4" sourceRef="onMsg" targetRef="work" />
+          <bpmn:sequenceFlow id="f5" sourceRef="onTimer" targetRef="work" />
+          <bpmn:sequenceFlow id="f6" sourceRef="onSig" targetRef="work" />
+          <bpmn:serviceTask id="work">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="w" />
+            </bpmn:extensionElements>
+          </bpmn:serviceTask>
+          <bpmn:sequenceFlow id="f7" sourceRef="work" targetRef="end" />
+          <bpmn:endEvent id="end" />
+        </bpmn:process>
+      </bpmn:definitions>"#;
+        let mut eng = TestEngine::new();
+        eng.deploy(EBG_XML).unwrap();
+        let snap = parse(
+            &eng.create_instance("ebg", r#"{"key":"k1"}"#, None, None, None)
+                .unwrap(),
+        );
+        let active = snap["instances"][0]["activeElements"].as_array().unwrap();
+        assert_eq!(active.len(), 1, "token rests on the gateway: {snap}");
+        assert_eq!(active[0]["elementId"], "gw");
+        let gw_key = active[0]["key"].as_str().unwrap().to_string();
+
+        let msgs = snap["messageSubscriptions"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1, "{snap}");
+        assert_eq!(msgs[0]["elementId"], "onMsg");
+        assert_eq!(msgs[0]["elementInstanceKey"], gw_key.as_str(), "{snap}");
+        let sigs = snap["signalSubscriptions"].as_array().unwrap();
+        assert_eq!(sigs.len(), 1, "{snap}");
+        assert_eq!(sigs[0]["elementInstanceKey"], gw_key.as_str(), "{snap}");
+        let timers = snap["timers"].as_array().unwrap();
+        assert_eq!(timers.len(), 1, "{snap}");
+        assert_eq!(timers[0]["elementInstanceKey"], gw_key.as_str(), "{snap}");
+
+        // Correlating the message fires the gateway: every gateway-owned wait
+        // clears, and the job parked on `work` names its own element instance.
+        let snap = parse(&eng.correlate_message("reply", "k1", "{}").unwrap());
+        assert!(snap["messageSubscriptions"].as_array().unwrap().is_empty());
+        assert!(snap["signalSubscriptions"].as_array().unwrap().is_empty());
+        assert!(snap["timers"].as_array().unwrap().is_empty());
+        let active = snap["instances"][0]["activeElements"].as_array().unwrap();
+        assert_eq!(active.len(), 1, "{snap}");
+        assert_eq!(active[0]["elementId"], "work");
+        let jobs = snap["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 1, "{snap}");
+        assert_eq!(jobs[0]["elementInstanceKey"], active[0]["key"], "{snap}");
     }
 }
 
