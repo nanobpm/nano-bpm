@@ -200,3 +200,83 @@ test("a REST-sourced App marker suppresses a second queue comment", () => {
   pr.comments = [{ author: { login: "nanobpm-release[bot]" }, body: queueComment(SHA) }];
   assert.equal(decide(pr, required, "nanobpm-release").queue, false);
 });
+
+// #3089: a cancelled superseded workflow run poisoned the decision. Its jobs
+// stay in statusCheckRollup, and a job that exists only in the cancelled run
+// (the unexpanded matrix placeholder `Build ${{ matrix.asset }}`) was never
+// replaced by a newer same-named success, so green PRs sat unqueued. The
+// fixtures are the real "Publish c8ctl binaries" rollup entries of
+// https://github.com/nanobpm/nano-bpm/pull/2784 and
+// https://github.com/nanobpm/nano-bpm/pull/2783.
+const fixture = (n) => JSON.parse(readFileSync(
+  new URL(`./fixtures/dependabot-auto-queue/pr-${n}-publish-runs.json`, import.meta.url), "utf8"));
+
+test("#2784: a cancelled run superseded by a green run of the same workflow does not block", () => {
+  const pr = green();
+  pr.statusCheckRollup.push(...fixture(2784));
+  assert.deepEqual(decide(pr, required, BOT), { queue: true, reason: "all required checks green" });
+});
+
+test("#2783: only the latest run's own cancelled jobs block, not the superseded run's", () => {
+  // The later run was itself cancelled (darwin builds), so the PR stays red,
+  // but the superseded run's placeholder job is no longer what blocks it.
+  const pr = green();
+  pr.statusCheckRollup.push(...fixture(2783));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.doesNotMatch(d.reason, /matrix\.asset/);
+  assert.match(d.reason, /darwin-arm64/);
+});
+
+const job = (run, name, conclusion, status = "COMPLETED") => ({
+  __typename: "CheckRun", workflowName: "Publish", name, status, conclusion,
+  startedAt: "2026-01-01T00:00:00Z",
+  detailsUrl: `https://github.com/o/r/actions/runs/${run}/job/${run}0${name.length}`,
+});
+
+test("guard: a cancelled duplicate run plus a successful run decides queue", () => {
+  const pr = green();
+  pr.statusCheckRollup.push(job(1, "only-in-cancelled", "CANCELLED"), job(1, "build", "CANCELLED"),
+    job(2, "build", "SUCCESS"), job(2, "renamed", "SUCCESS"));
+  assert.equal(decide(pr, required, BOT).queue, true);
+});
+
+for (const [label, later] of [
+  ["the later run failed", [job(2, "build", "FAILURE")]],
+  ["the later run is still running", [job(2, "build", null, "IN_PROGRESS")]],
+  ["the later run was itself cancelled", [job(2, "build", "CANCELLED")]],
+]) {
+  test(`a cancelled run still blocks when ${label}`, () => {
+    const pr = green();
+    pr.statusCheckRollup.push(job(1, "only-in-cancelled", "CANCELLED"), ...later);
+    assert.equal(decide(pr, required, BOT).queue, false);
+  });
+}
+
+test("a green run of another workflow does not supersede a cancelled run", () => {
+  const pr = green();
+  pr.statusCheckRollup.push(job(1, "only-in-cancelled", "CANCELLED"),
+    { ...job(2, "build", "SUCCESS"), workflowName: "Other" });
+  assert.equal(decide(pr, required, BOT).queue, false);
+});
+
+test("an older green run does not supersede a newer cancelled run", () => {
+  const pr = green();
+  pr.statusCheckRollup.push(job(2, "only-in-cancelled", "CANCELLED"), job(1, "build", "SUCCESS"));
+  assert.equal(decide(pr, required, BOT).queue, false);
+});
+
+// #3089: nothing re-evaluated a PR whose last evaluation skipped. The same
+// queue job (and so the same decide()) must also run on a schedule over every
+// open Dependabot PR — shared, not a second implementation.
+test("the queue job also sweeps open Dependabot PRs on a schedule", () => {
+  const wf = readFileSync(new URL("../.github/workflows/dependabot-auto-queue.yml", import.meta.url), "utf8");
+  assert.match(wf, /^ {2}schedule:\s*\n\s*- cron: "[^"]+"/m);
+  const job = wf.slice(wf.indexOf("\n  queue:"), wf.indexOf("\n  rerun-ci:"));
+  const guard = job.slice(job.indexOf("if:"), job.indexOf("runs-on:"));
+  assert.match(guard, /github\.event_name == 'schedule'/);
+  assert.match(job, /gh pr list -R "\$REPO" --author "app\/dependabot" --base main --state open/);
+  assert.equal(wf.match(/node scripts\/dependabot-auto-queue\.mjs/g).length, 1);
+  // The sweep must not share a concurrency group with an empty branch name.
+  assert.match(job, /head_branch \|\| 'sweep'/);
+});

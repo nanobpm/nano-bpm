@@ -46,6 +46,7 @@ function checkState(entry) {
   return {
     name: entry.name,
     workflow: entry.workflowName ?? "",
+    run: runIdOf(entry.detailsUrl),
     done,
     conclusion: done ? String(entry.conclusion ?? "").toLowerCase() : undefined,
     startedAt,
@@ -53,6 +54,41 @@ function checkState(entry) {
 }
 
 const PASSING = new Set(["success", "skipped", "neutral"]);
+
+// The Actions workflow run a CheckRun belongs to, from its detailsUrl
+// (`.../actions/runs/<run>/job/<job>`); null when it is not an Actions job.
+export function runIdOf(detailsUrl) {
+  const m = /\/actions\/runs\/(\d+)(?:\/|$)/.exec(String(detailsUrl ?? ""));
+  return m ? BigInt(m[1]) : null;
+}
+
+// Judge each workflow run as a whole (#3089). A run that finished with a
+// cancelled job is superseded once a later run of the same workflow (on this
+// same head: the rollup is per head SHA) has finished; its jobs are dropped and
+// the later run is judged on its own jobs (so a later failure or cancellation
+// still blocks). Without this, a job that exists only in the cancelled run
+// (an unexpanded matrix placeholder such as `Build ${{ matrix.asset }}`, or a
+// job the later run names differently) is never replaced by a newer
+// same-named success and blocks the PR forever.
+export function dropSupersededRuns(checks) {
+  const runs = new Map(); // `${workflow}\0${run}` -> { workflow, run, jobs }
+  for (const c of checks) {
+    if (c.run == null) continue;
+    const key = `${c.workflow}\u0000${c.run}`;
+    if (!runs.has(key)) runs.set(key, { workflow: c.workflow, run: c.run, jobs: [] });
+    runs.get(key).jobs.push(c);
+  }
+  const all = [...runs.values()];
+  const finished = (r) => r.jobs.every((j) => j.done);
+  const superseded = new Set();
+  for (const r of all) {
+    const cancelled = finished(r) && r.jobs.some((j) => j.conclusion === "cancelled");
+    if (!cancelled) continue;
+    if (all.some((s) => s.workflow === r.workflow && s.run > r.run && finished(s)))
+      superseded.add(`${r.workflow}\u0000${r.run}`);
+  }
+  return checks.filter((c) => c.run == null || !superseded.has(`${c.workflow}\u0000${c.run}`));
+}
 
 /** Pure decision: returns { queue: boolean, reason: string }. */
 // `queueBot` is the login of the App that posts the queue comment; only its
@@ -80,7 +116,7 @@ export function decide(pr, requiredChecks, queueBot) {
   // has no real startedAt: null or "0001-01-01T00:00:00Z").
   const latest = new Map();
   const newer = (a, b) => (a.done !== b.done ? !a.done : a.startedAt >= b.startedAt);
-  for (const c of (pr.statusCheckRollup ?? []).map(checkState)) {
+  for (const c of dropSupersededRuns((pr.statusCheckRollup ?? []).map(checkState))) {
     const key = `${c.workflow ?? ""}\u0000${c.name}`;
     const prev = latest.get(key);
     if (!prev || newer(c, prev)) latest.set(key, c);
