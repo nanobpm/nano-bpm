@@ -720,6 +720,42 @@ fn mark_scanned(per_partition: &mut BTreeMap<u64, PartitionCoverage>, seg: &Segm
     }
 }
 
+/// Drops the segments of every partition `owned` rejects, reporting each such
+/// partition once in `coverage.unavailable` (so the read is incomplete) (#2717).
+///
+/// An archived instance's deletion state lives in its partition owner's read
+/// model (the deletion tombstone, #1948). A node that does not own a partition
+/// cannot tell "never deleted" from "deleted on the owner", so with a shared
+/// archive directory it must not serve that partition's history: doing so
+/// could resurrect an instance deleted on another node.
+fn restrict_to_owned(
+    segments: Vec<Segment>,
+    owned: &dyn Fn(u64) -> bool,
+    coverage: &mut Coverage,
+) -> Vec<Segment> {
+    let mut foreign: BTreeSet<u64> = BTreeSet::new();
+    let kept = segments
+        .into_iter()
+        .filter(|s| {
+            let ok = owned(s.partition);
+            if !ok {
+                foreign.insert(s.partition);
+            }
+            ok
+        })
+        .collect();
+    for p in foreign {
+        coverage.unavailable.push(Unavailable {
+            file: format!("manifest-p{p}.ndjson"),
+            reason: format!(
+                "partition {p} is not owned by this node: its deletion state is unknown \
+                 here, so its archived history is not served"
+            ),
+        });
+    }
+    kept
+}
+
 /// The archive's acknowledgement generation: every manifest's name and
 /// length. Manifests are append-only (one line per acknowledged batch), so any
 /// archive append between two calls changes the value. `None` when the
@@ -745,8 +781,12 @@ pub fn archive_generation(dir: &Path) -> Option<Vec<(String, u64)>> {
 /// archived; the [`Coverage`] says whether the answer — a miss *or* a hit —
 /// is definitive (`complete()`): a hit with incomplete coverage may be stale,
 /// because a newer copy could sit in an unread newer segment.
+///
+/// Only segments of partitions `owned` accepts are read (#2717): see
+/// [`restrict_to_owned`].
 pub fn find_instance(
     dir: &Path,
+    owned: &dyn Fn(u64) -> bool,
     key: u64,
     budget: &ColdBudget,
 ) -> (Option<(ArchivedInstance, ArchivedAt)>, Coverage) {
@@ -756,6 +796,7 @@ pub fn find_instance(
         .into_iter()
         .filter(|s| s.covers(key))
         .collect();
+    let candidates = restrict_to_owned(candidates, owned, &mut coverage);
     let mut found = None;
     if coverage.truncated.is_none() {
         read_segments(
@@ -777,9 +818,11 @@ pub fn find_instance(
 /// List/search: reads the archive under `dir` newest segment first, handing
 /// each distinct instance (duplicates from a re-archived batch are dropped,
 /// newest copy wins) to `on_record` until it returns `Break` or the budget
-/// runs out.
+/// runs out. Only segments of partitions `owned` accepts are read (#2717):
+/// see [`restrict_to_owned`].
 pub fn scan(
     dir: &Path,
+    owned: &dyn Fn(u64) -> bool,
     budget: &ColdBudget,
     mut on_record: impl FnMut(ArchivedInstance, ArchivedAt) -> ControlFlow<()>,
 ) -> Coverage {
@@ -789,6 +832,7 @@ pub fn scan(
     if coverage.truncated.is_some() {
         return coverage;
     }
+    let segments = restrict_to_owned(segments, owned, &mut coverage);
     let mut seen: BTreeSet<u64> = BTreeSet::new();
     read_segments(
         dir,
@@ -981,11 +1025,53 @@ mod tests {
             .unwrap();
     }
 
+    /// Every partition is owned: the single-node view.
+    fn all(_: u64) -> bool {
+        true
+    }
+
+    /// #2717: a partition this node does not own has an unknown deletion
+    /// state, so its segments are never read and the read is reported
+    /// incomplete — get-by-key and scan alike.
+    #[test]
+    fn unowned_partitions_are_not_served_and_reported_incomplete() {
+        let d = tmp();
+        seeded(d.path());
+        let only_p1 = |p: u64| p == 1;
+        let (found, cov) = find_instance(d.path(), &only_p1, 30, &ColdBudget::default());
+        assert!(found.is_none(), "partition 2's record must not be served");
+        assert!(!cov.complete(), "{cov:?}");
+        assert!(
+            cov.unavailable
+                .iter()
+                .any(|u| u.file == "manifest-p2.ndjson" && u.reason.contains("not owned")),
+            "{cov:?}"
+        );
+        // An owned key is still a definitive answer.
+        let (found, cov) = find_instance(d.path(), &only_p1, 21, &ColdBudget::default());
+        assert_eq!(found.unwrap().0.instance_key, 21);
+        assert!(cov.complete(), "{cov:?}");
+
+        let mut keys = Vec::new();
+        let cov = scan(d.path(), &only_p1, &ColdBudget::default(), |rec, _| {
+            keys.push(rec.instance_key);
+            ControlFlow::Continue(())
+        });
+        assert_eq!(keys, vec![21, 20, 11, 10]);
+        assert!(!cov.complete(), "{cov:?}");
+        assert_eq!(
+            cov.unavailable.len(),
+            1,
+            "reported once per partition: {cov:?}"
+        );
+        assert!(cov.partitions.iter().all(|p| p.partition == 1), "{cov:?}");
+    }
+
     #[test]
     fn find_instance_reads_only_the_segment_whose_key_range_holds_the_key() {
         let d = tmp();
         seeded(d.path());
-        let (found, cov) = find_instance(d.path(), 21, &ColdBudget::default());
+        let (found, cov) = find_instance(d.path(), &all, 21, &ColdBudget::default());
         let (rec, at) = found.unwrap();
         assert_eq!(rec.instance_key, 21);
         assert_eq!(at.archived_at_ms, 1_700_000_000_000 + DAY);
@@ -1001,7 +1087,7 @@ mod tests {
     fn a_key_outside_every_range_is_a_complete_miss_without_reading() {
         let d = tmp();
         seeded(d.path());
-        let (found, cov) = find_instance(d.path(), 99, &ColdBudget::default());
+        let (found, cov) = find_instance(d.path(), &all, 99, &ColdBudget::default());
         assert!(found.is_none());
         assert!(cov.complete());
         assert!(cov.partitions.is_empty());
@@ -1010,7 +1096,7 @@ mod tests {
     #[test]
     fn a_missing_archive_directory_is_reported_not_treated_as_empty() {
         let d = tmp();
-        let (found, cov) = find_instance(&d.path().join("gone"), 1, &ColdBudget::default());
+        let (found, cov) = find_instance(&d.path().join("gone"), &all, 1, &ColdBudget::default());
         assert!(found.is_none());
         assert!(!cov.complete());
         assert_eq!(cov.unavailable.len(), 1);
@@ -1020,11 +1106,11 @@ mod tests {
     fn a_deleted_segment_is_reported_unavailable() {
         let d = tmp();
         seeded(d.path());
-        let (_, at) = find_instance(d.path(), 30, &ColdBudget::default())
+        let (_, at) = find_instance(d.path(), &all, 30, &ColdBudget::default())
             .0
             .unwrap();
         std::fs::remove_file(d.path().join(&at.segment)).unwrap();
-        let (found, cov) = find_instance(d.path(), 30, &ColdBudget::default());
+        let (found, cov) = find_instance(d.path(), &all, 30, &ColdBudget::default());
         assert!(found.is_none());
         assert!(!cov.complete());
         assert_eq!(cov.unavailable[0].file, at.segment);
@@ -1040,7 +1126,7 @@ mod tests {
             .unwrap();
         drop(b);
         let mut keys = Vec::new();
-        let cov = scan(d.path(), &ColdBudget::default(), |rec, _| {
+        let cov = scan(d.path(), &all, &ColdBudget::default(), |rec, _| {
             keys.push(rec.instance_key);
             ControlFlow::Continue(())
         });
@@ -1059,7 +1145,7 @@ mod tests {
         seeded(d.path());
         let run = |budget: ColdBudget| {
             let mut n = 0usize;
-            let cov = scan(d.path(), &budget, |_, _| {
+            let cov = scan(d.path(), &all, &budget, |_, _| {
                 n += 1;
                 ControlFlow::Continue(())
             });
@@ -1126,7 +1212,7 @@ mod tests {
             .open(d.path().join("manifest-p1.ndjson"))
             .unwrap();
         f.write_all(b"{garbage\n").unwrap();
-        let cov = scan(d.path(), &ColdBudget::default(), |_, _| {
+        let cov = scan(d.path(), &all, &ColdBudget::default(), |_, _| {
             ControlFlow::Continue(())
         });
         assert!(!cov.complete());
@@ -1160,11 +1246,11 @@ mod tests {
         a.append(&[record_in_state(5, 2)], 1_700_000_000_000)
             .unwrap();
         drop(a);
-        let (found, cov) = find_instance(d.path(), 5, &ColdBudget::default());
+        let (found, cov) = find_instance(d.path(), &all, 5, &ColdBudget::default());
         assert!(cov.complete(), "{cov:?}");
         assert_eq!(state_of(&found.unwrap().0), 2);
         let mut seen = Vec::new();
-        let cov = scan(d.path(), &ColdBudget::default(), |rec, _| {
+        let cov = scan(d.path(), &all, &ColdBudget::default(), |rec, _| {
             seen.push(state_of(&rec));
             ControlFlow::Continue(())
         });
@@ -1191,7 +1277,7 @@ mod tests {
         let mut f = std::fs::OpenOptions::new().append(true).open(&seg).unwrap();
         std::io::Write::write_all(&mut f, &member).unwrap();
         drop(f);
-        let (_, cov) = find_instance(d.path(), 1, &ColdBudget::default());
+        let (_, cov) = find_instance(d.path(), &all, 1, &ColdBudget::default());
         assert!(!cov.complete(), "{cov:?}");
         assert!(
             cov.unavailable[0].reason.contains("unacknowledged"),
@@ -1210,14 +1296,14 @@ mod tests {
         a.append(&[record_in_state(7, 2)], 1_700_000_000_000 + 5)
             .unwrap();
         drop(a);
-        let (found, cov) = find_instance(d.path(), 7, &ColdBudget::default());
+        let (found, cov) = find_instance(d.path(), &all, 7, &ColdBudget::default());
         assert!(cov.complete(), "{cov:?}");
         let (rec, at) = found.unwrap();
         assert_eq!(state_of(&rec), 2);
         assert_eq!(at.archived_at_ms, 1_700_000_000_000 + 5);
 
         let mut seen = Vec::new();
-        scan(d.path(), &ColdBudget::default(), |rec, at| {
+        scan(d.path(), &all, &ColdBudget::default(), |rec, at| {
             seen.push((rec.instance_key, state_of(&rec), at.archived_at_ms));
             ControlFlow::Continue(())
         });
@@ -1239,9 +1325,9 @@ mod tests {
         // 20 lies inside the first batch's range but was archived later.
         a.append(&[record(20)], 1_700_000_000_000 + 9).unwrap();
         drop(a);
-        let (found, _) = find_instance(d.path(), 20, &ColdBudget::default());
+        let (found, _) = find_instance(d.path(), &all, 20, &ColdBudget::default());
         assert_eq!(found.unwrap().1.archived_at_ms, 1_700_000_000_000 + 9);
-        let (found, _) = find_instance(d.path(), 30, &ColdBudget::default());
+        let (found, _) = find_instance(d.path(), &all, 30, &ColdBudget::default());
         assert_eq!(found.unwrap().1.archived_at_ms, 1_700_000_000_000);
     }
 
@@ -1255,6 +1341,7 @@ mod tests {
         let mut n = 0;
         let cov = scan(
             d.path(),
+            &all,
             &ColdBudget {
                 max_records: 5,
                 ..ColdBudget::default()
@@ -1282,6 +1369,7 @@ mod tests {
         let mut keys = Vec::new();
         let cov = scan(
             d.path(),
+            &all,
             &ColdBudget {
                 max_record_bytes: 1024,
                 ..ColdBudget::default()
@@ -1309,7 +1397,7 @@ mod tests {
             .sum();
         let run = |budget: ColdBudget| {
             let mut n = 0usize;
-            let cov = scan(d.path(), &budget, |_, _| {
+            let cov = scan(d.path(), &all, &budget, |_, _| {
                 n += 1;
                 ControlFlow::Continue(())
             });
@@ -1340,6 +1428,7 @@ mod tests {
 
         let (found, cov) = find_instance(
             d.path(),
+            &all,
             30,
             &ColdBudget {
                 max_records: 1,
@@ -1357,6 +1446,7 @@ mod tests {
         seeded(d.path());
         let cov = scan(
             d.path(),
+            &all,
             &ColdBudget {
                 max_manifest_entries: 1,
                 ..ColdBudget::default()
@@ -1374,7 +1464,7 @@ mod tests {
         f.write_all(b"\n").unwrap();
         drop(f);
         let mut keys = Vec::new();
-        let cov = scan(d.path(), &ColdBudget::default(), |rec, _| {
+        let cov = scan(d.path(), &all, &ColdBudget::default(), |rec, _| {
             keys.push(rec.instance_key);
             ControlFlow::Continue(())
         });
@@ -1409,6 +1499,7 @@ mod tests {
         seeded(d.path());
         let (found, cov) = find_instance(
             d.path(),
+            &all,
             21,
             &ColdBudget {
                 timeout: Duration::ZERO,
@@ -1425,11 +1516,11 @@ mod tests {
         let d = tmp();
         seeded(d.path());
         std::fs::remove_file(d.path().join("manifest-p1.ndjson")).unwrap();
-        let (found, cov) = find_instance(d.path(), 21, &ColdBudget::default());
+        let (found, cov) = find_instance(d.path(), &all, 21, &ColdBudget::default());
         assert!(found.is_none());
         assert!(!cov.complete(), "{cov:?}");
         assert!(cov.unavailable[0].file.contains("manifest-p1"));
-        let cov = scan(d.path(), &ColdBudget::default(), |_, _| {
+        let cov = scan(d.path(), &all, &ColdBudget::default(), |_, _| {
             ControlFlow::Continue(())
         });
         assert!(!cov.complete(), "{cov:?}");
@@ -1454,7 +1545,7 @@ mod tests {
             .unwrap()
             .set_len(first_member)
             .unwrap();
-        let (found, cov) = find_instance(d.path(), 2, &ColdBudget::default());
+        let (found, cov) = find_instance(d.path(), &all, 2, &ColdBudget::default());
         assert!(found.is_none());
         assert!(!cov.complete(), "{cov:?}");
         assert!(cov.unavailable[0].reason.contains("short segment"));
@@ -1496,7 +1587,7 @@ mod tests {
             .unwrap()
             .set_len(len - 3)
             .unwrap();
-        let cov = scan(d.path(), &ColdBudget::default(), |_, _| {
+        let cov = scan(d.path(), &all, &ColdBudget::default(), |_, _| {
             ControlFlow::Continue(())
         });
         assert!(!cov.complete(), "{cov:?}");
@@ -1517,7 +1608,7 @@ mod tests {
             max_records: 2,
             ..ColdBudget::default()
         };
-        let (found, cov) = find_instance(d.path(), 7, &budget);
+        let (found, cov) = find_instance(d.path(), &all, 7, &budget);
         // The stale prefix copy may surface, but never as a complete read.
         if let Some((rec, _)) = &found {
             assert_eq!(state_of(rec), 1);
@@ -1535,9 +1626,9 @@ mod tests {
         a.append(&[record_in_state(7, 2)], 1_700_000_000_000 + DAY)
             .unwrap();
         drop(a);
-        let (newest, _) = find_instance(d.path(), 7, &ColdBudget::default());
+        let (newest, _) = find_instance(d.path(), &all, 7, &ColdBudget::default());
         std::fs::remove_file(d.path().join(newest.unwrap().1.segment)).unwrap();
-        let (found, cov) = find_instance(d.path(), 7, &ColdBudget::default());
+        let (found, cov) = find_instance(d.path(), &all, 7, &ColdBudget::default());
         assert_eq!(state_of(&found.unwrap().0), 1);
         assert!(!cov.complete(), "{cov:?}");
     }
@@ -1551,7 +1642,7 @@ mod tests {
             ..ColdBudget::default()
         };
         let mut n = 0;
-        let cov = scan(d.path(), &budget, |_, _| {
+        let cov = scan(d.path(), &all, &budget, |_, _| {
             n += 1;
             ControlFlow::Continue(())
         });

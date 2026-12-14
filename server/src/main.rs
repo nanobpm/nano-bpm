@@ -5952,9 +5952,16 @@ const DEPLOYMENTS_ENDPOINT_PATH: &str = "/v2/deployments";
 const DEPLOY_OWNERS_SATURATED: &str = "Deployment owners saturated";
 /// Title of a deployment the engine rejected (400).
 const DEPLOY_INVALID: &str = "Invalid deployment";
+/// Title of a deployment the gateway refused as too large to replicate
+/// (400): refused before any engine saw it, so it is audited by the gateway
+/// (#2815).
+const DEPLOY_TOO_LARGE: &str = "Deployment too large";
 /// Title of a deployment partition 0's Raft leader could not take (503,
 /// retryable — #2224).
 const DEPLOY_PARTITION_UNAVAILABLE: &str = "Deployment partition unavailable";
+/// Title of a receive-task deployment refused while a peer does not advertise
+/// `receive-task-v1` (503, retryable — #2751).
+const DEPLOY_RECEIVE_TASK_UNAVAILABLE: &str = "Receive task unavailable";
 
 /// Title of a deployment carrying a model shape a peer does not support yet
 /// (503, retryable once the rolling upgrade completes — #2750).
@@ -5968,6 +5975,7 @@ const DEFAULT_DEPLOY_OWNER_CAP: usize = 64;
 fn deploy_error_status(title: &str) -> u16 {
     if title == DEPLOY_OWNERS_SATURATED
         || title == DEPLOY_PARTITION_UNAVAILABLE
+        || title == DEPLOY_RECEIVE_TASK_UNAVAILABLE
         || title == DEPLOY_MODEL_CAPABILITY_UNAVAILABLE
     {
         503
@@ -21473,6 +21481,39 @@ impl ServerImpl {
         ))
     }
 
+    /// Rolling-upgrade gate of receive tasks (#2751): a deployment holding a
+    /// process definition with an `ElementKind::ReceiveTask` is refused 503
+    /// (retryable, before any proposal) while a peer does not advertise
+    /// [`FEATURE_RECEIVE_TASK`](nano_falcon_protocol::cluster_join::FEATURE_RECEIVE_TASK),
+    /// because a previous release cannot deserialize the variant in the
+    /// deploy entry, the install records or a snapshot. Enforced on the
+    /// deploy owner, so an older gateway forwarding to it is covered too. A
+    /// deployment without one needs nothing; trivially ready on a single
+    /// node.
+    async fn receive_task_cluster_ready(
+        &self,
+        processes: &[ProcessDefinition],
+    ) -> Result<(), (&'static str, String)> {
+        if !processes
+            .iter()
+            .any(ProcessDefinition::carries_receive_task)
+            || cluster_feature_gate(
+                self.engine.topology(),
+                &self.peers,
+                nano_falcon_protocol::cluster_join::FEATURE_RECEIVE_TASK,
+            )
+            .await
+        {
+            return Ok(());
+        }
+        Err((
+            DEPLOY_RECEIVE_TASK_UNAVAILABLE,
+            "receive tasks unavailable: a peer does not support them yet (rolling upgrade in \
+             progress) or is unreachable"
+                .to_string(),
+        ))
+    }
+
     /// Rolling-upgrade gate of failure variables (#2614): a variables-bearing
     /// `FailJob` is accepted only while every peer advertises
     /// [`FEATURE_FAIL_JOB_VARIABLES`](nano_falcon_protocol::cluster_join::FEATURE_FAIL_JOB_VARIABLES),
@@ -23219,6 +23260,7 @@ impl ServerImpl {
                                         resources.push((resource_name, xml));
                                     }
                                     Err(_) => {
+                                        self.audit_gateway_deploy_rejection();
                                         return Ok(Resp::Status400_TheProvidedDataIsNotValid(
                                             deploy_problem(
                                                 400,
@@ -23230,6 +23272,7 @@ impl ServerImpl {
                             }
                         }
                         Err(e) => {
+                            self.audit_gateway_deploy_rejection();
                             return Ok(Resp::Status400_TheProvidedDataIsNotValid(deploy_problem(
                                 400,
                                 format!("Could not read a deployment resource: {e}."),
@@ -23239,6 +23282,7 @@ impl ServerImpl {
                 }
                 Ok(None) => break,
                 Err(e) => {
+                    self.audit_gateway_deploy_rejection();
                     return Ok(Resp::Status400_TheProvidedDataIsNotValid(deploy_problem(
                         400,
                         format!("Malformed multipart request: {e}."),
@@ -23248,6 +23292,7 @@ impl ServerImpl {
         }
 
         if resources.is_empty() {
+            self.audit_gateway_deploy_rejection();
             return Ok(Resp::Status400_TheProvidedDataIsNotValid(deploy_problem(
                 400,
                 "At least one deployment resource is required.".to_string(),
@@ -23262,33 +23307,10 @@ impl ServerImpl {
         // partition 0, so this is the unchanged local path.
         let target = self.deploy_target_node();
         if target == self.engine.topology().node_id {
-            let parsed = match parse_deploy_resources(&resources) {
-                Ok(parsed) => parsed,
-                Err((_, detail)) => {
-                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(deploy_problem(
-                        400, detail,
-                    )));
-                }
-            };
-            match self
-                .deploy_resources_locally_with_forms(
-                    parsed.processes,
-                    &parsed.process_resource_names,
-                    parsed.decisions,
-                    &parsed.drg_resource_names,
-                    parsed.forms,
-                    parsed.generic_resources,
-                    &tenant_id,
-                )
-                .await
-            {
-                // Peer broadcast runs inside the detached deploy owner.
-                Ok((result, _events)) => Ok(Resp::Status200_TheResourcesAreDeployed(result)),
-                Err((title, detail)) => Ok(forward_deploy_response(Err((
-                    deploy_error_status(title),
-                    detail,
-                )))),
-            }
+            // Peer broadcast runs inside the detached deploy owner.
+            Ok(forward_deploy_response(
+                self.deploy_on_owner(&resources, &tenant_id).await,
+            ))
         } else {
             let order = self.deploy_forward_order();
             Ok(forward_deploy_response(
@@ -23474,8 +23496,15 @@ impl ServerImpl {
         generic_resources: Vec<nanobpmn_engine_core::GenericResource>,
         tenant_id: &str,
     ) -> Result<(models::DeploymentResult, Arc<Vec<Event>>), (&'static str, String)> {
-        check_replication_event_sizes(&processes, &decisions, &forms, &generic_resources)
-            .map_err(|detail| ("Deployment too large", detail))?;
+        if let Err(detail) =
+            check_replication_event_sizes(&processes, &decisions, &forms, &generic_resources)
+        {
+            // A size refusal is permanent and refuses the command: audit it
+            // where it is decided (#2815).
+            self.audit_gateway_deploy_rejection();
+            return Err((DEPLOY_TOO_LARGE, detail));
+        }
+        self.receive_task_cluster_ready(&processes).await?;
         // #2750: a model shape newer than a peer's release would stall its
         // replication, so admission refuses it (retryable) until every peer
         // advertises the capability the shape was introduced under.
@@ -23581,12 +23610,38 @@ impl ServerImpl {
                             INSTALL_RECORD_HEADROOM_BYTES,
                         )
                     {
+                        // Audited HERE, in the caller-preserving owner, so a
+                        // cancelled request still records it (#2815).
+                        owner.audit_gateway_deploy_rejection();
                         return Err((
-                            DEPLOY_INVALID,
+                            DEPLOY_TOO_LARGE,
                             format!(
                                 "a deployed resource's install record (~{need} bytes) \
                                          exceeds the replicated command limit of {} bytes \
                                          (derived from NANOBPMN_RAFT_MAX_RPC_BYTES)",
+                                crate::raft::replicated_command_limit_bytes()
+                            ),
+                        ));
+                    }
+                    // The whole deploy command must itself fit the Raft
+                    // command limit, whatever the partition count: otherwise
+                    // the batcher refuses it untyped, which would read as a
+                    // retryable 503 and go unaudited (#2815). Refuse it as a
+                    // permanent size refusal, audited once, here.
+                    if let Some(need) = crate::raft::oversized_replicated_command(
+                        &command,
+                        // Sized with the caller the propose replicates, so the
+                        // preflight matches admission (#2815).
+                        nano_server_raft::caller::current(),
+                        crate::raft::replicated_command_limit_bytes(),
+                    ) {
+                        owner.audit_gateway_deploy_rejection();
+                        return Err((
+                            DEPLOY_TOO_LARGE,
+                            format!(
+                                "the deployment command (~{need} bytes) exceeds the \
+                                 replicated command limit of {} bytes (derived from \
+                                 NANOBPMN_RAFT_MAX_RPC_BYTES)",
                                 crate::raft::replicated_command_limit_bytes()
                             ),
                         ));
@@ -23815,6 +23870,64 @@ impl ServerImpl {
         Ok((result, events))
     }
 
+    /// Parses and deploys `resources` on this node, the deployment
+    /// partition's owner: the ONE owner-side deploy body shared by the REST
+    /// handler and the forwarded `Deploy` frame. A deployment the gateway
+    /// itself refuses — its resources do not parse, or it is too large to
+    /// replicate — never reaches an engine, so it records its `FAIL` audit
+    /// entry where the refusal is decided (#2815): here for a parse failure,
+    /// and inside the caller-preserving deploy owner for a size refusal, so
+    /// a cancelled request still records it; an engine rejection records its own
+    /// ([`Journal::apply_command_attributed_at`]). A transient refusal (a
+    /// saturated owner queue, no partition leader) refuses no command and is
+    /// not audited.
+    async fn deploy_on_owner(
+        &self,
+        resources: &[(String, String)],
+        tenant_id: &str,
+    ) -> Result<models::DeploymentResult, (u16, String)> {
+        let parsed = match parse_deploy_resources(resources) {
+            Ok(parsed) => parsed,
+            Err((_, detail)) => {
+                self.audit_gateway_deploy_rejection();
+                return Err((400, detail));
+            }
+        };
+        match self
+            .deploy_resources_locally_with_forms(
+                parsed.processes,
+                &parsed.process_resource_names,
+                parsed.decisions,
+                &parsed.drg_resource_names,
+                parsed.forms,
+                parsed.generic_resources,
+                tenant_id,
+            )
+            .await
+        {
+            Ok((result, _events)) => Ok(result),
+            // A size refusal was audited where it was decided — the owner
+            // task for the Raft checks, so a cancelled caller still records
+            // it — never again here (#2815).
+            Err((title, detail)) => Err((deploy_error_status(title), detail)),
+        }
+    }
+
+    /// Records the `FAIL` audit entry (#2815) of a deployment the gateway
+    /// refused, attributed to the request's caller. A request with no caller
+    /// is not audited, like every other command.
+    fn audit_gateway_deploy_rejection(&self) {
+        let Some(caller) = nano_server_storage::caller_scope::current() else {
+            return;
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        let deploy = Command::DeployBundle(nanobpmn_engine_core::DeploymentBundle::default());
+        self.store
+            .record_gateway_audit_rejection(deploy.kind(), &caller, now_ms);
+    }
+
     /// Runs a forwarded deploy on the partition-0 owner: parses, deploys locally,
     /// broadcasts to peers (inside the detached deploy owner), and returns the deployment JSON. Invoked by the
     /// `Deploy` falcon frame handler. `Err` is `(status, detail)`.
@@ -23827,19 +23940,7 @@ impl ServerImpl {
         resources: Vec<(String, String)>,
         tenant_id: String,
     ) -> Result<serde_json::Value, (u16, String)> {
-        let parsed = parse_deploy_resources(&resources).map_err(|(_, detail)| (400u16, detail))?;
-        let (result, _events) = self
-            .deploy_resources_locally_with_forms(
-                parsed.processes,
-                &parsed.process_resource_names,
-                parsed.decisions,
-                &parsed.drg_resource_names,
-                parsed.forms,
-                parsed.generic_resources,
-                &tenant_id,
-            )
-            .await
-            .map_err(|(title, detail)| (deploy_error_status(title), detail))?;
+        let result = self.deploy_on_owner(&resources, &tenant_id).await?;
         // The peer broadcast runs inside the detached deploy owner, so it
         // survives caller cancellation (#1855 review).
         Ok(serde_json::to_value(result).expect("deployment result serializes"))
@@ -27067,8 +27168,8 @@ impl ServerImpl {
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
             FEATURE_FANOUT_BOUNDS as FB, FEATURE_IDENTITY as ID, FEATURE_MESSAGE_BUFFERING as MB,
             FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
-            FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
-            FEATURE_RESOURCE_DELETION_FENCE as RDF,
+            FEATURE_RECEIVE_TASK as RT, FEATURE_REPLICATED_LENIENT_COMPLETION as LC,
+            FEATURE_RESOURCE_DELETION as RD, FEATURE_RESOURCE_DELETION_FENCE as RDF,
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
             FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI, FEATURE_START_DISPATCH_ACK as SDA,
         };
@@ -27079,8 +27180,8 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 16] = [
-            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP,
+        const FEATURES: [&str; 17] = [
+            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, RT,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -27149,6 +27250,11 @@ impl ServerImpl {
                         // a snapshot-only recovery (policy entries purged)
                         // still requires it before Raft starts.
                         engine.enforcement_policy_required(),
+                        // #2751: a (possibly retained) snapshot or log holding
+                        // a receive-task definition is undecodable by a
+                        // pre-#2751 peer; sticky, so a snapshot-only recovery
+                        // (deploy entries purged) still requires it.
+                        engine.receive_task_required(),
                     ];
                     (flags, engine.model_capabilities_required())
                 }),

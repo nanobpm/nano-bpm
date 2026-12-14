@@ -137,6 +137,10 @@ impl Check {
                 message_name,
                 correlation_key,
             }
+            | ElementKind::ReceiveTask {
+                message_name,
+                correlation_key,
+            }
             | ElementKind::MessageBoundaryEvent {
                 message_name,
                 correlation_key,

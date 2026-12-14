@@ -418,6 +418,7 @@ fn callactivity_variant_witness_is_exhaustive() {
             LinkIntermediateThrowEvent { .. } => "linkIntermediateThrowEvent",
             LinkIntermediateCatchEvent { .. } => "linkIntermediateCatchEvent",
             Task => "task",
+            ReceiveTask { .. } => "receiveTask",
             ScriptTask { .. } => "scriptTask",
             CallActivity { .. } => "callActivity",
             SignalIntermediateCatchEvent { .. } => "signalIntermediateCatchEvent",

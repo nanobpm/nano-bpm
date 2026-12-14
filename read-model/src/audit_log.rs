@@ -176,6 +176,25 @@ pub fn actor_of(caller: &CallerClaims) -> (&'static str, Option<String>) {
     }
 }
 
+/// The instance owning a refused command's target, resolved from engine
+/// state when the command is refused (#2815), with that instance's process
+/// definition `(key, BPMN process id)` at that moment, when known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditOwner {
+    pub instance_key: Key,
+    pub definition: Option<(Key, String)>,
+}
+
+impl AuditOwner {
+    /// An owner whose definition is not known.
+    pub fn instance(instance_key: Key) -> Self {
+        Self {
+            instance_key,
+            definition: None,
+        }
+    }
+}
+
 /// The keys one record (or one rejected command) contributes to its audit
 /// entry. Every field is optional; an entry is the first-wins merge of the
 /// facts of its command's records, so the record that names a key first (the
@@ -293,10 +312,16 @@ impl AuditFacts {
             Event::ProcessDeployed {
                 deployment_key,
                 process_definition_key,
+                process,
                 ..
             } => {
+                // Camunda's `ProcessAuditLogTransformer` (8.9) names the
+                // process definition as well as the resource, so the entry
+                // answers the `processDefinitionKey`/`Id` filters (#2815).
                 f.deployment_key = nz(*deployment_key);
                 f.resource_key = nz(*process_definition_key);
+                f.process_definition_key = nz(*process_definition_key);
+                f.process_definition_id = (!process.id.is_empty()).then(|| process.id.clone());
             }
             Event::DecisionRequirementsDeployed {
                 deployment_key,
@@ -330,6 +355,26 @@ impl AuditFacts {
             _ => {}
         }
         f
+    }
+
+    /// Whether `event`, a record of an audited command, makes the command's
+    /// entry a `FAIL` although the command was accepted (#2815). Camunda 8.9
+    /// audits a failed decision evaluation (`DecisionEvaluation:FAILED`, an
+    /// event, not a rejection) as `EVALUATE` / `DECISION` / `FAIL`
+    /// (`DecisionEvaluationAuditLogTransformer`); Nano journals it as a
+    /// `DecisionEvaluated` carrying its `failure`. Only a *standalone*
+    /// evaluation (`instance_key == 0`) fails its command: a business-rule
+    /// task failing inside an instance (create/resolve) raises an incident
+    /// while the command itself succeeds.
+    pub fn fails_command(event: &Event) -> bool {
+        matches!(
+            event,
+            Event::DecisionEvaluated {
+                instance_key: 0,
+                failure: Some(_),
+                ..
+            }
+        )
     }
 
     /// The keys a rejected command names (it journals no record to read them

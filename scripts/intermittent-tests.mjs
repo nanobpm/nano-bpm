@@ -707,9 +707,12 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   const testDir = resolveRel(d, td ? td[2] : ".");
   if (testDir === null || !(testDir === "" || srcPath.startsWith(`${testDir}/`))) return [];
   const dirs = [d];
+  // A failed lookup THROWS out (to failSafe: a real red); only a missing or
+  // malformed manifest degrades to the spec's own package (#2744).
+  const manifestText = readFile(inDir(d, "package.json"));
   let manifest = null;
   try {
-    manifest = JSON.parse(readFile(inDir(d, "package.json")) ?? "null");
+    manifest = JSON.parse(manifestText ?? "null");
   } catch {
     manifest = null;
   }
@@ -725,7 +728,195 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   return dirs;
 }
 
-function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source, subjectDirs }) {
+/**
+ * The directories of every crate a Rust test's crate builds against (#2816):
+ * the crate's own directory plus the transitive closure of its Cargo `path`
+ * dependencies. An engine-core change broke a nano-server-storage unit test
+ * (it depends on engine-core by `path`), and the watcher filed it as
+ * intermittent because the test's own crate was untouched. `readFile(path)`
+ * returns a file's text or null. Returns undefined when unknown (no crate
+ * directory found, or a manifest is unreadable): no dependency tie is made.
+ */
+export function rustPathDepDirs(crate, repoFiles, readFile) {
+  const manifests = new Set((repoFiles ?? []).filter((f) => f === "Cargo.toml" || f.endsWith("/Cargo.toml")));
+  // The repository root ("") is a valid package directory: keep it for the
+  // `[package] name` lookup, but not for the directory-name fallback, which
+  // would match every crate at the root (review of PR 2934).
+  const dirs = [...manifests].map(dirOf);
+  // Prefer the manifest's declared `[package] name` (`nanobpmn-search` lives in
+  // `nano-search`); fall back to the directory-name heuristic.
+  const norm = (n) => n.replace(/_/g, "-");
+  const byName = [];
+  for (const d of dirs) {
+    const text = readFile(inDir(d, "Cargo.toml"));
+    const pkg = typeof text === "string" ? text.match(/^\[package\]\s*$(?:(?!^\s*\[)[\s\S])*?^\s*name\s*=\s*(?:"([^"]+)"|'([^']+)')/m) : null;
+    if (pkg && norm(pkg[1] ?? pkg[2]) === norm(crate)) byName.push(d);
+  }
+  const roots = byName.length > 0 ? byName : dirs.filter((d) => d !== "" && crateDirMatches(d, crate));
+  if (roots.length === 0) return undefined;
+  // Parse each manifest once into its dependency tables, so a workspace
+  // root's own `[dependencies]` never leak into a member's closure (review of
+  // PR 2934): only `[dependencies]`-family tables of crates in the closure,
+  // `workspace = true` entries resolved through `[workspace.dependencies]`, and
+  // `[patch.*]` entries for packages a closure crate actually depends on count.
+  const parsed = new Map();
+  const parse = (d) => {
+    if (parsed.has(d)) return parsed.get(d);
+    const text = readFile(inDir(d, "Cargo.toml"));
+    const out = typeof text === "string" ? parseCargoDeps(text) : null;
+    parsed.set(d, out);
+    return out;
+  };
+  const ancestors = (d) => {
+    const out = [];
+    if (d === "") return out;
+    for (let a = dirOf(d); ; a = dirOf(a)) {
+      if (manifests.has(inDir(a, "Cargo.toml"))) out.push(a);
+      if (a === "") break;
+    }
+    return out;
+  };
+  // Cargo applies `[patch]` only from the build's root manifest (the test
+  // crate's own, or its enclosing workspace root), never from a dependency's
+  // manifest: resolve that effective patch set once per test crate and apply
+  // it throughout traversal (review of PR 2934).
+  const rootPatches = [];
+  for (const r of roots) {
+    for (const a of [r, ...ancestors(r)]) {
+      const am = parse(a);
+      if (am === null) return undefined;
+      for (const pt of am.patches) rootPatches.push({ dir: a, pt });
+    }
+  }
+  const seen = new Set();
+  const queue = [...roots];
+  const push = (r) => {
+    if (r !== null && manifests.has(inDir(r, "Cargo.toml")) && !seen.has(r)) queue.push(r);
+  };
+  while (queue.length > 0) {
+    const d = queue.shift();
+    if (seen.has(d)) continue;
+    seen.add(d);
+    const m = parse(d);
+    if (m === null) return undefined;
+    const anc = ancestors(d);
+    const isRoot = roots.includes(d);
+    for (const dep of m.deps) {
+      // Cargo builds `[dev-dependencies]` only for the crate under test, never
+      // for its dependencies: follow them for root crates only.
+      if (dep.dev && !isRoot) continue;
+      if (dep.path !== undefined) push(resolveRel(d, dep.path));
+      if (dep.workspace) {
+        // The nearest enclosing `[workspace.dependencies]` defining it.
+        // A workspace-root package resolves through its own manifest first.
+        for (const a of [d, ...anc]) {
+          const am = parse(a);
+          if (am === null) return undefined;
+          const wd = am.workspaceDeps.find((w) => w.key === dep.key);
+          if (wd) {
+            if (wd.path !== undefined) push(resolveRel(a, wd.path));
+            dep.pkg = wd.pkg;
+            break;
+          }
+        }
+      }
+      // The test build's effective root patches redirect it.
+      for (const { dir, pt } of rootPatches) {
+        if (norm(pt.pkg) === norm(dep.pkg) && pt.path !== undefined) push(resolveRel(dir, pt.path));
+      }
+    }
+  }
+  return seen;
+}
+
+/**
+ * Section-aware extraction of a Cargo manifest's dependency entries (#2816).
+ * Returns `{ deps, workspaceDeps, patches }`, each a list of
+ * `{ key, pkg, path?, workspace, dev }` (`dev`: from a `[dev-dependencies]` table). `deps` covers `[dependencies]`,
+ * `[dev-dependencies]`, `[build-dependencies]` and their `[target.*.…]`
+ * forms; `[lib]`/`[[bin]]` `path` keys are never dependencies.
+ */
+export function parseCargoDeps(text) {
+  const deps = [];
+  const workspaceDeps = [];
+  const patches = [];
+  let table = null; // the list the current section's entries go to
+  let sub = null; // `[dependencies.foo]`: the entry being filled
+  let dev = false; // the current section is a `[dev-dependencies]` table
+  const entry = (list, key) => {
+    const e = { key, pkg: key, workspace: false, dev: list === deps && dev };
+    list.push(e);
+    return e;
+  };
+  const fill = (e, body) => {
+    const p = body.match(/\bpath\s*=\s*(?:"([^"]+)"|'([^']+)')/);
+    if (p) e.path = p[1] ?? p[2];
+    const pk = body.match(/\bpackage\s*=\s*(?:"([^"]+)"|'([^']+)')/);
+    if (pk) e.pkg = pk[1] ?? pk[2];
+    if (/\bworkspace\s*=\s*true\b/.test(body)) e.workspace = true;
+  };
+  const DEP = "(?:dev-|build-)?dependencies";
+  // A TOML key: bare, basic-quoted or literal-quoted.
+  const KEY = `(?:[A-Za-z0-9_-]+|"[^"]+"|'[^']+')`;
+  const unq = (k) => (/^(["']).*\1$/.test(k) ? k.slice(1, -1) : k);
+  for (const raw of text.split("\n")) {
+    const line = raw.replace(/\s+#.*$/, "").trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const h = line.match(/^\[\s*([^\]]+?)\s*\]$/);
+    if (h) {
+      const name = h[1];
+      table = null;
+      sub = null;
+      dev = new RegExp(`(?:^|\\.)dev-dependencies(?:\\.${KEY})?$`).test(name);
+      let m;
+      if (new RegExp(`^(?:target\\..+\\.)?${DEP}$`).test(name)) table = deps;
+      else if (name === "workspace.dependencies") table = workspaceDeps;
+      else if (/^patch\.[^.]+$/.test(name) || /^patch\.(?:"[^"]+"|'[^']+')$/.test(name)) table = patches;
+      else if ((m = name.match(new RegExp(`^(?:target\\..+\\.)?${DEP}\\.(${KEY})$`)))) sub = entry(deps, unq(m[1]));
+      else if ((m = name.match(new RegExp(`^workspace\\.dependencies\\.(${KEY})$`)))) sub = entry(workspaceDeps, unq(m[1]));
+      else if ((m = name.match(new RegExp(`^patch\\.(?:"[^"]+"|'[^']+'|[^.]+)\\.(${KEY})$`)))) sub = entry(patches, unq(m[1]));
+      continue;
+    }
+    if (line.startsWith("[")) {
+      table = null;
+      sub = null;
+      continue;
+    }
+    if (sub) {
+      fill(sub, line);
+      continue;
+    }
+    if (!table) continue;
+    const kv = line.match(new RegExp(`^(${KEY})(\\.workspace)?\\s*=\\s*(.*)$`));
+    if (!kv) continue;
+    const e = entry(table, unq(kv[1]));
+    if (kv[2]) e.workspace = /^true\b/.test(kv[3]);
+    else fill(e, kv[3]);
+  }
+  return { deps, workspaceDeps, patches };
+}
+
+function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source, subjectDirs, crateDirs }) {
+  // A Rust test builds against its crate's whole path-dependency closure.
+  if (crateDirs) {
+    // A file belongs to its nearest enclosing Cargo package: a nested
+    // package outside the closure is not covered by an ancestor (e.g. the
+    // repository-root package) that is in it.
+    const pkgDirs = new Set((repoFiles ?? []).filter((g) => basename(g) === "Cargo.toml").map((g) => dirOf(g)));
+    for (const x of crateDirs) pkgDirs.add(x);
+    const owner = (f) => {
+      let d = dirOf(f);
+      for (;;) {
+        if (pkgDirs.has(d)) return d;
+        if (d === "") return undefined;
+        d = dirOf(d);
+      }
+    };
+    for (const f of changedFiles) {
+      const d = owner(f);
+      if (d !== undefined && crateDirs.has(d)) return `change touches ${f}, in ${d || "repository root"}, a crate the test's crate builds against (Cargo path dependency)`;
+    }
+  }
   // A browser e2e test drives its whole app, bundled local packages included.
   // Playwright failures arrive via parseJunit as "junit"; subjectDirs is only
   // non-empty for a Playwright package, so it carries the provenance.
@@ -1004,21 +1195,35 @@ function changedFiles(repo, run) {
   return ghJson(["api", `repos/${repo}/commits/${src.commit}`, "--jq", FILES_JQ]);
 }
 
-/** The repository's file list at `sha` (empty when unavailable: evidence only adds ties). */
+/**
+ * The repository's file list at `sha`. No try/catch: an unavailable tree is
+ * missing evidence, not an empty repository, so it must not let a failure
+ * through as a suspect (#2744); the fail-safe classifier turns it into a red.
+ */
 function repoFilesAt(repo, sha) {
-  try {
-    return ghJson(["api", `repos/${repo}/git/trees/${sha}?recursive=1`, "--jq", "[.tree[] | select(.type == \"blob\") | .path]"]);
-  } catch {
-    return [];
-  }
+  return ghJson(["api", `repos/${repo}/git/trees/${sha}?recursive=1`, "--jq", "[.tree[] | select(.type == \"blob\") | .path]"]);
 }
 
-/** A file's text at `sha`, or null. */
+/**
+ * True when a `gh api` error is a definite 404 (the path does not exist).
+ * Only gh's stderr status is trusted: `execFileSync` echoes the command
+ * arguments into `err.message`, so a path containing "Not Found" or "HTTP 404"
+ * would otherwise turn a 502 into a false absence (#2744).
+ */
+export function isNotFound(err) {
+  return /\(HTTP 404\)/.test(String(err?.stderr ?? ""));
+}
+
+/**
+ * A file's text at `sha`, or null when it definitely does not exist. Any other
+ * lookup error throws: unavailable attribution is not absent evidence (#2744).
+ */
 function fileAt(repo, path, sha) {
   try {
     return gh(["api", `repos/${repo}/contents/${path}?ref=${sha}`, "-H", "Accept: application/vnd.github.raw"]);
-  } catch {
-    return null;
+  } catch (e) {
+    if (isNotFound(e)) return null;
+    throw e;
   }
 }
 
@@ -1177,6 +1382,156 @@ export function collectFailures(junit, logged) {
   return [...byExact.values()];
 }
 
+/**
+ * Build failures in a log (`error: could not compile `crate` …` and
+ * `error: failed to run custom build command for `crate vX` `, and
+ * pre-compilation failures such as `error: failed to parse manifest …` or
+ * `error: no matching package …`), outside
+ * nextest's own failure blocks. A build failure is never a test, so no test
+ * classifier sees it: it is always a real red, reported on its own (#2744).
+ */
+export function parseBuildFailures(log) {
+  const mask = nextestBlockMask(log);
+  const out = [];
+  log.split("\n").forEach((raw, i) => {
+    if (mask[i]) return;
+    // Cargo prints these diagnostics at column 0; test output quoting them
+    // (TAP YAML blocks, spec-reporter messages, panic text) is always
+    // indented, so every matcher below is anchored without leading space.
+    const line = stripAnsi(stripLogPrefix(raw));
+    let crate;
+    let name;
+    const m = line.match(/^error: could not compile `([^`]+)`(.*)$/);
+    const bs = line.match(/^error: failed to run custom build command for `([^`\s]+)[^`]*`/);
+    if (m) {
+      const target = m[2].match(/^ \(([^)]+)\)/);
+      crate = m[1];
+      name = target ? `${m[1]} (${target[1]})` : m[1];
+    } else if (bs) {
+      crate = bs[1];
+      name = `${bs[1]} (build script)`;
+    } else {
+      // Pre-compilation cargo failures (manifest parse/load, dependency
+      // resolution, lock file out of date under --locked, MSRV rejection in
+      // both cargo wordings) emit neither summary above. An allow-list, not
+      // "any `error:` line": TAP/YAML test output also carries `error:` keys. rustc's own diagnostics carry a
+      // code (`error[E…]`) and test-run summaries ("test failed", "N targets
+      // failed", "test run failed") never match these phrasings.
+      const pre = line.match(/^error: ((?:failed to (?!run custom build command)|no matching package |rustc \S+ is not supported by the following packages?|the lock file .* needs to be updated|package `[^`]+` cannot be built because it requires rustc ).*?)\s*$/);
+      if (!pre) return;
+      name = `cargo: ${pre[1]}`;
+    }
+    if (!out.some((b) => b.name === name)) out.push({ name, framework: "build", crate });
+  });
+  return out;
+}
+
+/**
+ * Classify one failure, fail-safe: a classifier that cannot decide (throws)
+ * reports a real red, never a suspect (#2744). Suppression into an
+ * intermittent issue needs positive evidence; missing evidence is red.
+ */
+export function failSafe(classifyOne) {
+  return (t) => {
+    try {
+      const c = classifyOne(t);
+      if (!c || typeof c.intermittent !== "boolean") return { intermittent: false, reason: "unattributed: the classifier returned no verdict" };
+      return c;
+    } catch (e) {
+      return { intermittent: false, reason: `unattributed: ${e?.message ?? e}` };
+    }
+  };
+}
+
+/**
+ * Every verdict for one run's log (pure): each test failure classified
+ * fail-safe, plus each build failure as an unconditional real red.
+ * Returns [{ t, c }].
+ */
+export function runVerdicts(logText, failures, classifyOne) {
+  const builds = parseBuildFailures(logText).map((t) => ({ t, c: { intermittent: false, reason: "build failure: always a real red" } }));
+  return [...classifyFailures(failures, failSafe(classifyOne)), ...builds];
+}
+
+/**
+ * One failure's verdict with attribution lookups (injected, so the fail-safe
+ * path is testable). `repoFiles()` and `fileAt(path)` must THROW when the
+ * lookup is unavailable (`fileAt` returns null only for a definite absence):
+ * wrapped by `failSafe` in `runVerdicts`, that throw becomes a real red rather
+ * than a suspect attributed on missing evidence (#2744).
+ */
+export function suspectClassifier({ changed, ctxFor, repoFiles: listFiles, fileAt: readFile }) {
+  // The tree lookup runs at most once per run: a failure is cached and
+  // rethrown for every later suspect (still a real red via `failSafe`)
+  // instead of repeating the failing request per suspect (#2744).
+  let repoFiles = null;
+  let listError = null;
+  // One remote read per file and one closure per crate in this run.
+  const fileCache = new Map();
+  const cachedFileAt = (path) => {
+    if (!fileCache.has(path)) {
+      // A failed lookup is cached too and rethrown for every later suspect
+      // (still a real red via `failSafe`), not re-requested per suspect.
+      try {
+        fileCache.set(path, { ok: readFile(path) });
+      } catch (e) {
+        fileCache.set(path, { err: e });
+      }
+    }
+    const r = fileCache.get(path);
+    if ("err" in r) throw r.err;
+    return r.ok;
+  };
+  const closures = new Map();
+  const closureOf = (crate) => {
+    if (!closures.has(crate)) closures.set(crate, rustPathDepDirs(crate, repoFiles, cachedFileAt));
+    return closures.get(crate);
+  };
+  return (t) => {
+    const ctx = ctxFor(t);
+    const c = classify(t, changed, ctx);
+    if (!c.intermittent) return c;
+    // Only a suspect costs the tree and source lookups.
+    if (listError) throw listError;
+    if (repoFiles === null) {
+      try {
+        repoFiles = listFiles();
+      } catch (e) {
+        listError = e;
+        throw e;
+      }
+    }
+    const srcPath = testSourcePath(inferredIdentity(t, ctx.excerpt), repoFiles);
+    const browser = t.framework === "junit" || t.framework === "playwright";
+    const subjectDirs = !browser ? [] : e2eSubjectDirs(srcPath, repoFiles, cachedFileAt);
+    const rust = (t.framework === "nextest" || t.framework === "cargo") && t.binary;
+    const crateDirs = rust ? closureOf(t.binary.split("::")[0]) : undefined;
+    return classify(t, changed, { ...ctx, repoFiles, subjectDirs, crateDirs, source: srcPath ? cachedFileAt(srcPath) : null });
+  };
+}
+
+/**
+ * The per-failure context builder for a run's workflow. A failed workflow or
+ * action lookup must not abort the run nor attribute on missing evidence: the
+ * error is captured and rethrown from every `ctxFor` call, so `failSafe`
+ * reports each failure as a real red (#2744).
+ */
+export function workflowContext(workflowPath, readFile, excerptFor) {
+  let workflowSource;
+  let lookupError = null;
+  try {
+    workflowSource = workflowPath
+      ? harnessSource(readFile(workflowPath) ?? undefined, (n) => readFile(`.github/actions/${n}/action.yml`) ?? readFile(`.github/actions/${n}/action.yaml`))
+      : undefined;
+  } catch (e) {
+    lookupError = e;
+  }
+  return (t) => {
+    if (lookupError) throw lookupError;
+    return { workflowPath, workflowSource, excerpt: excerptFor(t) };
+  };
+}
+
 /** Process one failed run. Returns the planned/applied actions. */
 export function processRun(repo, id, { dryRun = false, issues = null, log = console.log } = {}) {
   const run = ghJson(["api", `repos/${repo}/actions/runs/${id}`]);
@@ -1189,6 +1544,7 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
   // log aliases must all reach classifyFailures (#2680).
   const all = collectFailures(junitFromArtifacts(repo, id), parseLog(logText));
   if (all.length === 0) {
+    for (const b of parseBuildFailures(logText)) log(`run ${id}: real red: build failure ${b.name}`);
     log(`run ${id}: no failing tests found (non-test failure)`);
     return [];
   }
@@ -1196,23 +1552,15 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
   const ref = { url: run.html_url, branch: run.head_branch, sha: run.head_sha, event: run.event, date: String(run.created_at).slice(0, 10) };
   const known = issues ?? trackedIssues(repo);
   const actions = [];
-  let repoFiles = null;
-  const workflowSource = run.path
-    ? harnessSource(fileAt(repo, run.path, run.head_sha) ?? undefined, (n) => fileAt(repo, `.github/actions/${n}/action.yml`, run.head_sha) ?? fileAt(repo, `.github/actions/${n}/action.yaml`, run.head_sha))
-    : undefined;
+  const ctxFor = workflowContext(run.path, (path) => fileAt(repo, path, run.head_sha), (t) => failureExcerpt(logText, t, all));
   if (!dryRun) ensureLabel(repo);
-  const classifyOne = (t) => {
-    const ctx = { workflowPath: run.path, workflowSource, excerpt: failureExcerpt(logText, t, all) };
-    const c = classify(t, changed, ctx);
-    if (!c.intermittent) return c;
-    // Only a suspect costs the tree and source lookups.
-    repoFiles ??= repoFilesAt(repo, run.head_sha);
-    const srcPath = testSourcePath(inferredIdentity(t, ctx.excerpt), repoFiles);
-    const browser = t.framework === "junit" || t.framework === "playwright";
-    const subjectDirs = !browser ? [] : e2eSubjectDirs(srcPath, repoFiles, (path) => fileAt(repo, path, run.head_sha));
-    return classify(t, changed, { ...ctx, repoFiles, subjectDirs, source: srcPath ? fileAt(repo, srcPath, run.head_sha) : null });
-  };
-  for (const { t, c } of classifyFailures(all, classifyOne)) {
+  const classifyOne = suspectClassifier({
+    changed,
+    ctxFor,
+    repoFiles: () => repoFilesAt(repo, run.head_sha),
+    fileAt: (path) => fileAt(repo, path, run.head_sha),
+  });
+  for (const { t, c } of runVerdicts(logText, all, classifyOne)) {
     if (!c.intermittent) {
       log(`run ${id}: skip ${t.name}: ${c.reason}`);
       continue;
