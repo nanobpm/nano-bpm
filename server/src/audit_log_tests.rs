@@ -484,3 +484,92 @@ async fn batch_execution_keeps_its_caller() {
     assert!(is_alice(cancel), "attributed to alice: {cancel:?}");
     assert_eq!(cancel.entity_key, instance_key.to_string());
 }
+
+/// #2815 (ADR 0071 required test 3): a deployment the gateway refuses before
+/// any engine sees it — its resource does not parse — is still a rejected
+/// command with a caller, so it is a `FAIL` `CREATE` / `RESOURCE` entry, once.
+/// A successful process deployment names its process definition (Camunda
+/// 8.9 `ProcessAuditLogTransformer`), so the definition filters find it.
+#[tokio::test]
+async fn gateway_refused_deployments_are_fail_entries() {
+    let server = ServerImpl::default();
+    let refused = caller_scope::scope(
+        alice(),
+        server.deploy_centralized(
+            vec![("broken.bpmn".into(), "<not-bpmn".into())],
+            "<default>".into(),
+        ),
+    )
+    .await;
+    assert!(matches!(refused, Err((400, _))), "{refused:?}");
+    caller_scope::scope(
+        alice(),
+        server.deploy_centralized(
+            vec![("audit-review.bpmn".into(), USER_TASK_BPMN.into())],
+            "<default>".into(),
+        ),
+    )
+    .await
+    .expect("deploy");
+    let items = search_until(&server, |items| items.len() >= 2).await;
+    let ops: Vec<_> = items.iter().map(op).collect();
+    assert_eq!(items.len(), 2, "{ops:?}");
+    let fail = items
+        .iter()
+        .find(|r| r.result == models::AuditLogResultEnum::Fail)
+        .unwrap_or_else(|| panic!("no FAIL entry: {ops:?}"));
+    assert_eq!(
+        op(fail),
+        (
+            "CREATE".to_string(),
+            "RESOURCE".to_string(),
+            "FAIL".to_string()
+        )
+    );
+    assert_eq!(fail.actor_id, types::Nullable::Present("alice".to_string()));
+    let ok = items
+        .iter()
+        .find(|r| r.result == models::AuditLogResultEnum::Success)
+        .unwrap_or_else(|| panic!("no SUCCESS entry: {ops:?}"));
+    assert_eq!(
+        ok.process_definition_id,
+        types::Nullable::Present("audit-review".to_string())
+    );
+    let types::Nullable::Present(pdk) = &ok.process_definition_key else {
+        panic!("the deployment names no process definition key: {ok:?}");
+    };
+    // The filter a Camunda client uses to find a definition's entries.
+    let filter: models::AuditLogFilter =
+        serde_json::from_value(serde_json::json!({"processDefinitionId": "audit-review"}))
+            .expect("filter");
+    let found: Vec<_> = items
+        .iter()
+        .filter(|r| {
+            server
+                .store
+                .audit_log(r.audit_log_key.0.parse().expect("key"))
+                .is_some_and(|row| {
+                    nanobpmn_search::audit_log::match_audit_log_filter(&row, &filter)
+                })
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{ops:?}");
+    assert_eq!(
+        found[0].process_definition_key,
+        types::Nullable::Present(pdk.clone())
+    );
+}
+
+/// A deployment refused without a caller is not audited.
+#[tokio::test]
+async fn gateway_refused_deployments_without_a_caller_are_not_audited() {
+    let server = ServerImpl::default();
+    let refused = server
+        .deploy_centralized(
+            vec![("broken.bpmn".into(), "<not-bpmn".into())],
+            "<default>".into(),
+        )
+        .await;
+    assert!(refused.is_err());
+    assert!(search(&server).await.is_empty());
+}
