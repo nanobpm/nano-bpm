@@ -1068,14 +1068,9 @@ jobs:
       - name: Sync wasm into resources
         run: bash scripts/sync-wasm.sh
       - name: Verify + test
-        # Cold-Central fallback (#3087): retry transient failures and back
-        # off on 429/503 (Maven Resolver 1.9+ honours Retry-After).
-        run: >-
-          mvn --batch-mode --no-transfer-progress
-          -Daether.connector.http.retryHandler.count=6
-          -Daether.connector.http.retryHandler.interval=5000
-          -Daether.connector.http.retryHandler.serviceUnavailable=429,503
-          verify
+        # Cold-Central fallback (#3087): the retry/back-off policy lives in
+        # clients/nano-bernd-jvm/.mvn/maven.config (single source of truth).
+        run: mvn --batch-mode --no-transfer-progress verify
       - name: Upload JUnit on failure
         # Read by the intermittent-test watcher (#2528); `junit*` by name.
         if: failure()
