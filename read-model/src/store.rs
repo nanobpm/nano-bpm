@@ -1696,10 +1696,21 @@ fn chronological_decision_deletions(
     archive: Option<&Path>,
     events: &[&Event],
 ) -> rusqlite::Result<Vec<(Key, Key)>> {
-    let mut out: Vec<(Key, Key)> = Vec::new();
+    // One backward pass (#2478 review): `later` holds, per instance, the
+    // evaluation keys evaluated after the current position, so each deletion
+    // is resolved in O(1) amortized instead of rescanning the tail.
+    let mut later: std::collections::HashMap<Key, std::collections::HashSet<Key>> =
+        std::collections::HashMap::new();
+    let mut resolved: Vec<Vec<(Key, Key)>> = Vec::new();
     let mut attached = false;
     let result = (|| -> rusqlite::Result<()> {
-        for (i, event) in events.iter().enumerate() {
+        for event in events.iter().rev() {
+            if let Event::DecisionEvaluated { instance_key, .. } = event
+                && let Some(k) = event.decision_evaluation_key()
+            {
+                later.entry(*instance_key).or_default().insert(k);
+                continue;
+            }
             let Event::DecisionInstanceDeleted {
                 decision_evaluation_key,
                 instance_key,
@@ -1707,17 +1718,10 @@ fn chronological_decision_deletions(
             else {
                 continue;
             };
-            let later: Vec<Key> = events[i + 1..]
-                .iter()
-                .filter(|e| {
-                    matches!(e, Event::DecisionEvaluated { instance_key: ik, .. } if ik == instance_key)
-                })
-                .filter_map(|e| e.decision_evaluation_key())
-                .collect();
-            if later.is_empty() {
-                out.push((*instance_key, *decision_evaluation_key));
+            let Some(future) = later.get(instance_key).filter(|f| !f.is_empty()) else {
+                resolved.push(vec![(*instance_key, *decision_evaluation_key)]);
                 continue;
-            }
+            };
             let mut schemas = vec!["main"];
             if let Some(a) = archive
                 && archive_present(a)?
@@ -1728,32 +1732,54 @@ fn chronological_decision_deletions(
                 }
                 schemas.push("terminal_archive");
             }
+            let mut here = Vec::new();
             for schema in schemas {
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT DISTINCT decision_evaluation_key FROM {schema}.decision_instances \
-                     WHERE instance_key = ?1 \
-                     AND (decision_evaluation_key = ?2 OR root_decision_key = ?2)"
-                ))?;
-                let keys = stmt
-                    .query_map(
-                        params![*instance_key as i64, *decision_evaluation_key as i64],
-                        |r| r.get::<_, i64>(0),
-                    )?
-                    .collect::<rusqlite::Result<Vec<i64>>>()?;
-                for k in keys {
-                    let k = k as Key;
-                    if !later.contains(&k) && !out.contains(&(*instance_key, k)) {
-                        out.push((*instance_key, k));
+                for k in
+                    concrete_decision_keys(conn, schema, *instance_key, *decision_evaluation_key)?
+                {
+                    if !future.contains(&k) {
+                        here.push((*instance_key, k));
                     }
                 }
             }
+            resolved.push(here);
         }
         Ok(())
     })();
+    let mut seen: std::collections::HashSet<(Key, Key)> = std::collections::HashSet::new();
+    let out: Vec<(Key, Key)> = resolved
+        .into_iter()
+        .rev()
+        .flatten()
+        .filter(|p| seen.insert(*p))
+        .collect();
     if attached {
         let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
     }
     result.map(|()| out)
+}
+
+/// The concrete evaluation keys in `schema` that a deletion of
+/// `decision_evaluation_key` (a concrete evaluation key, or a legacy
+/// definition key) matches for `instance_key` (#2478 review).
+fn concrete_decision_keys(
+    conn: &Connection,
+    schema: &str,
+    instance_key: Key,
+    decision_evaluation_key: Key,
+) -> rusqlite::Result<Vec<Key>> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT DISTINCT decision_evaluation_key FROM {schema}.decision_instances \
+         WHERE instance_key = ?1 \
+         AND (decision_evaluation_key = ?2 OR root_decision_key = ?2)"
+    ))?;
+    let keys = stmt
+        .query_map(
+            params![instance_key as i64, decision_evaluation_key as i64],
+            |r| r.get::<_, i64>(0),
+        )?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    Ok(keys.into_iter().map(|k| k as Key).collect())
 }
 
 /// Drains the archive-retraction outbox: deletes every queued key's rows from
@@ -4561,10 +4587,19 @@ impl ReadStore {
                     instance_key,
                 } = event
             {
-                enqueue_archive_decision_retractions(
-                    &tx,
-                    &[(*instance_key, *decision_evaluation_key)],
-                )?;
+                // #2478 review: queue the CONCRETE evaluation keys the deletion
+                // matches now, never a raw (possibly legacy definition) key: a
+                // failed drain must not later retract a re-evaluation that
+                // chronologically followed this deletion. A deletion matching
+                // nothing live (evicted terminal instance, which cannot be
+                // re-evaluated) is queued as-is.
+                let mut keys =
+                    concrete_decision_keys(&tx, "main", *instance_key, *decision_evaluation_key)?;
+                if keys.is_empty() {
+                    keys.push(*decision_evaluation_key);
+                }
+                let pairs: Vec<(Key, Key)> = keys.into_iter().map(|k| (*instance_key, k)).collect();
+                enqueue_archive_decision_retractions(&tx, &pairs)?;
             }
             let d = project(&tx, event, position, now)?;
             inflight_delta += d;
@@ -17749,6 +17784,48 @@ mod decision_deletion_tests {
                 "deleted evaluation resurrected"
             );
             assert!(store.process_instance(5).is_some());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: a legacy definition-keyed deletion whose archive drain
+    /// fails must queue the CONCRETE evaluation keys it matched, not the raw
+    /// definition key; else a later re-evaluation archived before the next
+    /// drain would be retracted by `root_decision_key`.
+    #[test]
+    fn failed_legacy_deletion_drain_keeps_later_reevaluation() {
+        let dir = temp_dir("legacy-drain");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_event(5, 100, 1)])
+                .unwrap();
+            super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: ROOT_DECISION_KEY,
+                }])
+                .unwrap();
+            assert_eq!(pending(&store), vec![(5, 100)], "raw legacy key queued");
+            super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(false));
+            store
+                .export(&[&evaluated_event(5, 101, 1), &completed])
+                .unwrap();
+        }
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert!(pending(&store).is_empty(), "open did not drain");
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            assert!(store.decision_instances_by_evaluation_key(100).is_empty());
+            assert_eq!(
+                store.decision_instances_by_evaluation_key(101).len(),
+                1,
+                "re-evaluation after the legacy deletion was lost"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
