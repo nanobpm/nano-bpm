@@ -175,6 +175,11 @@ test("zeebe trace checks fall back to a cold build on a cache miss (#3087)", () 
     const y = readFileSync(f, "utf8");
     assert.match(y, /- id: traces-cache\n\s+uses: actions\/cache\/restore@/, f);
     assert.doesNotMatch(y, /NANO_TRACES_OFFLINE: '1'/, `${f}: unconditional offline fails PRs on a cache miss`);
-    assert.match(y, /NANO_TRACES_OFFLINE: \$\{\{ steps\.traces-cache\.outputs\.cache-hit == 'true' && '1' \|\| '' \}\}/, f);
+    // Offline on a cache hit or when the run-scoped PR warm-up artifact was restored.
+    assert.match(
+      y,
+      /NANO_TRACES_OFFLINE: \$\{\{ \(steps\.traces-cache\.outputs\.cache-hit == 'true' \|\| steps\.traces-artifact\.outcome == 'success'\) && '1' \|\| '' \}\}/,
+      f,
+    );
   }
 });
