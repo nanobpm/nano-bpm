@@ -1663,6 +1663,29 @@ pub(crate) fn note_conditional_write_check() {
     CONDITIONAL_WRITE_CHECKS.with(|c| c.set(c.get() + 1));
 }
 
+#[cfg(test)]
+thread_local! {
+    static CONDITIONAL_CANDIDATE_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Zeroes the [`CONDITIONAL_CANDIDATE_VISITS`] probe before the measured command.
+#[cfg(test)]
+pub(crate) fn reset_conditional_candidate_visits() {
+    CONDITIONAL_CANDIDATE_VISITS.with(|c| c.set(0));
+}
+
+/// Reads the [`CONDITIONAL_CANDIDATE_VISITS`] probe.
+#[cfg(test)]
+pub(crate) fn conditional_candidate_visits() -> u64 {
+    CONDITIONAL_CANDIDATE_VISITS.with(std::cell::Cell::get)
+}
+
+/// Records one subscription considered by the conditional candidate filter.
+#[cfg(test)]
+pub(crate) fn note_conditional_candidate_visit() {
+    CONDITIONAL_CANDIDATE_VISITS.with(|c| c.set(c.get() + 1));
+}
+
 /// A timer resolved at creation time (see [`Engine::resolve_timer`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedTimer {

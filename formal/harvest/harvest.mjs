@@ -1768,6 +1768,13 @@ function harvestId(file, index, processId, variant = null) {
 // The Zeebe model-API serialisation (delegates to the compiled Java extractor)
 // ---------------------------------------------------------------------------
 
+/** Where pinned Maven jars are fetched from, in order: Google's official
+ * Maven Central mirror, then Central itself as the fallback. */
+export const MAVEN_CENTRAL_SOURCES = [
+  'https://maven-central.storage-download.googleapis.com/maven2',
+  'https://repo1.maven.org/maven2',
+];
+
 function mvnPath(groupId, artifactId, version) {
   const g = groupId.replaceAll('.', '/');
   return `${g}/${artifactId}/${version}/${artifactId}-${version}.jar`;
@@ -1783,16 +1790,27 @@ export function ensureModelJars(cacheRoot) {
     const rel = mvnPath(a.groupId, a.artifactId, a.version);
     const dest = join(libDir, `${a.artifactId}-${a.version}.jar`);
     if (!existsSync(dest)) {
-      const url = `https://repo1.maven.org/maven2/${rel}`;
-      // Maven Central rate-limits shared CI runner IPs (HTTP 429): back off
-      // and honour Retry-After rather than failing the whole formal gate on a
-      // transient throttle. Download to a temp name and rename, so a failed or
-      // partial transfer never leaves a truncated jar that looks cached.
+      // Maven Central rate-limits shared CI runner IPs (HTTP 429), so try
+      // Google's official Central mirror first and keep Central as the
+      // fallback (#3109). The jar is sha256-verified below either way. Back
+      // off and retry per source; download to a temp name and rename, so a
+      // failed or partial transfer never leaves a truncated jar that looks
+      // cached.
       const part = `${dest}.part`;
-      execFileSync('curl', [
-        '-fsSL', '--retry', '6', '--retry-delay', '10', '--retry-max-time', '300',
-        '--retry-all-errors', url, '-o', part,
-      ], { stdio: 'inherit' });
+      let lastErr = null;
+      for (const base of MAVEN_CENTRAL_SOURCES) {
+        try {
+          execFileSync('curl', [
+            '-fsSL', '--retry', '6', '--retry-delay', '10', '--retry-max-time', '300',
+            '--retry-all-errors', `${base}/${rel}`, '-o', part,
+          ], { stdio: 'inherit' });
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+      if (lastErr) throw lastErr;
       renameSync(part, dest);
     }
     const actual = execFileSync('sha256sum', [dest]).toString().split(/\s+/)[0];

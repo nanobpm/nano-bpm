@@ -25,8 +25,25 @@ impl Engine {
     /// its first chunk.
     pub fn new_unbounded_fanout() -> Self {
         let mut engine = Self::new();
-        engine.set_fanout_cap(usize::MAX);
+        engine.unbound_fanout();
         engine
+    }
+
+    /// Lifts every fan-out bound (recipient cap AND emitted-bytes budget,
+    /// #2578/#2584) on an existing engine — the single place a tickless
+    /// driver unbounds fan-out, e.g. after [`Self::replay`] restored the
+    /// bounded defaults. Adding a new fan-out bound here keeps every such
+    /// driver in step (#2584 review).
+    pub fn unbound_fanout(&mut self) {
+        self.set_fanout_cap(usize::MAX);
+        self.set_fanout_byte_budget(super::fanout::UNBOUNDED_FANOUT_BYTE_BUDGET);
+    }
+
+    /// The fan-out bounds the next command runs under: `(recipient cap,
+    /// emitted-bytes budget)` (#2578/#2584). Lets drivers assert they are
+    /// configured as intended.
+    pub fn fanout_bounds(&self) -> (usize, u64) {
+        (self.fanout_cap, self.fanout_byte_budget)
     }
 
     /// Creates an empty engine that mints keys in partition `partition_id`'s
@@ -71,6 +88,8 @@ impl Engine {
             boundary_payloads: BTreeMap::new(),
             gateway_trigger_payloads: BTreeMap::new(),
             pending_timer_fires: VecDeque::new(),
+            pending_signal_delivery: None,
+            conditional_index: None,
             timer_holds: BTreeSet::new(),
             buffer_scan_from: 0,
             pending_lock_releases: Vec::new(),
@@ -88,6 +107,7 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
@@ -260,6 +280,16 @@ impl Engine {
         } else {
             cap.max(1).min(self.fanout_cap_ceiling)
         };
+    }
+
+    /// Sets the emitted-bytes budget the NEXT commands' fan-out chunks are
+    /// sized under (#2584; see
+    /// [`super::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND`]). The Raft apply loop
+    /// sets it from each replicated entry's stamp, so an entry a pre-#2584
+    /// leader wrote replays unbounded (`u64::MAX`) everywhere; tests lower it
+    /// to exercise byte-bounded chunking at small scale.
+    pub fn set_fanout_byte_budget(&mut self, budget: u64) {
+        self.fanout_byte_budget = budget;
     }
 
     /// Test-only: lowers every bounded fan-out cap this engine is later given
@@ -739,6 +769,8 @@ impl Engine {
             boundary_payloads: BTreeMap::new(),
             gateway_trigger_payloads: BTreeMap::new(),
             pending_timer_fires: VecDeque::new(),
+            pending_signal_delivery: None,
+            conditional_index: None,
             timer_holds: BTreeSet::new(),
             buffer_scan_from: 0,
             pending_lock_releases: Vec::new(),
@@ -756,6 +788,7 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
