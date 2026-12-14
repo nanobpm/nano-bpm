@@ -184,7 +184,7 @@ export function uncachedMavenJobs(text) {
   };
   // A version probe (`mvn --version` / `-v` / `-version`) resolves nothing,
   // so it neither needs nor precedes a cache restore (#3109).
-  const isMvn = (l) => /(^\s*|run:\s*|\$\(|[;&|]\s*)mvn\s+(?!(?:--version|-v|-version)(?![\w-]))/.test(l);
+  const isMvn = (l) => /(^\s*|run:\s*|\$\(|[;&|]\s*)mvn\s+(?!\s|(?:--version|-v|-version)(?![\w-]))/.test(l);
   return jobs
     .filter(({ body }) => body.some(isMvn))
     .filter(({ body }) => {
@@ -273,7 +273,7 @@ test('uncachedMavenJobs requires a fallback-restored, failure-saved ~/.m2 per Ma
   const good = restore(true) + '@@' + save('success()', 'm2-x') + save('failure()');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('a', good)}${job('b', good)}`), []);
   // A version probe before the restore (feeding its key) is not a Maven fetch (#3109).
-  for (const probe of ['run: echo "v=$(mvn --version | head -1)"', 'run: mvn -v', 'run: mvn -version'])
+  for (const probe of ['run: echo "v=$(mvn --version | head -1)"', 'run: mvn -v', 'run: mvn -version', 'run: mvn  --version', 'run: mvn \t-v'])
     assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('p', `      - ${probe}\n` + good)}`), [], probe);
   // ...but a real goal before the restore still is, and so is `-verify`-like text.
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('q', '      - run: mvn -B -v-x\n' + good)}`), ['q']);
