@@ -898,7 +898,7 @@ pub fn read_segment(
         path,
         max_record_bytes,
         |_: Tick| std::ops::ControlFlow::Continue(()),
-        |rec| {
+        |_ordinal, rec| {
             on_record(rec);
             std::ops::ControlFlow::Continue(())
         },
@@ -930,11 +930,17 @@ pub enum Tick {
 /// (wall time, lines scanned) of a read over malformed input (#1783), not only
 /// over records that decode. Stopping by `tick` sets
 /// [`ReadReport::stopped_by_tick`].
+///
+/// `on_record` also gets the record's 0-based physical ordinal: its position
+/// among the segment's non-blank lines, counting the corrupt and over-long
+/// ones skipped before it. That is the position the writer appended it at, so
+/// it stays the right index into the manifest's per-batch counts after a
+/// skipped record (#2734).
 pub fn read_segment_until(
     path: &Path,
     max_record_bytes: usize,
     mut tick: impl FnMut(Tick) -> std::ops::ControlFlow<()>,
-    mut on_record: impl FnMut(nanobpmn_read_model::ArchivedInstance) -> std::ops::ControlFlow<()>,
+    mut on_record: impl FnMut(u64, nanobpmn_read_model::ArchivedInstance) -> std::ops::ControlFlow<()>,
 ) -> io::Result<ReadReport> {
     use std::io::BufRead;
     let file = File::open(path)?;
@@ -1002,8 +1008,9 @@ pub fn read_segment_until(
             if !text.is_empty() {
                 match nanobpmn_read_model::decode_archive_record(text) {
                     Ok(rec) => {
+                        let ordinal = report.records.saturating_add(report.corrupt);
                         report.records += 1;
-                        if on_record(rec).is_break() {
+                        if on_record(ordinal, rec).is_break() {
                             break;
                         }
                     }
