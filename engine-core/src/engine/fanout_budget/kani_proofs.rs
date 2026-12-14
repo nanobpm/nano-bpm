@@ -1,7 +1,7 @@
 //! Kani harness for the fan-out kernel (#2578). Run with
 //! `formal/kani/check.sh fanout_chunk_is_bounded_and_progresses`.
 
-use super::{plan_chunk, truncate};
+use super::{admit_recipient, plan_chunk, truncate};
 
 /// For any ascending key set of up to 4 keys and any cursor, watermark and
 /// cap, `plan_chunk` is total, stays in bounds, takes at most `cap` (at least
@@ -111,4 +111,23 @@ fn tick_budget_is_shared_and_bounded() {
         k += 1;
     }
     kani::cover!(sum == budget && g[0] < demand[0] && g[3] > 0);
+}
+
+/// #2584: the byte-bounded admission kernel is total, always admits a
+/// chunk's first recipient (progress), and admits a later one only while the
+/// measured bytes are below the budget — so a chunk's measured output never
+/// exceeds the budget plus its last recipient's. Run with
+/// `formal/kani/check.sh fanout_byte_cap_fits_the_budget`.
+#[kani::proof]
+fn fanout_byte_cap_fits_the_budget() {
+    let spent: u64 = kani::any();
+    let budget: u64 = kani::any();
+    let delivered: usize = kani::any();
+    let admitted = admit_recipient(spent, budget, delivered);
+    if delivered == 0 {
+        assert!(admitted);
+    } else {
+        assert!(admitted == (spent < budget));
+    }
+    kani::cover!(delivered > 0 && !admitted);
 }

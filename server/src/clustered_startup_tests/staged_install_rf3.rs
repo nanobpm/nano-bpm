@@ -609,7 +609,9 @@ async fn rf3_partition_zero_only_restart_keeps_the_staging_latch() {
         replication_factor: 2,
     };
     let mut journal = Journal::in_memory_partition(0);
-    journal.restore_engine_from_snapshot(engine.snapshot());
+    journal
+        .restore_engine_from_snapshot(engine.snapshot())
+        .expect("restore");
     let restarted = build_server_in_memory(vec![journal], topology);
     restarted.peers.fail_node(1).await;
     assert!(!restarted.peers.all_peers_support(F).await, "precondition");
@@ -633,7 +635,7 @@ async fn fill_staged_bytes(nodes: [&ServerImpl; 3], bytes: u64) -> u64 {
                 let mut snap = j.engine().snapshot();
                 let before = snap.state.staged_deployment_install_bytes;
                 snap.state.staged_deployment_install_bytes = bytes;
-                j.restore_engine_from_snapshot(snap);
+                j.restore_engine_from_snapshot(snap).expect("restore");
                 before
             })
             .await;

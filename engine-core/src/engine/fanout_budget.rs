@@ -77,6 +77,18 @@ pub fn plan_chunk(keys: &[u64], cursor: Option<u64>, watermark: Option<u64>, cap
     }
 }
 
+/// Whether a byte-bounded broadcast chunk (#2584) admits its next recipient,
+/// given the journal bytes the command has MEASURABLY emitted so far
+/// (`spent`, every earlier recipient fully drained), the emitted-bytes
+/// `budget`, and how many recipients it has delivered. Admits while the
+/// budget is not yet reached, and always the first recipient so a chain
+/// makes progress (one recipient whose own output exceeds the budget still
+/// goes, alone). A chunk therefore emits at most `budget` plus its last
+/// recipient's output. Total.
+pub fn admit_recipient(spent: u64, budget: u64, delivered: usize) -> bool {
+    delivered == 0 || spent < budget
+}
+
 /// How many of `len` candidates a truncating fan-out processes under `cap`
 /// (zero treated as one, like [`plan_chunk`]). Total.
 pub fn truncate(len: usize, cap: usize) -> usize {
