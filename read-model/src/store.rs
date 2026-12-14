@@ -1865,7 +1865,7 @@ fn retract_history_tree(
     // Every retraction path (the archive-aware export retracts BEFORE it
     // projects the deletion record) first copies the instance's definition
     // onto the open `DELETE` audit entry, which would otherwise lose it (#2815).
-    audit::capture_deleted_instance_definition(conn, key)?;
+    audit::capture_deleted_instance_definition(conn, archived, key)?;
     let walk = if archived {
         "WITH RECURSIVE tree(k) AS ( \
            SELECT ?1 \

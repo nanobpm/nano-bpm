@@ -333,15 +333,35 @@ pub(super) fn restore_audit(conn: &rusqlite::Connection) -> rusqlite::Result<()>
 /// archive-aware export, which retracts before projecting) captures it.
 pub(super) fn capture_deleted_instance_definition(
     conn: &rusqlite::Connection,
+    archived: bool,
     instance_key: Key,
 ) -> rusqlite::Result<()> {
+    // An ended instance may already be evicted to the attached terminal
+    // archive, so its definition is resolved over both stores when attached.
+    let source = if archived {
+        "(SELECT process_definition_key, process_definition_id FROM main.process_instances \
+           WHERE key = ?1 \
+         UNION ALL SELECT process_definition_key, process_definition_id \
+           FROM terminal_archive.process_instances WHERE key = ?1)"
+    } else {
+        "(SELECT process_definition_key, process_definition_id FROM main.process_instances \
+           WHERE key = ?1)"
+    };
+    // Only the open `DELETE PROCESS_INSTANCE` entry for this instance is
+    // filled: an unrelated open entry must never inherit this definition.
     conn.cexecute(
-        "UPDATE audit_logs SET \
-         process_definition_key = COALESCE(process_definition_key, \
-           (SELECT CAST(process_definition_key AS INTEGER) FROM process_instances WHERE key = ?1)), \
-         process_definition_id = COALESCE(process_definition_id, \
-           (SELECT process_definition_id FROM process_instances WHERE key = ?1)) \
-         WHERE remaining > 0 AND (process_instance_key IS NULL OR process_instance_key = ?1)",
+        &format!(
+            "UPDATE main.audit_logs SET \
+             process_definition_key = COALESCE(process_definition_key, \
+               (SELECT CAST(process_definition_key AS INTEGER) FROM {source} \
+                WHERE process_definition_key IS NOT NULL LIMIT 1)), \
+             process_definition_id = COALESCE(process_definition_id, \
+               (SELECT process_definition_id FROM {source} \
+                WHERE process_definition_id IS NOT NULL LIMIT 1)) \
+             WHERE remaining > 0 AND operation_type = 'DELETE' \
+             AND entity_type = 'PROCESS_INSTANCE' \
+             AND (process_instance_key IS NULL OR process_instance_key = ?1)"
+        ),
         params![instance_key as i64],
     )?;
     Ok(())
@@ -921,6 +941,53 @@ mod tests {
         let deleted = engine
             .apply_command_attributed(
                 Command::DeleteProcessInstanceHistory { instance_key: pik },
+                Some(&CallerClaims::user("alice")),
+            )
+            .unwrap();
+        export(&store, &deleted);
+        let rows = store.audit_logs();
+        drop(store);
+        for ext in ["", "sqlite-wal", "sqlite-shm"] {
+            let f = if ext.is_empty() {
+                path.clone()
+            } else {
+                path.with_extension(ext)
+            };
+            std::fs::remove_file(f).ok();
+        }
+        std::fs::remove_file(ReadStore::terminal_archive_path(&path)).ok();
+        let del = rows
+            .iter()
+            .find(|r| r.operation_type == "DELETE")
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert_eq!(del.facts.process_definition_id.as_deref(), Some("p"));
+        assert!(del.facts.process_definition_key.is_some());
+    }
+
+    /// #2815 adversarial review: an ended instance already evicted to the
+    /// terminal archive still lends its definition to the `DELETE` entry.
+    #[test]
+    fn an_archived_history_deletion_keeps_the_delete_definition() {
+        let (mut engine, mut log) = engine_with_task();
+        let mut piks = Vec::new();
+        for _ in 0..2 {
+            let created = engine.apply_command(Command::create_instance("p")).unwrap();
+            let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+            log.extend(created);
+            log.extend(engine.apply_command(Command::cancel_instance(pik)).unwrap());
+            piks.push(pik);
+        }
+        let path = crate::store::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        export(&store, &log);
+        let s = store.prune_terminal_instances(1, 0).unwrap();
+        assert_eq!(s.count, 1);
+        assert!(store.process_instance(piks[0]).is_none(), "evicted");
+        let deleted = engine
+            .apply_command_attributed(
+                Command::DeleteProcessInstanceHistory {
+                    instance_key: piks[0],
+                },
                 Some(&CallerClaims::user("alice")),
             )
             .unwrap();
