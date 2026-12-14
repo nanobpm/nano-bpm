@@ -8,8 +8,9 @@
 // console/public/docs (the gateway-embedded /docs is Nano BPM's own manual).
 //
 // Source resolution (resolveNanoCoderDocs):
-//   - live: GET /repos/nanobpm/nano-coder/releases/latest, then the tag's
-//     tarball, `docs/` extracted (GITHUB_TOKEN used when present);
+//   - live: the latest release tag, then the tag's
+//     tarball, `docs/` extracted — via the github.com releases/latest web
+//     redirect and codeload.github.com, never the REST API quota (#3035);
 //   - fallback: the vendored snapshot website/data/nano-coder-docs/ (+ VERSION),
 //     refreshed by `node website/scripts/update-nano-coder-docs.mjs`, with a
 //     warning. In CI (CI=true) a failed fetch is fatal instead, so a broken
@@ -372,16 +373,10 @@ export function renderNanoCoderDocs({ MarkdownIt, docsDir, version, siteOut }) {
 
 // --- Source resolution -----------------------------------------------------------
 
-function ghHeaders(env) {
-  const h = { Accept: "application/vnd.github+json", "User-Agent": "nanobpm-website-build" };
-  if (env.GITHUB_TOKEN) h.Authorization = `Bearer ${env.GITHUB_TOKEN}`;
-  return h;
-}
-
 /**
- * Describe a non-2xx GitHub API response (#3035): the status, whether a token
- * was sent, the rate-limit headers and GitHub's own `message`, so a CI failure
- * (e.g. a 403) names its cause — rate limit vs. token scope vs. anything else —
+ * Describe an unexpected GitHub response (#3035): the status, whether a token
+ * was sent (the docs fetch never sends one), any rate-limit headers and
+ * GitHub's own `message`, so a CI failure (e.g. a 403) names its cause
  * instead of a bare status code.
  */
 export async function describeGhError(what, res, { authenticated = false } = {}) {
@@ -418,23 +413,37 @@ export async function describeGhError(what, res, { authenticated = false } = {})
   return parts.join("; ");
 }
 
+/** The web (non-API) hosts the docs fetch uses — never the REST API host (#3035). */
+export const RELEASES_LATEST_URL = `https://github.com/${NANO_CODER_REPO}/releases/latest`;
+export const tarballUrl = (tag) => `https://codeload.github.com/${NANO_CODER_REPO}/tar.gz/refs/tags/${encodeURIComponent(tag)}`;
+
+/**
+ * Resolve the latest release tag from the web redirect
+ * `github.com/<repo>/releases/latest` → `/releases/tag/<tag>`. Not the REST
+ * API: the workflow `GITHUB_TOKEN` shares the installation's core quota with
+ * every workflow in the repo, and an exhausted quota 403'd the site build (#3035).
+ */
+export function tagFromLocation(location) {
+  const m = /\/releases\/tag\/([^/?#]+)$/.exec(location ?? "");
+  return m ? decodeURIComponent(m[1]) : null;
+}
+
 /**
  * Fetch `docs/` of nano-coder's latest release into a fresh temp dir.
  * Resolves `{ version, docsDir }` (`docsDir` null when the tag has no docs/);
- * rejects on any network/API failure.
+ * rejects on any network failure. Makes no REST API call (#3035).
  */
-export async function fetchLatestDocs({ env = process.env, fetchImpl = fetch } = {}) {
-  const rel = await fetchImpl(`https://api.github.com/repos/${NANO_CODER_REPO}/releases/latest`, {
-    headers: ghHeaders(env),
-  });
-  const authenticated = Boolean(env.GITHUB_TOKEN);
-  if (!rel.ok) throw new Error(await describeGhError("releases/latest", rel, { authenticated }));
-  const { tag_name: version } = await rel.json();
-  if (!/^v\d/.test(version ?? "")) throw new Error(`unexpected latest release tag ${JSON.stringify(version)}`);
-  const tar = await fetchImpl(`https://api.github.com/repos/${NANO_CODER_REPO}/tarball/${version}`, {
-    headers: ghHeaders(env),
-  });
-  if (!tar.ok) throw new Error(await describeGhError(`tarball ${version}`, tar, { authenticated }));
+export async function fetchLatestDocs({ fetchImpl = fetch } = {}) {
+  const headers = { "User-Agent": "nanobpm-website-build" };
+  const rel = await fetchImpl(RELEASES_LATEST_URL, { headers, redirect: "manual" });
+  if (![301, 302, 303, 307, 308].includes(rel.status)) {
+    throw new Error(await describeGhError("releases/latest", rel, { authenticated: false }));
+  }
+  const location = rel.headers && typeof rel.headers.get === "function" ? rel.headers.get("location") : null;
+  const version = tagFromLocation(location);
+  if (!/^v\d/.test(version ?? "")) throw new Error(`unexpected latest release redirect ${JSON.stringify(location)}`);
+  const tar = await fetchImpl(tarballUrl(version), { headers });
+  if (!tar.ok) throw new Error(await describeGhError(`tarball ${version}`, tar, { authenticated: false }));
   const work = mkdtempSync(join(tmpdir(), "nano-coder-docs-"));
   const src = join(work, "src");
   try {
@@ -477,7 +486,7 @@ export async function resolveNanoCoderDocs({ env = process.env, fetchImpl = fetc
   if (env.NANO_CODER_DOCS_OFFLINE === "1") return fromSnapshot("offline build (NANO_CODER_DOCS_OFFLINE=1)");
   let got;
   try {
-    got = await fetchLatestDocs({ env, fetchImpl });
+    got = await fetchLatestDocs({ fetchImpl });
   } catch (e) {
     if (env.CI === "true") {
       throw new Error(`nano-coder docs: live fetch failed in CI (${e.message}); refusing to deploy a stale or missing /nano-coder/docs/`);
