@@ -42060,9 +42060,6 @@ mod identity_stamp_kernel_tests {
         );
     }
 
-    /// #2803 review: an unset latch read by a new partition-0 leader before
-    /// its read barrier (a committed stamped entry possibly unapplied) is
-    /// unknown, so it refuses rather than permitting an unstamped change.
     /// #2805 mixed-version: a delete is refused 503 while any peer lacks
     /// identity-revision-v1, and the sync is never sent to a legacy peer,
     /// so a delayed unguarded sync cannot resurrect it. Non-removals still
@@ -42100,6 +42097,9 @@ mod identity_stamp_kernel_tests {
         }));
     }
 
+    /// #2803 review: an unset latch read by a new partition-0 leader before
+    /// its read barrier (a committed stamped entry possibly unapplied) is
+    /// unknown, so it refuses rather than permitting an unstamped change.
     #[test]
     fn unset_latch_without_read_barrier_fails_closed() {
         assert_eq!(
