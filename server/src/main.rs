@@ -42120,7 +42120,11 @@ mod identity_stamp_kernel_tests {
             without.len() + identity.len(),
             super::deployment_replication_events_from_state(&state).len()
         );
-        assert!(super::peer_seed_events(&state, true).iter().any(is_identity));
+        assert!(
+            super::peer_seed_events(&state, true)
+                .iter()
+                .any(is_identity)
+        );
     }
 
     #[test]
