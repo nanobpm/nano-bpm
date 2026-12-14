@@ -783,6 +783,18 @@ pub fn tenant_scope_admits(
     }
 }
 
+/// Keeps a present-but-`null` field distinct from an absent one: absent is
+/// `None`, `null` is `Some(None)`. REST rejects an explicit `null` for these
+/// fields, so FALCON must hand it to the REST decoder unchanged rather than
+/// collapse it into "not set" (#2619).
+fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 /// The REST `createProcessInstance` (`ProcessInstanceCreationInstruction`)
 /// fields a `createInstance` frame carries beyond the stream fast-path ones
 /// (#2619). A frame that sets any of them is decoded as the REST request and
@@ -792,30 +804,62 @@ pub fn tenant_scope_admits(
 #[serde(rename_all = "camelCase")]
 pub struct CreateInstanceRestFields {
     /// Business id of the new instance (REST `businessId`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub business_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present_or_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub business_id: Option<Option<String>>,
     /// Caller operation reference stamped on every produced record (REST
     /// `operationReference`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation_reference: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "present_or_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub operation_reference: Option<Option<i64>>,
     /// Definition version for a by-id create (REST `processDefinitionVersion`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub process_definition_version: Option<i32>,
+    #[serde(
+        default,
+        deserialize_with = "present_or_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub process_definition_version: Option<Option<i32>>,
     /// Definition version tag (REST `processDefinitionVersionTag`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub process_definition_version_tag: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present_or_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub process_definition_version_tag: Option<Option<String>>,
     /// Instance tags (REST `tags`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tags: Option<Vec<String>>,
+    #[serde(
+        default,
+        deserialize_with = "present_or_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tags: Option<Option<Vec<String>>>,
     /// Tenant of the new instance (REST `tenantId`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tenant_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present_or_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tenant_id: Option<Option<String>>,
     /// REST `startInstructions`, passed to the REST decoder verbatim.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start_instructions: Option<Vec<Value>>,
+    #[serde(
+        default,
+        deserialize_with = "present_or_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub start_instructions: Option<Option<Vec<Value>>>,
     /// REST `runtimeInstructions`, passed to the REST decoder verbatim.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub runtime_instructions: Option<Vec<Value>>,
+    #[serde(
+        default,
+        deserialize_with = "present_or_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub runtime_instructions: Option<Option<Vec<Value>>>,
 }
 
 impl CreateInstanceRestFields {

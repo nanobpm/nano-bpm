@@ -7572,10 +7572,10 @@ mod subscription_caller_tests {
         let (conn, mut rx) = test_connection(9);
         conn.submission_outstanding.store(16, Ordering::Relaxed);
         let rest = CreateInstanceRestFields {
-            business_id: Some("order-42".into()),
-            operation_reference: Some(7),
-            process_definition_version: Some(1),
-            tags: Some(vec!["team:alpha".into()]),
+            business_id: Some(Some("order-42".into())),
+            operation_reference: Some(Some(7)),
+            process_definition_version: Some(Some(1)),
+            tags: Some(Some(vec!["team:alpha".into()])),
             ..Default::default()
         };
         let frame = |corr: u64, rest: CreateInstanceRestFields| ClientFrame::CreateInstance {
@@ -7631,7 +7631,7 @@ mod subscription_caller_tests {
 
         // Rejected the same way as REST: a version-tag create is a 400.
         let tagged = CreateInstanceRestFields {
-            process_definition_version_tag: Some("v1".into()),
+            process_definition_version_tag: Some(Some("v1".into())),
             ..Default::default()
         };
         let (status, body) = send(frame(2, tagged.clone())).await;
@@ -7647,10 +7647,19 @@ mod subscription_caller_tests {
 
         // A malformed REST field is a 400, not silently ignored.
         let bad = CreateInstanceRestFields {
-            start_instructions: Some(vec![Value::String("not-an-object".into())]),
+            start_instructions: Some(Some(vec![Value::String("not-an-object".into())])),
             ..Default::default()
         };
         let (status, _) = send(frame(3, bad)).await;
+        assert_eq!(status, 400);
+
+        // An explicit null version tag is a 400 as over REST, not a fast-path
+        // create of the latest version (#2619).
+        let null_tag = CreateInstanceRestFields {
+            process_definition_version_tag: Some(None),
+            ..Default::default()
+        };
+        let (status, _) = send(frame(4, null_tag)).await;
         assert_eq!(status, 400);
         assert_eq!(created_events(&path).len(), 2, "nothing else created");
     }
@@ -7677,12 +7686,15 @@ mod subscription_caller_tests {
             panic!("not a create");
         };
         assert!(!rest.is_empty());
-        assert_eq!(rest.business_id.as_deref(), Some("b"));
-        assert_eq!(rest.operation_reference, Some(3));
-        assert_eq!(rest.process_definition_version, Some(2));
-        assert_eq!(rest.process_definition_version_tag.as_deref(), Some("t"));
-        assert_eq!(rest.tenant_id.as_deref(), Some("<default>"));
-        assert_eq!(rest.runtime_instructions, Some(vec![]));
+        assert_eq!(rest.business_id, Some(Some("b".to_string())));
+        assert_eq!(rest.operation_reference, Some(Some(3)));
+        assert_eq!(rest.process_definition_version, Some(Some(2)));
+        assert_eq!(
+            rest.process_definition_version_tag,
+            Some(Some("t".to_string()))
+        );
+        assert_eq!(rest.tenant_id, Some(Some("<default>".to_string())));
+        assert_eq!(rest.runtime_instructions, Some(Some(vec![])));
         let plain: ClientFrame = serde_json::from_value(serde_json::json!({
             "type": "createInstance", "corr": 1, "processDefinitionId": "p"
         }))
@@ -7691,6 +7703,24 @@ mod subscription_caller_tests {
             panic!("not a create");
         };
         assert!(rest.is_empty());
+        // An explicit `null` is preserved (REST rejects it with 400) rather than
+        // collapsed into "absent" and silently taking the fast path (#2619).
+        let nulled: ClientFrame = serde_json::from_value(serde_json::json!({
+            "type": "createInstance", "corr": 1, "processDefinitionId": "p",
+            "processDefinitionVersionTag": null, "businessId": null
+        }))
+        .expect("decode");
+        let ClientFrame::CreateInstance { rest, .. } = nulled else {
+            panic!("not a create");
+        };
+        assert!(!rest.is_empty());
+        assert_eq!(rest.process_definition_version_tag, Some(None));
+        let body = serde_json::to_value(&rest).expect("encode");
+        assert_eq!(body["processDefinitionVersionTag"], Value::Null);
+        assert!(
+            body.as_object()
+                .is_some_and(|m| m.contains_key("businessId"))
+        );
     }
 
     fn test_connection(id: ConnId) -> (Arc<Connection>, mpsc::Receiver<ServerFrame>) {

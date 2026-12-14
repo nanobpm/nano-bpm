@@ -8926,6 +8926,12 @@ impl ServerImpl {
             }
         };
 
+        // The create-forwarding seam (`ForwardCreate`) carries no definition
+        // version, so a version-pinned create must never leave this node: a peer
+        // would resolve it with `by_version = None` and start the LATEST version
+        // (#2619).
+        let placement = placement.pinned_to(by_version);
+
         // ADR-0020 Tier-1: shed if the engine's shared write path (raft-log fsync)
         // is saturated — the global bottleneck that hits every definition at once,
         // which per-definition Tier-2 cannot see. Checked first (cheaper, global).
@@ -30149,8 +30155,13 @@ impl ServerImpl {
     ) -> apis::process_instance::CreateProcessInstanceResponse {
         use apis::process_instance::CreateProcessInstanceResponse as Resp;
 
-        // This node leads nothing right now: forward instead of shedding a 503.
+        // This node leads nothing right now: forward instead of shedding a 503 —
+        // unless the create is version-pinned, which the forward seam cannot
+        // carry (#2619): shed a retryable 503 rather than start the latest version.
         if self.led_partitions().is_empty() {
+            if !CreatePlacement::Cluster.pinned_to(by_version).may_forward() {
+                return version_pinned_unplaceable();
+            }
             return self
                 .forward_rest_create_to_leader(
                     by_id,
@@ -30183,6 +30194,9 @@ impl ServerImpl {
                 // Stale leadership / leads-nothing-now: forward to the current
                 // leader rather than surface a retryable error.
                 Err(e) if Self::create_should_forward(&e) => {
+                    if !CreatePlacement::Cluster.pinned_to(by_version).may_forward() {
+                        return version_pinned_unplaceable();
+                    }
                     return self
                         .forward_rest_create_to_leader(
                             by_id,
@@ -41641,5 +41655,41 @@ impl CreatePlacement {
     /// Whether a create under this policy may be forwarded to a peer.
     pub(crate) fn may_forward(self) -> bool {
         matches!(self, Self::Cluster)
+    }
+
+    /// The placement for a create pinned to `by_version`: a pinned create is
+    /// [`Self::Local`], because the create-forwarding seam carries no version
+    /// and a peer would start the latest version instead (#2619).
+    pub(crate) fn pinned_to(self, by_version: Option<i32>) -> Self {
+        if by_version.is_some() {
+            Self::Local
+        } else {
+            self
+        }
+    }
+}
+
+/// The retryable 503 for a version-pinned create this node cannot commit
+/// locally (it leads no partition): forwarding would drop the version (#2619).
+fn version_pinned_unplaceable() -> apis::process_instance::CreateProcessInstanceResponse {
+    apis::process_instance::CreateProcessInstanceResponse::Status503_TheServiceIsCurrentlyUnavailable(
+        problem(
+            "Service unavailable",
+            503,
+            "this node leads no partition for a version-pinned create; retry".to_string(),
+        ),
+    )
+}
+
+#[cfg(test)]
+mod create_placement_tests {
+    use super::CreatePlacement;
+
+    #[test]
+    fn version_pinned_create_never_forwards() {
+        assert!(!CreatePlacement::Cluster.pinned_to(Some(1)).may_forward());
+        assert!(!CreatePlacement::Local.pinned_to(Some(2)).may_forward());
+        assert!(CreatePlacement::Cluster.pinned_to(None).may_forward());
+        assert!(!CreatePlacement::Local.pinned_to(None).may_forward());
     }
 }
