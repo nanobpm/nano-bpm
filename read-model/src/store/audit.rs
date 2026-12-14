@@ -12,8 +12,8 @@ use rusqlite::{OptionalExtension, params};
 
 use super::{CachedSql, OrCorrupt, ReadStore};
 use crate::audit_log::{
-    AUDIT_FAIL_KEY_BASE, AUDIT_LOG_MAX_ROWS, AuditDescriptor, AuditEntity, AuditFacts, actor_of,
-    audit_descriptor,
+    AUDIT_FAIL_KEY_BASE, AUDIT_LOG_MAX_ROWS, AuditDescriptor, AuditEntity, AuditFacts, AuditOwner,
+    actor_of, audit_descriptor,
 };
 
 /// The tenant every Nano entry belongs to.
@@ -471,7 +471,30 @@ impl ReadStore {
             command.kind(),
             AuditFacts::of_command(command),
             caller,
-            owning_instance,
+            owning_instance.map(AuditOwner::instance),
+            now_ms,
+        )
+    }
+
+    /// [`record_audit_rejection`](Self::record_audit_rejection) with the
+    /// owning instance's definition resolved from ENGINE state at rejection
+    /// time (#2815). The read model trails the engine, so its
+    /// `process_instances` row may not exist yet, may already be deleted, or
+    /// may still name a pre-migration definition; the engine's answer is the
+    /// authoritative one and is recorded on the entry, so later enrichment
+    /// (which only fills absent values) can never replace it.
+    pub fn record_audit_rejection_owned(
+        &self,
+        command: &Command,
+        caller: &CallerClaims,
+        owner: Option<AuditOwner>,
+        now_ms: u64,
+    ) -> bool {
+        self.record_audit_failure(
+            command.kind(),
+            AuditFacts::of_command(command),
+            caller,
+            owner,
             now_ms,
         )
     }
@@ -488,7 +511,7 @@ impl ReadStore {
         command_kind: &str,
         mut facts: AuditFacts,
         caller: &CallerClaims,
-        owning_instance: Option<Key>,
+        owner: Option<AuditOwner>,
         now_ms: u64,
     ) -> bool {
         let Some(d) = audit_descriptor(command_kind) else {
@@ -496,8 +519,21 @@ impl ReadStore {
         };
         // The instance owning a keyed target (resolved by the caller from
         // engine state), so the entry is retained and deleted with it.
-        if facts.process_instance_key.is_none() {
-            facts.process_instance_key = owning_instance.filter(|k| *k != 0);
+        if let Some(owner) = owner.filter(|o| o.instance_key != 0) {
+            if facts.process_instance_key.is_none() {
+                facts.process_instance_key = Some(owner.instance_key);
+            }
+            // The owner's definition names the entry only when the entry is
+            // about that instance and names no definition of its own (a
+            // refused migration names its TARGET definition, #2815).
+            if facts.process_instance_key == Some(owner.instance_key)
+                && facts.process_definition_key.is_none()
+                && facts.process_definition_id.is_none()
+                && let Some((key, id)) = owner.definition
+            {
+                facts.process_definition_key = Some(key);
+                facts.process_definition_id = Some(id);
+            }
         }
         // Same lock order as `export`: the shard write lock serialises this
         // write against the pruner's separate connection.
@@ -771,6 +807,74 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:#?}");
         assert_eq!(rows[0].facts.process_definition_key, Some(target));
         assert_eq!(rows[0].facts.process_definition_id.as_deref(), Some("q"));
+    }
+
+    /// #2815 review: audit metadata survives a history deletion and a late
+    /// export. A `FAIL` entry recorded (with the engine-resolved owner) before
+    /// its instance is exported keeps that definition and its caller once the
+    /// instance row arrives; the `DELETE PROCESS_INSTANCE` entry takes its
+    /// definition from the instance row its own deletion removes. (A history
+    /// deletion removes the instance's earlier entries with it, by design.)
+    #[test]
+    fn audit_metadata_survives_a_late_export_and_a_history_deletion() {
+        let def = ProcessBuilder::new("d")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let mut log = engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let dk = log
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap();
+        let created = engine.apply_command(Command::create_instance("d")).unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        log.extend(created);
+        let store = ReadStore::open(None).unwrap();
+        // Refused while the read model has not exported the instance yet.
+        let owner = super::AuditOwner {
+            instance_key: pik,
+            definition: Some((dk, "d".to_string())),
+        };
+        assert!(store.record_audit_rejection_owned(
+            &Command::cancel_instance(pik),
+            &CallerClaims::user("bob"),
+            Some(owner),
+            1
+        ));
+        export(&store, &log);
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].result, "FAIL");
+        assert_eq!(rows[0].actor_id.as_deref(), Some("bob"));
+        assert_eq!(rows[0].facts.process_definition_key, Some(dk));
+        assert_eq!(rows[0].facts.process_definition_id.as_deref(), Some("d"));
+        let deleted = engine
+            .apply_command_attributed(
+                Command::DeleteProcessInstanceHistory { instance_key: pik },
+                Some(&CallerClaims::user("alice")),
+            )
+            .unwrap();
+        export(&store, &deleted);
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        let r = &rows[0];
+        assert_eq!(
+            (r.operation_type.as_str(), r.result.as_str()),
+            ("DELETE", "SUCCESS")
+        );
+        assert_eq!(r.actor_id.as_deref(), Some("alice"));
+        assert_eq!(r.facts.process_instance_key, Some(pik));
+        assert_eq!(r.facts.process_definition_key, Some(dk));
+        assert_eq!(r.facts.process_definition_id.as_deref(), Some("d"));
     }
 
     #[test]

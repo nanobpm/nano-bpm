@@ -23313,6 +23313,9 @@ impl ServerImpl {
                     // permanent size refusal, audited once, here.
                     if let Some(need) = crate::raft::oversized_replicated_command(
                         &command,
+                        // Sized with the caller the propose replicates, so the
+                        // preflight matches admission (#2815).
+                        nano_server_raft::caller::current(),
                         crate::raft::replicated_command_limit_bytes(),
                     ) {
                         owner.audit_gateway_deploy_rejection();

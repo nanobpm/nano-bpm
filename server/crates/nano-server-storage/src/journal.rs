@@ -1641,14 +1641,14 @@ struct AuditedRejection<'c> {
     command: Command,
     caller: &'c nanobpmn_engine_core::CallerClaims,
     store: Arc<nanobpmn_read_model::ReadStore>,
-    owner: Option<Key>,
+    owner: Option<nanobpmn_read_model::audit_log::AuditOwner>,
 }
 
 impl AuditedRejection<'_> {
     /// Writes the `FAIL` entry (best-effort, like every audit write).
     fn record(self, now: u64) {
         self.store
-            .record_audit_rejection(&self.command, self.caller, self.owner, now);
+            .record_audit_rejection_owned(&self.command, self.caller, self.owner, now);
     }
 }
 
@@ -5035,8 +5035,28 @@ impl Journal {
             (Some(caller), Some(store))
                 if nanobpmn_read_model::audit_log::audit_descriptor(command.kind()).is_some() =>
             {
+                // The instance the entry is about: the owner of the command's
+                // keyed target, else the instance the command itself names
+                // (a cancel, suspension, ...). Its definition is read from the
+                // engine NOW: the read model trails it, so its instance row
+                // may be missing, deleted, or still pre-migration (#2815).
+                let owner = self
+                    .engine
+                    .command_target_instance(command)
+                    .or_else(|| {
+                        nanobpmn_read_model::audit_log::AuditFacts::of_command(command)
+                            .process_instance_key
+                    })
+                    .map(|key| nanobpmn_read_model::audit_log::AuditOwner {
+                        instance_key: key,
+                        definition: self
+                            .engine
+                            .instance(key)
+                            .filter(|i| i.process_definition_key != 0)
+                            .map(|i| (i.process_definition_key, i.process_id.clone())),
+                    });
                 Some(AuditedRejection {
-                    owner: self.engine.command_target_instance(command),
+                    owner,
                     command: command.clone(),
                     caller,
                     store: Arc::clone(store),
@@ -7780,6 +7800,86 @@ mod tests {
             .collect();
         keys.sort_unstable();
         assert_eq!(keys, vec![4242, 4243]);
+    }
+
+    /// #2815 review: a rejected command's `FAIL` entry names the definition
+    /// its instance is on in the ENGINE when refused, attributed to the
+    /// refusing caller, whatever the trailing read model holds: here its
+    /// instance row is exported but still pre-migration, and the migration is
+    /// exported only after the rejection.
+    #[test]
+    fn a_rejection_names_the_engine_definition_despite_a_delayed_migration_export() {
+        use nanobpmn_engine_core::{CallerClaims, ProcessBuilder};
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(None).unwrap());
+        let mut journal = Journal::in_memory();
+        journal.set_audit_store(Arc::clone(&store));
+        let mut deploy = |id: &str| {
+            let def = ProcessBuilder::new(id)
+                .start_event("s")
+                .service_task("t", "w")
+                .end_event("e")
+                .connect("s", "t")
+                .connect("t", "e")
+                .build()
+                .unwrap();
+            let (events, _) = journal
+                .apply_command_at(Command::DeployProcess(def), 1)
+                .unwrap();
+            let key = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::ProcessDeployed {
+                        process_definition_key,
+                        ..
+                    } => Some(*process_definition_key),
+                    _ => None,
+                })
+                .unwrap();
+            (events.to_vec(), key)
+        };
+        let (mut early, _) = deploy("p");
+        let (more, target) = deploy("q");
+        early.extend(more.iter().cloned());
+        let (created, _) = journal
+            .apply_command_at(Command::create_instance("p"), 2)
+            .unwrap();
+        early.extend(created.iter().cloned());
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        let job = created
+            .iter()
+            .find_map(|e| match e {
+                Event::JobCreated { job_key, .. } => Some(*job_key),
+                _ => None,
+            })
+            .unwrap();
+        // The read model has the instance on `p` ...
+        store.export(&early.iter().collect::<Vec<_>>()).unwrap();
+        // ... while the engine migrates it to `q`, not yet exported.
+        let (migrated, _) = journal
+            .apply_command_at(
+                Command::migrate_instance(pik, target, vec![("t".into(), "t".into())]),
+                3,
+            )
+            .unwrap();
+        let bob = Some(Arc::new(CallerClaims::user("bob")));
+        crate::caller_scope::run_as(bob, || {
+            assert!(
+                journal
+                    .apply_command_at(Command::update_job_retries(job, -1), 4)
+                    .is_err()
+            );
+        });
+        store.export(&migrated.iter().collect::<Vec<_>>()).unwrap();
+        let fails: Vec<_> = store
+            .audit_logs()
+            .into_iter()
+            .filter(|r| r.result == "FAIL")
+            .collect();
+        assert_eq!(fails.len(), 1, "{fails:#?}");
+        assert_eq!(fails[0].facts.process_instance_key, Some(pik));
+        assert_eq!(fails[0].facts.process_definition_key, Some(target));
+        assert_eq!(fails[0].facts.process_definition_id.as_deref(), Some("q"));
+        assert_eq!(fails[0].actor_id.as_deref(), Some("bob"), "{fails:#?}");
     }
 
     /// #1582: a journal whose writer thread is gone reports non-durable on

@@ -4985,9 +4985,18 @@ pub fn oversized_install_record(
 /// exceeds `limit` (#2815): such a command could never be proposed, so the
 /// caller refuses it as a permanent size refusal BEFORE proposing instead of
 /// surfacing the batcher's untyped (retryable-looking) propose error. Sized
-/// with the widest timestamp, so it never under-measures the real proposal.
-pub fn oversized_replicated_command(command: &Command, limit: u64) -> Option<u64> {
-    let need = submission_bytes(&ReplicatedCommand::new(command.clone(), u64::MAX));
+/// with the widest timestamp and the authenticated `caller` the propose will
+/// replicate next to it ([`ReplicatedCommand::caller`]), so it never
+/// under-measures the real proposal: an attributed command near the limit is
+/// refused here, not by admission.
+pub fn oversized_replicated_command(
+    command: &Command,
+    caller: Option<nanobpmn_engine_core::CallerClaims>,
+    limit: u64,
+) -> Option<u64> {
+    let mut item = ReplicatedCommand::new(command.clone(), u64::MAX);
+    item.caller = caller;
+    let need = submission_bytes(&item);
     (need > limit).then_some(need)
 }
 
@@ -7387,13 +7396,44 @@ mod tests {
     fn oversized_replicated_command_matches_admission() {
         let command = Command::DeployBundle(nanobpmn_engine_core::DeploymentBundle::default());
         let need = submission_bytes(&ReplicatedCommand::new(command.clone(), u64::MAX));
-        assert_eq!(oversized_replicated_command(&command, need), None);
-        assert_eq!(oversized_replicated_command(&command, need - 1), Some(need));
+        assert_eq!(oversized_replicated_command(&command, None, need), None);
+        assert_eq!(
+            oversized_replicated_command(&command, None, need - 1),
+            Some(need)
+        );
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         let mut subs = Vec::new();
         let item = ReplicatedCommand::new(command, u64::MAX);
         assert_eq!(
             admit_submission(Submission { item, resp: tx }, need - 1, &mut subs),
+            0
+        );
+        assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Other(_)))));
+    }
+
+    /// #2815 review: the preflight sizes the AUTHENTICATED caller the propose
+    /// replicates, so an attributed command admission would reject (its caller
+    /// pushes it over the limit) is refused by the preflight too.
+    #[test]
+    fn oversized_replicated_command_counts_the_caller_like_admission() {
+        let command = Command::DeployBundle(nanobpmn_engine_core::DeploymentBundle::default());
+        let caller = nanobpmn_engine_core::CallerClaims::user("alice");
+        let bare = submission_bytes(&ReplicatedCommand::new(command.clone(), u64::MAX));
+        let mut item = ReplicatedCommand::new(command.clone(), u64::MAX);
+        item.caller = Some(caller.clone());
+        let need = submission_bytes(&item);
+        assert!(need > bare, "the caller is replicated, so it is sized");
+        // A limit the unattributed command fits but the attributed one does not.
+        let limit = need - 1;
+        assert_eq!(oversized_replicated_command(&command, None, limit), None);
+        assert_eq!(
+            oversized_replicated_command(&command, Some(caller), limit),
+            Some(need)
+        );
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut subs = Vec::new();
+        assert_eq!(
+            admit_submission(Submission { item, resp: tx }, limit, &mut subs),
             0
         );
         assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Other(_)))));

@@ -176,6 +176,25 @@ pub fn actor_of(caller: &CallerClaims) -> (&'static str, Option<String>) {
     }
 }
 
+/// The instance owning a refused command's target, resolved from engine
+/// state when the command is refused (#2815), with that instance's process
+/// definition `(key, BPMN process id)` at that moment, when known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditOwner {
+    pub instance_key: Key,
+    pub definition: Option<(Key, String)>,
+}
+
+impl AuditOwner {
+    /// An owner whose definition is not known.
+    pub fn instance(instance_key: Key) -> Self {
+        Self {
+            instance_key,
+            definition: None,
+        }
+    }
+}
+
 /// The keys one record (or one rejected command) contributes to its audit
 /// entry. Every field is optional; an entry is the first-wins merge of the
 /// facts of its command's records, so the record that names a key first (the
