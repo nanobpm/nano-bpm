@@ -5441,7 +5441,7 @@ pub fn project_config_put(name: &str, mut cfg: projects::ProjectConfig) -> ApiRe
     let Some(stored) = projects::read_config(name) else {
         return Err((StatusCode::NOT_FOUND, "no such project".to_string()));
     };
-    projects::restore_redacted_secrets(&mut cfg, &stored);
+    projects::restore_redacted_secrets(&mut cfg, &stored).map_err(|e| (StatusCode::CONFLICT, e))?;
     cfg.name = name.to_string();
     cfg.updated_ms = now_ms_proj();
     match projects::write_config(name, &cfg) {

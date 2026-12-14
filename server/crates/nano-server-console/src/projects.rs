@@ -1167,11 +1167,15 @@ fn redacted_config_with_prefix(cfg: &ProjectConfig, prefix: &str) -> ProjectConf
 /// view of the stored value (e.g. `***`, or a URL with `***` userinfo) means
 /// "keep the stored value", so a GET → edit → PUT round trip is lossless.
 /// A new value replaces it; a key absent from `incoming` is deleted.
+///
+/// Fails closed: any other value still carrying the placeholder (a redacted
+/// view of a stored value that changed since the client read it) is a stale
+/// edit and is refused with an error, never persisted as literal `***`.
 fn merge_env_write_only(
     incoming: &mut std::collections::BTreeMap<String, String>,
     stored: Option<&std::collections::BTreeMap<String, String>>,
     prefix: &str,
-) {
+) -> Result<(), String> {
     use nano_server_runtime::secret_env::REDACTED;
     let mut drop = Vec::new();
     for (k, v) in incoming.iter_mut() {
@@ -1179,27 +1183,38 @@ fn merge_env_write_only(
             Some(old) if *v == redact_env_value(k, old, prefix) => v.clone_from(old),
             // A placeholder for a key with no stored value is not a value.
             None if v == REDACTED => drop.push(k.clone()),
+            _ if v.contains(REDACTED) => {
+                return Err(format!(
+                    "env `{k}` carries a redacted placeholder that no longer matches the \
+                     stored value (changed since it was read); reload the config and retry"
+                ));
+            }
             _ => {}
         }
     }
     for k in drop {
         incoming.remove(&k);
     }
+    Ok(())
 }
 
 /// Restores write-only secret values in a config submitted by the console
 /// from the `stored` config (#3085); see [`merge_env_write_only`]. Run-config
 /// envs are matched by run-config id.
-pub fn restore_redacted_secrets(incoming: &mut ProjectConfig, stored: &ProjectConfig) {
-    restore_redacted_secrets_with_prefix(incoming, stored, &redaction_secret_prefix());
+/// Errors when a submitted value still carries a stale redacted placeholder.
+pub fn restore_redacted_secrets(
+    incoming: &mut ProjectConfig,
+    stored: &ProjectConfig,
+) -> Result<(), String> {
+    restore_redacted_secrets_with_prefix(incoming, stored, &redaction_secret_prefix())
 }
 
 fn restore_redacted_secrets_with_prefix(
     incoming: &mut ProjectConfig,
     stored: &ProjectConfig,
     prefix: &str,
-) {
-    merge_env_write_only(&mut incoming.env, Some(&stored.env), prefix);
+) -> Result<(), String> {
+    merge_env_write_only(&mut incoming.env, Some(&stored.env), prefix)?;
     if let Some(tc) = incoming.toolchain.as_mut() {
         for rc in &mut tc.run_configs {
             let old = stored
@@ -1207,9 +1222,10 @@ fn restore_redacted_secrets_with_prefix(
                 .as_ref()
                 .and_then(|t| t.run_configs.iter().find(|o| o.id == rc.id))
                 .map(|o| &o.env);
-            merge_env_write_only(&mut rc.env, old, prefix);
+            merge_env_write_only(&mut rc.env, old, prefix)?;
         }
     }
+    Ok(())
 }
 
 /// True when `path` — after resolving symlinks in its deepest existing
@@ -9631,6 +9647,33 @@ impl ProjectSupervisor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stale_redacted_env_value_is_refused_not_persisted() {
+        use std::collections::BTreeMap;
+        let prefix = "NANO_SECRET_";
+        // Client read `https://alice:pw@gw.test/v1` (shown as `***` userinfo);
+        // another client then rotated it to a different URL.
+        let read = BTreeMap::from([("GW".to_string(), "https://alice:pw@gw.test/v1".to_string())]);
+        let shown = redact_env_value("GW", &read["GW"], prefix);
+        assert!(shown.contains("***"));
+        let stored = BTreeMap::from([(
+            "GW".to_string(),
+            "https://bob:rotated@gw.test/v2".to_string(),
+        )]);
+        let mut incoming = BTreeMap::from([("GW".to_string(), shown.clone())]);
+        assert!(merge_env_write_only(&mut incoming, Some(&stored), prefix).is_err());
+        // Same for a stale placeholder against a removed key in a run config.
+        let mut incoming = BTreeMap::from([("GW".to_string(), shown)]);
+        assert!(merge_env_write_only(&mut incoming, None, prefix).is_err());
+        // An unchanged echo is still restored losslessly.
+        let mut incoming = BTreeMap::from([(
+            "GW".to_string(),
+            redact_env_value("GW", &stored["GW"], prefix),
+        )]);
+        merge_env_write_only(&mut incoming, Some(&stored), prefix).unwrap();
+        assert_eq!(incoming, stored);
+    }
+
     use std::sync::MutexGuard;
     use std::sync::atomic::{AtomicU64, Ordering as AOrd};
 
