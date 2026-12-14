@@ -4770,6 +4770,33 @@ impl ReadStore {
         Ok(pending || start_pending)
     }
 
+    /// Restores the process definitions an adopted snapshot retains (#2589
+    /// review), and nothing else: no deletions, tombstones or runtime rows.
+    /// Boot calls it before replaying the journal interval below an adoption's
+    /// fence, so an event in that interval referencing a snapshot-only
+    /// deployment (a migration to it, an instance of it) finds its target
+    /// definition even when the shard was reset since the adoption.
+    pub fn restore_definition_prerequisites(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> rusqlite::Result<()> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        project_process_definitions(&tx, state)?;
+        // #2589 review: a version deleted later in the replayed interval
+        // survives only in the deletion archive, yet a migration earlier in
+        // that interval still targets it. Restore it too -- unless this shard
+        // already projected its deletion -- and let the interval's own
+        // `ResourceDeleted` (or the adoption's reconcile) remove it again.
+        for deployed in state.deleted_resource_archive.processes.values() {
+            if !is_resource_tombstoned(&tx, deployed.key)? {
+                project_process_definition(&tx, state, deployed)?;
+            }
+        }
+        tx.commit()
+    }
+
     /// Rebuilds this (reset) shard's rows from a boot engine [`State`] snapshot,
     /// WITHOUT advancing `exported_position` — the caller then plants the cursor
     /// at the absolute event count this `State` already reflects (typically
@@ -4789,6 +4816,64 @@ impl ReadStore {
         project_engine_state(&tx, state, now_ms())?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Reconciles this LIVE shard with an engine [`State`] adopted from a
+    /// leader's Raft snapshot at runtime (#2589), WITHOUT resetting it and
+    /// without moving `exported_position`. Unlike the destructive boot reseed
+    /// ([`ReadStore::reset_for_reseed`] + [`ReadStore::seed_from_engine_state`]),
+    /// it keeps every event-derived row and field the snapshot cannot rebuild:
+    /// completed element instances, job `last_update_ms`/`end_ms`, the terminal
+    /// history. The snapshot's rows are upserted on top (the same
+    /// non-clobbering upserts the boot reseed uses), then every instance the
+    /// snapshot retains is aligned with it: its instance state, and its
+    /// element-instance and job rows the snapshot no longer holds open are
+    /// closed. Instances the snapshot does not hold are left to the orphan
+    /// reconciliation sweep, which alone knows the cold-spilled live set.
+    ///
+    /// One transaction: a failure leaves the shard (and its cursor) untouched,
+    /// so a retry starts from the same state. Returns the net change in Active
+    /// process-instance rows, for the in-flight backpressure gauge.
+    pub fn reconcile_from_engine_state(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> rusqlite::Result<i64> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let active = instance_state_code(ProcessInstanceState::Active);
+        let count_active = |c: &Connection| {
+            c.query_row(
+                "SELECT COUNT(*) FROM process_instances WHERE state = ?1",
+                params![active],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        let before = count_active(&conn)?;
+        let now = now_ms();
+        let tx = conn.transaction()?;
+        // Snapshot-owned derived rows of retained instances are cleared first
+        // and rebuilt by the seed from the adopted state: a flag or wait the
+        // snapshot settled must not survive (#2589 review).
+        clear_snapshot_owned_rows(&tx, state)?;
+        refresh_instance_business_ids(&tx, state)?;
+        project_engine_state(&tx, state, now)?;
+        reconcile_retained_instances(&tx, state, now)?;
+        // Deletions the adopted state applied, unconditionally: the
+        // schema-upgrade gate of `reconcile_engine_deletions` does not apply
+        // to a runtime adoption (#2589 review).
+        // The tombstones too, in this same transaction, so a runtime caller
+        // never needs a second, separately failing `reconcile_engine_deletions`
+        // transaction whose retry would lose the gauge delta. (Its boot-only
+        // schema-upgrade flag stays with that method.)
+        for (key, kind) in &state.deleted_resources {
+            project_resource_deleted(&tx, *key, *kind)?;
+        }
+        insert_deletion_tombstones(&tx, state)?;
+        tx.commit()?;
+        let after = count_active(&conn)?;
+        // #2836: republish the scrape snapshot after the Active rows moved.
+        self.count_active_on(&conn);
+        Ok(after.saturating_sub(before))
     }
 
     /// Raises every job row's durable replay floor (#1347) to the current
@@ -7316,6 +7401,57 @@ fn rekey_variables_inner(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch("DROP TABLE __variables_rekey;")
 }
 
+/// The deployed identity `(process_definition_key, version)` a snapshot
+/// instance is projected with: the version it is PINNED to — live, or deleted
+/// with `deleteHistory: false` (#1954), surviving only in the deletion
+/// archive — falling back to the latest version on record only for a legacy
+/// instance pinned to none. Shared by the seed and the #2589 reconcile.
+fn instance_identity(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    inst: &nanobpmn_engine_core::ProcessInstance,
+) -> rusqlite::Result<(String, i32)> {
+    let pinned = (inst.process_definition_key != 0)
+        .then(|| {
+            state
+                .process_by_key(inst.process_definition_key)
+                .or_else(|| {
+                    state
+                        .deleted_resource_archive
+                        .processes
+                        .get(&inst.process_definition_key)
+                })
+        })
+        .flatten();
+    if let Some(deployed) = pinned {
+        return Ok((deployed.key.to_string(), deployed.version));
+    }
+    Ok(tx
+        .cquery_row(
+            "SELECT key, version FROM process_definitions WHERE process_id = ?1 \
+             ORDER BY version DESC LIMIT 1",
+            params![inst.process_id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i32>(1)?)),
+        )
+        .optional()?
+        .map(|(k, v)| (k.to_string(), v))
+        .unwrap_or_else(|| ("-1".to_string(), 0)))
+}
+
+/// Whether a snapshot message subscription is a LIVE wait the read model
+/// shows (the single predicate of the seed and the #2589 reconcile). A settled
+/// subscription is not, except an ack-paced one still awaiting its ack
+/// (#1949); a CANCELED one never is.
+fn is_live_message_wait(sub: &nanobpmn_engine_core::MessageSubscription) -> bool {
+    is_tracked_message_wait(sub.element_instance_key, &sub.kind)
+        && match sub.state {
+            nanobpmn_engine_core::MessageSubscriptionState::Open
+            | nanobpmn_engine_core::MessageSubscriptionState::Opening => true,
+            nanobpmn_engine_core::MessageSubscriptionState::Canceled => false,
+            _ => sub.awaiting_ack.is_some(),
+        }
+}
+
 /// The process-definition identity (`process_definition_id`,
 /// `process_definition_key`) carried by an instance row, used to denormalize
 /// jobs and incidents onto their owning definition. Defaults to empty values
@@ -7492,32 +7628,378 @@ fn publish_staged_install(
     Ok(delta)
 }
 
-fn project_engine_state(
+/// Clears the derived rows of every instance `state` retains that the seed
+/// rebuilds wholesale from the adopted state (#2589 review): the incident flags
+/// and the timer/signal/conditional waits.
+fn clear_snapshot_owned_rows(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<()> {
+    for inst in state.instances.values() {
+        let key = inst.key as i64;
+        // Incident flags: re-raised by the seed for the adopted ACTIVE
+        // incidents only.
+        tx.cexecute(
+            "UPDATE process_instances SET has_incident = 0 WHERE key = ?1",
+            params![key],
+        )?;
+        tx.cexecute(
+            "UPDATE element_instances SET has_incident = 0, incident_key = NULL \
+             WHERE instance_key = ?1 AND has_incident != 0",
+            params![key],
+        )?;
+        // Timer/signal/conditional waits are wholly snapshot-derived: the
+        // seed reinserts the adopted state's live ones.
+        tx.cexecute(
+            "DELETE FROM event_waits WHERE instance_key = ?1",
+            params![key],
+        )?;
+    }
+    Ok(())
+}
+
+/// Aligns the rows of every instance `state` retains with it (#2589, the live
+/// reconciliation half of [`ReadStore::reconcile_from_engine_state`]). Only
+/// rows the snapshot proves stale are touched: the instance's state when it
+/// differs, its Active element instances the snapshot no longer holds open, and
+/// its unfinished jobs the snapshot no longer holds. Rows already closed keep
+/// their event-derived history.
+fn reconcile_retained_instances(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
     now_ms: u64,
 ) -> rusqlite::Result<()> {
-    // 0) Deletion tombstones (#2278), so a deploy record replayed after the
-    //    reseed cannot resurrect a version the engine already deleted.
-    insert_deletion_tombstones(tx, state)?;
-    // 0b) A marker-published unit still staging (#2423): its records project
-    //     on the commit marker the journal tail may still carry. The snapshot's
-    //     buffer is the whole unit, so it REPLACES any rows this store already
-    //     staged from earlier batches: keeping them would collide with the
-    //     snapshot's `(unit, seq, idx)` keys (silently ignored) and project the
-    //     earlier batches twice. Cleared even when not marked, so stale rows
-    //     never survive a reseed.
-    tx.cexecute("DELETE FROM staged_deployment_install", [])?;
-    if state.staged_deployment_install_marked {
-        stage_install_records(
-            tx,
-            state.staged_deployment_install_unit,
-            state.staged_deployment_install_seq,
-            &state.staged_deployment_install,
+    let active_el = element_instance_state_code(ElementInstanceState::Active);
+    let canceled = job_state_code(JobState::Canceled);
+    let completed_job = job_state_code(JobState::Completed);
+    for inst in state.instances.values() {
+        let code = instance_state_code(inst.state);
+        tx.cexecute(
+            "UPDATE process_instances SET state = ?2 WHERE key = ?1 AND state != ?2",
+            params![inst.key as i64, code],
+        )?;
+        reconcile_instance_fields(tx, state, inst)?;
+        // An element the snapshot no longer holds open ended on the leader:
+        // a completed instance's elements completed, otherwise they were
+        // interrupted (the snapshot cannot tell which, so Terminated).
+        let closed = if inst.state == ProcessInstanceState::Completed {
+            ElementInstanceState::Completed
+        } else {
+            ElementInstanceState::Terminated
+        };
+        let open: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT element_instance_key FROM element_instances \
+                 WHERE instance_key = ?1 AND state = ?2",
+            )?;
+            let rows =
+                stmt.query_map(params![inst.key as i64, active_el], |r| r.get::<_, i64>(0))?;
+            rows.collect::<rusqlite::Result<Vec<i64>>>()?
+        };
+        for eik in open {
+            let key = eik as Key;
+            if inst.active.contains_key(&key) && !inst.parked_joins.contains(&key) {
+                continue;
+            }
+            tx.cexecute(
+                "UPDATE element_instances SET state = ?2, \
+                 end_date_ms = COALESCE(end_date_ms, ?3) \
+                 WHERE element_instance_key = ?1 AND state = ?4",
+                params![
+                    eik,
+                    element_instance_state_code(closed),
+                    now_ms as i64,
+                    active_el
+                ],
+            )?;
+        }
+        let live_jobs: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT key FROM jobs WHERE instance_key = ?1 AND end_ms IS NULL \
+                 AND state NOT IN (?2, ?3)",
+            )?;
+            let rows = stmt.query_map(params![inst.key as i64, canceled, completed_job], |r| {
+                r.get::<_, i64>(0)
+            })?;
+            rows.collect::<rusqlite::Result<Vec<i64>>>()?
+        };
+        for job in live_jobs {
+            if state.jobs.contains_key(&(job as Key)) {
+                continue;
+            }
+            tx.cexecute(
+                "UPDATE jobs SET state = ?2, end_ms = ?3, worker = NULL, \
+                 has_failed_with_retries_left = 0, \
+                 last_update_ms = MAX(COALESCE(last_update_ms, 0), ?3) WHERE key = ?1",
+                params![job, canceled, now_ms as i64],
+            )?;
+        }
+    }
+    reconcile_mapped_element_ids(tx, state)?;
+    reconcile_user_tasks(tx, state)?;
+    reconcile_incidents_and_message_waits(tx, state)
+}
+
+/// Aligns element ids a snapshot-only migration remapped (#2589 review): the
+/// seed's conflict arms keep an existing row's `element_id`, so an element,
+/// job, user task or incident that a migration moved from `oldTask` to
+/// `newTask` would keep naming `oldTask`. Each row the snapshot still holds is
+/// matched by its stable key and takes the snapshot's element id; an active
+/// element row also re-resolves its name and type against the instance's
+/// (already re-homed) definition. Completed element history is not in the
+/// snapshot's active set and keeps the id it ran under. Jobs, user tasks and
+/// incidents follow the engine applier, which re-points every such row the
+/// instance owns regardless of state, and take the definition identity (and
+/// a user task its definition version) of the instance row, already re-homed,
+/// with the new id: a row that went terminal before the adoption is skipped by
+/// the instance-level re-home, so it must not pair the target element id with
+/// the source definition.
+fn reconcile_mapped_element_ids(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<()> {
+    let active_el = element_instance_state_code(ElementInstanceState::Active);
+    for inst in state.instances.values() {
+        for (eik, element_id) in &inst.active {
+            tx.cexecute(
+                "UPDATE element_instances SET element_id = ?2, \
+                 element_type = COALESCE((SELECT d.element_type FROM definition_elements d \
+                     JOIN process_instances p ON p.key = element_instances.instance_key \
+                     WHERE d.process_definition_key = CAST(p.process_definition_key AS INTEGER) \
+                     AND d.element_id = ?2), element_type), \
+                 element_name = (SELECT d.element_name FROM definition_elements d \
+                     JOIN process_instances p ON p.key = element_instances.instance_key \
+                     WHERE d.process_definition_key = CAST(p.process_definition_key AS INTEGER) \
+                     AND d.element_id = ?2) \
+                 WHERE element_instance_key = ?1 AND state = ?3",
+                params![*eik as i64, element_id.as_str(), active_el],
+            )?;
+        }
+    }
+    for job in state.jobs.values() {
+        tx.cexecute(
+            "UPDATE jobs SET element_id = ?2, process_definition_id = COALESCE((SELECT p.process_definition_id FROM process_instances p \
+                 WHERE p.key = jobs.instance_key), process_definition_id), \
+             process_definition_key = COALESCE((SELECT p.process_definition_key FROM process_instances p \
+                 WHERE p.key = jobs.instance_key), process_definition_key) \
+             WHERE key = ?1 AND element_id != ?2",
+            params![job.key as i64, job.element_id.as_str()],
         )?;
     }
-    // 1) Process definitions + their element metadata. `state.process_versions`
-    //    retains EVERY deployed version keyed by process-definition key, while
+    for task in state.user_tasks.values() {
+        tx.cexecute(
+            "UPDATE user_tasks SET element_id = ?2, process_definition_id = COALESCE((SELECT p.process_definition_id FROM process_instances p \
+                 WHERE p.key = user_tasks.instance_key), process_definition_id), \
+             process_definition_key = COALESCE((SELECT p.process_definition_key FROM process_instances p \
+                 WHERE p.key = user_tasks.instance_key), process_definition_key), process_definition_version = COALESCE((SELECT p.version FROM process_instances p WHERE p.key = user_tasks.instance_key), process_definition_version) \
+             WHERE key = ?1 AND element_id != ?2",
+            params![task.key as i64, task.element_id.as_str()],
+        )?;
+    }
+    for incident in state.incidents.values() {
+        tx.cexecute(
+            "UPDATE incidents SET element_id = ?2, process_definition_id = COALESCE((SELECT p.process_definition_id FROM process_instances p \
+                 WHERE p.key = incidents.instance_key), process_definition_id), \
+             process_definition_key = COALESCE((SELECT p.process_definition_key FROM process_instances p \
+                 WHERE p.key = incidents.instance_key), process_definition_key) \
+             WHERE key = ?1 AND element_id != ?2",
+            params![incident.key as i64, incident.element_id.as_str()],
+        )?;
+    }
+    Ok(())
+}
+
+/// Applies a business id the adopted snapshot assigned to an existing
+/// instance row (#2589 review), exactly as `ProcessInstanceBusinessIdAssigned`
+/// projects it. Runs before the seed so snapshot-only jobs and user tasks,
+/// which copy the instance row's `business_id`, inherit the new one. A
+/// snapshot without a business id leaves the row alone (ids are only ever
+/// assigned, never cleared).
+fn refresh_instance_business_ids(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<()> {
+    for inst in state.instances.values() {
+        if let Some(id) = inst.business_id.as_deref() {
+            tx.cexecute(
+                "UPDATE process_instances SET business_id = ?2 \
+                 WHERE key = ?1 AND business_id IS NOT ?2",
+                params![inst.key as i64, id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Aligns the snapshot-owned identity of a retained instance (#2589 review):
+/// a snapshot-only migration moves it (and its live rows) to the new
+/// definition, and a snapshot-only suspend/resume moves `suspended_date_ms`.
+/// Settled rows keep the identity they completed under.
+fn reconcile_instance_fields(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    inst: &nanobpmn_engine_core::ProcessInstance,
+) -> rusqlite::Result<()> {
+    let key = inst.key as i64;
+    tx.cexecute(
+        "UPDATE process_instances SET suspended_date_ms = ?2 \
+         WHERE key = ?1 AND suspended_date_ms IS NOT ?2",
+        params![key, inst.suspended_at.map(|t| t as i64)],
+    )?;
+    let (def_key, version) = instance_identity(tx, state, inst)?;
+    let moved = tx.cexecute(
+        "UPDATE process_instances SET process_id = ?2, process_definition_id = ?2, \
+         process_definition_key = ?3, version = ?4 WHERE key = ?1 AND \
+         (process_id != ?2 OR process_definition_key != ?3 OR version != ?4)",
+        params![key, inst.process_id, def_key, version],
+    )?;
+    // Variables carry the definition identity too; re-home them whenever the
+    // instance row names a different definition, matching the migration
+    // projector (the seed may already have re-homed the instance row itself).
+    tx.cexecute(
+        "UPDATE variables SET process_definition_id = ?2, process_definition_key = ?3 \
+         WHERE instance_key = ?1 AND \
+         (process_definition_id IS NOT ?2 OR process_definition_key IS NOT ?3)",
+        params![key, inst.process_id, def_key],
+    )?;
+    if moved == 0 {
+        return Ok(());
+    }
+    tx.cexecute(
+        "UPDATE element_instances SET process_definition_id = ?2, process_definition_key = ?3 \
+         WHERE instance_key = ?1 AND state = ?4",
+        params![
+            key,
+            inst.process_id,
+            def_key,
+            element_instance_state_code(ElementInstanceState::Active)
+        ],
+    )?;
+    tx.cexecute(
+        "UPDATE jobs SET process_definition_id = ?2, process_definition_key = ?3 \
+         WHERE instance_key = ?1 AND end_ms IS NULL AND state NOT IN (?4, ?5)",
+        params![
+            key,
+            inst.process_id,
+            def_key,
+            job_state_code(JobState::Completed),
+            job_state_code(JobState::Canceled)
+        ],
+    )?;
+    tx.cexecute(
+        "UPDATE user_tasks SET process_definition_id = ?2, process_definition_key = ?3, \
+         process_definition_version = ?4 WHERE instance_key = ?1 AND state = ?5",
+        params![
+            key,
+            inst.process_id,
+            def_key,
+            version,
+            user_task_state_code(UserTaskState::Created)
+        ],
+    )?;
+    tx.cexecute(
+        "UPDATE incidents SET process_definition_id = ?2, process_definition_key = ?3 \
+         WHERE instance_key = ?1 AND state = ?4",
+        params![
+            key,
+            inst.process_id,
+            def_key,
+            incident_state_code(IncidentState::Active)
+        ],
+    )?;
+    Ok(())
+}
+
+/// Refreshes the snapshot-owned mutable fields of every adopted user task
+/// (#2589 review): the seed's conflict arm keeps only `state`, so a
+/// snapshot-only reassignment or update would otherwise stay stale. Timing
+/// (`created_at_ms`, `completion_date_ms`) stays event-derived.
+fn reconcile_user_tasks(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<()> {
+    for ut in state.user_tasks.values() {
+        let groups = serde_json::to_string(&ut.candidate_groups).unwrap_or_else(|_| "[]".into());
+        let users = serde_json::to_string(&ut.candidate_users).unwrap_or_else(|_| "[]".into());
+        tx.cexecute(
+            "UPDATE user_tasks SET assignee = ?2, candidate_groups = ?3, candidate_users = ?4, \
+             due_date = ?5, follow_up_date = ?6, priority = ?7 WHERE key = ?1",
+            params![
+                ut.key as i64,
+                ut.assignee.as_ref(),
+                groups,
+                users,
+                ut.due_date.as_ref(),
+                ut.follow_up_date.as_ref(),
+                ut.priority
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Settles, for every instance `state` retains, the Active incident rows the
+/// snapshot no longer holds active and the message-wait rows the snapshot no
+/// longer holds live (#2589 review). Correlation history lives in its own
+/// tables and is untouched; an ack-paced wait still awaiting its ack is live.
+fn reconcile_incidents_and_message_waits(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<()> {
+    let active = incident_state_code(IncidentState::Active);
+    let resolved = incident_state_code(IncidentState::Resolved);
+    for inst in state.instances.values() {
+        let key = inst.key as i64;
+        let open: Vec<i64> = {
+            let mut stmt =
+                tx.prepare("SELECT key FROM incidents WHERE instance_key = ?1 AND state = ?2")?;
+            let rows = stmt.query_map(params![key, active], |r| r.get::<_, i64>(0))?;
+            rows.collect::<rusqlite::Result<Vec<i64>>>()?
+        };
+        for inc in open {
+            let still_active = state
+                .incidents
+                .get(&(inc as Key))
+                .is_some_and(|i| i.state == IncidentState::Active);
+            if !still_active {
+                tx.cexecute(
+                    "UPDATE incidents SET state = ?2 WHERE key = ?1",
+                    params![inc, resolved],
+                )?;
+            }
+        }
+        let waits: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT subscription_key FROM message_subscriptions WHERE instance_key = ?1",
+            )?;
+            let rows = stmt.query_map(params![key], |r| r.get::<_, i64>(0))?;
+            rows.collect::<rusqlite::Result<Vec<i64>>>()?
+        };
+        for sub in waits {
+            let live = state
+                .message_subscriptions
+                .get(&(sub as Key))
+                .is_some_and(is_live_message_wait);
+            if !live {
+                tx.cexecute(
+                    "DELETE FROM message_subscriptions WHERE subscription_key = ?1",
+                    params![sub],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Upserts every process definition `state` retains, with its element
+/// metadata (#2589 review). Upsert-only: it never deletes a row nor touches
+/// runtime rows, so it can restore an adopted snapshot's definition
+/// prerequisites ahead of the journal events that reference them.
+fn project_process_definitions(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<()> {
+    // `state.process_versions` retains EVERY deployed version keyed by process-definition key, while
     //    `state.processes` is only the latest-by-id index over it. Project the
     //    full version-retention map so superseded definitions survive a
     //    compaction-floor recovery — matching the read model's "every version is
@@ -7532,6 +8014,20 @@ fn project_engine_state(
             state.process_versions.values().collect()
         };
     for deployed in deployed_defs {
+        project_process_definition(tx, state, deployed)?;
+    }
+    Ok(())
+}
+
+/// Upserts one deployed process version and its element metadata. Shared by
+/// the full seed ([`project_process_definitions`]) and the #2589 replay
+/// prerequisites, so both project a definition row identically.
+fn project_process_definition(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    deployed: &nanobpmn_engine_core::DeployedProcess,
+) -> rusqlite::Result<()> {
+    {
         let def = &deployed.definition;
         tx.cexecute(
             "INSERT INTO process_definitions (process_id, key, version, name, xml, start_form_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
@@ -7563,6 +8059,35 @@ fn project_engine_state(
             )?;
         }
     }
+    Ok(())
+}
+
+fn project_engine_state(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    now_ms: u64,
+) -> rusqlite::Result<()> {
+    // 0) Deletion tombstones (#2278), so a deploy record replayed after the
+    //    reseed cannot resurrect a version the engine already deleted.
+    insert_deletion_tombstones(tx, state)?;
+    // 0b) A marker-published unit still staging (#2423): its records project
+    //     on the commit marker the journal tail may still carry. The snapshot's
+    //     buffer is the whole unit, so it REPLACES any rows this store already
+    //     staged from earlier batches: keeping them would collide with the
+    //     snapshot's `(unit, seq, idx)` keys (silently ignored) and project the
+    //     earlier batches twice. Cleared even when not marked, so stale rows
+    //     never survive a reseed.
+    tx.cexecute("DELETE FROM staged_deployment_install", [])?;
+    if state.staged_deployment_install_marked {
+        stage_install_records(
+            tx,
+            state.staged_deployment_install_unit,
+            state.staged_deployment_install_seq,
+            &state.staged_deployment_install,
+        )?;
+    }
+    // 1) Process definitions + their element metadata.
+    project_process_definitions(tx, state)?;
 
     // 2) Decision requirements graphs (before decisions: the decision row's
     //    denormalized DRG identity is resolved from this table).
@@ -7574,15 +8099,17 @@ fn project_engine_state(
         .values()
         .chain(state.decision_requirements.values())
     {
-        // `resource_name` is not retained in engine state; default to '' as
-        // the column does (it only backs a display field).
+        // `resource_name` is not retained in engine state; synthesize it from
+        // the DRG id exactly as the `DecisionRequirementsDeployed` projector
+        // does, so a snapshot projection never blanks it (#2589 review).
+        let resource_name = format!("{}.dmn", dep.drg.id);
         upsert_decision_requirements(
             tx,
             dep.key,
             &dep.drg.id,
             &dep.drg.name,
             dep.version,
-            "",
+            &resource_name,
             &dep.drg.xml,
         )?;
     }
@@ -7660,31 +8187,7 @@ fn project_engine_state(
     //    degrade to `-1`/`0` — falling back to the latest version on record
     //    only for a legacy instance pinned to none.
     for inst in state.instances.values() {
-        let pinned = (inst.process_definition_key != 0)
-            .then(|| {
-                state
-                    .process_by_key(inst.process_definition_key)
-                    .or_else(|| {
-                        state
-                            .deleted_resource_archive
-                            .processes
-                            .get(&inst.process_definition_key)
-                    })
-            })
-            .flatten();
-        let (def_key, version): (String, i32) = if let Some(deployed) = pinned {
-            (deployed.key.to_string(), deployed.version)
-        } else {
-            tx.cquery_row(
-                "SELECT key, version FROM process_definitions WHERE process_id = ?1 \
-                 ORDER BY version DESC LIMIT 1",
-                params![inst.process_id],
-                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i32>(1)?)),
-            )
-            .optional()?
-            .map(|(k, v)| (k.to_string(), v))
-            .unwrap_or_else(|| ("-1".to_string(), 0))
-        };
+        let (def_key, version) = instance_identity(tx, state, inst)?;
         tx.cexecute(
             "INSERT INTO process_instances (key, process_id, process_definition_id, \
              process_definition_key, version, state, start_date_ms, has_incident, tags, business_id, \
@@ -7836,7 +8339,9 @@ fn project_engine_state(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
              ?18, ?19, (SELECT business_id FROM process_instances WHERE key = ?2), ?20, ?21) \
              ON CONFLICT(key) DO UPDATE SET state = excluded.state, retries = excluded.retries, \
-             worker = excluded.worker, deadline_ms = excluded.deadline_ms, \
+             worker = CASE WHEN excluded.state = ?22 \
+                 THEN COALESCE(excluded.worker, jobs.worker) ELSE excluded.worker END, \
+             deadline_ms = excluded.deadline_ms, \
              lease_token = excluded.lease_token, error_message = excluded.error_message, \
              error_code = excluded.error_code, \
              has_failed_with_retries_left = excluded.has_failed_with_retries_left, \
@@ -7892,6 +8397,12 @@ fn project_engine_state(
                 last_update as i64,
                 replay_floor as i64,
                 end_ms.map(|e| e as i64),
+                // `JobCompleted` clears the engine's worker but the event
+                // projection keeps the completing worker: a completed job's
+                // attribution survives a reconcile upsert (#2589 review),
+                // while any other state takes the snapshot's (possibly NULL)
+                // owner so a canceled/released job sheds stale ownership.
+                job_state_code(JobState::Completed),
             ],
         )?;
     }
@@ -7995,12 +8506,7 @@ fn project_engine_state(
         if !is_tracked_message_wait(sub.element_instance_key, &sub.kind) {
             continue;
         }
-        let live_wait = match sub.state {
-            nanobpmn_engine_core::MessageSubscriptionState::Open
-            | nanobpmn_engine_core::MessageSubscriptionState::Opening => true,
-            nanobpmn_engine_core::MessageSubscriptionState::Canceled => false,
-            _ => sub.awaiting_ack.is_some(),
-        };
+        let live_wait = is_live_message_wait(sub);
         if live_wait {
             let non_interrupting = is_non_interrupting(&sub.kind);
             tx.cexecute(
