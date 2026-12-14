@@ -824,6 +824,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ProjectConfig' }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
 
   /projects/{name}/files:
     get:
@@ -855,6 +856,7 @@ paths:
       responses:
         '204': { description: Saved }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
     post:
       operationId: createProjectPath
       tags: [projects]
@@ -868,6 +870,7 @@ paths:
       responses:
         '201': { description: Created }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
     delete:
       operationId: deleteProjectPath
@@ -879,6 +882,7 @@ paths:
       responses:
         '204': { description: Deleted }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
 
   /projects/{name}/run:
     post:
@@ -1595,6 +1599,11 @@ components:
   responses:
     BadRequest:
       description: Invalid request
+      content:
+        text/plain:
+          schema: { type: string }
+    Forbidden:
+      description: Forbidden (e.g. the project config file via the file API)
       content:
         text/plain:
           schema: { type: string }

@@ -110,3 +110,50 @@ test("the configuration save affordance is gated on appRunning, not on busy", ()
     "save() must short-circuit on appRunning",
   );
 });
+
+// Issue #3085: secret env values are write-only. The server echoes them as
+// `***`; the editor shows "set (hidden)" with Replace, never the placeholder
+// as an editable value.
+test("a redacted secret env value renders as set (hidden) with Replace", () => {
+  const html = renderToStaticMarkup(
+    <ConfigModal
+      config={{ ...baseConfig, env: { API_TOKEN: "***", FOO: "bar" } }}
+      appRunning={false}
+      onClose={noop}
+      onSaved={noop}
+      onSave={neverCalled}
+    />,
+  );
+  assert.ok(html.includes("set (hidden)"), html);
+  assert.ok(html.includes(">Replace<"), html);
+  assert.ok(!html.includes('value="***"'), "placeholder must not be editable");
+  assert.ok(html.includes('value="bar"'), "non-secret values stay editable");
+  // A hidden secret's key cannot be renamed (that would drop the secret).
+  const keyInput = (k: string) =>
+    html.match(new RegExp(`<input[^>]*value="${k}"[^>]*>`))?.[0] ?? "";
+  assert.ok(keyInput("API_TOKEN").includes("readonly"), html);
+  assert.ok(!keyInput("FOO").includes("readonly"), "plain keys stay editable");
+});
+
+// Issue #3085: a partially redacted value (URL userinfo, credential query
+// param) is locked too — editing its text or renaming its key would stop the
+// server matching it and save the literal placeholder over the credentials.
+test("a partially redacted env value is locked until Replace", () => {
+  const html = renderToStaticMarkup(
+    <ConfigModal
+      config={{ ...baseConfig, env: { GW: "https://***@gw.test/x" } }}
+      appRunning={false}
+      onClose={noop}
+      onSaved={noop}
+      onSave={neverCalled}
+    />,
+  );
+  assert.ok(html.includes("(partly hidden)"), html);
+  assert.ok(html.includes(">Replace<"), html);
+  assert.ok(
+    !html.includes('value="https://***@gw.test/x"'),
+    "partially redacted value must not be an editable input",
+  );
+  const keyInput = html.match(/<input[^>]*value="GW"[^>]*>/)?.[0] ?? "";
+  assert.ok(keyInput.includes("readonly"), html);
+});
