@@ -899,6 +899,11 @@ paths:
       operationId: stopProject
       tags: [projects]
       summary: Stop a running project
+      description: >-
+        Returns only once the project has reached a terminal phase (bounded; a
+        child that is not reaped in time has its process group hard-killed), so
+        a client may save the config, rename or delete the project immediately
+        after a 200. Stopping a project that is not running is a no-op.
       parameters: [ { $ref: '#/components/parameters/NamePath' } ]
       responses:
         '200':

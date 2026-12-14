@@ -266,7 +266,8 @@ const STATUS_PREFIX: &str = "@@NBPM_STATUS@@";
 const LISTENING_PREFIX: &str = "@@NBPM_LISTENING@@";
 const LOG_RING_CAP: usize = 1000;
 
-/// Upper bound on how long [`ProjectSupervisor::stop_all`] waits for every
+/// Upper bound on how long [`ProjectSupervisor::stop_all`] (and, per
+/// project, [`ProjectSupervisor::stop`]) waits for every
 /// supervised child process group to be reaped on shutdown. Kept comfortably
 /// under c8ctl's 8s SIGTERM→SIGKILL grace window so the reap (plus the HTTP
 /// graceful shutdown) completes before c8ctl escalates to SIGKILL.
@@ -284,6 +285,50 @@ const STOP_ALL_TIMEOUT_MS: u64 = 250;
 /// Total budget for draining every project's on-disk app log in `stop_all`.
 /// With `STOP_ALL_TIMEOUT_MS` it stays under c8ctl's 8s SIGKILL grace.
 const APP_LOG_FLUSH_TIMEOUT_MS: u64 = 1_000;
+
+/// Waits until `inner` reaches a terminal phase, polling until `deadline`
+/// (the run task owns the `Child`, so we poll rather than join). On timeout
+/// the run task is stuck or was dropped without reaping, so hard-kill the
+/// child's process group via the stored leader pid and mark the project
+/// `Stopped` ourselves: the caller always gets a terminal phase back. Shared
+/// by [`ProjectSupervisor::stop`] and [`ProjectSupervisor::stop_all`] (#3092).
+async fn await_terminal_or_hard_kill(
+    name: &str,
+    inner: &ProjectInner,
+    deadline: std::time::Instant,
+    caller: &'static str,
+) {
+    loop {
+        if inner.phase.lock().await.is_terminal() {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            let pid = inner.pid.load(Ordering::Relaxed);
+            tracing::warn!(
+                project = %name,
+                pid,
+                caller,
+                "reap timed out before terminal phase; hard-killing process group"
+            );
+            // On Windows `kill_group_by_pid` blocks waiting for `taskkill`,
+            // so run it on a blocking thread (a no-op cost on Unix).
+            tokio::task::spawn_blocking(move || kill_group_by_pid(pid))
+                .await
+                .ok();
+            // The reap task never ran, so nothing else will clear the pid or
+            // advance the phase: do it here so introspection doesn't report a
+            // process we just killed as `Running`.
+            inner.pid.store(0, Ordering::Relaxed);
+            inner.detected_port.store(0, Ordering::Relaxed);
+            *inner.last_error.lock().await = Some(format!(
+                "{caller}: reap timed out; process group hard-killed"
+            ));
+            *inner.phase.lock().await = Phase::Stopped;
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
 
 /// The config file name at the root of every project.
 pub const CONFIG_FILE: &str = "nanobpm.project.json";
@@ -9208,6 +9253,15 @@ impl ProjectSupervisor {
         }
         inner.desired_running.store(false, Ordering::Relaxed);
         inner.stop.notify_waiters();
+        // #3092: wait, bounded, for the run task to reap the child and land a
+        // terminal phase before returning, so a caller that stops and then
+        // immediately edits the project (e.g. `PUT …/config`, delete, rename)
+        // never races a still-`Running` phase. Shares `stop_all`'s wait and
+        // hard-kill backstop, so `stop` always returns with the project in a
+        // terminal phase.
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(STOP_ALL_TIMEOUT_MS);
+        await_terminal_or_hard_kill(name, &inner, deadline, "stop").await;
         Ok(())
     }
 
@@ -9255,45 +9309,7 @@ impl ProjectSupervisor {
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(STOP_ALL_TIMEOUT_MS);
         for (name, inner) in &entries {
-            loop {
-                if inner.phase.lock().await.is_terminal() {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    // Backstop: the run task is stuck or was dropped without
-                    // reaping, so the notify never drove it to a terminal phase.
-                    // Hard-kill the child's process group directly via the stored
-                    // leader pid so we don't orphan the subtree — the exact
-                    // failure this shutdown reap exists to prevent.
-                    let pid = inner.pid.load(Ordering::Relaxed);
-                    tracing::warn!(
-                        project = %name,
-                        pid,
-                        "stop_all: reap timed out before terminal phase; hard-killing process group"
-                    );
-                    // On Windows `kill_group_by_pid` blocks waiting for
-                    // `taskkill` to exit, so run it on a blocking thread to
-                    // avoid stalling the async runtime (a no-op cost on Unix,
-                    // where it is just a `libc::kill` syscall).
-                    tokio::task::spawn_blocking(move || kill_group_by_pid(pid))
-                        .await
-                        .ok();
-                    // Uphold `stop_all`'s "drive every project to a terminal
-                    // phase" contract even on this hard-kill path: the reap task
-                    // never ran, so nothing else will clear the pid or advance
-                    // the phase. Do it here, otherwise `stop_all()` can return
-                    // with the project still marked `Running`, making any
-                    // post-shutdown introspection/logging lie about a process we
-                    // just killed.
-                    inner.pid.store(0, Ordering::Relaxed);
-                    inner.detected_port.store(0, Ordering::Relaxed);
-                    *inner.last_error.lock().await =
-                        Some("stop_all: reap timed out; process group hard-killed".to_string());
-                    *inner.phase.lock().await = Phase::Stopped;
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+            await_terminal_or_hard_kill(name, inner, deadline, "stop_all").await;
         }
         // Children are reaped, so no new lines arrive: drain each on-disk app
         // log (#962) with a bounded wait so accepted records survive a
@@ -17481,6 +17497,98 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
     /// contract: on return the project is in a terminal phase with a cleared
     /// pid, so post-shutdown introspection can't lie about a process we killed.
     /// This guards the backstop path (no reap task wired at all).
+    /// #3092: `stop` must not return while the child is still being reaped,
+    /// otherwise an immediate config save / delete sees a `Running` project.
+    /// The reap task here takes a moment after the kill before settling.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_waits_for_terminal_phase() {
+        use std::process::Stdio;
+
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        let inner = ProjectInner::new();
+        *inner.phase.lock().await = Phase::Running;
+        inner.desired_running.store(true, Ordering::Relaxed);
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        cmd.process_group(0);
+        let mut child = cmd.spawn().expect("spawn sleep");
+        inner
+            .pid
+            .store(child.id().expect("child pid"), Ordering::Relaxed);
+        let reap_inner = inner.clone();
+        tokio::spawn(async move {
+            reap_inner.stop.notified().await;
+            kill_process_group(&mut child);
+            let _ = child.wait().await;
+            // A slow teardown, but well inside the stop bound.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            reap_inner.pid.store(0, Ordering::Relaxed);
+            *reap_inner.phase.lock().await = Phase::Stopped;
+        });
+        sup.projects
+            .lock()
+            .await
+            .insert("stop-waits".to_string(), inner.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        sup.stop("stop-waits").await.expect("stop");
+        assert!(
+            inner.phase.lock().await.is_terminal(),
+            "stop must return only once the project is terminal"
+        );
+        assert!(
+            inner.last_error.lock().await.is_none(),
+            "a timely reap must not take the hard-kill backstop"
+        );
+        assert!(!sup.is_busy("stop-waits").await);
+    }
+
+    /// #3092: stopping a project that is not running stays an immediate no-op.
+    #[tokio::test]
+    async fn stop_of_not_running_project_is_noop() {
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        let started = std::time::Instant::now();
+        sup.stop("never-ran").await.expect("stop");
+        assert!(started.elapsed() < std::time::Duration::from_millis(STOP_ALL_TIMEOUT_MS));
+        assert!(!sup.is_busy("never-ran").await);
+    }
+
+    /// #3092 timeout path: a run task that never reaps is hard-killed and the
+    /// project still comes back terminal from `stop`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_timeout_hard_kills_and_marks_terminal() {
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        let inner = ProjectInner::new();
+        *inner.phase.lock().await = Phase::Running;
+        // pid 0 ⇒ no process to kill; nothing will ever reap.
+        sup.projects
+            .lock()
+            .await
+            .insert("stuck".to_string(), inner.clone());
+        sup.stop("stuck").await.expect("stop");
+        assert_eq!(*inner.phase.lock().await, Phase::Stopped);
+        assert!(
+            inner
+                .last_error
+                .lock()
+                .await
+                .as_deref()
+                .is_some_and(|e| e.contains("hard-killed"))
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_all_backstop_hard_kills_and_marks_terminal() {
