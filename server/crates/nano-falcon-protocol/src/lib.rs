@@ -744,6 +744,45 @@ pub fn install_into_partition_version_for(
     }
 }
 
+/// Tenant-scoping strategy of a job subscription — the REST
+/// `TenantFilterEnum` of `JobActivationRequest` (#2620).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TenantFilter {
+    /// Use the tenant ids carried on the frame.
+    Provided,
+    /// Use the tenants assigned to the authenticated principal.
+    Assigned,
+}
+
+/// Whether a job subscription scoped by `tenant_ids` / `filter` receives jobs
+/// owned by `job_tenant` (#2620), with REST `activateJobs` semantics:
+/// `PROVIDED` (the default) admits the listed tenants, or only `default_tenant`
+/// when the list is absent or empty; `ASSIGNED` admits the principal's assigned
+/// tenants. `assigned` is that membership set when tenant checks are enforced
+/// for the subscriber (`Some`, possibly empty: no membership admits nothing),
+/// or `None` when they are not, in which case `ASSIGNED` is exactly
+/// `default_tenant`.
+pub fn tenant_scope_admits(
+    tenant_ids: Option<&[String]>,
+    filter: Option<TenantFilter>,
+    assigned: Option<&[String]>,
+    default_tenant: &str,
+    job_tenant: &str,
+) -> bool {
+    match (
+        filter.unwrap_or(TenantFilter::Provided),
+        tenant_ids,
+        assigned,
+    ) {
+        (TenantFilter::Provided, Some(ids), _) if !ids.is_empty() => {
+            ids.iter().any(|t| t == job_tenant)
+        }
+        (TenantFilter::Assigned, _, Some(members)) => members.iter().any(|t| t == job_tenant),
+        _ => job_tenant == default_tenant,
+    }
+}
+
 /// Client → server frames.
 ///
 /// `Serialize` is derived so a node can act as a falcon *client* to its
@@ -766,6 +805,15 @@ pub enum ClientFrame {
         timeout: Option<u64>,
         #[serde(default)]
         worker: Option<String>,
+        /// Tenants whose jobs this subscription receives (REST
+        /// `JobActivationRequest.tenantIds`, #2620). Absent or empty means the
+        /// default tenant. Read only under [`TenantFilter::Provided`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenant_ids: Option<Vec<String>>,
+        /// Tenant-scoping strategy (REST `JobActivationRequest.tenantFilter`,
+        /// #2620). Absent means [`TenantFilter::Provided`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenant_filter: Option<TenantFilter>,
     },
     /// Replenish job-push demand for a type.
     #[serde(rename_all = "camelCase")]
@@ -2054,6 +2102,108 @@ mod caller_member_tests {
         ));
         assert_eq!(decode_frame_caller(&text).unwrap(), Some(alice));
         assert!(decode_frame_caller(r#"{"type":"heartbeat","caller":7}"#).is_err());
+    }
+
+    #[test]
+    fn subscribe_decodes_rest_tenant_scoping() {
+        // #2620: the frame carries REST `activateJobs` tenant scoping instead
+        // of silently dropping it.
+        let f: ClientFrame = serde_json::from_str(
+            r#"{"type":"subscribe","jobType":"t","tenantIds":["acme"],"tenantFilter":"ASSIGNED"}"#,
+        )
+        .unwrap();
+        match f {
+            ClientFrame::Subscribe {
+                tenant_ids,
+                tenant_filter,
+                ..
+            } => {
+                assert_eq!(tenant_ids, Some(vec!["acme".to_string()]));
+                assert_eq!(tenant_filter, Some(TenantFilter::Assigned));
+            }
+            other => panic!("expected subscribe, got {other:?}"),
+        }
+        assert!(
+            serde_json::from_str::<ClientFrame>(
+                r#"{"type":"subscribe","jobType":"t","tenantFilter":"BOGUS"}"#
+            )
+            .is_err(),
+            "an unknown tenantFilter is rejected, not ignored"
+        );
+    }
+
+    #[test]
+    fn tenant_scope_admits_follows_rest_semantics() {
+        let d = "<default>";
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Absent / empty list: the default tenant only.
+        assert!(tenant_scope_admits(None, None, None, d, d));
+        assert!(!tenant_scope_admits(None, None, None, d, "acme"));
+        assert!(tenant_scope_admits(
+            Some(&[]),
+            Some(TenantFilter::Provided),
+            None,
+            d,
+            d
+        ));
+        // Provided list: exactly the listed tenants.
+        let acme = ids(&["acme"]);
+        assert!(tenant_scope_admits(Some(&acme), None, None, d, "acme"));
+        assert!(!tenant_scope_admits(Some(&acme), None, None, d, d));
+        let both = ids(&["acme", d]);
+        assert!(tenant_scope_admits(
+            Some(&both),
+            Some(TenantFilter::Provided),
+            None,
+            d,
+            d
+        ));
+        // Assigned: the principal's tenants (the default tenant), ignoring the list.
+        assert!(tenant_scope_admits(
+            Some(&acme),
+            Some(TenantFilter::Assigned),
+            None,
+            d,
+            d
+        ));
+        assert!(!tenant_scope_admits(
+            Some(&acme),
+            Some(TenantFilter::Assigned),
+            None,
+            d,
+            "acme"
+        ));
+        // Assigned with tenant checks enforced: exactly the memberships (#2620).
+        assert!(!tenant_scope_admits(
+            None,
+            Some(TenantFilter::Assigned),
+            Some(&acme),
+            d,
+            d
+        ));
+        assert!(tenant_scope_admits(
+            None,
+            Some(TenantFilter::Assigned),
+            Some(&acme),
+            d,
+            "acme"
+        ));
+        assert!(!tenant_scope_admits(
+            None,
+            Some(TenantFilter::Assigned),
+            Some(&[]),
+            d,
+            d
+        ));
+        assert!(tenant_scope_admits(
+            None,
+            Some(TenantFilter::Assigned),
+            Some(&both),
+            d,
+            d
+        ));
+        // The membership set never widens a PROVIDED scope.
+        assert!(!tenant_scope_admits(Some(&acme), None, Some(&both), d, d));
     }
 }
 

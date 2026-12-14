@@ -72,8 +72,6 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "requestTimeout",
         "push model: a subscription is open-ended, there is no long-poll to time out",
     ),
-    ("subscribe", "tenantIds", "#2620"),
-    ("subscribe", "tenantFilter", "#2620"),
     (
         "completeJob",
         "result",

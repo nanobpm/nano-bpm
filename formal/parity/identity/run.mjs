@@ -153,6 +153,7 @@ export async function main({ argv, env, fetchImpl = fetch, log = console.log, sc
   return { exitCode, report };
 }
 
+
 if (isEntryPoint(import.meta.url)) {
   const { exitCode } = await main({ argv: process.argv.slice(2), env: process.env });
   process.exit(exitCode);
