@@ -65,3 +65,20 @@ test("the workflow is privilege-minimal and never runs PR code", () => {
   assert.match(wf, /permissions:\n\s+actions: write\n/);
   assert.match(wf, /ref: \$\{\{ github\.event\.repository\.default_branch \}\}/);
 });
+
+test("a close/reopen never cancels runs started after the close (#3146 review)", () => {
+  const closedAt = "2026-12-15T10:00:00Z";
+  const before = run({ created_at: "2026-12-15T09:59:00Z" });
+  const atClose = run({ created_at: closedAt });
+  const after = run({ created_at: "2026-12-15T10:00:05Z" });
+  const undated = run({ created_at: undefined });
+  assert.deepEqual(selectRuns([before, atClose, after, undated], { ...pr, closedAt }), [before.id, atClose.id]);
+  // An unparseable cutoff fails closed: nothing is selected.
+  assert.deepEqual(selectRuns([before], { ...pr, closedAt: "garbage" }), []);
+});
+
+test("the workflow re-checks the PR is still closed and passes the close time", () => {
+  const wf = readFileSync(new URL("../.github/workflows/cancel-closed-pr-runs.yml", import.meta.url), "utf8");
+  assert.match(wf, /CLOSED_AT: \$\{\{ github\.event\.pull_request\.closed_at \}\}/);
+  assert.match(wf, /pulls\/\$PR_NUMBER" --jq \.state/);
+});

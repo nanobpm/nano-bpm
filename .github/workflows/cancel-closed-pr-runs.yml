@@ -47,8 +47,19 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           HEAD_BRANCH: ${{ github.event.pull_request.head.ref || github.event.ref }}
+          CLOSED_AT: ${{ github.event.pull_request.closed_at }}
         run: |
           set -euo pipefail
+          # A PR can be reopened before this handler runs (e.g. Dependabot
+          # close/reopen): never cancel an open PR's runs. The script also
+          # keeps only runs created at or before CLOSED_AT.
+          if [ -n "$PR_NUMBER" ]; then
+            state=$(gh api "repos/$REPO/pulls/$PR_NUMBER" --jq .state)
+            if [ "$state" != "closed" ]; then
+              echo "PR #$PR_NUMBER is $state again: nothing to cancel"
+              exit 0
+            fi
+          fi
           for status in queued in_progress waiting pending requested; do
             gh api --paginate "repos/$REPO/actions/runs?event=pull_request&status=$status&per_page=100" \
               --jq '.workflow_runs[]'
