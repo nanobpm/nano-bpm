@@ -797,13 +797,20 @@ export function playwrightTestDirs(text) {
       while (cur.parent && (ts.isParenthesizedExpression(cur.parent) || ts.isAsExpression(cur.parent) || ts.isSatisfiesExpression(cur.parent) || ts.isNonNullExpression(cur.parent))) cur = cur.parent;
       const q = cur.parent;
       if (!q) return false;
-      if (ts.isSpreadAssignment(q) || ts.isSpreadElement(q) || ts.isArrayLiteralExpression(q) || ts.isExportAssignment(q)) return true;
-      if (ts.isPropertyAssignment(q) && q.initializer === cur) return true;
-      if (ts.isShorthandPropertyAssignment(q)) return true;
+      // A position inside a containing literal/call is read-only only when that
+      // container is itself on the followed path (visited while evaluating the
+      // export); otherwise the binding escapes into an unchecked container
+      // (`const box = [c]; box[0].testDir = …`, `mutate({ c })`) — fail.
+      const onPath = (container) => visited.has(container);
+      if (ts.isExportAssignment(q)) return true;
+      if (ts.isSpreadAssignment(q) || ts.isSpreadElement(q)) return onPath(q.parent);
+      if (ts.isArrayLiteralExpression(q)) return onPath(q);
+      if (ts.isPropertyAssignment(q) && q.initializer === cur) return onPath(q.parent);
+      if (ts.isShorthandPropertyAssignment(q)) return onPath(q.parent);
       // `x.filter(pureArrow)` reads x and returns a new array.
-      if (ts.isPropertyAccessExpression(q) && q.expression === cur && q.name.text === "filter" && ts.isCallExpression(q.parent) && q.parent.expression === q && q.parent.arguments.length === 1 && pureArrow(q.parent.arguments[0])) return true;
+      if (ts.isPropertyAccessExpression(q) && q.expression === cur && q.name.text === "filter" && ts.isCallExpression(q.parent) && q.parent.expression === q && q.parent.arguments.length === 1 && pureArrow(q.parent.arguments[0])) return onPath(q.parent);
       if (ts.isBinaryExpression(q) && q.right === cur && isModuleExports(q.left) && ts.isExpressionStatement(q.parent) && q.parent.parent === sf) return true;
-      if (ts.isCallExpression(q) && q.arguments.length === 1 && q.arguments[0] === cur && ts.isIdentifier(q.expression) && trusted.get(q.expression.text) === "defineConfig") return true;
+      if (ts.isCallExpression(q) && q.arguments.length === 1 && q.arguments[0] === cur && ts.isIdentifier(q.expression) && trusted.get(q.expression.text) === "defineConfig") return onPath(q);
       return false;
     };
     const constRef = (name) => {
@@ -814,9 +821,11 @@ export function playwrightTestDirs(text) {
     };
     const followObject = (name) => {
       const init = constRef(name);
-      for (const r of refsOf.get(name) ?? []) if (!readOnlyRef(r)) fail();
+      followed.add(name); // refs are checked once evaluation has marked the followed path
       return init;
     };
+    const followed = new Set(); // const bindings the evaluation followed
+    const visited = new Set(); // literal/call nodes the evaluation read (the followed path)
     const active = new Set(); // nodes being expanded: a cycle is unknown, never a RangeError
     const enter = (node, f) => {
       if (active.has(node)) fail();
@@ -843,7 +852,10 @@ export function playwrightTestDirs(text) {
       if (!e) fail();
       if (ts.isObjectLiteralExpression(e)) return e;
       if (ts.isIdentifier(e)) return enter(e, () => toObject(followObject(e.text)));
-      if (ts.isCallExpression(e) && ts.isIdentifier(e.expression) && trusted.get(e.expression.text) === "defineConfig" && e.arguments.length === 1) return toObject(e.arguments[0]);
+      if (ts.isCallExpression(e) && ts.isIdentifier(e.expression) && trusted.get(e.expression.text) === "defineConfig" && e.arguments.length === 1) {
+        visited.add(e);
+        return toObject(e.arguments[0]);
+      }
       return fail();
     };
     const propName = (p) => {
@@ -859,6 +871,7 @@ export function playwrightTestDirs(text) {
     // later property or spread overrides an earlier one): name → value node.
     const effective = (obj) =>
       enter(obj, () => {
+        visited.add(obj);
         const out = new Map();
         for (const p of obj.properties) {
           if (ts.isSpreadAssignment(p)) {
@@ -879,6 +892,7 @@ export function playwrightTestDirs(text) {
       e = unwrap(e);
       if (ts.isArrayLiteralExpression(e))
         return enter(e, () => {
+          visited.add(e);
           const out = [];
           for (const el of e.elements) {
             if (ts.isSpreadElement(el)) out.push(...toElements(el.expression));
@@ -889,9 +903,17 @@ export function playwrightTestDirs(text) {
       if (ts.isIdentifier(e)) return enter(e, () => toElements(followObject(e.text)));
       return fail();
     };
+    // Every reference to a followed binding, anywhere in the file, must be a
+    // read-only position on the followed path.
+    const checkFollowed = () => {
+      for (const name of followed) for (const r of refsOf.get(name) ?? []) if (!readOnlyRef(r)) fail();
+    };
     const top = effective(toObject(exported));
     const topDir = top.has("testDir") ? str(top.get("testDir")) : ".";
-    if (!top.has("projects")) return [topDir];
+    if (!top.has("projects")) {
+      checkFollowed();
+      return [topDir];
+    }
     // projects: each project's own effective testDir, inheriting the top-level
     // one only when it sets none (the top-level dir is a default, not a project).
     const projectDirs = (elements) => {
@@ -905,12 +927,14 @@ export function playwrightTestDirs(text) {
     let pv = unwrap(top.get("projects"));
     let filtered = false;
     if (pv && ts.isCallExpression(pv) && ts.isPropertyAccessExpression(pv.expression) && pv.expression.name.text === "filter" && pv.arguments.length === 1 && pureArrow(pv.arguments[0])) {
+      visited.add(pv);
       pv = pv.expression.expression;
       filtered = true;
     }
     const dirs = projectDirs(toElements(pv));
     // A filter keeps an unknown subset: only certain when every project agrees.
     if (filtered && dirs.size > 1) fail();
+    checkFollowed();
     return [...dirs];
   }
   function isModuleExports(e) {

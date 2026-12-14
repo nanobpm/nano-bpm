@@ -1365,6 +1365,14 @@ export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
     `const p = [{ testDir: "./e2e" }];\np.push({ testDir: "./src" });\nexport default { projects: p };`, // mutated projects binding
     `export default { testDir: "./e2e", projects: [{ testDir: "./e2e" }, { testDir: "./src" }].filter((p) => p.name) };`, // filter over differing dirs
     `export default { projects: [{ testDir: "./e2e" }].filter((p) => (p.testDir = "./src")) };`, // mutating filter
+    // A followed binding escaping through an unfollowed container literal:
+    `import { defineConfig } from "@playwright/test";\nconst c = { testDir: "./e2e" };\nconst box = [c];\nbox[0].testDir = "./elsewhere";\nexport default defineConfig(c);`,
+    `const c = { testDir: "./e2e" };\nmutate({ c });\nexport default c;`,
+    `const c = { testDir: "./e2e" };\nmutate([c]);\nexport default c;`,
+    `const c = { testDir: "./e2e" };\nmutate({ x: c });\nexport default c;`,
+    `const c = { testDir: "./e2e" };\nmutate({ ...c });\nexport default { ...c };\nconst o = { k: c };\no.k.testDir = "./src";`,
+    `import { defineConfig } from "@playwright/test";\nconst c = { testDir: "./e2e" };\nconst box = [defineConfig(c)];\nbox[0].testDir = "./src";\nexport default c;`,
+    `const p = [{ testDir: "./e2e" }];\nconst box = [p.filter((x) => x)];\nbox[0].push({ testDir: "./src" });\nexport default { projects: p };`,
   ];
   for (const c of unknown) {
     assert.equal(playwrightTestDirs(c), null, c);
