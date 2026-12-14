@@ -1853,21 +1853,23 @@ fn chronological_decision_deletions(
                 }
                 schemas.push("terminal_archive");
             }
-            let mut here: Vec<(Key, Key)> = resolve_decision_deletion(
+            let resolution = resolve_decision_deletion(
                 conn,
                 schemas.contains(&"terminal_archive"),
                 *instance_key,
                 *decision_evaluation_key,
                 &later,
                 pos,
-            )?
-            .into_iter()
-            .map(|k| (*instance_key, k))
-            .collect();
+            )?;
+            let mut here: Vec<(Key, Key)> = resolution
+                .keys
+                .into_iter()
+                .map(|k| (*instance_key, k))
+                .collect();
             // Nothing matched: keep the raw key only for an instance the live
             // store no longer holds (cannot be re-evaluated); retraction of a
             // resolved key is exact, never a wildcard (#2478 review).
-            if here.is_empty()
+            if !resolution.matched
                 && (archive_unreadable || !live_process_instance(conn, *instance_key)?)
             {
                 here.push((*instance_key, *decision_evaluation_key));
@@ -1964,7 +1966,7 @@ fn resolve_decision_deletion(
     decision_evaluation_key: Key,
     later: &LaterEvaluations,
     pos: usize,
-) -> rusqlite::Result<Vec<Key>> {
+) -> rusqlite::Result<DeletionResolution> {
     let mut rows = concrete_decision_keys(conn, "main", instance_key, decision_evaluation_key)?;
     if archived {
         rows.extend(concrete_decision_keys(
@@ -1978,6 +1980,7 @@ fn resolve_decision_deletion(
     // legacy deletion matching N evaluations stays linear (#2478 review).
     let mut keys = Vec::new();
     let mut seen: std::collections::HashSet<Key> = std::collections::HashSet::new();
+    let matched = !rows.is_empty();
     for (k, e, legacy) in rows {
         let identity = instance_key != 0 && e != 0;
         if later.key_after(instance_key, k, pos)
@@ -2011,7 +2014,17 @@ fn resolve_decision_deletion(
             keys.push(e);
         }
     }
-    Ok(keys)
+    Ok(DeletionResolution { keys, matched })
+}
+
+/// A resolved decision deletion (#2478 review): the concrete keys to
+/// retract, and whether the deletion matched ANY row. A deletion whose
+/// matches were all protected as LATER evaluations resolves to no keys but
+/// `matched`; only an unmatched deletion may fall back to its raw key, or the
+/// fallback would retract the very rows the chronological filter protected.
+struct DeletionResolution {
+    keys: Vec<Key>,
+    matched: bool,
 }
 
 /// Whether a legacy-keyed copy (pre-#1292: keyed by its root definition
@@ -4994,7 +5007,7 @@ impl ReadStore {
                 // legacy journal replay the live rows can carry derived
                 // evaluation keys while the preserved archive still carries
                 // the root definition key (#2478 review).
-                let mut keys = resolve_decision_deletion(
+                let resolution = resolve_decision_deletion(
                     &tx,
                     archived,
                     *instance_key,
@@ -5002,7 +5015,8 @@ impl ReadStore {
                     &later,
                     i,
                 )?;
-                if keys.is_empty() && !live_process_instance(&tx, *instance_key)? {
+                let mut keys = resolution.keys;
+                if !resolution.matched && !live_process_instance(&tx, *instance_key)? {
                     keys.push(*decision_evaluation_key);
                 }
                 // Retract every resolved identity from the live store too: after
@@ -19263,6 +19277,49 @@ mod decision_deletion_tests {
                 keys,
                 vec![ROOT_DECISION_KEY],
                 "the protected legacy alias was retracted through the modern copy"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: after retention evicted the process row, re-exporting
+    /// `[delete(root), evaluate(activation 80), complete]` against a
+    /// legacy-only archive row of activation 80 must NOT fall back to the raw
+    /// key: the row matched and was protected as a later evaluation, so
+    /// nothing may be queued (the repeated completion cannot re-archive it).
+    #[test]
+    fn re_export_keeps_a_protected_legacy_archive_row_after_retention() {
+        let dir = temp_dir("re-export-legacy-retention");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            let mut later = legacy_evaluated_event(5, 1);
+            if let Event::DecisionEvaluated {
+                element_instance_key,
+                ..
+            } = &mut later
+            {
+                *element_instance_key = 80;
+            }
+            store.export(&[&created, &later, &completed]).unwrap();
+            let n = mutate_archive(
+                &store,
+                "UPDATE terminal_archive.decision_instances \
+                 SET decision_evaluation_key = ?1 WHERE instance_key = 5",
+            );
+            assert_eq!(n, 1, "the evaluation must have been archived");
+            // Retention: the live store no longer holds the instance.
+            store.reset().unwrap();
+            let deleted = Event::DecisionInstanceDeleted {
+                instance_key: 5,
+                decision_evaluation_key: ROOT_DECISION_KEY,
+            };
+            store.export(&[&deleted, &later, &completed]).unwrap();
+            assert_eq!(
+                restored_rows(&store, 5, 80),
+                1,
+                "the raw-key fallback erased a protected later legacy evaluation"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
