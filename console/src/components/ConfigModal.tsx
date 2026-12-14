@@ -4,6 +4,17 @@ import { Button, inputClass, Modal } from "@nanobpm/process-explorer/ui";
 
 const inputCls = `mt-1 w-full ${inputClass}`;
 
+/** The server's placeholder for a write-only secret env value (#3085,
+ * `nano_server_runtime::secret_env::REDACTED`). Sending it back unchanged
+ * keeps the stored value; the editor shows it as "set (hidden)". */
+export const REDACTED_ENV_VALUE = "***";
+
+/** Whether a loaded env value is (fully or partially) redacted, e.g. `***` or
+ * `https://***@gw.test/x`. Such a value only round-trips if both its key and
+ * its text stay untouched, so the editor locks the row until Replace. */
+export const isRedactedEnvValue = (value: string): boolean =>
+  value.includes(REDACTED_ENV_VALUE);
+
 /// "Configure project" modal (extracted from ProjectWorkspace so the
 /// configuration-save gate is directly testable — issue #1350). The caller
 /// injects the actual write (`onSave`) so the modal carries no API dependency:
@@ -31,11 +42,18 @@ export function ConfigModal({
   // Env editor state: array of {key,value} rows, kept ordered so that adding
   // a fresh empty row doesn't reshuffle the user's typing. We serialise back
   // to an object on save, dropping rows with an empty key.
-  const [envRows, setEnvRows] = useState<Array<{ key: string; value: string }>>(
-    () =>
-      Object.entries(config.env ?? {})
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([key, value]) => ({ key, value })),
+  // `hidden` is redaction metadata fixed at load: the row holds a server
+  // placeholder and stays locked (key and value) until Replace clears it.
+  const [envRows, setEnvRows] = useState<
+    Array<{ key: string; value: string; hidden?: boolean }>
+  >(() =>
+    Object.entries(config.env ?? {})
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, value]) => ({
+        key,
+        value,
+        hidden: isRedactedEnvValue(value),
+      })),
   );
   const [busy, setBusy] = useState(false);
 
@@ -45,7 +63,7 @@ export function ConfigModal({
     setEnvRows((rows) => rows.filter((_, i) => i !== idx));
   const setEnvRow = (
     idx: number,
-    patch: Partial<{ key: string; value: string }>,
+    patch: Partial<{ key: string; value: string; hidden: boolean }>,
   ) =>
     setEnvRows((rows) =>
       rows.map((r, i) => (i === idx ? { ...r, ...patch } : r)),
@@ -136,19 +154,49 @@ export function ConfigModal({
               <input
                 value={row.key}
                 onChange={(e) => setEnvRow(i, { key: e.target.value })}
+                // A hidden secret's key is fixed until Replace: renaming it
+                // would submit `NEW: "***"`, which the server drops while
+                // deleting the old key — silently losing the secret (#3085).
+                readOnly={row.hidden}
+                title={
+                  row.hidden
+                    ? "Replace the value to rename this secret"
+                    : undefined
+                }
                 placeholder="KEY"
                 className={`${inputClass} font-mono w-2/5`}
               />
-              <input
-                value={row.value}
-                onChange={(e) => setEnvRow(i, { value: e.target.value })}
-                placeholder="value"
-                className={`${inputClass} font-mono min-w-0 flex-1`}
-              />
+              {row.hidden ? (
+                <>
+                  <span
+                    className={`${inputClass} min-w-0 flex-1 italic text-fg-faint`}
+                    title="Secret value: stored on the server, never sent to the browser"
+                  >
+                    {row.value === REDACTED_ENV_VALUE
+                      ? "set (hidden)"
+                      : `${row.value} (partly hidden)`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setEnvRow(i, { value: "", hidden: false })}
+                    className="px-2 text-xs text-fg-faint hover:text-fg"
+                  >
+                    Replace
+                  </button>
+                </>
+              ) : (
+                <input
+                  value={row.value}
+                  onChange={(e) => setEnvRow(i, { value: e.target.value })}
+                  placeholder="value"
+                  className={`${inputClass} font-mono min-w-0 flex-1`}
+                />
+              )}
               <button
                 type="button"
                 onClick={() => removeEnvRow(i)}
                 aria-label="Remove"
+                title="Clear (delete this variable)"
                 className="px-2 text-fg-faint hover:text-fg"
               >
                 ×

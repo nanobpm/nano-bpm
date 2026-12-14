@@ -1313,6 +1313,9 @@ impl apis::projects::Projects for ServerImpl {
             Err((code, msg)) if code == http::StatusCode::CONFLICT => {
                 Ok(apis::projects::CreateProjectPathResponse::Status409_AlreadyExists(msg))
             }
+            Err((code, msg)) if code == http::StatusCode::FORBIDDEN => {
+                Ok(apis::projects::CreateProjectPathResponse::Status403_Forbidden(msg))
+            }
             Err((_, msg)) => {
                 Ok(apis::projects::CreateProjectPathResponse::Status400_InvalidRequest(msg))
             }
@@ -1344,6 +1347,9 @@ impl apis::projects::Projects for ServerImpl {
     ) -> Result<apis::projects::DeleteProjectPathResponse, ()> {
         match nano_server_console::project_path_delete(&path_params.name, &query_params.path) {
             Ok(_) => Ok(apis::projects::DeleteProjectPathResponse::Status204_Deleted),
+            Err((code, msg)) if code == http::StatusCode::FORBIDDEN => {
+                Ok(apis::projects::DeleteProjectPathResponse::Status403_Forbidden(msg))
+            }
             Err((_, msg)) => {
                 Ok(apis::projects::DeleteProjectPathResponse::Status400_InvalidRequest(msg))
             }
@@ -1563,6 +1569,10 @@ serde-derived struct that always serializes to Value"
                     v,
                 )),
             ),
+            // A stale redacted placeholder (#3085) is a conflict, not a bad request.
+            Err((code, msg)) if code == http::StatusCode::CONFLICT => {
+                Ok(apis::projects::SaveProjectConfigResponse::Status409_AlreadyExists(msg))
+            }
             Err((_, msg)) => {
                 Ok(apis::projects::SaveProjectConfigResponse::Status400_InvalidRequest(msg))
             }
@@ -1601,6 +1611,9 @@ serde-derived struct that always serializes to Value"
                     });
                 }
                 Ok(apis::projects::SaveProjectFileResponse::Status204_Saved)
+            }
+            Err((code, msg)) if code == http::StatusCode::FORBIDDEN => {
+                Ok(apis::projects::SaveProjectFileResponse::Status403_Forbidden(msg))
             }
             Err((_, msg)) => {
                 Ok(apis::projects::SaveProjectFileResponse::Status400_InvalidRequest(msg))
@@ -2114,6 +2127,165 @@ impl nano_server_console::ConsoleServer for ServerImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3085: serialises every test here that points the process-global
+    /// `NANOBPMN_PROJECTS_DIR` at its own fixture, so in-process `cargo test`
+    /// cannot race them. Held across the awaits; restores the prior value on
+    /// drop.
+    static PROJECTS_DIR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct ProjectsDirGuard {
+        prev: Option<std::ffi::OsString>,
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ProjectsDirGuard {
+        async fn set(root: &std::path::Path) -> Self {
+            let lock = PROJECTS_DIR_LOCK.lock().await;
+            let prev = std::env::var_os("NANOBPMN_PROJECTS_DIR");
+            // SAFETY: every env-mutating test in this module holds
+            // PROJECTS_DIR_LOCK, so no sibling test mutates it concurrently.
+            unsafe { std::env::set_var("NANOBPMN_PROJECTS_DIR", root) };
+            Self { prev, _lock: lock }
+        }
+    }
+
+    impl Drop for ProjectsDirGuard {
+        fn drop(&mut self) {
+            // SAFETY: still holding PROJECTS_DIR_LOCK (field dropped after this).
+            unsafe {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("NANOBPMN_PROJECTS_DIR", v),
+                    None => std::env::remove_var("NANOBPMN_PROJECTS_DIR"),
+                }
+            }
+        }
+    }
+
+    /// #3085: the generic file API's config-file deny is a 403 on the wire
+    /// for every mutating route (save, create, delete), not a 400.
+    #[tokio::test]
+    async fn file_api_config_denials_are_403_through_the_adapters() {
+        let root = std::env::temp_dir().join(format!("nano-3085-403-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("p")).unwrap();
+        std::fs::write(
+            root.join("p").join("nanobpm.project.json"),
+            "{\"name\":\"p\"}",
+        )
+        .unwrap();
+        let _env = ProjectsDirGuard::set(&root).await;
+        let srv = crate::build_server_in_memory(
+            vec![crate::Journal::in_memory()],
+            crate::cluster::Topology::single(1),
+        );
+        let host = Host::from(http::uri::Authority::from_static("localhost"));
+        let jar = CookieJar::new();
+        let rel = "nanobpm.project.json".to_string();
+        let save = apis::projects::Projects::save_project_file(
+            &srv,
+            &Method::PUT,
+            &host,
+            &jar,
+            &models::SaveProjectFilePathParams { name: "p".into() },
+            &models::SaveProjectFileQueryParams { path: rel.clone() },
+            &"{}".to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                save,
+                apis::projects::SaveProjectFileResponse::Status403_Forbidden(_)
+            ),
+            "save"
+        );
+        let create = apis::projects::Projects::create_project_path(
+            &srv,
+            &Method::POST,
+            &host,
+            &jar,
+            &models::CreateProjectPathPathParams { name: "p".into() },
+            &models::CreateProjectPathRequest {
+                path: "NANOBPM.project.JSON".into(),
+                dir: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                create,
+                apis::projects::CreateProjectPathResponse::Status403_Forbidden(_)
+            ),
+            "create"
+        );
+        let delete = apis::projects::Projects::delete_project_path(
+            &srv,
+            &Method::DELETE,
+            &host,
+            &jar,
+            &models::DeleteProjectPathPathParams { name: "p".into() },
+            &models::DeleteProjectPathQueryParams { path: rel },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                delete,
+                apis::projects::DeleteProjectPathResponse::Status403_Forbidden(_)
+            ),
+            "delete"
+        );
+        assert!(root.join("p").join("nanobpm.project.json").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #3085: a stale redacted env placeholder on the config PUT is a 409 on
+    /// the wire, not a 400, and nothing is persisted.
+    #[tokio::test]
+    async fn stale_redacted_config_edit_is_409_through_the_adapter() {
+        let root = std::env::temp_dir().join(format!("nano-3085-409-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("p")).unwrap();
+        let stored = "{\"name\":\"p\",\"env\":{\"DB_URL\":\"postgres://u:pw@h/db\"}}";
+        std::fs::write(root.join("p").join("nanobpm.project.json"), stored).unwrap();
+        let _env = ProjectsDirGuard::set(&root).await;
+        let srv = crate::build_server_in_memory(
+            vec![crate::Journal::in_memory()],
+            crate::cluster::Topology::single(1),
+        );
+        let host = Host::from(http::uri::Authority::from_static("localhost"));
+        let jar = CookieJar::new();
+        let cfg: nano_server_console::projects::ProjectConfig =
+            serde_json::from_value(serde_json::json!({
+                "name": "p",
+                "env": { "DB_URL": "postgres://u:***@other/db" }
+            }))
+            .unwrap();
+        let body: models::ProjectConfig =
+            serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        let resp = apis::projects::Projects::save_project_config(
+            &srv,
+            &Method::PUT,
+            &host,
+            &jar,
+            &models::SaveProjectConfigPathParams { name: "p".into() },
+            &body,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                resp,
+                apis::projects::SaveProjectConfigResponse::Status409_AlreadyExists(_)
+            ),
+            "stale edit must be 409"
+        );
+        let on_disk = std::fs::read_to_string(root.join("p").join("nanobpm.project.json")).unwrap();
+        assert_eq!(on_disk, stored, "nothing persisted");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// #1783 end to end through the generated console handlers: an instance
     /// that exists only in the history archive is served by get-by-key with
