@@ -9,6 +9,8 @@ import {
   type JobFrame,
   type PressureFrame,
   type ServerFrame,
+  type SubscribeFrame,
+  type TenantFilter,
   type WelcomeFrame,
   encodeClientFrame,
   parseServerFrame,
@@ -91,12 +93,32 @@ interface PendingAwait {
 }
 
 /** A live job subscription, retained so it can be replayed after a reconnect. */
-interface JobSubscription {
+export interface JobSubscription {
   jobType: string;
   jobCredits: number;
   worker?: string | null;
   timeout?: number | null;
   fetchVariable?: string[] | null;
+  tenantIds?: string[] | null;
+  tenantFilter?: TenantFilter | null;
+}
+
+/**
+ * The single builder for a `subscribe` frame: both the initial subscribe and
+ * the reconnect replay go through it, so no subscription field can be sent on
+ * one path and dropped on the other.
+ */
+export function subscribeFrame(sub: JobSubscription): SubscribeFrame {
+  return {
+    type: 'subscribe',
+    jobType: sub.jobType,
+    jobCredits: sub.jobCredits,
+    worker: sub.worker ?? null,
+    timeout: sub.timeout ?? null,
+    fetchVariable: sub.fetchVariable ?? null,
+    tenantIds: sub.tenantIds ?? null,
+    tenantFilter: sub.tenantFilter ?? null,
+  };
 }
 
 /** Result of a `createInstance` (the immediate ack). */
@@ -251,14 +273,7 @@ export class FalconClient extends EventEmitter {
       ws.on('open', () => {
         // Replay subscriptions on a reconnect so job push resumes.
         for (const sub of this.subscriptions.values()) {
-          this.sendRaw({
-            type: 'subscribe',
-            jobType: sub.jobType,
-            jobCredits: sub.jobCredits,
-            worker: sub.worker ?? null,
-            timeout: sub.timeout ?? null,
-            fetchVariable: sub.fetchVariable ?? null,
-          });
+          this.sendRaw(subscribeFrame(sub));
         }
       });
 
@@ -538,14 +553,7 @@ export class FalconClient extends EventEmitter {
   /** Subscribes to job push for `jobType`, granting `jobCredits` initial demand. */
   subscribe(sub: JobSubscription): void {
     this.subscriptions.set(sub.jobType, { ...sub });
-    this.sendRaw({
-      type: 'subscribe',
-      jobType: sub.jobType,
-      jobCredits: sub.jobCredits,
-      worker: sub.worker ?? null,
-      timeout: sub.timeout ?? null,
-      fetchVariable: sub.fetchVariable ?? null,
-    });
+    this.sendRaw(subscribeFrame(sub));
   }
 
   /** Replenishes job-delivery demand for `jobType`. */
