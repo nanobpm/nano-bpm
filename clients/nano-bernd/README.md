@@ -21,6 +21,8 @@ Runs `nano_engine.wasm` (ABI v2) in-process — no server, no network, no native
 
 ## Usage (Node)
 
+Requires Node.js 22 or newer (`engines.node: ">=22"`).
+
 ```ts
 import { EmbeddedEngine } from '@nanobpm/nano-bernd';
 

@@ -53,6 +53,7 @@ export function assertLocalGates({ protocol, workflow, mergify }) {
       `${name} must retain success-or-skipped enforcement`,
     );
   }
+  assertEveryJobClassified({ protocol, workflow });
   const gates = mergify.merge_protections.filter(
     ({ name }) => name === "required CI checks",
   );
@@ -76,6 +77,46 @@ export function assertLocalGates({ protocol, workflow, mergify }) {
     sorted(actual),
     sorted(expected),
     "Mergify required checks must match AGENTS.md",
+  );
+}
+
+/**
+ * Every ci.yml job (by its check name: `name`, else the job id) must be either
+ * a required check or on the explicit optional allowlist, never both and never
+ * neither, so a new or renamed job cannot be left non-required unnoticed
+ * (#3086). Optional entries must name a live job and give a reason.
+ */
+export function assertEveryJobClassified({ protocol, workflow }) {
+  const required = new Set(protocol.requiredChecks.map(({ name }) => name));
+  const optional = protocol.optionalChecks ?? [];
+  assert.ok(Array.isArray(optional), "optionalChecks must be an array");
+  const optionalNames = optional.map(({ name }) => name);
+  assert.equal(
+    new Set(optionalNames).size,
+    optionalNames.length,
+    "Optional checks must be unique",
+  );
+  const jobNames = Object.entries(workflow.jobs).map(
+    ([id, job]) => job.name ?? id,
+  );
+  for (const { name, reason } of optional) {
+    assert.ok(
+      typeof reason === "string" && reason.trim().length > 0,
+      `Optional check ${name} must state why it is not required`,
+    );
+    assert.ok(!required.has(name), `${name} is both required and optional`);
+    assert.ok(
+      jobNames.includes(name),
+      `Optional check ${name} names no CI job (stale allowlist entry)`,
+    );
+  }
+  const unclassified = jobNames.filter(
+    (name) => !required.has(name) && !optionalNames.includes(name),
+  );
+  assert.deepEqual(
+    unclassified,
+    [],
+    "Every ci.yml job must be in requiredChecks or optionalChecks (AGENTS.md merge-protocol)",
   );
 }
 

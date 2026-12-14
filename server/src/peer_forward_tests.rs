@@ -1688,3 +1688,50 @@ async fn stamping_latches_the_identity_revision_requirement() {
         "a redial to a peer lacking revisions is refused"
     );
 }
+
+/// #2815 review: a deployment refused on the deployment-partition owner after
+/// a non-owner gateway forwarded it is still audited, with the ORIGINAL
+/// caller: the peer link carries the caller on the `Deploy` frame (#2700)
+/// and the owner scopes it, so the owner records the `FAIL` entry.
+#[tokio::test]
+async fn forwarded_refused_deploy_is_audited_with_the_forwarded_caller() {
+    use nanobpm_gateway_rest::{apis, models, types};
+    use nanobpmn_engine_core::CallerClaims;
+    let (owner_base, owner) = serve_cluster_node(
+        cluster_topology(vec!["http://n0".into(), "http://n1".into()]),
+        0,
+    )
+    .await;
+    let mut topology = cluster_topology(vec![owner_base, "http://self-unused".into()]);
+    topology.node_id = 1;
+    let gateway =
+        crate::build_server_in_memory(vec![crate::Journal::in_memory_partition(1)], topology);
+    let refused = nano_server_storage::caller_scope::scope(
+        Some(CallerClaims::user("alice")),
+        gateway.forward_deploy(
+            0,
+            vec![("broken.bpmn".into(), "<not-bpmn".into())],
+            "<default>".into(),
+        ),
+    )
+    .await;
+    assert!(matches!(refused, Err((400, _))), "{refused:?}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let items = loop {
+        let resp = owner.search_audit_logs_impl(&None).await.expect("search");
+        let apis::audit_log::SearchAuditLogsResponse::Status200_TheAuditLogsSearchResult(r) = resp
+        else {
+            panic!("search must succeed: {resp:?}");
+        };
+        if !r.items.is_empty() || std::time::Instant::now() > deadline {
+            break r.items;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].result, models::AuditLogResultEnum::Fail);
+    assert_eq!(
+        items[0].actor_id,
+        types::Nullable::Present("alice".to_string())
+    );
+}
