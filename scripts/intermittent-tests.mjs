@@ -707,9 +707,12 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   const testDir = resolveRel(d, td ? td[2] : ".");
   if (testDir === null || !(testDir === "" || srcPath.startsWith(`${testDir}/`))) return [];
   const dirs = [d];
+  // A failed lookup THROWS out (to failSafe: a real red); only a missing or
+  // malformed manifest degrades to the spec's own package (#2744).
+  const manifestText = readFile(inDir(d, "package.json"));
   let manifest = null;
   try {
-    manifest = JSON.parse(readFile(inDir(d, "package.json")) ?? "null");
+    manifest = JSON.parse(manifestText ?? "null");
   } catch {
     manifest = null;
   }
@@ -1192,21 +1195,30 @@ function changedFiles(repo, run) {
   return ghJson(["api", `repos/${repo}/commits/${src.commit}`, "--jq", FILES_JQ]);
 }
 
-/** The repository's file list at `sha` (empty when unavailable: evidence only adds ties). */
+/**
+ * The repository's file list at `sha`. No try/catch: an unavailable tree is
+ * missing evidence, not an empty repository, so it must not let a failure
+ * through as a suspect (#2744); the fail-safe classifier turns it into a red.
+ */
 function repoFilesAt(repo, sha) {
-  try {
-    return ghJson(["api", `repos/${repo}/git/trees/${sha}?recursive=1`, "--jq", "[.tree[] | select(.type == \"blob\") | .path]"]);
-  } catch {
-    return [];
-  }
+  return ghJson(["api", `repos/${repo}/git/trees/${sha}?recursive=1`, "--jq", "[.tree[] | select(.type == \"blob\") | .path]"]);
 }
 
-/** A file's text at `sha`, or null. */
+/** True when a `gh api` error is a definite 404 (the path does not exist). */
+export function isNotFound(err) {
+  return /\(HTTP 404\)|HTTP 404|Not Found/.test(`${err?.stderr ?? ""}${err?.message ?? ""}`);
+}
+
+/**
+ * A file's text at `sha`, or null when it definitely does not exist. Any other
+ * lookup error throws: unavailable attribution is not absent evidence (#2744).
+ */
 function fileAt(repo, path, sha) {
   try {
     return gh(["api", `repos/${repo}/contents/${path}?ref=${sha}`, "-H", "Accept: application/vnd.github.raw"]);
-  } catch {
-    return null;
+  } catch (e) {
+    if (isNotFound(e)) return null;
+    throw e;
   }
 }
 
@@ -1365,6 +1377,153 @@ export function collectFailures(junit, logged) {
   return [...byExact.values()];
 }
 
+/**
+ * Build failures in a log (`error: could not compile `crate` …` and
+ * `error: failed to run custom build command for `crate vX` `, and
+ * pre-compilation failures such as `error: failed to parse manifest …` or
+ * `error: no matching package …`), outside
+ * nextest's own failure blocks. A build failure is never a test, so no test
+ * classifier sees it: it is always a real red, reported on its own (#2744).
+ */
+export function parseBuildFailures(log) {
+  const mask = nextestBlockMask(log);
+  const out = [];
+  log.split("\n").forEach((raw, i) => {
+    if (mask[i]) return;
+    const line = stripAnsi(stripLogPrefix(raw));
+    let crate;
+    let name;
+    const m = line.match(/^\s*error: could not compile `([^`]+)`(.*)$/);
+    const bs = line.match(/^\s*error: failed to run custom build command for `([^`\s]+)[^`]*`/);
+    if (m) {
+      const target = m[2].match(/^ \(([^)]+)\)/);
+      crate = m[1];
+      name = target ? `${m[1]} (${target[1]})` : m[1];
+    } else if (bs) {
+      crate = bs[1];
+      name = `${bs[1]} (build script)`;
+    } else {
+      // Pre-compilation cargo failures (manifest parse/load, dependency
+      // resolution, lock file out of date under --locked, MSRV rejection in
+      // both cargo wordings) emit neither summary above. An allow-list, not
+      // "any `error:` line": TAP/YAML test output also carries `error:` keys. rustc's own diagnostics carry a
+      // code (`error[E…]`) and test-run summaries ("test failed", "N targets
+      // failed", "test run failed") never match these phrasings.
+      const pre = line.match(/^\s*error: ((?:failed to (?!run custom build command)|no matching package |rustc \S+ is not supported by the following packages?|the lock file .* needs to be updated|package `[^`]+` cannot be built because it requires rustc ).*?)\s*$/);
+      if (!pre) return;
+      name = `cargo: ${pre[1]}`;
+    }
+    if (!out.some((b) => b.name === name)) out.push({ name, framework: "build", crate });
+  });
+  return out;
+}
+
+/**
+ * Classify one failure, fail-safe: a classifier that cannot decide (throws)
+ * reports a real red, never a suspect (#2744). Suppression into an
+ * intermittent issue needs positive evidence; missing evidence is red.
+ */
+export function failSafe(classifyOne) {
+  return (t) => {
+    try {
+      const c = classifyOne(t);
+      if (!c || typeof c.intermittent !== "boolean") return { intermittent: false, reason: "unattributed: the classifier returned no verdict" };
+      return c;
+    } catch (e) {
+      return { intermittent: false, reason: `unattributed: ${e?.message ?? e}` };
+    }
+  };
+}
+
+/**
+ * Every verdict for one run's log (pure): each test failure classified
+ * fail-safe, plus each build failure as an unconditional real red.
+ * Returns [{ t, c }].
+ */
+export function runVerdicts(logText, failures, classifyOne) {
+  const builds = parseBuildFailures(logText).map((t) => ({ t, c: { intermittent: false, reason: "build failure: always a real red" } }));
+  return [...classifyFailures(failures, failSafe(classifyOne)), ...builds];
+}
+
+/**
+ * One failure's verdict with attribution lookups (injected, so the fail-safe
+ * path is testable). `repoFiles()` and `fileAt(path)` must THROW when the
+ * lookup is unavailable (`fileAt` returns null only for a definite absence):
+ * wrapped by `failSafe` in `runVerdicts`, that throw becomes a real red rather
+ * than a suspect attributed on missing evidence (#2744).
+ */
+export function suspectClassifier({ changed, ctxFor, repoFiles: listFiles, fileAt: readFile }) {
+  // The tree lookup runs at most once per run: a failure is cached and
+  // rethrown for every later suspect (still a real red via `failSafe`)
+  // instead of repeating the failing request per suspect (#2744).
+  let repoFiles = null;
+  let listError = null;
+  // One remote read per file and one closure per crate in this run.
+  const fileCache = new Map();
+  const cachedFileAt = (path) => {
+    if (!fileCache.has(path)) {
+      // A failed lookup is cached too and rethrown for every later suspect
+      // (still a real red via `failSafe`), not re-requested per suspect.
+      try {
+        fileCache.set(path, { ok: readFile(path) });
+      } catch (e) {
+        fileCache.set(path, { err: e });
+      }
+    }
+    const r = fileCache.get(path);
+    if ("err" in r) throw r.err;
+    return r.ok;
+  };
+  const closures = new Map();
+  const closureOf = (crate) => {
+    if (!closures.has(crate)) closures.set(crate, rustPathDepDirs(crate, repoFiles, cachedFileAt));
+    return closures.get(crate);
+  };
+  return (t) => {
+    const ctx = ctxFor(t);
+    const c = classify(t, changed, ctx);
+    if (!c.intermittent) return c;
+    // Only a suspect costs the tree and source lookups.
+    if (listError) throw listError;
+    if (repoFiles === null) {
+      try {
+        repoFiles = listFiles();
+      } catch (e) {
+        listError = e;
+        throw e;
+      }
+    }
+    const srcPath = testSourcePath(inferredIdentity(t, ctx.excerpt), repoFiles);
+    const browser = t.framework === "junit" || t.framework === "playwright";
+    const subjectDirs = !browser ? [] : e2eSubjectDirs(srcPath, repoFiles, cachedFileAt);
+    const rust = (t.framework === "nextest" || t.framework === "cargo") && t.binary;
+    const crateDirs = rust ? closureOf(t.binary.split("::")[0]) : undefined;
+    return classify(t, changed, { ...ctx, repoFiles, subjectDirs, crateDirs, source: srcPath ? cachedFileAt(srcPath) : null });
+  };
+}
+
+/**
+ * The per-failure context builder for a run's workflow. A failed workflow or
+ * action lookup must not abort the run nor attribute on missing evidence: the
+ * error is captured and rethrown from every `ctxFor` call, so `failSafe`
+ * reports each failure as a real red (#2744).
+ */
+export function workflowContext(workflowPath, readFile, excerptFor) {
+  let workflowSource;
+  let lookupError = null;
+  try {
+    workflowSource = workflowPath
+      ? harnessSource(readFile(workflowPath) ?? undefined, (n) => readFile(`.github/actions/${n}/action.yml`) ?? readFile(`.github/actions/${n}/action.yaml`))
+      : undefined;
+  } catch (e) {
+    lookupError = e;
+  }
+  return (t) => {
+    if (lookupError) throw lookupError;
+    return { workflowPath, workflowSource, excerpt: excerptFor(t) };
+  };
+}
+
 /** Process one failed run. Returns the planned/applied actions. */
 export function processRun(repo, id, { dryRun = false, issues = null, log = console.log } = {}) {
   const run = ghJson(["api", `repos/${repo}/actions/runs/${id}`]);
@@ -1377,6 +1536,7 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
   // log aliases must all reach classifyFailures (#2680).
   const all = collectFailures(junitFromArtifacts(repo, id), parseLog(logText));
   if (all.length === 0) {
+    for (const b of parseBuildFailures(logText)) log(`run ${id}: real red: build failure ${b.name}`);
     log(`run ${id}: no failing tests found (non-test failure)`);
     return [];
   }
@@ -1384,36 +1544,15 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
   const ref = { url: run.html_url, branch: run.head_branch, sha: run.head_sha, event: run.event, date: String(run.created_at).slice(0, 10) };
   const known = issues ?? trackedIssues(repo);
   const actions = [];
-  let repoFiles = null;
-  const workflowSource = run.path
-    ? harnessSource(fileAt(repo, run.path, run.head_sha) ?? undefined, (n) => fileAt(repo, `.github/actions/${n}/action.yml`, run.head_sha) ?? fileAt(repo, `.github/actions/${n}/action.yaml`, run.head_sha))
-    : undefined;
+  const ctxFor = workflowContext(run.path, (path) => fileAt(repo, path, run.head_sha), (t) => failureExcerpt(logText, t, all));
   if (!dryRun) ensureLabel(repo);
-  // One remote read per file and one closure per crate in this run.
-  const fileCache = new Map();
-  const cachedFileAt = (path) => {
-    if (!fileCache.has(path)) fileCache.set(path, fileAt(repo, path, run.head_sha));
-    return fileCache.get(path);
-  };
-  const closures = new Map();
-  const closureOf = (crate) => {
-    if (!closures.has(crate)) closures.set(crate, rustPathDepDirs(crate, repoFiles, cachedFileAt));
-    return closures.get(crate);
-  };
-  const classifyOne = (t) => {
-    const ctx = { workflowPath: run.path, workflowSource, excerpt: failureExcerpt(logText, t, all) };
-    const c = classify(t, changed, ctx);
-    if (!c.intermittent) return c;
-    // Only a suspect costs the tree and source lookups.
-    repoFiles ??= repoFilesAt(repo, run.head_sha);
-    const srcPath = testSourcePath(inferredIdentity(t, ctx.excerpt), repoFiles);
-    const browser = t.framework === "junit" || t.framework === "playwright";
-    const subjectDirs = !browser ? [] : e2eSubjectDirs(srcPath, repoFiles, (path) => fileAt(repo, path, run.head_sha));
-    const rust = (t.framework === "nextest" || t.framework === "cargo") && t.binary;
-    const crateDirs = rust ? closureOf(t.binary.split("::")[0]) : undefined;
-    return classify(t, changed, { ...ctx, repoFiles, subjectDirs, crateDirs, source: srcPath ? fileAt(repo, srcPath, run.head_sha) : null });
-  };
-  for (const { t, c } of classifyFailures(all, classifyOne)) {
+  const classifyOne = suspectClassifier({
+    changed,
+    ctxFor,
+    repoFiles: () => repoFilesAt(repo, run.head_sha),
+    fileAt: (path) => fileAt(repo, path, run.head_sha),
+  });
+  for (const { t, c } of runVerdicts(logText, all, classifyOne)) {
     if (!c.intermittent) {
       log(`run ${id}: skip ${t.name}: ${c.reason}`);
       continue;
