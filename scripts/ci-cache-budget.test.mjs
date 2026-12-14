@@ -157,3 +157,15 @@ test('fetch-feel-scala.sh stops with one clear error when a download fails', () 
   assert.equal((r.stderr.match(/FAIL:/g) || []).length, 1);
   assert.equal(existsSync(join(cache, 'feel-engine-1.2.3-complete.jar.sha1')), false);
 });
+
+test("no workflow overrides the Maven retry policy from .mvn/maven.config (#3087)", () => {
+  for (const f of readdirSync(join(root, ".github/workflows")).filter((n) => /\.ya?ml$/.test(n))) {
+    const text = read(`.github/workflows/${f}`);
+    assert.doesNotMatch(text, /-D(?:aether|maven\.wagon)\.[\w.]*retryHandler/, `${f} overrides retryHandler; keep it in .mvn/maven.config`);
+  }
+});
+
+test("cache-keepalive reports usage even when warm-up fails (#3087)", () => {
+  const text = read(".github/workflows/cache-keepalive.yml");
+  assert.match(text, /- name: Report Actions cache usage\n(?:\s+#.*\n)*\s+if: always\(\)/);
+});

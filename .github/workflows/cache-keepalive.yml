@@ -60,6 +60,8 @@ jobs:
           path: ~/.cache/nanobpm-feel-scala
           key: ${{ steps.feel.outputs.cache-primary-key }}
       - name: Report Actions cache usage
+        # Report even when a warm-up step failed (e.g. a 429 on re-fetch).
+        if: always()
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/cache-usage.mjs --repo "${{ github.repository }}"
