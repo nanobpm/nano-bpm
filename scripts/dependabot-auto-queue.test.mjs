@@ -367,3 +367,37 @@ test("an ambiguous failure is kept regardless of entry order", () => {
     assert.equal(decide(pr, required, BOT).queue, false);
   }
 });
+
+test("a staggered later run does not hide a failed rerun of an older run", () => {
+  const pr = green();
+  const at = (c, s, e) => ({ ...c, startedAt: s, completedAt: e });
+  pr.statusCheckRollup.push(
+    at(job(200, "build", "SUCCESS"), "2026-01-01T00:05:00Z", "2026-01-01T00:06:00Z"),
+    at(job(200, "upload", "SUCCESS"), "2026-01-01T00:20:00Z", "2026-01-01T00:21:00Z"),
+    at(job(100, "build", "FAILURE"), "2026-01-01T00:10:00Z", "2026-01-01T00:10:30Z"),
+    at(job(100, "upload", "CANCELLED"), "2026-01-01T00:11:00Z", "2026-01-01T00:11:30Z"));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.match(d.reason, /failing: .*build/);
+});
+
+test("a successful same-id rerun with different job names supersedes the cancelled attempt", () => {
+  const pr = green();
+  const at = (c, s, e) => ({ ...c, startedAt: s, completedAt: e });
+  pr.statusCheckRollup.push(
+    at(job(100, "Build ${{ matrix.asset }}", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+    at(job(100, "Build linux", "SUCCESS"), "2026-01-01T01:00:00Z", "2026-01-01T01:05:00Z"),
+    at(job(100, "Build darwin", "SUCCESS"), "2026-01-01T01:00:00Z", "2026-01-01T01:06:00Z"));
+  assert.deepEqual(decide(pr, required, BOT), { queue: true, reason: "all required checks green" });
+});
+
+test("a failed later attempt of the same run id still blocks", () => {
+  const pr = green();
+  const at = (c, s, e) => ({ ...c, startedAt: s, completedAt: e });
+  pr.statusCheckRollup.push(
+    at(job(100, "Build ${{ matrix.asset }}", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+    at(job(100, "Build linux", "FAILURE"), "2026-01-01T01:00:00Z", "2026-01-01T01:05:00Z"));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.match(d.reason, /failing: Build linux/);
+});

@@ -50,6 +50,7 @@ function checkState(entry) {
     done,
     conclusion: done ? String(entry.conclusion ?? "").toLowerCase() : undefined,
     startedAt,
+    completedAt: done ? entry.completedAt ?? "" : "",
   };
 }
 
@@ -71,29 +72,51 @@ export function runIdOf(detailsUrl) {
 // job the later run names differently) is never replaced by a newer
 // same-named success and blocks the PR forever.
 export function dropSupersededRuns(checks) {
-  const runs = new Map(); // `${workflow}\0${run}` -> { workflow, run, jobs }
+  const runs = new Map(); // `${workflow}\0${run}` -> jobs
   for (const c of checks) {
     if (c.run == null) continue;
     const key = `${c.workflow}\u0000${c.run}`;
-    if (!runs.has(key)) runs.set(key, { workflow: c.workflow, run: c.run, jobs: [] });
-    runs.get(key).jobs.push(c);
+    if (!runs.has(key)) runs.set(key, []);
+    runs.get(key).push(c);
   }
-  const all = [...runs.values()];
-  const lastStart = (r) => r.jobs.reduce((m, j) => (j.startedAt > m ? j.startedAt : m), "");
-  const finished = (r) => r.jobs.every((j) => j.done);
-  const superseded = new Set();
-  for (const r of all) {
+  // Split each run into its attempts. The rollup carries no attempt number, but
+  // a rerun can only start once the previous attempt has wholly finished, so a
+  // job that starts after every earlier-starting job has completed opens a new
+  // attempt. Without completedAt no boundary is found (one attempt: fail safe).
+  const units = []; // { workflow, run, attempt, jobs }
+  for (const jobs of runs.values()) {
+    const sorted = [...jobs].sort((a, b) => (a.startedAt < b.startedAt ? -1 : a.startedAt > b.startedAt ? 1 : 0));
+    let unit = null;
+    let lastEnd = "";
+    for (const j of sorted) {
+      const boundary = unit && j.startedAt && lastEnd && unit.jobs.every((x) => x.done && x.completedAt) && j.startedAt > lastEnd;
+      if (!unit || boundary) {
+        unit = { workflow: j.workflow, run: j.run, attempt: units.filter((u) => u.workflow === j.workflow && u.run === j.run).length, jobs: [] };
+        units.push(unit);
+      }
+      unit.jobs.push(j);
+      if (j.completedAt > lastEnd) lastEnd = j.completedAt;
+    }
+  }
+  const firstStart = (u) => u.jobs.reduce((m, j) => (m === null || j.startedAt < m ? j.startedAt : m), null) ?? "";
+  const lastStart = (u) => u.jobs.reduce((m, j) => (j.startedAt > m ? j.startedAt : m), "");
+  const finished = (u) => u.jobs.every((j) => j.done);
+  const dropped = new Set();
+  for (const r of units) {
     const cancelled = finished(r) && r.jobs.some((j) => j.conclusion === "cancelled");
     if (!cancelled) continue;
-    // Only an unambiguously later run supersedes: a larger run id AND a latest
-    // job start no earlier than r's. A rerun keeps its original id but its
-    // rerun jobs carry later startedAts, so a (full or partial) rerun of r that
-    // started after s is not superseded and is judged on its own jobs.
-    const later = (s) => s.run > r.run && lastStart(s) >= lastStart(r);
-    if (all.some((s) => s.workflow === r.workflow && finished(s) && later(s)))
-      superseded.add(`${r.workflow}\u0000${r.run}`);
+    // Only an unambiguously later attempt supersedes: a later (run id, attempt)
+    // whose every job started no earlier than r's last job. Comparing whole
+    // job-start ranges, not just each unit's latest start, means a staggered
+    // later run (one job before r's rerun, one after) does not hide r's rerun.
+    const later = (s) =>
+      (s.run > r.run || (s.run === r.run && s.attempt > r.attempt)) && firstStart(s) >= lastStart(r);
+    if (!units.some((s) => s.workflow === r.workflow && finished(s) && later(s))) continue;
+    // Drop only r's non-passing jobs: its passing ones can only report green
+    // and are still out-ranked per name by any newer execution.
+    for (const j of r.jobs) if (!PASSING.has(j.conclusion)) dropped.add(j);
   }
-  return checks.filter((c) => c.run == null || !superseded.has(`${c.workflow}\u0000${c.run}`));
+  return checks.filter((c) => !dropped.has(c));
 }
 
 /** Pure decision: returns { queue: boolean, reason: string }. */
