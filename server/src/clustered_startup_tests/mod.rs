@@ -25527,3 +25527,60 @@ async fn local_placed_rest_create_never_forwards_to_a_peer() {
         "cluster placement must try to forward to the peer"
     );
 }
+
+/// #2804 review: on a non-Raft multi-partition server the log reconcile
+/// never runs, so the bootstrap's no-op `Initialize` retry must itself
+/// re-distribute partition 0's identity — a partition that missed the
+/// original fan-out (an ambiguous 500) must not stay uninitialized.
+#[tokio::test]
+async fn identity_bootstrap_repair_redistributes_without_raft() {
+    let j0 = Journal::in_memory_partition(0);
+    let server = build_server_in_memory(
+        vec![j0, Journal::in_memory_partition(1)],
+        cluster::Topology::single(2),
+    );
+    assert!(!server.deploys_through_raft());
+    // Partition 0 alone commits (the original fan-out was lost).
+    server
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| {
+            j.apply_synced(Command::Identity {
+                command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(
+                    Default::default(),
+                ),
+                local_users_enabled: false,
+                stamp_revisions: false,
+            })
+            .map(|_| ())
+        })
+        .await
+        .expect("partition 0 initializes");
+    let unused = |p: u64| {
+        let handle = server.engine_handle_for(p).expect("hosted");
+        async move {
+            handle
+                .with(|j| Ok::<_, ()>(j.engine().state().identity.is_unused()))
+                .await
+                .expect("read")
+        }
+    };
+    assert!(!unused(0).await);
+    assert!(unused(1).await, "partition 1 missed the distribution");
+    // The no-op retry the bootstrap takes after an ambiguous refusal.
+    let retry = server
+        .apply_identity_command(nanobpmn_engine_core::identity::IdentityCommand::Initialize(
+            Default::default(),
+        ))
+        .await
+        .expect("no-op retry");
+    assert_eq!(
+        identity_init::bootstrap_step(Ok(retry.len())),
+        identity_init::BootstrapStep::RepairThenDone
+    );
+    server
+        .repair_identity_distribution()
+        .await
+        .expect("repair establishes distribution");
+    assert!(!unused(1).await, "the repair reached partition 1");
+}

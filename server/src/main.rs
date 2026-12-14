@@ -28556,7 +28556,53 @@ impl ServerImpl {
     async fn repair_identity_distribution(&self) -> Result<(), String> {
         self.rearm_deployment_reconcile();
         let _serial = self.deploy_pipeline.clone().lock_owned().await;
-        self.ensure_deployment_logs_repaired_locked().await
+        if self.deploys_through_raft() {
+            return self.ensure_deployment_logs_repaired_locked().await;
+        }
+        // Non-Raft (#2804 review): the log reconcile never runs here, so
+        // re-distribute partition 0's whole seed (identity's `Synced`
+        // included) through the same fan-out the owner task uses.
+        self.redistribute_partition0_seed_locked().await
+    }
+
+    /// Non-Raft whole-seed redistribution for
+    /// [`Self::repair_identity_distribution`]; the caller holds
+    /// `deploy_pipeline`. `Err` when partition 0's state cannot be read
+    /// (absent, dead or stalled actor), so the bootstrap retries rather than
+    /// exiting with the other partitions unrepaired. A no-op on one partition.
+    async fn redistribute_partition0_seed_locked(&self) -> Result<(), String> {
+        if self.engine.partition_count() < 2 {
+            return Ok(());
+        }
+        let Some(handle) = self.engine_handle_for(0) else {
+            return Err(
+                "partition 0 is not hosted here; other partitions could not be repaired"
+                    .to_string(),
+            );
+        };
+        if !handle.is_alive() {
+            return Err(
+                "partition 0's engine is not running; other partitions could not be repaired"
+                    .to_string(),
+            );
+        }
+        let Some(events) = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(|journal| deployment_replication_events(journal)),
+        )
+        .await
+        .ok()
+        .flatten() else {
+            return Err(
+                "partition 0's state could not be read; other partitions could not be repaired"
+                    .to_string(),
+            );
+        };
+        let events = Arc::new(events);
+        self.replicate_deployment(&events).await;
+        self.install_into_raft_replicas(&events).await;
+        self.broadcast_deployment(&events, None).await;
+        Ok(())
     }
 
     /// The body of one reconcile pass for leader `term`; the caller holds
