@@ -1133,13 +1133,14 @@ fn is_checkpoint_entry(dir: &std::path::Path, path: &std::path::Path) -> bool {
         && matches!(parts.next(), Some(Some(b)) if b.eq_ignore_ascii_case("checkpoints"))
 }
 
-/// Whether `bytes` look like a project config (a JSON object with an `env`
-/// key), so a checkpoint copy of a config alias is redacted on export even
-/// though its name says nothing (#3085).
+/// Whether `bytes` are a project config, so a checkpoint copy of a config
+/// alias is redacted on export even though its name says nothing (#3085).
+/// Keyed on the whole config shape (it deserializes as [`ProjectConfig`]),
+/// never on one optional field: secrets can live in the project `env` or in
+/// any `toolchain.runConfigs[*].env`, and an empty project `env` is omitted
+/// on write, so a single-key check would miss a run-config-only config.
 fn looks_like_config(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .ok()
-        .is_some_and(|v| v.get("env").is_some())
+    serde_json::from_slice::<ProjectConfig>(bytes).is_ok()
 }
 
 /// Whether two existing paths are the same file, by file identity
@@ -12941,6 +12942,28 @@ mod tests {
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("config-alias.json"), &json).unwrap();
         std::fs::write(old.join("plain.txt"), "PLAIN-CKPT-KEPT").unwrap();
+        // A config alias whose only secret is in a run-config env (the empty
+        // project env is omitted on write).
+        let mut rc_cfg = read_config("zckal").unwrap();
+        rc_cfg.env.clear();
+        rc_cfg.toolchain = Some(ProjectToolchain {
+            run: vec![],
+            compile: vec![],
+            run_configs: vec![ProjectRunConfig {
+                id: "a".into(),
+                label: "A".into(),
+                env: [(
+                    "NANO_AGENTIC_TOKEN".to_string(),
+                    "RUNCFG-ALIAS-PLAINTEXT".to_string(),
+                )]
+                .into(),
+                ..Default::default()
+            }],
+            active_run_config: None,
+        });
+        let rc_json = serde_json::to_string_pretty(&rc_cfg).unwrap();
+        assert!(!rc_json.contains("\"env\": {}"));
+        std::fs::write(old.join("rc-alias.json"), &rc_json).unwrap();
         for p in [
             ".nano/checkpoints/1/sub/config-alias.json",
             ".nano/checkpoints/1/sub/plain.txt",
@@ -12967,6 +12990,10 @@ mod tests {
         assert!(
             !blob.contains("CKPT-ALIAS-PLAINTEXT"),
             "checkpoint alias copy leaked"
+        );
+        assert!(
+            !blob.contains("RUNCFG-ALIAS-PLAINTEXT"),
+            "run-config-only checkpoint alias leaked"
         );
         assert!(
             blob.contains("PLAIN-CKPT-KEPT"),
