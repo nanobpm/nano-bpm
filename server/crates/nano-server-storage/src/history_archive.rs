@@ -494,17 +494,17 @@ impl Drop for Sealer {
 
 /// Every segment `manifest` lists that still exists, with its
 /// acknowledged record count (summed over its manifest lines; `None` if any
-/// line lacks a count). Called on open, when no segment is being appended to,
+/// line lacks a count). Segments with no sidecar file come first, so the
+/// capped seal queue admits the ones that actually need sealing before
+/// already-sealed ones (which would otherwise fill it in filename order and
+/// starve newer unsealed segments on every reopen). Called on open, when no segment is being appended to,
 /// so all of them are closed. Best effort: an unreadable manifest queues
 /// nothing (the gzip segments stay readable).
-fn unsealed_segments(
-    dir: &Path,
-    manifest: &Path,
-) -> std::collections::BTreeMap<PathBuf, Option<u64>> {
+fn unsealed_segments(dir: &Path, manifest: &Path) -> Vec<(PathBuf, Option<u64>)> {
     let mut counts: std::collections::BTreeMap<PathBuf, Option<u64>> =
         std::collections::BTreeMap::new();
     let Ok(f) = File::open(manifest) else {
-        return counts;
+        return Vec::new();
     };
     for line in std::io::BufRead::lines(std::io::BufReader::new(f)) {
         let Ok(line) = line else { break };
@@ -528,8 +528,13 @@ fn unsealed_segments(
     // so validating each sidecar (count + integrity check) would make a
     // restart cost a full scan of the archive. The background sealer's
     // `seal_segment` skips an already-valid sidecar (`AlreadySealed`).
+    // A sidecar's existence is equally cheap, and orders the queue.
     counts.retain(|seg, _| seg.exists());
-    counts
+    let (mut out, sealed): (Vec<_>, Vec<_>) = counts
+        .into_iter()
+        .partition(|(seg, _)| !crate::history_seal::sidecar_path(seg).exists());
+    out.extend(sealed);
+    out
 }
 
 /// Request header naming the shard on `POST /archive` (same as `/ingest`).
@@ -2153,5 +2158,34 @@ mod tests {
             "head + coalesced dupe + admitted"
         );
         assert!(sealed.contains(&(PathBuf::from("seg-dupe"), Some(49))));
+    }
+
+    #[test]
+    fn unsealed_segments_queue_before_already_sealed_ones() {
+        let tmp = tmp("seal-order");
+        let dir = tmp.as_path();
+        let manifest = dir.join("manifest-p0.ndjson");
+        let mut lines = String::new();
+        for i in 0..6 {
+            let seg = dir.join(format!("seg-{i:04}"));
+            std::fs::write(&seg, b"x").unwrap();
+            // The three oldest are already sealed.
+            if i < 3 {
+                std::fs::write(crate::history_seal::sidecar_path(&seg), b"x").unwrap();
+            }
+            lines.push_str(&format!("{{\"file\":\"seg-{i:04}\",\"instances\":1}}\n"));
+        }
+        std::fs::write(&manifest, lines).unwrap();
+        let order: Vec<String> = unsealed_segments(dir, &manifest)
+            .into_iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "seg-0003", "seg-0004", "seg-0005", "seg-0000", "seg-0001", "seg-0002"
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
