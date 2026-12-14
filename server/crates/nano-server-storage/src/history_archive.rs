@@ -304,8 +304,10 @@ impl DirArchive {
 /// Upper bound on the memory held by pending seal requests. A request costs
 /// its segment path plus a fixed overhead (`seal_request_cost`). When
 /// sealing falls behind rotations and the backlog reaches this cap,
-/// [`Sealer::queue`] blocks the rotating writer until the sealer frees room
-/// (backpressure), so the backlog can never grow without bound.
+/// [`Sealer::queue`] drops the new request instead of blocking: sealing is
+/// best-effort (the gzip segment stays authoritative and readable) and an
+/// unsealed segment is sealed on the next open, so the append/acknowledgement
+/// path never waits on the sealer and the backlog can never grow without bound.
 const SEAL_BACKLOG_MAX_BYTES: usize = 1 << 20;
 
 /// The memory one pending request for `seg` is accounted at.
@@ -369,7 +371,8 @@ impl Drop for SealerExit {
 /// A thread sealing closed segments one at a time, off the append path.
 /// Best effort: a failed seal leaves the gzip segment, which stays
 /// authoritative and readable. The backlog is bounded (coalesced per segment,
-/// capped at `cap` bytes with backpressure on the writer). Dropping it
+/// capped at `cap` bytes; excess requests are dropped, never blocking the
+/// writer, and resealed on the next open). Dropping it
 /// finishes the seal in progress, abandons the rest of the queue and joins:
 /// an abandoned segment stays unsealed and `unsealed_segments` queues it again
 /// on the next open, so shutdown (with the writer lock held) never waits on a
@@ -443,27 +446,25 @@ impl Sealer {
     }
 
     /// Queues `seg` for sealing. Coalesces with a pending request for the
-    /// same segment; otherwise blocks while the backlog is at its byte cap
-    /// (a request larger than the cap is admitted into an empty queue, so a
-    /// writer is never wedged by one long path).
-    fn queue(&self, seg: PathBuf, expected: Option<u64>) {
+    /// same segment. Never blocks: when the backlog is at its byte cap the
+    /// request is dropped and the segment stays unsealed until the next open
+    /// (a request larger than the cap is admitted into an empty queue, so one
+    /// long path cannot starve sealing). Returns whether it was queued.
+    fn queue(&self, seg: PathBuf, expected: Option<u64>) -> bool {
         let mut q = self.shared.lock();
         if let Some(slot) = q.pending.iter_mut().find(|(p, _)| *p == seg) {
             slot.1 = expected;
-            return;
+            return true;
         }
         let cost = seal_request_cost(&seg);
-        while !q.dead && !q.stop && !q.pending.is_empty() && q.bytes.saturating_add(cost) > self.cap
-        {
-            q = self.shared.wait(q);
-        }
-        if q.dead || q.stop {
-            return;
+        if q.dead || q.stop || (!q.pending.is_empty() && q.bytes.saturating_add(cost) > self.cap) {
+            return false;
         }
         q.bytes = q.bytes.saturating_add(cost);
         q.pending.push_back((seg, expected));
         drop(q);
         self.shared.changed.notify_all();
+        true
     }
 
     /// Blocks until the backlog is drained and no seal is running.
@@ -1817,8 +1818,16 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// Serializes the test that spawns a child process with the test that
+    /// reopens a shard after dropping its writer: a child forked from any
+    /// thread inherits every open fd (including another test's `.lock-p*`
+    /// flock) until it execs, so a concurrent spawn can make the "lock
+    /// released on drop" reopen fail spuriously.
+    static FORK_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_second_writer_on_the_same_shard_fails_fast_naming_the_holder() {
+        let _fork = FORK_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tmp("lock");
         let held = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
         // flock is per open file description, so a second open in this
@@ -1851,6 +1860,7 @@ mod tests {
 
     #[test]
     fn a_second_process_on_the_same_shard_fails_fast() {
+        let _fork = FORK_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tmp("lock-proc");
         let _held = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
         let out = std::process::Command::new(std::env::current_exe().unwrap())
@@ -2091,50 +2101,48 @@ mod tests {
             .push((seg.to_path_buf(), expected));
     }
 
-    /// Sealing stalls while rotations continue: the backlog stays within its
-    /// byte cap (the rotating writer is held back), repeated rotations of one
-    /// segment coalesce, and everything seals once the stall clears.
+    /// Sealing stalls while rotations continue: queueing never blocks the
+    /// rotating writer, the backlog stays within its byte cap (excess requests
+    /// are dropped, left for the next open), repeated rotations of one segment
+    /// coalesce, and everything admitted seals once the stall clears.
     #[test]
     fn seal_backlog_stays_bounded_while_sealing_is_stalled() {
         let cost = seal_request_cost(Path::new("seg-0000"));
         let cap = cost * 4;
-        let sealer = std::sync::Arc::new(Sealer::spawn_with(stalled_seal, cap));
-        // Coalescing: the same segment queued repeatedly holds one slot and
-        // the latest `expected` wins.
-        sealer.queue(PathBuf::from("seg-head"), None);
+        let sealer = Sealer::spawn_with(stalled_seal, cap);
+        assert!(sealer.queue(PathBuf::from("seg-head"), None));
         // Wait until the worker took seg-head and is stalled in the seal.
         while sealer.backlog().0 != 0 {
             std::thread::yield_now();
         }
         for n in 0..50 {
-            sealer.queue(PathBuf::from("seg-dupe"), Some(n));
+            assert!(sealer.queue(PathBuf::from("seg-dupe"), Some(n)));
         }
         assert_eq!(sealer.backlog().0, 1, "same-segment requests coalesce");
-        let rotations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let writer = {
-            let (sealer, rotations) = (sealer.clone(), rotations.clone());
-            std::thread::spawn(move || {
-                for i in 0..1000 {
-                    sealer.queue(PathBuf::from(format!("seg-{i:04}")), Some(1));
-                    rotations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }
-            })
-        };
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        // The writer stays responsive: 1000 rotations complete while the
+        // sealer is stalled (this would hang if queue() blocked).
+        let started = std::time::Instant::now();
+        let mut admitted = 0;
+        for i in 0..1000 {
+            if sealer.queue(PathBuf::from(format!("seg-{i:04}")), Some(1)) {
+                admitted += 1;
+            }
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
         let (len, bytes) = sealer.backlog();
         assert!(bytes <= cap, "backlog {bytes} B over cap {cap} B");
         assert!(len <= 4, "backlog of {len} requests");
-        assert!(
-            rotations.load(std::sync::atomic::Ordering::SeqCst) < 1000,
-            "the writer must be held back while sealing is stalled"
-        );
+        assert_eq!(admitted, len - 1, "only what fit was admitted");
         *GATE.lock().unwrap() = true;
         GATE_CV.notify_all();
-        writer.join().unwrap();
         sealer.flush();
         assert_eq!(sealer.backlog(), (0, 0));
         let sealed = STALLED_SEALS.lock().unwrap();
-        assert_eq!(sealed.len(), 1002, "head + coalesced dupe + 1000 rotations");
+        assert_eq!(
+            sealed.len(),
+            2 + admitted,
+            "head + coalesced dupe + admitted"
+        );
         assert!(sealed.contains(&(PathBuf::from("seg-dupe"), Some(49))));
     }
 }
