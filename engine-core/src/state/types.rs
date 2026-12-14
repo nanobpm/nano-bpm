@@ -3608,6 +3608,18 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub adhoc_script_tools_latched: bool,
+    /// Whether this partition has EVER applied or staged a process definition
+    /// holding an [`crate::model::ElementKind::ReceiveTask`] (#2751). Never
+    /// cleared (a deleted definition still sits in a retained snapshot or log
+    /// prefix), so the host re-derives the `receive-task-v1` peer requirement
+    /// from it after a restart or snapshot install. A pre-#2751 build refuses
+    /// such a snapshot on the unknown variant. Read through
+    /// [`Self::receive_task_required`]. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub receive_task_latched: bool,
     /// Open and settled **conditional** subscriptions, keyed by subscription key.
     /// A fired interrupting subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) so it never fires twice; a

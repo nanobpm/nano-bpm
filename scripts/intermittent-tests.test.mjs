@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 
 import {
   e2eSubjectDirs,
+  rustPathDepDirs,
+  parseCargoDeps,
   harnessSource,
   changeSource,
   classify,
@@ -33,6 +35,12 @@ import {
   FILES_JQ,
   updateCommands,
   parseLog,
+  parseBuildFailures,
+  failSafe,
+  runVerdicts,
+  suspectClassifier,
+  workflowContext,
+  isNotFound,
   parseNextestLog,
   parseNodeTapLog,
   planUpsert,
@@ -1371,4 +1379,389 @@ test("classify: the #2899 journeys spec is tied to the Explorer change that brok
   // Unrelated surfaces stay suspects.
   assert.equal(classify(t, ["server/src/main_tests.rs"], ctx).intermittent, true);
   assert.equal(classify(t, ["website/src/index.ts"], ctx).intermittent, true);
+});
+
+// #2744: the classifier must never suppress a real failure.
+test("a module-qualified cargo panic is matched to its own test; an unrelated panic elsewhere is not (#2744)", () => {
+  const log = [
+    "cargo\tTest\t2026-12-08T03:32:19.1Z running 3 tests",
+    "cargo\tTest\t2026-12-08T03:32:19.2Z thread 'engine::join_guard::tests::joins' panicked at engine-core/src/engine/changed.rs:7:5:",
+    "cargo\tTest\t2026-12-08T03:32:19.3Z assertion failed",
+    "cargo\tTest\t2026-12-08T03:32:19.4Z thread 'other::tests::joins' panicked at engine-core/src/other.rs:1:1:",
+    "cargo\tTest\t2026-12-08T03:32:19.5Z test engine::join_guard::tests::joins ... FAILED",
+    "cargo\tTest\t2026-12-08T03:32:19.6Z test other::tests::joins ... FAILED",
+    "lint\tRun\t2026-12-08T03:32:20.0Z thread 'main' panicked at engine-core/src/unrelated.rs:9:9:",
+  ].join("\n");
+  const found = parseLog(log);
+  const own = found.find((t) => t.test === "engine::join_guard::tests::joins");
+  const other = found.find((t) => t.test === "other::tests::joins");
+  const ex = failureExcerpt(log, own, found);
+  assert.match(ex, /changed\.rs/);
+  assert.doesNotMatch(ex, /other\.rs|unrelated\.rs/);
+  // Its own panic ties it to the change: real red.
+  assert.equal(classify(own, ["engine-core/src/engine/changed.rs"], { excerpt: ex }).intermittent, false);
+  // The other test never reads the first test's panic nor the unrelated one.
+  const oex = failureExcerpt(log, other, found);
+  assert.doesNotMatch(oex, /changed\.rs|unrelated\.rs/);
+});
+
+test("a classifier that cannot decide reports a real red, never a suspect (#2744)", () => {
+  const t = { name: "a::b", framework: "cargo", binary: null, test: "a::b", file: null };
+  assert.equal(failSafe(() => { throw new Error("no evidence"); })(t).intermittent, false);
+  assert.equal(failSafe(() => undefined)(t).intermittent, false);
+  assert.equal(failSafe(() => ({ intermittent: true, reason: "x" }))(t).intermittent, true);
+  const v = runVerdicts("", [t], () => { throw new Error("boom"); });
+  assert.equal(v.length, 1);
+  assert.equal(v[0].c.intermittent, false);
+  assert.match(v[0].c.reason, /unattributed/);
+});
+
+test("a cargo build-script failure alongside nextest failures is reported as a real red (#2744)", () => {
+  const log = [
+    "FAIL [ 1.0s] crate-a::bin tests::t",
+    "thread 'tests::t' panicked at crate-a/src/a.rs:1:1",
+    "------------",
+    "Summary [ 2.0s] 1 test run: 0 passed, 1 failed",
+    "FAIL [ 1.0s] crate-a::bin tests::t",
+    "build\tCompile\t2026-12-08T03:32:19.1Z \u001b[1m\u001b[31merror\u001b[0m: failed to run custom build command for `tikv-jemalloc-sys v0.6.0+5.3.0`",
+    "build\tCompile\t2026-12-08T03:32:19.2Z error: failed to run custom build command for `openssl-sys v0.9.1`",
+  ].join("\n");
+  assert.deepEqual(parseBuildFailures(log).map((b) => b.name), ["tikv-jemalloc-sys (build script)", "openssl-sys (build script)"]);
+  assert.deepEqual(parseBuildFailures(log).map((b) => b.crate), ["tikv-jemalloc-sys", "openssl-sys"]);
+  const v = runVerdicts(log, parseLog(log), () => ({ intermittent: true, reason: "suspect" }));
+  const reds = v.filter((x) => !x.c.intermittent).map((x) => x.t.name);
+  assert.deepEqual(reds, ["tikv-jemalloc-sys (build script)", "openssl-sys (build script)"]);
+});
+
+test("an independent cargo build failure alongside nextest failures is always reported as a real red (#2744)", () => {
+  const log = [
+    "FAIL [ 1.0s] crate-a::bin tests::t",
+    "thread 'tests::t' panicked at crate-a/src/a.rs:1:1",
+    "------------",
+    "Summary [ 2.0s] 1 test run: 0 passed, 1 failed",
+    "FAIL [ 1.0s] crate-a::bin tests::t",
+    "build\tCompile\t2026-12-08T03:32:19.1Z error[E0308]: mismatched types",
+    "build\tCompile\t2026-12-08T03:32:19.2Z error: could not compile `crate-b` (lib test) due to 1 previous error",
+    "build\tCompile\t2026-12-08T03:32:19.3Z error: could not compile `crate-b` (lib test) due to 1 previous error",
+  ].join("\n");
+  assert.deepEqual(parseBuildFailures(log).map((b) => b.name), ["crate-b (lib test)"]);
+  // Even when every test failure is a suspect, the build failure is a red.
+  const v = runVerdicts(log, parseLog(log), () => ({ intermittent: true, reason: "suspect" }));
+  const reds = v.filter((x) => !x.c.intermittent).map((x) => x.t.name);
+  assert.deepEqual(reds, ["crate-b (lib test)"]);
+  assert.equal(v.filter((x) => x.c.intermittent).length, 1);
+});
+
+test("a pre-compilation cargo failure alongside nextest failures is reported as a real red (#2744)", () => {
+  const log = [
+    "FAIL [ 1.0s] crate-a::bin tests::t",
+    "thread 'tests::t' panicked at crate-a/src/a.rs:1:1",
+    "------------",
+    "Summary [ 2.0s] 1 test run: 0 passed, 1 failed",
+    "FAIL [ 1.0s] crate-a::bin tests::t",
+    "error: test run failed",
+    "build\tCompile\t2026-12-08T03:32:19.1Z \u001b[1m\u001b[31merror\u001b[0m: failed to parse manifest at `/w/crate-b/Cargo.toml`",
+    "build\tCompile\t2026-12-08T03:32:19.2Z error: failed to load manifest for workspace member `/w/crate-c`",
+    "build\tCompile\t2026-12-08T03:32:19.3Z error: failed to select a version for the requirement `serde = \"^9\"`",
+    "build\tCompile\t2026-12-08T03:32:19.4Z error: no matching package named `nope` found",
+    "build\tCompile\t2026-12-08T03:32:19.6Z error: rustc 1.70.0 is not supported by the following packages:",
+    "build\tCompile\t2026-12-08T03:32:19.7Z error: rustc 1.69.0 is not supported by the following package:",
+    "build\tCompile\t2026-12-08T03:32:19.8Z error: the lock file /w/Cargo.lock needs to be updated but --locked was passed to prevent this",
+    "build\tCompile\t2026-12-08T03:32:19.9Z error: package `foo v1.0.0` cannot be built because it requires rustc 1.80 or newer, while the currently active rustc version is 1.70.0",
+    "build\tCompile\t2026-12-08T03:32:19.5Z error[E0433]: failed to resolve: use of undeclared crate",
+    "cargo\tTest\terror: test failed, to rerun pass `-p crate-a --lib`",
+    "cargo\tTest\terror: 1 target failed:",
+  ].join("\n");
+  const names = parseBuildFailures(log).map((b) => b.name);
+  assert.deepEqual(names, [
+    "cargo: failed to parse manifest at `/w/crate-b/Cargo.toml`",
+    "cargo: failed to load manifest for workspace member `/w/crate-c`",
+    "cargo: failed to select a version for the requirement `serde = \"^9\"`",
+    "cargo: no matching package named `nope` found",
+    "cargo: rustc 1.70.0 is not supported by the following packages:",
+    "cargo: rustc 1.69.0 is not supported by the following package:",
+    "cargo: the lock file /w/Cargo.lock needs to be updated but --locked was passed to prevent this",
+    "cargo: package `foo v1.0.0` cannot be built because it requires rustc 1.80 or newer, while the currently active rustc version is 1.70.0",
+  ]);
+  const v = runVerdicts(log, parseLog(log), () => ({ intermittent: true, reason: "suspect" }));
+  assert.deepEqual(v.filter((x) => !x.c.intermittent).map((x) => x.t.name), names);
+});
+
+test("fail-safe: unavailable attribution lookups report a real red, never a suspect (#2744)", () => {
+  // Kani registry guard: with its source it is the change's own red; a failed
+  // tree or source lookup must not demote it to a suspect.
+  const log = "FAIL [ 0.1s] nanobpmn-engine-core::kani_harness_registry every_kani_harness_is_registered_in_check_sh";
+  const failures = parseLog(log);
+  const changed = ["server/crates/nano-server-net/src/cluster_tls_kernel.rs"];
+  const source = readFileSync(new URL("../engine-core/tests/kani_harness_registry.rs", import.meta.url), "utf8");
+  const files = ["engine-core/tests/kani_harness_registry.rs", "formal/kani/check.sh"];
+  const ctxFor = () => ({});
+  const down = () => { throw new Error("HTTP 502"); };
+  const verdict = (repoFiles, fileAt) => runVerdicts(log, failures, suspectClassifier({ changed, ctxFor, repoFiles, fileAt }))[0].c;
+  assert.equal(verdict(() => files, () => source).intermittent, false, "with evidence: the change's own red");
+  assert.equal(verdict(down, () => source).intermittent, false, "tree lookup failed");
+  assert.equal(verdict(() => files, down).intermittent, false, "source lookup failed");
+  assert.match(verdict(down, down).reason, /unattributed/);
+  // A failed workflow/action lookup: every failure is a real red, not an aborted run.
+  const wfDown = workflowContext(".github/workflows/ci.yml", down, () => "");
+  const files2 = ["engine-core/tests/kani_harness_registry.rs"];
+  assert.equal(runVerdicts(log, failures, suspectClassifier({ changed, ctxFor: wfDown, repoFiles: () => files2, fileAt: () => source }))[0].c.intermittent, false);
+  assert.equal(workflowContext(undefined, down, () => "x")({}).excerpt, "x");
+  // A failed manifest lookup in e2eSubjectDirs propagates (never a silent drop of dependency dirs).
+  const e2eFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/a.spec.ts"];
+  const cfg = `export default defineConfig({ testDir: "./e2e" });`;
+  const pkgDown = (p) => { if (p.endsWith("package.json")) throw new Error("HTTP 502"); return cfg; };
+  assert.throws(() => e2eSubjectDirs("console/e2e/a.spec.ts", e2eFiles, pkgDown), /HTTP 502/);
+  assert.deepEqual(e2eSubjectDirs("console/e2e/a.spec.ts", e2eFiles, (p) => (p.endsWith("package.json") ? "{not json" : cfg)), ["console"]);
+  assert.equal(isNotFound({ stderr: "gh: Not Found (HTTP 404)" }), true);
+  assert.equal(isNotFound({ stderr: "gh: Server Error (HTTP 502)" }), false);
+  // The command echoed into err.message must never count as a 404.
+  const cmdEcho = { message: "Command failed: gh api repos/o/r/contents/Not Found/HTTP 404/test.mjs", stderr: "gh: Bad Gateway (HTTP 502)" };
+  assert.equal(isNotFound(cmdEcho), false);
+  assert.equal(isNotFound({ stderr: "gh: Not Found" }), false);
+  assert.equal(isNotFound({ message: "HTTP 404 (HTTP 404)" }), false);
+});
+
+test("fail-safe: a failed tree lookup is made once per run and every suspect stays a real red (#2744)", () => {
+  let calls = 0;
+  const classifyOne = suspectClassifier({
+    changed: [],
+    ctxFor: () => ({}),
+    repoFiles: () => { calls += 1; throw new Error("HTTP 403 rate limit"); },
+    fileAt: () => null,
+  });
+  const log = ["FAIL [ 0.1s] crate-a::t one", "FAIL [ 0.1s] crate-a::t two", "FAIL [ 0.1s] crate-a::t three"].join("\n");
+  const v = runVerdicts(log, parseLog(log), classifyOne);
+  assert.equal(v.length, 3);
+  assert.ok(v.every((x) => !x.c.intermittent));
+  assert.equal(calls, 1);
+});
+
+test("fail-safe: a failed file lookup is made once per path per run and every suspect stays a real red (#2744)", () => {
+  const calls = new Map();
+  const classifyOne = suspectClassifier({
+    changed: ["engine-core/src/lib.rs"],
+    ctxFor: () => ({}),
+    repoFiles: () => ["crate-a/Cargo.toml", "crate-a/src/lib.rs"],
+    fileAt: (p) => { calls.set(p, (calls.get(p) ?? 0) + 1); throw new Error("HTTP 403 rate limit"); },
+  });
+  const log = ["FAIL [ 0.1s] crate-a::t one", "FAIL [ 0.1s] crate-a::t two", "FAIL [ 0.1s] crate-a::t three"].join("\n");
+  const v = runVerdicts(log, parseLog(log), classifyOne);
+  assert.equal(v.length, 3);
+  assert.ok(v.every((x) => !x.c.intermittent));
+  assert.ok(calls.size > 0);
+  assert.ok([...calls.values()].every((n) => n === 1), JSON.stringify([...calls]));
+});
+
+// #2816: an engine-core change broke a nano-server-storage unit test that
+// depends on it through a Cargo path dependency; the watcher filed it as
+// intermittent because the test's crate itself was untouched.
+test("a change to a Rust path dependency of the test's crate is not intermittent (#2816)", () => {
+  const repoFiles = [
+    "engine-core/Cargo.toml",
+    "engine-core/src/engine/fanout_budget.rs",
+    "read-model/Cargo.toml",
+    "server/crates/nano-server-storage/Cargo.toml",
+    "server/crates/nano-server-storage/src/journal.rs",
+    "server/crates/nano-tls/Cargo.toml",
+    "processos/Cargo.toml",
+  ];
+  const manifests = {
+    "server/crates/nano-server-storage/Cargo.toml":
+      '[package]\nname = "nano-server-storage"\n[lib]\npath = "src/lib.rs"\n[dependencies]\nnano-tls = { path = "../nano-tls" }\nnanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }\n',
+    "server/crates/nano-tls/Cargo.toml": '[dependencies]\nnanobpmn-read-model = { path = "../../../read-model" }\n',
+    "engine-core/Cargo.toml": "[dependencies]\n",
+    "read-model/Cargo.toml": "[dependencies]\n",
+  };
+  const read = (p) => manifests[p] ?? null;
+  const crateDirs = rustPathDepDirs("nano-server-storage", repoFiles, read);
+  assert.deepEqual([...crateDirs].sort(), ["engine-core", "read-model", "server/crates/nano-server-storage", "server/crates/nano-tls"]);
+  const t = { framework: "nextest", binary: "nano-server-storage", test: "journal::tests::has_due_timers_covers_due_start_timers", name: "nano-server-storage journal::tests::has_due_timers_covers_due_start_timers" };
+  const c = classify(t, ["engine-core/src/engine/fanout_budget.rs"], { repoFiles, crateDirs });
+  assert.equal(c.intermittent, false);
+  assert.match(c.reason, /path dependency/);
+  // A crate outside the dependency closure still classifies as intermittent.
+  assert.equal(classify(t, ["processos/src/main.rs"], { repoFiles, crateDirs }).intermittent, true);
+  // An unreadable manifest makes the closure unknown.
+  assert.equal(rustPathDepDirs("nano-server-storage", repoFiles, () => null), undefined);
+});
+
+// Review of PR 2934: a crate whose package name differs from its directory, and
+// a workspace `[patch]` path, are both part of the closure.
+test("rustPathDepDirs resolves roots by [package] name and follows workspace patches (#2816)", () => {
+  const repoFiles = [
+    "server/Cargo.toml",
+    "server/crates/nano-search/Cargo.toml",
+    "server/crates/nano-server-raft/Cargo.toml",
+    "engine-core/Cargo.toml",
+    "third_party/openraft-0.9.24/Cargo.toml",
+  ];
+  const manifests = {
+    "server/Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n[patch.crates-io]\nopenraft = { path = "../third_party/openraft-0.9.24" }\n',
+    "server/crates/nano-search/Cargo.toml": '[package]\nname = "nanobpmn-search"\n[dependencies]\nnanobpmn-engine-core = { path = "../../../engine-core" }\n',
+    "server/crates/nano-server-raft/Cargo.toml": '[package]\nname = "nano-server-raft"\n[dependencies]\nopenraft = "0.9"\n',
+    "engine-core/Cargo.toml": '[package]\nname = "nanobpmn-engine-core"\n',
+    "third_party/openraft-0.9.24/Cargo.toml": '[package]\nname = "openraft"\n',
+  };
+  const read = (p) => manifests[p] ?? null;
+  const search = rustPathDepDirs("nanobpmn_search", repoFiles, read);
+  assert.ok(search?.has("server/crates/nano-search") && search.has("engine-core"));
+  assert.ok(!search.has("server"), "the workspace dir itself is not a dependency");
+  const raft = rustPathDepDirs("nano-server-raft", repoFiles, read);
+  assert.ok(raft?.has("third_party/openraft-0.9.24"));
+});
+
+// Review of PR 2934 (round 3): a workspace root package's own dependencies and
+// patches for packages the crate does not use must not enter its closure.
+test("rustPathDepDirs ignores root-package deps and unreachable patches (#2816)", () => {
+  const repoFiles = [
+    "server/Cargo.toml",
+    "server/crates/advisor/Cargo.toml",
+    "server/crates/nano-search/Cargo.toml",
+    "server/crates/ws-user/Cargo.toml",
+    "engine-core/Cargo.toml",
+    "third_party/openraft-0.9.24/Cargo.toml",
+  ];
+  const manifests = {
+    "server/Cargo.toml":
+      '[package]\nname = "nano-server"\n[workspace]\nmembers = ["crates/*"]\n[workspace.dependencies]\nnanobpmn-engine-core = { path = "../engine-core" }\n[dependencies]\nnanobpmn-engine-core = { path = "../engine-core" }\n[lib]\npath = "src/lib.rs"\n[patch.crates-io]\nopenraft = { path = "../third_party/openraft-0.9.24" }\n',
+    "server/crates/advisor/Cargo.toml": '[package]\nauthors = ["x"]\nname = "nano-provisioning-advisor"\n[dependencies]\nserde = "1"\n',
+    "server/crates/nano-search/Cargo.toml": '[package]\nname = "nanobpmn-search"\n[dependencies]\nserde = "1"\n',
+    "server/crates/ws-user/Cargo.toml": '[package]\nname = "ws-user"\n[dependencies]\nnanobpmn-engine-core.workspace = true\n',
+    "engine-core/Cargo.toml": '[package]\nname = "nanobpmn-engine-core"\n',
+    "third_party/openraft-0.9.24/Cargo.toml": '[package]\nname = "openraft"\n',
+  };
+  const read = (p) => manifests[p] ?? null;
+  const advisor = rustPathDepDirs("nano-provisioning-advisor", repoFiles, read);
+  assert.deepEqual([...advisor], ["server/crates/advisor"]);
+  const search = rustPathDepDirs("nanobpmn-search", repoFiles, read);
+  assert.deepEqual([...search], ["server/crates/nano-search"]);
+  const t = { framework: "nextest", binary: "nano-provisioning-advisor", test: "a::b", name: "nano-provisioning-advisor a::b" };
+  assert.equal(classify(t, ["engine-core/src/lib.rs"], { repoFiles, crateDirs: advisor }).intermittent, true);
+  // `workspace = true` resolves through `[workspace.dependencies]`.
+  assert.ok(rustPathDepDirs("ws-user", repoFiles, read)?.has("engine-core"));
+});
+
+// Adversarial review of PR 2934: Cargo builds dev-dependencies only for the
+// crate under test, so a dependency's dev-dep is not in the closure.
+test("rustPathDepDirs follows dev-dependencies of the root crate only (#2816)", () => {
+  const manifests = {
+    "a/Cargo.toml": '[package]\nname = "a"\n[dependencies]\nb = { path = "../b" }\n[dev-dependencies]\nt = { path = "../t" }\n',
+    "b/Cargo.toml": '[package]\nname = "b"\n[dev-dependencies]\nx = { path = "../x" }\n[target.\'cfg(unix)\'.dev-dependencies.y]\npath = "../y"\n',
+    "t/Cargo.toml": '[package]\nname = "t"\n',
+    "x/Cargo.toml": '[package]\nname = "x"\n',
+    "y/Cargo.toml": '[package]\nname = "y"\n',
+  };
+  const repoFiles = Object.keys(manifests);
+  const crateDirs = rustPathDepDirs("a", repoFiles, (p) => manifests[p] ?? null);
+  assert.deepEqual([...crateDirs].sort(), ["a", "b", "t"]);
+  const t = { framework: "nextest", binary: "a", test: "m::t", name: "a m::t" };
+  assert.equal(classify(t, ["x/src/lib.rs"], { repoFiles, crateDirs }).intermittent, true);
+});
+
+// Review of PR 2934 (round 5): a package at the repository root, and a
+// crate's own `[patch]` table (standalone crate / workspace root package).
+test("rustPathDepDirs keeps root packages and honours the crate's own patches (#2816)", () => {
+  const repoFiles = ["Cargo.toml", "crates/helper/Cargo.toml", "solo/Cargo.toml", "vendor/openraft/Cargo.toml"];
+  const manifests = {
+    "Cargo.toml": '[package]\nname = "rootpkg"\n[dependencies]\nhelper = { path = "crates/helper" }\n',
+    "crates/helper/Cargo.toml": '[package]\nname = "helper"\n',
+    "solo/Cargo.toml": '[package]\nname = "solo"\n[dependencies]\nopenraft = "0.9.24"\n[patch.crates-io]\nopenraft = { path = "../vendor/openraft" }\n',
+    "vendor/openraft/Cargo.toml": '[package]\nname = "openraft"\n',
+  };
+  const read = (p) => manifests[p] ?? null;
+  const root = rustPathDepDirs("rootpkg", repoFiles, read);
+  assert.ok(root?.has("") && root.has("crates/helper"));
+  const t = { framework: "nextest", binary: "rootpkg", test: "a::b", name: "rootpkg a::b" };
+  assert.equal(classify(t, ["crates/helper/src/lib.rs"], { repoFiles, crateDirs: root }).intermittent, false);
+  // A nested package outside the root package's closure is unrelated.
+  assert.equal(classify(t, ["solo/src/changed.rs"], { repoFiles, crateDirs: root }).intermittent, true);
+  assert.equal(classify(t, ["src/main.rs"], { repoFiles, crateDirs: root }).intermittent, false);
+  assert.ok(rustPathDepDirs("solo", repoFiles, read)?.has("vendor/openraft"));
+  // The root dir is not a directory-name fallback match for unknown crates.
+  assert.equal(rustPathDepDirs("unknown-crate", repoFiles, read), undefined);
+});
+
+test("parseCargoDeps accepts TOML literal (single-quoted) strings (#2816)", () => {
+  const { deps, patches } = parseCargoDeps(
+    ["[dependencies]", "a = { path = '../a' }", "b = { path = '../b', package = 'bee' }", "[patch.'https://x']", "c = { path = '../c' }"].join("\n"),
+  );
+  assert.equal(deps.find((d) => d.key === "a").path, "../a");
+  assert.equal(deps.find((d) => d.key === "b").pkg, "bee");
+  assert.equal(patches.find((d) => d.key === "c").path, "../c");
+});
+
+test("parseCargoDeps accepts quoted dependency keys and sub-table names (#2816)", () => {
+  const { deps, workspaceDeps } = parseCargoDeps(
+    [
+      "[dependencies]",
+      "\"q\" = { path = '../q' }",
+      "'l' = { path = \"../l\" }",
+      "[dependencies.\"s\"]",
+      "path = '../s'",
+      "[workspace.dependencies.'w']",
+      "path = '../w'",
+    ].join("\n"),
+  );
+  assert.equal(deps.find((d) => d.key === "q")?.path, "../q");
+  assert.equal(deps.find((d) => d.key === "l")?.path, "../l");
+  assert.equal(deps.find((d) => d.key === "s")?.path, "../s");
+  assert.equal(workspaceDeps.find((d) => d.key === "w")?.path, "../w");
+});
+
+test("parseCargoDeps marks quoted dev-dependency sub-tables as dev (#2816)", () => {
+  const { deps } = parseCargoDeps(
+    [
+      "[dev-dependencies.\"x\"]",
+      "path = '../x'",
+      "[target.'cfg(unix)'.dev-dependencies.'y']",
+      "path = '../y'",
+      "[dependencies.\"z\"]",
+      "path = '../z'",
+    ].join("\n"),
+  );
+  assert.equal(deps.find((d) => d.key === "x")?.dev, true);
+  assert.equal(deps.find((d) => d.key === "y")?.dev, true);
+  assert.equal(deps.find((d) => d.key === "z")?.dev, false);
+});
+
+// Review of PR 2934: a workspace-root package resolves `workspace = true`
+// through its own manifest, and `[patch]` comes only from the test build's
+// root (applied to sibling path deps; a dependency's own patch is ignored).
+test("rustPathDepDirs: workspace-root inheritance and effective root patches (#2816)", () => {
+  const manifests = {
+    "app/Cargo.toml":
+      '[package]\nname = "app"\n[workspace]\n[workspace.dependencies]\nh2 = { path = "../h2" }\n[dependencies]\nh2.workspace = true\nhelper = { path = "../helper" }\n[patch.crates-io]\nopenraft = { path = "../vendor/openraft" }\n',
+    "helper/Cargo.toml": '[package]\nname = "helper"\n[dependencies]\nopenraft = "0.9"\nserde = "1"\n[patch.crates-io]\nserde = { path = "../vendor/serde" }\n',
+    "h2/Cargo.toml": '[package]\nname = "h2"\n',
+    "vendor/openraft/Cargo.toml": '[package]\nname = "openraft"\n',
+    "vendor/serde/Cargo.toml": '[package]\nname = "serde"\n',
+  };
+  const repoFiles = Object.keys(manifests);
+  const dirs = rustPathDepDirs("app", repoFiles, (p) => manifests[p] ?? null);
+  assert.deepEqual([...dirs].sort(), ["app", "h2", "helper", "vendor/openraft"]);
+});
+
+test("test diagnostics quoting cargo-like `error:` text are never build failures (#2744)", () => {
+  // Cargo prints its diagnostics at column 0; a test's diagnostics (TAP YAML
+  // blocks, spec-reporter output, indented panic messages) are always indented.
+  const log = [
+    "not ok 1 - fetches metadata",
+    "  ---",
+    "  duration_ms: 1.2",
+    "  failureType: 'testCodeFailure'",
+    "  error: |-",
+    "    error: failed to connect to metadata service",
+    "    error: could not compile `fake` due to 1 previous error",
+    "    error: failed to run custom build command for `fake v1`",
+    "    error: no matching package named `fake` found",
+    "  error: failed to connect to metadata service",
+    "  ...",
+    "  \u2716 fetches metadata (1.2ms)",
+    "    error: failed to connect to metadata service",
+    "test\tRun\t2026-12-08T03:32:19.1Z     error: failed to connect to metadata service",
+  ].join("\n");
+  assert.deepEqual(parseBuildFailures(log), []);
+  const v = runVerdicts(log, parseLog(log), () => ({ intermittent: true, reason: "suspect" }));
+  assert.equal(v.filter((x) => !x.c.intermittent).length, 0);
 });

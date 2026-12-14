@@ -18,9 +18,9 @@ is a downgrade, and Nano BPM does not support downgrades.
   that committed the transition, or restore a backup taken before the
   upgrade.
 
-## Cluster version 9: ad-hoc script tools (#2906)
+## Cluster version 10: ad-hoc script tools (#2906)
 
-The release that ships #2906 bumps the supported cluster version to **9**
+The release that ships #2906 bumps the supported cluster version to **10**
 (`CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS`, capability `adhoc-script-tools-v1`) and
 the snapshot format to **9**. It adds two things:
 
@@ -38,7 +38,7 @@ Both are gated per replicated entry:
   deployment that contains a script-task tool is rejected (`INVALID_ARGUMENT`)
   before it reaches the log. Redeploy it after the roll completes.
 - **Once every member advertises `adhoc-script-tools-v1`**, the leader marks
-  each new entry. A marked entry carries cluster version 9, and every replica
+  each new entry. A marked entry carries cluster version 10, and every replica
   applies the new routing to it.
 - **Entries already in the log** keep the previous routing on replay.
 
@@ -58,6 +58,29 @@ live and completed, to `AD_HOC_SUB_PROCESS`. A container is the element whose
 synthetic `<container>#innerInstance` row exists in the same definition, so
 genuine service tasks are not touched. Only the type column changes: history
 and the saved export cursor are kept, and no reprojection runs.
+
+## Cluster version 9: receive tasks (#2751)
+
+The release that ships #2751 bumps the supported cluster version to **9**
+(`CLUSTER_VERSION_RECEIVE_TASK`, capability `receive-task-v1`). A
+`receiveTask` with a `messageRef` now deploys as a message wait, a new
+element kind that the previous release cannot decode in a deployment entry,
+an install record or a snapshot.
+
+- **While any member runs the previous release**, the deploy owner refuses a
+  deployment holding such a receive task with a retryable `503`
+  (`Receive task unavailable`), before anything reaches the log. Other
+  deployments, including a `receiveTask` without `messageRef` (still a
+  pass-through), are unaffected.
+- **Once every member advertises `receive-task-v1`**, the deployment is
+  accepted. Its entry carries cluster version 9, and it never ships to a peer
+  that does not advertise the capability.
+- **After a partition has applied or staged one**, it keeps requiring the
+  capability across restarts and snapshot installs, so a previous-release
+  member can no longer rejoin.
+
+Roll the whole cluster forward before deploying receive tasks. A single-node
+deployment upgrades in one step.
 
 ## Cluster version 8: ad-hoc tool boundaries (#632)
 

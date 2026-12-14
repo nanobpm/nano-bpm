@@ -284,6 +284,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("fanout_continuations_latched", FieldRule::Exact),
     ("enforcement_policy_latched", FieldRule::Exact),
     ("adhoc_script_tools_latched", FieldRule::Exact),
+    ("receive_task_latched", FieldRule::Exact),
     ("signal_subscriptions", FieldRule::EntityMap),
     ("conditional_subscriptions", FieldRule::EntityMap),
     ("message_start_subscriptions", FieldRule::Exact),

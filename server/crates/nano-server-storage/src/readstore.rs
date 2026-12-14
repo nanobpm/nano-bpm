@@ -397,12 +397,20 @@ impl ReadModel {
     }
 
     /// Routes [`ReadStore::try_is_instance_history_deleted`] (#1783) to the
-    /// key's owning shard; a key no local shard owns is not tombstoned here.
-    pub fn try_is_instance_history_deleted(&self, key: Key) -> rusqlite::Result<bool> {
+    /// key's owning shard. `None` when no local shard owns the key: its
+    /// deletion state lives on the owning node and is *unknown* here, never
+    /// "not deleted" (#2717).
+    pub fn try_is_instance_history_deleted(&self, key: Key) -> rusqlite::Result<Option<bool>> {
         match self.shard_for(key) {
-            Some(shard) => shard.try_is_instance_history_deleted(key),
-            None => Ok(false),
+            Some(shard) => shard.try_is_instance_history_deleted(key).map(Some),
+            None => Ok(None),
         }
+    }
+
+    /// Whether this node holds partition `pid`'s read-model shard, and with it
+    /// that partition's deletion tombstones (#2717).
+    pub fn owns_partition(&self, pid: u64) -> bool {
+        self.slot_by_partition.contains_key(&pid)
     }
 
     /// Fallible twin of [`Self::process_instance`]: routes to the key's owning
@@ -782,6 +790,33 @@ impl ReadModel {
             .into_iter()
             .flat_map(|(pid, s)| globalise(pid, s.audit_logs()))
             .collect()
+    }
+
+    /// Records the `FAIL` audit entry (#2815) of a `command_kind` command the
+    /// gateway refused before any engine saw it (a deployment whose resources
+    /// do not parse, or that is too large to replicate). Such a refusal has no
+    /// owning partition, so it lands in the deployment partition's shard when
+    /// this node holds it, else in this node's first shard: like every `FAIL`
+    /// entry, it is kept by the node that refused the command. Returns whether
+    /// an entry was written.
+    pub fn record_gateway_audit_rejection(
+        &self,
+        command_kind: &str,
+        caller: &nanobpmn_engine_core::CallerClaims,
+        now_ms: u64,
+    ) -> bool {
+        let shard = self
+            .shard_for_partition(0)
+            .or_else(|| self.shards.first().map(Arc::clone));
+        shard.is_some_and(|s| {
+            s.record_audit_failure(
+                command_kind,
+                nanobpmn_read_model::audit_log::AuditFacts::default(),
+                caller,
+                None,
+                now_ms,
+            )
+        })
     }
 
     /// The audit entries of one user task, across all shards.

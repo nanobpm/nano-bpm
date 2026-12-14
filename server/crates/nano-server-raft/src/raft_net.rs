@@ -922,7 +922,7 @@ pub fn required_features_for_with(
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
         FEATURE_IDENTITY, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
-        FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
+        FEATURE_RECEIVE_TASK, FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
         FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
         FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
@@ -1050,6 +1050,11 @@ pub fn required_features_for_with(
                 && !required.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY)
             {
                 required.push(FEATURE_AUTHZ_ENFORCEMENT_POLICY);
+            }
+            // #2751: a receive-task definition (deploy command or install
+            // record) is undecodable on a peer without it.
+            if item.command.carries_receive_task() && !required.contains(&FEATURE_RECEIVE_TASK) {
+                required.push(FEATURE_RECEIVE_TASK);
             }
             // #2700: a peer without it ignores the caller and journals no
             // `CallerAttributed` record, so its digest chain would diverge.
@@ -1542,6 +1547,42 @@ mod codec_tests {
             vec![nano_falcon_protocol::cluster_join::FEATURE_ADHOC_TOOL_BOUNDARIES]
         );
         assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #2751: an entry carrying a receive-task definition never ships to a
+    /// peer without `receive-task-v1` (it cannot deserialize the element
+    /// kind); one without requires nothing.
+    #[test]
+    fn a_receive_task_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let model = |message_ref: &str| {
+            nanobpmn_engine_core::bpmn::parse_bpmn(&format!(
+                r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+                <bpmn:message id="M" name="go"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>
+                <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:receiveTask id="r" {message_ref}/>
+                <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="r" /></bpmn:process></bpmn:definitions>"#
+            ))
+            .unwrap()
+            .remove(0)
+        };
+        let req = |command| {
+            let item = crate::raft::ReplicatedCommand::new(command, 0);
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(Command::DeployProcess(model(r#"messageRef="M" "#)))),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_RECEIVE_TASK]
+        );
+        assert!(required_features_for(&req(Command::DeployProcess(model("")))).is_empty());
     }
 
     /// #2700: an attributed entry never ships to a peer without

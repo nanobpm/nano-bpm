@@ -65,6 +65,7 @@ inductive Kind where
   | intermediateThrowEvent
   | linkIntermediateThrowEvent
   | linkIntermediateCatchEvent
+  | receiveTask
   | task
   | scriptTask
   | callActivity
@@ -87,7 +88,7 @@ def Kind.all : List Kind :=
   , .messageStartEvent, .timerStartEvent, .conditionalStartEvent, .subProcess, .eventSubProcess
   , .escalationThrowEvent
   , .escalationBoundaryEvent, .intermediateThrowEvent, .linkIntermediateThrowEvent
-  , .linkIntermediateCatchEvent, .task, .scriptTask, .callActivity
+  , .linkIntermediateCatchEvent, .receiveTask, .task, .scriptTask, .callActivity
   , .signalIntermediateCatchEvent, .signalBoundaryEvent
   , .conditionalIntermediateCatchEvent, .conditionalBoundaryEvent
   , .compensationBoundaryEvent, .compensationThrowEvent, .compensationActivityThrowEvent ]
@@ -120,6 +121,7 @@ def Kind.keyword : Kind → String
   | .intermediateThrowEvent => "intermediateThrowEvent"
   | .linkIntermediateThrowEvent => "linkIntermediateThrowEvent"
   | .linkIntermediateCatchEvent => "linkIntermediateCatchEvent"
+  | .receiveTask => "receiveTask"
   | .task => "task"
   | .scriptTask => "scriptTask"
   | .callActivity => "callActivity"
@@ -205,6 +207,9 @@ def Kind.schema : Kind → List AttrDecl
       [ { key := "link", required := true, ty := .str } ]
   | .linkIntermediateCatchEvent =>
       [ { key := "link", required := true, ty := .str } ]
+  | .receiveTask =>
+      [ { key := "message", required := true, ty := .str }
+      , { key := "correlationKey", required := true, ty := .str } ]
   | .task => []
   | .scriptTask =>
       [ { key := "expression", required := true, ty := .str }

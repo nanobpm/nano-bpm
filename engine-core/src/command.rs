@@ -1577,6 +1577,32 @@ impl Command {
         }
     }
 
+    /// Whether this command carries a process definition holding an
+    /// [`crate::model::ElementKind::ReceiveTask`] (#2751): a deploy command
+    /// whose processes hold one, or an install whose records (nested staged
+    /// ones included) do. A binary predating the variant cannot deserialize
+    /// such an entry, so this is the single derivation the transport stamps
+    /// the receive-task cluster version and peer requirement from. A record
+    /// fragment is never classified (it is an arbitrary byte slice); the
+    /// host refuses a receive-task deployment until every member advertises
+    /// the capability, and the partition latch re-requires it afterwards.
+    pub fn carries_receive_task(&self) -> bool {
+        match self {
+            Command::DeployProcess(process) => process.carries_receive_task(),
+            Command::DeployResources(processes) => processes
+                .iter()
+                .any(ProcessDefinition::carries_receive_task),
+            Command::DeployBundle(bundle) => bundle
+                .processes
+                .iter()
+                .any(ProcessDefinition::carries_receive_task),
+            Command::InstallDeployment { events, .. } => {
+                events.iter().any(crate::Event::carries_receive_task)
+            }
+            _ => false,
+        }
+    }
+
     /// The [`Command::OpenMessageSubscription`] a routed
     /// [`crate::Event::MessageSubscriptionOpening`] becomes on the message
     /// partition — the single canonical mapping (#2198), so a field added to

@@ -1446,6 +1446,71 @@ async fn fail_job_variables_gate_on_peer_capability() {
     assert!(server.fail_job_variables_cluster_ready(true).await.is_ok());
 }
 
+/// #2751 rolling upgrade (mixed-version deployment): a deployment holding a
+/// receive task is refused 503 on the deploy owner (before any proposal or
+/// apply, so nothing a legacy peer cannot decode reaches the log) while a
+/// peer lacks `receive-task-v1`; a deployment without one, including a
+/// `messageRef`-less pass-through receive task, is never gated; a fully
+/// upgraded cluster accepts it.
+#[tokio::test]
+async fn receive_task_deployment_gate_on_peer_capability() {
+    use nano_falcon_protocol::cluster_join::FEATURE_RECEIVE_TASK as F;
+    let topology = || cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+    };
+    let model = |id: &str, message_ref: &str| {
+        nanobpmn_engine_core::bpmn::parse_bpmn(&format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:message id="M" name="go"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>
+            <bpmn:process id="{id}"><bpmn:startEvent id="s" /><bpmn:receiveTask id="r" {message_ref}/>
+            <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="r" /></bpmn:process></bpmn:definitions>"#
+        ))
+        .unwrap()
+        .remove(0)
+    };
+    let waiting = model("waiting", r#"messageRef="M" "#);
+    let inert = model("inert", "");
+    assert!(waiting.carries_receive_task());
+    assert!(!inert.carries_receive_task());
+    let names = std::collections::HashMap::new();
+
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    for node in [1, 2] {
+        server.peers.seed_link_with_features(node, &[]).await;
+    }
+    assert!(
+        server
+            .receive_task_cluster_ready(std::slice::from_ref(&inert))
+            .await
+            .is_ok()
+    );
+    let err = server
+        .deploy_resources_locally(vec![waiting.clone()], &names, Vec::new(), &names, "")
+        .await
+        .expect_err("legacy peers must refuse a receive-task deployment");
+    assert_eq!(err.0, DEPLOY_RECEIVE_TASK_UNAVAILABLE, "{err:?}");
+    assert_eq!(deploy_error_status(err.0), 503, "retryable");
+    let applied = server
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| Ok::<_, ()>(j.engine().receive_task_required()))
+        .await
+        .unwrap();
+    assert!(!applied, "nothing was applied on partition 0");
+
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    for node in [1, 2] {
+        server.peers.seed_link_with_features(node, &[F]).await;
+    }
+    assert!(server.receive_task_cluster_ready(&[waiting]).await.is_ok());
+}
+
 /// #2702: a 409 identity rejection keeps the engine's own class, never
 /// one re-guessed from the command. Updating a mapping rule to a claim
 /// another rule already uses is an update, yet the engine rejects it

@@ -663,7 +663,10 @@ jobs:
         # Every third-party `uses:` must be a 40-hex SHA (version in a trailing
         # comment) and every workflow must declare top-level `permissions:`.
         # Also: no dispatch/caller input reaches a run: script via ${{ }}.
-        run: node --test scripts/workflow-hardening.test.mjs
+        # Trigger maps are decoded with the pinned `yaml` parser (#3068).
+        run: |
+          npm ci --prefix scripts --no-audit --no-fund
+          node --test scripts/workflow-hardening.test.mjs
       - name: Bootstrap never runs a failed/partial installer download (#2286)
         run: node --test scripts/bootstrap-fetch-installer.test.mjs
       - name: armv6 ARM-RTABI shim wired into every zigbuild (#1322)
@@ -888,6 +891,9 @@ jobs:
           retention-days: 14
 
   engine-wasm-read-model:
+    # REQUIRED merge gate (#3086): the only run of the read-model search-parity
+    # tests. Every ci.yml job must be in AGENTS.md's merge-protocol
+    # requiredChecks or optionalChecks (console/scripts/merge-gates.test.mjs).
     name: engine-wasm (read-model wasm32 type-check)
     runs-on: ubuntu-24.04
     needs: changes
@@ -1138,8 +1144,8 @@ jobs:
         # The tests above build offline (NANO_CODER_DOCS_OFFLINE=1, fixture
         # docs). This is the same live fetch pages.yml deploys with: CI=true
         # makes a failed fetch of nano-coder's latest release docs/ fatal.
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # No GITHUB_TOKEN: the fetch uses no REST API (web redirect + codeload),
+        # so it never draws on the installation's shared core quota (#3035).
         run: node website/build.mjs
       - name: Fail if the console landscape/videos artifacts are stale
         # website/build.mjs also renders the shared landscape table into
@@ -1164,8 +1170,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/site-build
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Every demo scenario runs to completion (#2689)
         # site-build installed website/demo's deps; this drives each scripted
         # scenario headless on the real wasm engine, so a script that no longer

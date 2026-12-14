@@ -42,9 +42,14 @@ pub fn apply(state: &mut State, event: &Event) {
     // #2906: one-way script-tool fence, from a deployed OR staged record.
     state.adhoc_script_tools_latched |= event.carries_adhoc_script_tools();
     match event {
-        Event::DeploymentCreated { .. }
-        | Event::ProcessDeployed { .. }
-        | Event::ProcessDefinitionSuspensionChanged { .. } => process::apply_process(state, event),
+        Event::ProcessDeployed { process, .. } => {
+            // #2751: one-way, a deleted definition stays in retained data.
+            state.receive_task_latched |= process.carries_receive_task();
+            process::apply_process(state, event)
+        }
+        Event::DeploymentCreated { .. } | Event::ProcessDefinitionSuspensionChanged { .. } => {
+            process::apply_process(state, event)
+        }
         Event::ResourceDeleted { .. } => resource::apply_resource_deleted(state, event),
         Event::FanoutContinuationRecorded {
             key, continuation, ..
@@ -126,6 +131,9 @@ pub fn apply(state: &mut State, event: &Event) {
             // unit commits, so the policy fence latches from staging.
             state.enforcement_policy_latched |=
                 records.iter().any(Event::carries_enforcement_policy);
+            // #2751: a staged receive-task definition sits in every snapshot
+            // before its unit commits, so the latch sets from staging.
+            state.receive_task_latched |= records.iter().any(Event::carries_receive_task);
             for record in records {
                 // #2750: sticky, so a replacement unit clearing the buffer
                 // never drops a whole record's model-shape requirement from

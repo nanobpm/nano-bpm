@@ -677,6 +677,37 @@ impl Engine {
                 return;
             }
         }
+        // A receive task's payload is its *completion* variables (#2751
+        // review): Zeebe routes it like a job / user-task completion — local
+        // to the task when it has output mappings, else from the completion
+        // scope (a multi-instance child's own scope, so `outputElement` sees
+        // it) upward. One canonical routing: `completion_variable_events`.
+        if matches!(kind, state::MessageSubscriptionKind::IntermediateCatch) {
+            let receive_task = self
+                .state
+                .instances
+                .get(&instance_key)
+                .and_then(|i| i.active.get(&element_instance_key))
+                .filter(|id| {
+                    matches!(
+                        self.element_kind(instance_key, id),
+                        Some(ElementKind::ReceiveTask { .. })
+                    )
+                })
+                .cloned();
+            if let Some(element_id) = receive_task {
+                for event in self.completion_variable_events(
+                    instance_key,
+                    element_instance_key,
+                    &element_id,
+                    variables.clone(),
+                    &[],
+                ) {
+                    self.emit(log, event);
+                }
+                return;
+            }
+        }
         // A gateway-owned subscription (#2004): stage the payload for the
         // gateway's trigger record (#2047 review). Like a boundary payload it
         // is NOT merged into the flow scope here: Zeebe writes it LOCAL to

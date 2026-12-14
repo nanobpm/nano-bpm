@@ -57,7 +57,7 @@ documentation, foreign `zeebe:*`/`nano:*` extension children — is still ignore
 | `userTask` | **executed** | `walk.rs` `userTask` arm; user-task record + listeners (`engine/user_task.rs`). |
 | `sendTask` | **executed** | `walk.rs` `sendTask` arm; a job-based service task, like a message throw with a `zeebe:taskDefinition` (#1168). |
 | `manualTask` / `task` | **executed** | Built as the abstract `ElementKind::Task` pass-through: activates and immediately completes. |
-| `receiveTask` | **parsed-not-executed** | `walk.rs` `receiveTask` arm builds an inert `ElementKind::IntermediateThrowEvent` pass-through; it does **not** wait for a message. Use a message intermediate **catch** event to wait for a message instead. |
+| `receiveTask` | **executed** | With a `messageRef`: `walk.rs` `receiveTask` arm builds `ElementKind::ReceiveTask`, which opens a message subscription (name + `zeebe:subscription` correlation key, like a message catch event) and waits until the message correlates (#2751). Boundary events and multi-instance are supported (each multi-instance child subscribes with its own correlation key; the payload is routed as the task's completion variables, so output mappings and `outputElement` see it). A receive task placed directly in an ad-hoc sub-process is rejected at deploy. A receive task **without** a `messageRef` (which Zeebe rejects at deploy) is still an inert pass-through. |
 
 ### Gateways
 
@@ -163,7 +163,8 @@ land without this document being updated.
 | `eventSubProcess` | `subProcess triggeredByEvent="true"` |
 | `escalationThrowEvent` | escalation `intermediateThrowEvent` / `endEvent` |
 | `escalationBoundaryEvent` | escalation `boundaryEvent` |
-| `intermediateThrowEvent` | none `intermediateThrowEvent`, `receiveTask`, inert message/signal throw |
+| `intermediateThrowEvent` | none `intermediateThrowEvent`, `receiveTask` without `messageRef`, inert message/signal throw |
+| `receiveTask` | `receiveTask` with `messageRef` (#2751) |
 | `linkIntermediateThrowEvent` | link `intermediateThrowEvent` |
 | `linkIntermediateCatchEvent` | link `intermediateCatchEvent` |
 | `task` | `task`, `manualTask` |
@@ -525,6 +526,24 @@ recorded as a `FAIL` entry. Where Nano differs:
   `batchOperation*`, `formKey`, `agentElementId`, `relatedEntity*` and
   `inboundChannel*` fields are always null. Filters on them match only
   `$exists: false`.
+- **Rejections and failures.** Camunda audits only some rejections (for
+  example a cancel or a migration refused as `INVALID_STATE`); Nano records a
+  `FAIL` entry for every audited command it refuses with a caller (ADR 0071,
+  required test 3), including a deployment the gateway refuses before any
+  engine sees it (a resource that does not parse, an empty or malformed
+  multipart body, a deployment too large to replicate). A deployment shed as
+  transiently unavailable (a saturated deploy queue, no partition leader) is
+  not a refused command and is not audited. A failed standalone decision
+  evaluation is `EVALUATE` / `DECISION` / `FAIL`, as Camunda's
+  `DecisionEvaluation:FAILED`; Camunda writes the event's rejection type
+  (`NULL_VAL`) into `entityDescription`, Nano leaves it null.
+- **Process definition metadata.** A process deployment entry carries
+  `processDefinitionKey` and `processDefinitionId`, as Camunda's. Every
+  instance-scoped entry (cancel, suspension, variables, incidents, jobs,
+  user tasks; `SUCCESS` or `FAIL`) takes them from its process instance, so
+  the definition filters of `searchAuditLogs` find it. One deployment is one
+  entry in Nano (Camunda writes one per deployed resource), naming its first
+  process.
 - **Retention.** Entries of a process instance are deleted with that
   instance's history (history retention and explicit deletion). A shard also
   keeps at most `AUDIT_LOG_MAX_ROWS` (100 000) entries, dropping the oldest
