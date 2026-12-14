@@ -1515,6 +1515,11 @@ test("fail-safe: unavailable attribution lookups report a real red, never a susp
   assert.deepEqual(e2eSubjectDirs("console/e2e/a.spec.ts", e2eFiles, (p) => (p.endsWith("package.json") ? "{not json" : cfg)), ["console"]);
   assert.equal(isNotFound({ stderr: "gh: Not Found (HTTP 404)" }), true);
   assert.equal(isNotFound({ stderr: "gh: Server Error (HTTP 502)" }), false);
+  // The command echoed into err.message must never count as a 404.
+  const cmdEcho = { message: "Command failed: gh api repos/o/r/contents/Not Found/HTTP 404/test.mjs", stderr: "gh: Bad Gateway (HTTP 502)" };
+  assert.equal(isNotFound(cmdEcho), false);
+  assert.equal(isNotFound({ stderr: "gh: Not Found" }), false);
+  assert.equal(isNotFound({ message: "HTTP 404 (HTTP 404)" }), false);
 });
 
 test("fail-safe: a failed tree lookup is made once per run and every suspect stays a real red (#2744)", () => {

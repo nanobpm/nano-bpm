@@ -1204,9 +1204,14 @@ function repoFilesAt(repo, sha) {
   return ghJson(["api", `repos/${repo}/git/trees/${sha}?recursive=1`, "--jq", "[.tree[] | select(.type == \"blob\") | .path]"]);
 }
 
-/** True when a `gh api` error is a definite 404 (the path does not exist). */
+/**
+ * True when a `gh api` error is a definite 404 (the path does not exist).
+ * Only gh's stderr status is trusted: `execFileSync` echoes the command
+ * arguments into `err.message`, so a path containing "Not Found" or "HTTP 404"
+ * would otherwise turn a 502 into a false absence (#2744).
+ */
 export function isNotFound(err) {
-  return /\(HTTP 404\)|HTTP 404|Not Found/.test(`${err?.stderr ?? ""}${err?.message ?? ""}`);
+  return /\(HTTP 404\)/.test(String(err?.stderr ?? ""));
 }
 
 /**
