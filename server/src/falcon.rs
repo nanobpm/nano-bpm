@@ -1344,7 +1344,7 @@ async fn create_via_rest_path(
     )
     .map_err(|e| (400, e))?;
     let resp = server
-        .create_process_instance_impl_placed(&instruction, placement)
+        .create_process_instance_impl_placed(&instruction, placement, "stream")
         .await
         .map_err(|()| (500, "process instance creation failed".to_string()))?;
     let problem =
@@ -7572,10 +7572,10 @@ mod subscription_caller_tests {
         let (conn, mut rx) = test_connection(9);
         conn.submission_outstanding.store(16, Ordering::Relaxed);
         let rest = CreateInstanceRestFields {
-            business_id: Some(Some("order-42".into())),
-            operation_reference: Some(Some(7)),
-            process_definition_version: Some(Some(1)),
-            tags: Some(Some(vec!["team:alpha".into()])),
+            business_id: Some(serde_json::json!("order-42")),
+            operation_reference: Some(serde_json::json!(7)),
+            process_definition_version: Some(serde_json::json!(1)),
+            tags: Some(serde_json::json!(["team:alpha"])),
             ..Default::default()
         };
         let frame = |corr: u64, rest: CreateInstanceRestFields| ClientFrame::CreateInstance {
@@ -7601,9 +7601,19 @@ mod subscription_caller_tests {
             }
         };
 
-        // Applied: the FALCON create journals the same instance as REST.
+        // Applied: the FALCON create journals the same instance as REST, and is
+        // counted as `stream` traffic, not REST (#2619).
+        let stream_creates = || {
+            crate::metrics::gather()
+                .lines()
+                .find_map(|l| l.strip_prefix("nanobpm_creates_total{protocol=\"stream\"} "))
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(0.0)
+        };
+        let before = stream_creates();
         let (status, body) = send(frame(1, rest.clone())).await;
         assert_eq!(status, 200, "{body:?}");
+        assert!(stream_creates() > before, "FALCON create counted as stream");
         let falcon_created = created_events(&path);
         let body = rest_create_instruction(Some("sub-caller".into()), None, None, rest.clone())
             .expect("REST instruction");
@@ -7631,7 +7641,7 @@ mod subscription_caller_tests {
 
         // Rejected the same way as REST: a version-tag create is a 400.
         let tagged = CreateInstanceRestFields {
-            process_definition_version_tag: Some(Some("v1".into())),
+            process_definition_version_tag: Some(serde_json::json!("v1")),
             ..Default::default()
         };
         let (status, body) = send(frame(2, tagged.clone())).await;
@@ -7647,7 +7657,7 @@ mod subscription_caller_tests {
 
         // A malformed REST field is a 400, not silently ignored.
         let bad = CreateInstanceRestFields {
-            start_instructions: Some(Some(vec![Value::String("not-an-object".into())])),
+            start_instructions: Some(serde_json::json!(["not-an-object"])),
             ..Default::default()
         };
         let (status, _) = send(frame(3, bad)).await;
@@ -7656,11 +7666,30 @@ mod subscription_caller_tests {
         // An explicit null version tag is a 400 as over REST, not a fast-path
         // create of the latest version (#2619).
         let null_tag = CreateInstanceRestFields {
-            process_definition_version_tag: Some(None),
+            process_definition_version_tag: Some(Value::Null),
             ..Default::default()
         };
         let (status, _) = send(frame(4, null_tag)).await;
         assert_eq!(status, 400);
+
+        // A wrongly-typed field (e.g. a fractional version, which the Node SDK's
+        // `number` permits) still decodes as a frame, so its correlated answer is
+        // the REST 400 rather than an uncorrelated decode error (#2619).
+        for (corr, field, value) in [
+            (5, "processDefinitionVersion", serde_json::json!(1.5)),
+            (6, "operationReference", serde_json::json!("x")),
+            (7, "businessId", serde_json::json!(42)),
+            (8, "tags", serde_json::json!("not-a-list")),
+            (9, "tenantId", serde_json::json!(false)),
+        ] {
+            let decoded: ClientFrame = serde_json::from_value(serde_json::json!({
+                "type": "createInstance", "corr": corr,
+                "processDefinitionId": "sub-caller", field: value,
+            }))
+            .expect("a wrongly-typed REST field must not fail frame decoding");
+            let (status, _) = send(decoded).await;
+            assert_eq!(status, 400, "{field}");
+        }
         assert_eq!(created_events(&path).len(), 2, "nothing else created");
     }
 
@@ -7686,15 +7715,15 @@ mod subscription_caller_tests {
             panic!("not a create");
         };
         assert!(!rest.is_empty());
-        assert_eq!(rest.business_id, Some(Some("b".to_string())));
-        assert_eq!(rest.operation_reference, Some(Some(3)));
-        assert_eq!(rest.process_definition_version, Some(Some(2)));
+        assert_eq!(rest.business_id, Some(serde_json::json!("b")));
+        assert_eq!(rest.operation_reference, Some(serde_json::json!(3)));
+        assert_eq!(rest.process_definition_version, Some(serde_json::json!(2)));
         assert_eq!(
             rest.process_definition_version_tag,
-            Some(Some("t".to_string()))
+            Some(serde_json::json!("t"))
         );
-        assert_eq!(rest.tenant_id, Some(Some("<default>".to_string())));
-        assert_eq!(rest.runtime_instructions, Some(Some(vec![])));
+        assert_eq!(rest.tenant_id, Some(serde_json::json!("<default>")));
+        assert_eq!(rest.runtime_instructions, Some(serde_json::json!([])));
         let plain: ClientFrame = serde_json::from_value(serde_json::json!({
             "type": "createInstance", "corr": 1, "processDefinitionId": "p"
         }))
@@ -7714,7 +7743,7 @@ mod subscription_caller_tests {
             panic!("not a create");
         };
         assert!(!rest.is_empty());
-        assert_eq!(rest.process_definition_version_tag, Some(None));
+        assert_eq!(rest.process_definition_version_tag, Some(Value::Null));
         let body = serde_json::to_value(&rest).expect("encode");
         assert_eq!(body["processDefinitionVersionTag"], Value::Null);
         assert!(

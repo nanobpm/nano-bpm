@@ -8765,7 +8765,7 @@ impl ServerImpl {
         &self,
         body: &models::ProcessInstanceCreationInstruction,
     ) -> Result<apis::process_instance::CreateProcessInstanceResponse, ()> {
-        self.create_process_instance_impl_placed(body, CreatePlacement::Cluster)
+        self.create_process_instance_impl_placed(body, CreatePlacement::Cluster, "rest")
             .await
     }
 
@@ -8777,6 +8777,7 @@ impl ServerImpl {
         &self,
         body: &models::ProcessInstanceCreationInstruction,
         placement: CreatePlacement,
+        protocol: &'static str,
     ) -> Result<apis::process_instance::CreateProcessInstanceResponse, ()> {
         use apis::process_instance::CreateProcessInstanceResponse as Resp;
 
@@ -9007,6 +9008,7 @@ impl ServerImpl {
                         fetch_variables.cloned(),
                         request_timeout,
                         operation_reference,
+                        protocol,
                     )
                     .await
                 {
@@ -9027,6 +9029,7 @@ impl ServerImpl {
                         fetch_variables.cloned(),
                         request_timeout,
                         operation_reference,
+                        protocol,
                     )
                     .await);
             }
@@ -9043,6 +9046,7 @@ impl ServerImpl {
                     fetch_variables.cloned(),
                     request_timeout,
                     operation_reference,
+                    protocol,
                 )
                 .await);
         }
@@ -9098,6 +9102,7 @@ impl ServerImpl {
                     fetch_variables.cloned(),
                     request_timeout,
                     operation_reference,
+                    protocol,
                 )
                 .await
             {
@@ -9130,6 +9135,7 @@ impl ServerImpl {
                     fetch_variables.cloned(),
                     request_timeout,
                     operation_reference,
+                    protocol,
                 )
                 .await);
         }
@@ -9193,8 +9199,9 @@ impl ServerImpl {
             ..
         } = created;
 
-        // Record REST create
-        crate::metrics::record_create("rest");
+        // Record the create under the client's transport (#2619: a FALCON
+        // create carrying REST fields runs this path but is `stream` traffic).
+        crate::metrics::record_create(protocol);
 
         // The detached owner blocked on durability before answering (#1582) and
         // routes afterwards: a returned 200 means the create is fsynced, and a
@@ -16210,6 +16217,7 @@ impl ServerImpl {
         fetch_variables: Option<Vec<String>>,
         request_timeout: Option<i64>,
         operation_reference: Option<i64>,
+        protocol: &'static str,
     ) -> apis::process_instance::CreateProcessInstanceResponse {
         use apis::process_instance::CreateProcessInstanceResponse as Resp;
         let outcome = self
@@ -16224,6 +16232,7 @@ impl ServerImpl {
                 fetch_variables,
                 request_timeout,
                 operation_reference,
+                protocol,
             )
             .await;
         match outcome {
@@ -16280,6 +16289,7 @@ impl ServerImpl {
         fetch_variables: Option<Vec<String>>,
         request_timeout: Option<i64>,
         operation_reference: Option<i64>,
+        protocol: &'static str,
     ) -> ForwardCreateOutcome {
         let res = match self.peer_link(node).await {
             Ok(link) => {
@@ -16292,7 +16302,7 @@ impl ServerImpl {
                     await_completion,
                     fetch_variables,
                     request_timeout,
-                    "rest",
+                    protocol,
                     operation_reference,
                 )
                 .await
@@ -16452,6 +16462,7 @@ impl ServerImpl {
         fetch_variables: Option<Vec<String>>,
         request_timeout: Option<i64>,
         operation_reference: Option<i64>,
+        protocol: &'static str,
     ) -> Option<apis::process_instance::CreateProcessInstanceResponse> {
         use apis::process_instance::CreateProcessInstanceResponse as Resp;
         let mut tried: Vec<u32> = Vec::new();
@@ -16474,6 +16485,7 @@ impl ServerImpl {
                     fetch_variables.clone(),
                     request_timeout,
                     operation_reference,
+                    protocol,
                 )
                 .await;
             match outcome {
@@ -16541,6 +16553,7 @@ impl ServerImpl {
         fetch_variables: Option<Vec<String>>,
         request_timeout: Option<i64>,
         operation_reference: Option<i64>,
+        protocol: &'static str,
     ) -> apis::process_instance::CreateProcessInstanceResponse {
         use apis::process_instance::CreateProcessInstanceResponse as Resp;
         let started = std::time::Instant::now();
@@ -16582,7 +16595,7 @@ impl ServerImpl {
                     business_id.clone(),
                     fetch_variables.clone(),
                     request_timeout,
-                    "stream",
+                    protocol,
                     operation_reference,
                 )
                 .await;
@@ -30078,6 +30091,7 @@ impl ServerImpl {
         fetch_variables: Option<Vec<String>>,
         request_timeout: Option<i64>,
         operation_reference: Option<i64>,
+        protocol: &'static str,
     ) -> apis::process_instance::CreateProcessInstanceResponse {
         use apis::process_instance::CreateProcessInstanceResponse as Resp;
         // Non-await creates use the bounded, leader-re-resolving forward so a
@@ -30096,6 +30110,7 @@ impl ServerImpl {
                     fetch_variables,
                     request_timeout,
                     operation_reference,
+                    protocol,
                 )
                 .await;
         }
@@ -30113,6 +30128,7 @@ impl ServerImpl {
                     fetch_variables,
                     request_timeout,
                     operation_reference,
+                    protocol,
                 )
                 .await
             }
@@ -30152,6 +30168,7 @@ impl ServerImpl {
         fetch_variables: Option<Vec<String>>,
         request_timeout: Option<i64>,
         operation_reference: Option<i64>,
+        protocol: &'static str,
     ) -> apis::process_instance::CreateProcessInstanceResponse {
         use apis::process_instance::CreateProcessInstanceResponse as Resp;
 
@@ -30173,6 +30190,7 @@ impl ServerImpl {
                     fetch_variables,
                     request_timeout,
                     operation_reference,
+                    protocol,
                 )
                 .await;
         }
@@ -30208,6 +30226,7 @@ impl ServerImpl {
                             fetch_variables,
                             request_timeout,
                             operation_reference,
+                            protocol,
                         )
                         .await;
                 }
@@ -30230,7 +30249,7 @@ impl ServerImpl {
                 }
             };
 
-        crate::metrics::record_create("rest");
+        crate::metrics::record_create(protocol);
         // Routing runs before the answer inside `raft_create_core`'s detached
         // task via `answer_and_route_create` (#1582 cancellation safety, #1604);
         // nothing further to route here.
@@ -30476,7 +30495,7 @@ impl ServerImpl {
             )
         };
         match self
-            .forward_create_bounded(by_id, by_key, wire_vars, Vec::new(), None, None, None, None)
+            .forward_create_bounded(by_id, by_key, wire_vars, Vec::new(), None, None, None, None, "stream")
             .await
         {
             R::Status200_TheProcessInstanceWasCreated(result) => result

@@ -13131,6 +13131,7 @@ async fn keyed_create_forward_unknown_outcome_is_500_connect_failure_is_unreacha
             None,
             None,
             None,
+            "rest",
         )
     };
     match create(0).await {
@@ -14363,6 +14364,7 @@ async fn create_forwards_to_a_peer_partition() {
             None,
             None,
             None,
+            "rest",
         )
         .await;
     let result = match resp {
@@ -25366,7 +25368,7 @@ async fn local_placed_rest_create_never_forwards_to_a_peer() {
     );
     for _ in 0..8 {
         let resp = node0
-            .create_process_instance_impl_placed(&body, crate::CreatePlacement::Local)
+            .create_process_instance_impl_placed(&body, crate::CreatePlacement::Local, "rest")
             .await
             .expect("create returns a response");
         let R::Status200_TheProcessInstanceWasCreated(created) = resp else {
@@ -25383,7 +25385,7 @@ async fn local_placed_rest_create_never_forwards_to_a_peer() {
     let mut forwarded = false;
     for _ in 0..8 {
         let resp = node0
-            .create_process_instance_impl_placed(&body, crate::CreatePlacement::Cluster)
+            .create_process_instance_impl_placed(&body, crate::CreatePlacement::Cluster, "rest")
             .await
             .expect("create returns a response");
         let R::Status200_TheProcessInstanceWasCreated(created) = resp else {

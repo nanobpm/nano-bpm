@@ -783,16 +783,17 @@ pub fn tenant_scope_admits(
     }
 }
 
-/// Keeps a present-but-`null` field distinct from an absent one: absent is
-/// `None`, `null` is `Some(None)`. REST rejects an explicit `null` for these
-/// fields, so FALCON must hand it to the REST decoder unchanged rather than
-/// collapse it into "not set" (#2619).
-fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+/// Keeps a present field as its raw JSON, `null` included: absent is `None`,
+/// any present value (even `null` or a wrongly-typed one) is `Some`. The frame
+/// decoder never type-checks these fields — a typing failure there would lose
+/// the frame's `corr` and leave the client's request pending — so the REST
+/// decoder validates them and answers a correlated 400, exactly as REST does
+/// (#2619).
+fn present_raw<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
 {
-    Option::<T>::deserialize(deserializer).map(Some)
+    Value::deserialize(deserializer).map(Some)
 }
 
 /// The REST `createProcessInstance` (`ProcessInstanceCreationInstruction`)
@@ -806,60 +807,68 @@ pub struct CreateInstanceRestFields {
     /// Business id of the new instance (REST `businessId`).
     #[serde(
         default,
-        deserialize_with = "present_or_null",
+        deserialize_with = "present_raw",
         skip_serializing_if = "Option::is_none"
     )]
-    pub business_id: Option<Option<String>>,
+    #[schemars(with = "Option<Option<String>>")]
+    pub business_id: Option<Value>,
     /// Caller operation reference stamped on every produced record (REST
     /// `operationReference`).
     #[serde(
         default,
-        deserialize_with = "present_or_null",
+        deserialize_with = "present_raw",
         skip_serializing_if = "Option::is_none"
     )]
-    pub operation_reference: Option<Option<i64>>,
+    #[schemars(with = "Option<Option<i64>>")]
+    pub operation_reference: Option<Value>,
     /// Definition version for a by-id create (REST `processDefinitionVersion`).
     #[serde(
         default,
-        deserialize_with = "present_or_null",
+        deserialize_with = "present_raw",
         skip_serializing_if = "Option::is_none"
     )]
-    pub process_definition_version: Option<Option<i32>>,
+    #[schemars(with = "Option<Option<i32>>")]
+    pub process_definition_version: Option<Value>,
     /// Definition version tag (REST `processDefinitionVersionTag`).
     #[serde(
         default,
-        deserialize_with = "present_or_null",
+        deserialize_with = "present_raw",
         skip_serializing_if = "Option::is_none"
     )]
-    pub process_definition_version_tag: Option<Option<String>>,
+    #[schemars(with = "Option<Option<String>>")]
+    pub process_definition_version_tag: Option<Value>,
     /// Instance tags (REST `tags`).
     #[serde(
         default,
-        deserialize_with = "present_or_null",
+        deserialize_with = "present_raw",
         skip_serializing_if = "Option::is_none"
     )]
-    pub tags: Option<Option<Vec<String>>>,
+    #[schemars(with = "Option<Option<Vec<String>>>")]
+    pub tags: Option<Value>,
     /// Tenant of the new instance (REST `tenantId`).
     #[serde(
         default,
-        deserialize_with = "present_or_null",
+        deserialize_with = "present_raw",
         skip_serializing_if = "Option::is_none"
     )]
-    pub tenant_id: Option<Option<String>>,
+    #[schemars(with = "Option<Option<String>>")]
+    pub tenant_id: Option<Value>,
     /// REST `startInstructions`, passed to the REST decoder verbatim.
     #[serde(
         default,
-        deserialize_with = "present_or_null",
+        deserialize_with = "present_raw",
         skip_serializing_if = "Option::is_none"
     )]
-    pub start_instructions: Option<Option<Vec<Value>>>,
+    #[schemars(with = "Option<Option<Vec<Value>>>")]
+    pub start_instructions: Option<Value>,
     /// REST `runtimeInstructions`, passed to the REST decoder verbatim.
     #[serde(
         default,
-        deserialize_with = "present_or_null",
+        deserialize_with = "present_raw",
         skip_serializing_if = "Option::is_none"
     )]
-    pub runtime_instructions: Option<Option<Vec<Value>>>,
+    #[schemars(with = "Option<Option<Vec<Value>>>")]
+    pub runtime_instructions: Option<Value>,
 }
 
 impl CreateInstanceRestFields {
