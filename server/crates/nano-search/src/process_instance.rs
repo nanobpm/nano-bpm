@@ -14,6 +14,9 @@ pub fn search_process_instances<S: ReadSource + ?Sized>(
     body: Option<&models::ProcessInstanceSearchQuery>,
 ) -> models::ProcessInstanceSearchQueryResult {
     let filter = body.and_then(|q| q.filter.as_ref());
+    if let Some(result) = unfiltered_store_page(store, body) {
+        return result;
+    }
     let instances = process_instance_candidates(store, filter);
     let mut matched = matched_process_instances(store, &instances, filter);
 
@@ -41,6 +44,52 @@ pub fn search_process_instances<S: ReadSource + ?Sized>(
         .map(|inst| process_instance_result(inst, &roots))
         .collect();
     models::ProcessInstanceSearchQueryResult::new(page.response, items)
+}
+
+/// The unfiltered key-ordered fast path (#3103): with no filter predicate,
+/// a key sort (the default) and a positional page, the page is pushed into the
+/// store (`ORDER BY key LIMIT/OFFSET` over the primary key) and the total is
+/// the O(1) instance count, so the default page never loads every row. `None`
+/// when the request needs the general filter/sort/cursor pipeline.
+fn unfiltered_store_page<S: ReadSource + ?Sized>(
+    store: &S,
+    body: Option<&models::ProcessInstanceSearchQuery>,
+) -> Option<models::ProcessInstanceSearchQueryResult> {
+    let filter = body.and_then(|q| q.filter.as_ref());
+    if filter.is_some_and(|f| *f != models::ProcessInstanceFilter::new()) {
+        return None;
+    }
+    let sort = query::sort_keys(
+        body.and_then(|q| q.sort.as_ref()),
+        |r: &models::ProcessInstanceSearchQuerySortRequest| (r.field.clone(), r.order),
+    );
+    let descending = match sort.as_slice() {
+        [] => false,
+        [only] if only.field == "processInstanceKey" => only.descending,
+        _ => return None,
+    };
+    let (offset, limit) = query::positional_window(body.and_then(|q| q.page.as_ref()))?;
+    let rows = if limit == 0 {
+        // Count-only request: the total comes from `instance_count`.
+        Vec::new()
+    } else if descending {
+        store.newest_process_instances(offset, limit)
+    } else {
+        store.oldest_process_instances(offset, limit)
+    };
+    let response = query::page_response(
+        i64::try_from(store.instance_count()).unwrap_or(i64::MAX),
+        rows.first().map(|r| r.key),
+        rows.last().map(|r| r.key),
+    );
+    let roots = readstore::RootResolver::new(|k| store.process_instance(k));
+    let items = rows
+        .iter()
+        .map(|inst| process_instance_result(inst, &roots))
+        .collect();
+    Some(models::ProcessInstanceSearchQueryResult::new(
+        response, items,
+    ))
 }
 
 /// The indexed candidate rows for `filter` (#1890): every instance when
@@ -1141,5 +1190,242 @@ mod rows_page_tests {
             page(&store, Some(&def(Some("order"), None, None)), 1, 2),
             (vec![4, 2], 4)
         );
+    }
+}
+
+/// #3103: `searchProcessInstances` must not scan (materialise) every instance
+/// for a key lookup, a `state` filter or the default page. A counting
+/// [`ReadSource`] records how many rows the pipeline pulled out of the store,
+/// so a full scan fails the test deterministically (no timing).
+#[cfg(test)]
+mod scan_guard_tests {
+    #![allow(clippy::unwrap_used, reason = "test")]
+    use std::cell::Cell;
+
+    use nanobpmn_engine_core::{Event, Key};
+
+    use super::{models, readstore::ReadStore, search_process_instances};
+    use crate::source::ReadSource;
+
+    const N: Key = 5_000;
+
+    struct Counting<'a> {
+        inner: &'a ReadStore,
+        rows: Cell<usize>,
+    }
+
+    impl Counting<'_> {
+        fn n<T>(&self, v: Vec<T>) -> Vec<T> {
+            self.rows.set(self.rows.get() + v.len());
+            v
+        }
+    }
+
+    impl ReadSource for Counting<'_> {
+        fn process_instances(&self) -> Vec<nanobpmn_read_model::ProcessInstanceRow> {
+            self.n(self.inner.process_instances())
+        }
+        fn process_instance(&self, key: Key) -> Option<nanobpmn_read_model::ProcessInstanceRow> {
+            self.inner.process_instance(key)
+        }
+        fn instance_count(&self) -> usize {
+            self.inner.instance_count()
+        }
+        fn newest_process_instances(
+            &self,
+            offset: usize,
+            limit: usize,
+        ) -> Vec<nanobpmn_read_model::ProcessInstanceRow> {
+            self.n(self.inner.newest_process_instances(offset, limit))
+        }
+        fn oldest_process_instances(
+            &self,
+            offset: usize,
+            limit: usize,
+        ) -> Vec<nanobpmn_read_model::ProcessInstanceRow> {
+            self.n(self.inner.oldest_process_instances(offset, limit))
+        }
+        fn suspended_process_instance_keys(&self) -> Vec<Key> {
+            self.inner.suspended_process_instance_keys()
+        }
+        fn element_instances(&self) -> Vec<nanobpmn_read_model::ElementInstanceRow> {
+            self.n(self.inner.element_instances())
+        }
+        fn jobs(&self) -> Vec<nanobpmn_read_model::JobRow> {
+            self.n(self.inner.jobs())
+        }
+        fn incidents(&self) -> Vec<nanobpmn_read_model::IncidentRow> {
+            self.n(self.inner.incidents())
+        }
+        fn user_tasks(&self) -> Vec<nanobpmn_read_model::UserTaskRow> {
+            self.n(self.inner.user_tasks())
+        }
+        fn variables_matching(
+            &self,
+            p: &nanobpmn_read_model::VariablePushdown,
+        ) -> Vec<nanobpmn_read_model::VariableRow> {
+            self.n(self.inner.variables_matching(p))
+        }
+        fn process_instances_matching(
+            &self,
+            p: &nanobpmn_read_model::RowPushdown,
+        ) -> Vec<nanobpmn_read_model::ProcessInstanceRow> {
+            self.n(self.inner.process_instances_matching(p))
+        }
+        fn element_instances_matching(
+            &self,
+            p: &nanobpmn_read_model::RowPushdown,
+        ) -> Vec<nanobpmn_read_model::ElementInstanceRow> {
+            self.n(self.inner.element_instances_matching(p))
+        }
+        fn jobs_matching(
+            &self,
+            p: &nanobpmn_read_model::RowPushdown,
+        ) -> Vec<nanobpmn_read_model::JobRow> {
+            self.n(self.inner.jobs_matching(p))
+        }
+        fn incidents_matching(
+            &self,
+            p: &nanobpmn_read_model::RowPushdown,
+        ) -> Vec<nanobpmn_read_model::IncidentRow> {
+            self.n(self.inner.incidents_matching(p))
+        }
+        fn form_by_key(&self, key: Key) -> Option<nanobpmn_read_model::FormRow> {
+            self.inner.form_by_key(key)
+        }
+        fn resource_by_key_meta(&self, key: Key) -> Option<nanobpmn_read_model::ResourceMetaRow> {
+            self.inner.resource_by_key_meta(key)
+        }
+    }
+
+    fn created(instance_key: Key) -> Event {
+        Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "p".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        }
+    }
+
+    /// `N` instances; every one not divisible by 50 is completed, so 100 stay
+    /// active (the issue's ~87 active / ~5,000 total shape).
+    fn store() -> ReadStore {
+        let store = ReadStore::open(None).unwrap();
+        let created: Vec<Event> = (1..=N).map(created).collect();
+        let completed: Vec<Event> = (1..=N)
+            .filter(|k| k % 50 != 0)
+            .map(|instance_key| Event::ProcessInstanceCompleted { instance_key })
+            .collect();
+        store.export(&created.iter().collect::<Vec<_>>()).unwrap();
+        store.export(&completed.iter().collect::<Vec<_>>()).unwrap();
+        store
+    }
+
+    fn query(v: serde_json::Value) -> models::ProcessInstanceSearchQuery {
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// The rows pulled from the store and the result for `body`.
+    fn run(
+        store: &ReadStore,
+        body: serde_json::Value,
+    ) -> (usize, models::ProcessInstanceSearchQueryResult) {
+        let counting = Counting {
+            inner: store,
+            rows: Cell::new(0),
+        };
+        let q = query(body);
+        let result = search_process_instances(&counting, Some(&q));
+        (counting.rows.get(), result)
+    }
+
+    fn keys(r: &models::ProcessInstanceSearchQueryResult) -> Vec<String> {
+        r.items
+            .iter()
+            .map(|i| i.process_instance_key.0.clone())
+            .collect()
+    }
+
+    #[test]
+    fn key_lookup_reads_only_the_keyed_rows() {
+        let store = store();
+        for body in [
+            serde_json::json!({"filter": {"processInstanceKey": "1234"}}),
+            serde_json::json!({"filter": {"processInstanceKey": {"$in": ["1234"]}}, "page": {"limit": 1}}),
+            serde_json::json!({"filter": {"processInstanceKey": {"$eq": "1234"}, "state": "COMPLETED"}}),
+        ] {
+            let (rows, r) = run(&store, body.clone());
+            assert_eq!(keys(&r), vec!["1234".to_string()], "{body}");
+            assert_eq!(rows, 1, "{body} must not scan; read {rows} rows");
+        }
+    }
+
+    #[test]
+    fn state_filter_reads_only_rows_in_that_state() {
+        let store = store();
+        let (rows, r) = run(&store, serde_json::json!({"filter": {"state": "ACTIVE"}}));
+        assert_eq!(r.page.total_items, (N / 50) as i64);
+        assert_eq!(rows, (N / 50) as usize, "state:ACTIVE read {rows} rows");
+    }
+
+    #[test]
+    fn default_page_reads_only_the_page() {
+        let store = store();
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({"filter": {}}),
+            serde_json::json!({"page": {"from": 4990, "limit": 20}}),
+            serde_json::json!({"sort": [{"field": "processInstanceKey", "order": "DESC"}]}),
+        ] {
+            let (rows, r) = run(&store, body.clone());
+            assert_eq!(r.page.total_items, N as i64, "{body}");
+            assert!(rows <= 100, "{body} read {rows} rows");
+        }
+    }
+
+    /// The store-paged fast path answers exactly like the general pipeline (a
+    /// match-everything filter forces the latter) for every page shape.
+    #[test]
+    fn store_page_matches_the_general_pipeline() {
+        let store = ReadStore::open(None).unwrap();
+        for k in 1..=9 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        let all = serde_json::json!({"tenantId": "<default>"});
+        let sorts = [
+            None,
+            Some(serde_json::json!([{"field": "processInstanceKey"}])),
+            Some(serde_json::json!([{"field": "processInstanceKey", "order": "DESC"}])),
+        ];
+        let pages = [
+            None,
+            Some(serde_json::json!({"limit": 0})),
+            Some(serde_json::json!({"limit": 4})),
+            Some(serde_json::json!({"from": 3, "limit": 4})),
+            Some(serde_json::json!({"from": 8, "limit": 4})),
+            Some(serde_json::json!({"from": 20})),
+        ];
+        for sort in &sorts {
+            for page in &pages {
+                let mut fast = serde_json::json!({});
+                if let Some(s) = sort {
+                    fast["sort"] = s.clone();
+                }
+                if let Some(p) = page {
+                    fast["page"] = p.clone();
+                }
+                let mut general = fast.clone();
+                general["filter"] = all.clone();
+                let (_, a) = run(&store, fast.clone());
+                let (_, b) = run(&store, general);
+                assert_eq!(a, b, "{fast}");
+            }
+        }
     }
 }

@@ -125,6 +125,19 @@ pub trait ProjectionSink: Send + Sync {
         Ok(())
     }
 
+    /// Reconciles this shard's projection with an engine `state` adopted from
+    /// a leader's Raft snapshot at runtime (#2589), non-destructively and
+    /// without moving the cursor (every event before the adoption is already
+    /// projected). Returns the net change in Active instance rows, for the
+    /// in-flight gauge. A no-op (`0`) for sinks that hold no local projection.
+    fn reseed_from_adopted_state(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> anyhow::Result<i64> {
+        let _ = state;
+        Ok(0)
+    }
+
     /// Called once the boot-staged tail has been fully redelivered (#2634),
     /// before the first live batch. A no-op for sinks with no boot state.
     fn boot_redelivered(&self) {}
@@ -151,6 +164,13 @@ impl ProjectionSink for ReadStore {
 
     fn disable_correlation_gc(&self) -> anyhow::Result<()> {
         Ok(ReadStore::disable_correlation_gc(self)?)
+    }
+
+    fn reseed_from_adopted_state(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> anyhow::Result<i64> {
+        Ok(crate::seglog::reseed_from_adopted_state(self, state)?)
     }
 }
 
@@ -987,6 +1007,11 @@ impl ReadModel {
     /// most `offset + limit` rows via its indexed `key DESC LIMIT` query, so the
     /// merge is bounded by `shards * (offset + limit)`, never the whole table.
     pub fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
+        // A count-only page (limit 0) needs no rows: never materialize the
+        // `offset`-sized per-shard window just to discard it.
+        if limit == 0 {
+            return Vec::new();
+        }
         if let [only] = self.shards.as_slice() {
             return only.newest_process_instances(offset, limit);
         }
@@ -997,6 +1022,29 @@ impl ReadModel {
             .flat_map(|s| s.newest_process_instances(0, window))
             .collect();
         all.sort_by_key(|r| std::cmp::Reverse(r.key));
+        all.into_iter().skip(offset).take(limit).collect()
+    }
+
+    /// Routes [`ReadStore::oldest_process_instances`] (#3103): each shard
+    /// contributes its first `offset + limit` rows by ascending key, and the
+    /// merge keeps the global window — the ascending twin of
+    /// [`Self::newest_process_instances`].
+    pub fn oldest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
+        // A count-only page (limit 0) needs no rows: never materialize the
+        // `offset`-sized per-shard window just to discard it.
+        if limit == 0 {
+            return Vec::new();
+        }
+        if let [only] = self.shards.as_slice() {
+            return only.oldest_process_instances(offset, limit);
+        }
+        let window = offset.saturating_add(limit);
+        let mut all: Vec<ProcessInstanceRow> = self
+            .shards
+            .iter()
+            .flat_map(|s| s.oldest_process_instances(0, window))
+            .collect();
+        all.sort_by_key(|r| r.key);
         all.into_iter().skip(offset).take(limit).collect()
     }
 
@@ -1522,6 +1570,13 @@ mod tests {
                     .collect();
                 let want: Vec<u64> = all.iter().copied().skip(offset).take(limit).collect();
                 assert_eq!(got, want, "offset {offset} limit {limit}");
+                let got: Vec<u64> = model
+                    .oldest_process_instances(offset, limit)
+                    .iter()
+                    .map(|r| r.key)
+                    .collect();
+                let want: Vec<u64> = all.iter().rev().copied().skip(offset).take(limit).collect();
+                assert_eq!(got, want, "oldest: offset {offset} limit {limit}");
             }
         }
     }

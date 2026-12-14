@@ -284,6 +284,13 @@ pub fn grant_free(method: &Method, path: &str) -> bool {
 /// Maps one REST request. `None` = a path this gateway does not register.
 pub fn rest(method: &Method, path: &str) -> Option<(Action, Resource)> {
     let path = path.trim_end_matches('/');
+    // The default physical tenant's alias (`/physical-tenants/default/v2/...`)
+    // is the same resource as its unprefixed `/v2` twin; any other tenant is
+    // unmapped (a 404, guarded by the fallback).
+    let path = match path.strip_prefix("/physical-tenants/default") {
+        Some(aliased) if aliased.starts_with("/v2/") => aliased,
+        _ => path,
+    };
     if let Some(rest) = path.strip_prefix("/v2/") {
         let segment = rest.split('/').next().unwrap_or_default();
         let kind = collection(segment)?;
@@ -388,6 +395,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::InstallDeploymentIntoPartition { .. }
         | F::RouteSubscription { .. }
         | F::AwaitPendingOpens { .. }
+        | F::ConfirmLeaderQuorum { .. }
         | F::Raft { .. }
         | F::LeaseDigest { .. }
         | F::RetirementDigest { .. }
@@ -460,6 +468,18 @@ mod tests {
             }
         }
         assert!(unmapped.is_empty(), "unmapped REST routes: {unmapped:#?}");
+    }
+
+    #[test]
+    fn default_tenant_alias_maps_like_its_v2_twin() {
+        for p in ["/status", "/license", "/process-instances/search"] {
+            for m in [Method::GET, Method::POST] {
+                assert_eq!(
+                    rest(&m, &format!("/physical-tenants/default/v2{p}")),
+                    rest(&m, &format!("/v2{p}")),
+                );
+            }
+        }
     }
 
     #[test]

@@ -19,6 +19,8 @@ pub trait ReadSource {
     fn instance_count(&self) -> usize;
     /// Unfiltered newest-first (`key DESC`) page, bounded in the store.
     fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow>;
+    /// Unfiltered oldest-first (`key ASC`) page, bounded in the store (#3103).
+    fn oldest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow>;
     /// Keys of every instance whose derived state is `Suspended` (bulk).
     fn suspended_process_instance_keys(&self) -> Vec<Key>;
     fn element_instances(&self) -> Vec<ElementInstanceRow>;
@@ -63,6 +65,14 @@ macro_rules! impl_read_source {
             ) -> Vec<$crate::readstore::ProcessInstanceRow> {
                 let $s = self;
                 $inner.newest_process_instances(offset, limit)
+            }
+            fn oldest_process_instances(
+                &self,
+                offset: usize,
+                limit: usize,
+            ) -> Vec<$crate::readstore::ProcessInstanceRow> {
+                let $s = self;
+                $inner.oldest_process_instances(offset, limit)
             }
             fn suspended_process_instance_keys(&self) -> Vec<u64> {
                 let $s = self;
