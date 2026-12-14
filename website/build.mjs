@@ -1484,6 +1484,8 @@ function blogStyle() {
   .post code { background: rgba(255,255,255,.06); border: 1px solid var(--line); padding: .08em .34em; border-radius: 5px; font-size: .92em; }
   .post figure.code { margin: 1.8rem 0; max-width: 100%; }
   .post blockquote { margin: 1.6rem 0; padding: .3rem 0 .3rem 1.2rem; border-left: 3px solid rgba(52,211,153,.5); color: var(--ink); font-style: italic; }
+  .post .table-scroll { overflow-x: auto; margin: 1.4rem 0; }
+  .post .table-scroll table { margin: 0; }
   .post table { width: 100%; border-collapse: collapse; margin: 1.4rem 0; font-size: .95rem; }
   .post th, .post td { text-align: left; padding: .45rem .6rem; border-bottom: 1px solid rgba(148,163,184,.25); vertical-align: top; }
   .post th { color: var(--muted); font-weight: 600; }
@@ -1777,17 +1779,19 @@ function harnessDesignPostBody() {
   each reminder by kind, counts it, and lets you switch each kind off
   (<code>nano-coder stats reminders</code> reports them). Then we look at what the model did
   next. Here is what our own session logs said this week, across about six thousand sessions:</p>
-  <table>
+  <div class="table-scroll"><table>
     <thead><tr><th>Path</th><th>Started by</th><th>Volume</th><th>Used afterwards</th></tr></thead>
     <tbody>
       <tr><td>Memory notes attached to tool results</td><td>harness</td><td>15,939</td><td>~4%</td></tr>
-      <tr><td>“Use the history tools” hint after compaction</td><td>harness</td><td>428</td><td>1.6% followed</td></tr>
-      <tr><td><code>history_search</code> / <code>history_read</code></td><td>agent</td><td>450</td><td>~43%</td></tr>
+      <tr><td>“Use the history tools” hint after compaction</td><td>harness</td><td>428</td><td>1.6% followed by a history call</td></tr>
+      <tr><td><code>history_search</code> / <code>history_read</code></td><td>agent</td><td>450</td><td>~43% of 342 eligible results</td></tr>
       <tr><td><code>memory_search</code></td><td>agent</td><td>105</td><td>~74%</td></tr>
     </tbody>
-  </table>
-  <p>“Used” means something specific from the result, such as a path, an id or an error string,
-  shows up in the agent’s next few steps. That is a rough lower bound, but the gap is too large
+  </table></div>
+  <p>For the retrieval rows, “used” means something specific from the result, such as a path,
+  an id or an error string, shows up in the agent’s next few steps; the history percentage
+  counts only the 342 results that returned something reusable. The history hint row measures
+  something weaker: whether the agent made a history call at all after seeing the hint. That is a rough lower bound, but the gap is too large
   to argue with: <strong>what the agent asks for, it uses; what the harness pushes, it mostly
   ignores.</strong></p>
   <p>So we acted on it. Memory notes now fire only when a tool call names something specific to
