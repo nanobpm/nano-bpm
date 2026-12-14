@@ -250,6 +250,8 @@ const UNWATCHED_TEST_WORKFLOWS = new Map([
   ["release-nano-app-schema-npm", "release gate"],
   ["release-nano-bernd-jvm", "release gate"],
   ["release-nano-bernd-npm", "release gate"],
+  // Runs `mvn --version` only (for its cache key); it runs no tests (#3087).
+  ["Cache keepalive", "no tests: cache upkeep"],
 ]);
 
 test("every test-running workflow is watched (or explicitly excluded)", () => {
