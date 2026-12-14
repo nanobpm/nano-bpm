@@ -41,7 +41,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 35;
+const SCHEMA_VERSION: i64 = 36;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -140,7 +140,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -413777475165816290;
+const SCHEMA_FINGERPRINT: i64 = -4566095621737171000;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -251,6 +251,9 @@ CREATE TABLE process_instances (
 CREATE INDEX idx_process_instances_parent ON process_instances(parent_process_instance_key);
 -- Backs the processDefinitionKey search pushdown (#1890).
 CREATE INDEX idx_process_instances_definition ON process_instances(process_definition_key);
+-- Backs the state search pushdown (#3103): an ACTIVE-only search reads the
+-- live rows instead of scanning every historical instance.
+CREATE INDEX idx_process_instances_state ON process_instances(state);
 -- Partial index over suspended instances only (#2186): the `isSuspended`
 -- user-task search and `suspended_process_instance_keys` read it instead of
 -- scanning every instance.
@@ -24711,6 +24714,10 @@ mod row_pushdown_tests {
             if table == PushdownTable::ProcessInstances {
                 shapes.push(RowPushdown {
                     definition_keys: Some(vec!["103".to_string()]),
+                    ..Default::default()
+                });
+                shapes.push(RowPushdown {
+                    states: Some(vec![nanobpmn_engine_core::ProcessInstanceState::Active]),
                     ..Default::default()
                 });
             } else {

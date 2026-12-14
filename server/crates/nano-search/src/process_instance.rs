@@ -69,7 +69,10 @@ fn unfiltered_store_page<S: ReadSource + ?Sized>(
         _ => return None,
     };
     let (offset, limit) = query::positional_window(body.and_then(|q| q.page.as_ref()))?;
-    let rows = if descending {
+    let rows = if limit == 0 {
+        // Count-only request: the total comes from `instance_count`.
+        Vec::new()
+    } else if descending {
         store.newest_process_instances(offset, limit)
     } else {
         store.oldest_process_instances(offset, limit)

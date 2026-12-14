@@ -945,6 +945,11 @@ impl ReadModel {
     /// most `offset + limit` rows via its indexed `key DESC LIMIT` query, so the
     /// merge is bounded by `shards * (offset + limit)`, never the whole table.
     pub fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
+        // A count-only page (limit 0) needs no rows: never materialize the
+        // `offset`-sized per-shard window just to discard it.
+        if limit == 0 {
+            return Vec::new();
+        }
         if let [only] = self.shards.as_slice() {
             return only.newest_process_instances(offset, limit);
         }
@@ -963,6 +968,11 @@ impl ReadModel {
     /// merge keeps the global window — the ascending twin of
     /// [`Self::newest_process_instances`].
     pub fn oldest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
+        // A count-only page (limit 0) needs no rows: never materialize the
+        // `offset`-sized per-shard window just to discard it.
+        if limit == 0 {
+            return Vec::new();
+        }
         if let [only] = self.shards.as_slice() {
             return only.oldest_process_instances(offset, limit);
         }

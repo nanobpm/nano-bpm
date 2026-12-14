@@ -149,6 +149,24 @@ fn escape(v: &str) -> String {
         .replace('\n', "\\n")
 }
 
+/// The bounded method label: the standard methods by name, every extension
+/// method folded into `OTHER`, so a client cannot mint unbounded series.
+fn method_label(m: &axum::http::Method) -> &'static str {
+    use axum::http::Method;
+    match *m {
+        Method::GET => "GET",
+        Method::POST => "POST",
+        Method::PUT => "PUT",
+        Method::DELETE => "DELETE",
+        Method::PATCH => "PATCH",
+        Method::HEAD => "HEAD",
+        Method::OPTIONS => "OPTIONS",
+        Method::CONNECT => "CONNECT",
+        Method::TRACE => "TRACE",
+        _ => "OTHER",
+    }
+}
+
 /// The process-wide registry the middleware records into.
 pub fn global() -> &'static RouteMetrics {
     static GLOBAL: OnceLock<RouteMetrics> = OnceLock::new();
@@ -163,7 +181,7 @@ pub fn render() -> String {
 /// The `Router::layer` middleware: times the request and records it under its
 /// route template.
 pub async fn layer(req: Request, next: Next) -> Response {
-    let method = req.method().as_str().to_string();
+    let method = method_label(req.method()).to_string();
     let route = req
         .extensions()
         .get::<MatchedPath>()
@@ -185,6 +203,16 @@ mod tests {
     use tower::ServiceExt as _;
 
     use super::*;
+
+    #[test]
+    fn extension_methods_fold_into_other() {
+        use axum::http::Method;
+        assert_eq!(method_label(&Method::POST), "POST");
+        for raw in ["FOO", "BAR", "PROPFIND"] {
+            let m = Method::from_bytes(raw.as_bytes()).unwrap();
+            assert_eq!(method_label(&m), "OTHER");
+        }
+    }
 
     #[test]
     fn renders_counts_and_cumulative_buckets() {

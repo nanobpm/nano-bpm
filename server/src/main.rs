@@ -38195,9 +38195,6 @@ async fn main() {
     // carry no headers, so the publication-gate 503s (#1604/#1866) and the
     // rest of the class would otherwise give clients no retry hint.
     app = retry_after::layer(app);
-    // Per-route request count + duration for `/metrics` (#3103). Outermost of
-    // the API layers so the timing covers them; labelled by route template.
-    app = app.layer(axum::middleware::from_fn(route_metrics::layer));
 
     // disabled it 404s, removing the endpoint from the attack surface. Computed
     // on scrape, so it costs nothing at steady state.
@@ -38408,6 +38405,12 @@ async fn main() {
             }
         }
     }
+
+    // Per-route request count + duration for `/metrics` (#3103). Installed
+    // after the whole router is assembled and outside the auth/CORS layers,
+    // so every route (health, metrics, console, MCP) and every early
+    // auth/CORS response is recorded; labelled by route template.
+    app = app.layer(axum::middleware::from_fn(route_metrics::layer));
 
     // Background "tick": drives the host clock into the engine so timers fire and
     // activation locks expire without an inbound request. Timer firing is durable
