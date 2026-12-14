@@ -135,6 +135,10 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
+      # The darwin dry run's runner and targets, from the same matrix file.
+      darwin_os: ${{ steps.matrix.outputs.darwin_os }}
+      darwin_targets: ${{ steps.matrix.outputs.darwin_targets }}
+      darwin_cargo_targets: ${{ steps.matrix.outputs.darwin_cargo_targets }}
     steps:
       # Full history + tags (#2807): console/scripts/build-changelog.mjs derives
       # the embedded "What's new" (console/dist/changelog.json) from the v* tags
@@ -492,7 +496,7 @@ jobs:
     name: Build darwin (PR dry run)
     needs: [prepare, darwin-gate]
     if: ${{ github.event_name == 'pull_request' && needs.darwin-gate.outputs.darwin == 'true' }}
-    runs-on: macos-15
+    runs-on: ${{ needs.prepare.outputs.darwin_os }}
     # Both targets back to back; the single-target cap is 90 min (#1309).
     timeout-minutes: 150
     permissions:
@@ -512,7 +516,7 @@ jobs:
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.100.1
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: ${{ needs.prepare.outputs.darwin_targets }}
 
       - name: Build gateway (release, both darwin targets, unless superseded)
         shell: bash
@@ -521,10 +525,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DARWIN_CARGO_TARGETS: ${{ needs.prepare.outputs.darwin_cargo_targets }}
         run: |
           set -euo pipefail
+          # Word-split on purpose: "--target a --target b".
+          # shellcheck disable=SC2086
           ../scripts/run-unless-superseded.sh \
-            cargo build --release --target aarch64-apple-darwin --target x86_64-apple-darwin \
+            cargo build --release $DARWIN_CARGO_TARGETS \
             --features console --bin "$BIN_NAME"
 
   # ---------------------------------------------------------------------------

@@ -16,11 +16,12 @@ const pkg = (name, version, deps = []) =>
   '\n';
 const lock = (...pkgs) => `version = 4\n\n${pkgs.join('')}`;
 
-test('parses name, version and dependency names (dropping version qualifiers)', () => {
+test('parses name, version and dependency names (keeping full refs in depRefs)', () => {
   const [p] = parseLockfile(lock(pkg('ring', '0.17.8', ['cc 1.2.0', 'libc'])));
   assert.equal(p.name, 'ring');
   assert.equal(p.version, '0.17.8');
   assert.deepEqual(p.dependencies, ['cc', 'libc']);
+  assert.deepEqual(p.depRefs, ['cc 1.2.0', 'libc']);
 });
 
 test('native: *-sys, the C build tools, and crates depending on them', () => {
@@ -74,7 +75,13 @@ test('the workflow wires the gate, the single darwin job and the supersede guard
   }
   assert.match(wf, /node scripts\/darwin-dry-run-gate\.mjs/);
   assert.match(wf, /scripts\/run-unless-superseded\.sh/);
-  assert.match(wf, /--target aarch64-apple-darwin --target x86_64-apple-darwin/);
+  // The darwin job's runner and targets come from the matrix file via prepare,
+  // never hard-coded (no drift from .github/c8ctl-build-matrix.json).
+  assert.match(wf, /runs-on: \$\{\{ needs\.prepare\.outputs\.darwin_os \}\}/);
+  assert.match(wf, /targets: \$\{\{ needs\.prepare\.outputs\.darwin_targets \}\}/);
+  assert.match(wf, /cargo build --release \$DARWIN_CARGO_TARGETS/);
+  assert.doesNotMatch(wf, /--target (aarch64|x86_64)-apple-darwin/);
+  assert.doesNotMatch(wf, /targets: [^$\n]*apple-darwin/);
   // A superseded PR run must never be CANCELLED (#2768).
   assert.match(wf, /cancel-in-progress: false/);
 });
@@ -138,4 +145,24 @@ test('lockfile changes main made after the PR branched are not blamed on the PR'
   writeFileSync(lockPath, lock(pkg('serde', '1.0.0'), pkg('ring', '0.17.9', ['cc'])));
   g('commit', '-qam', 'main bumps ring');
   assert.equal(decideBetween('main', 'pr', dir).darwin, false);
+});
+
+test('a *-sys crate switching between two cc versions already in the lockfile is a native change', () => {
+  const base = lock(pkg('cc', '1.1.0'), pkg('cc', '1.2.0'), pkg('foo-sys', '1.0.0', ['cc 1.1.0']));
+  const head = lock(pkg('cc', '1.1.0'), pkg('cc', '1.2.0'), pkg('foo-sys', '1.0.0', ['cc 1.2.0']));
+  const r = decide([LOCKFILE], base, head);
+  assert.equal(r.darwin, true, r.reason);
+});
+
+test('the darwin dry run derives runner and targets from the matrix file', async () => {
+  const { darwinDryRun, MATRIX_FILE, isDarwin } = await import('./c8ctl-build-matrix.mjs');
+  const legs = JSON.parse(readFileSync(MATRIX_FILE, 'utf8'));
+  const darwin = legs.filter(isDarwin);
+  const d = darwinDryRun(legs);
+  assert.equal(d.os, darwin[0].os);
+  assert.equal(d.targets, darwin.map((l) => l.target).join(','));
+  assert.equal(d.cargoTargets, darwin.map((l) => `--target ${l.target}`).join(' '));
+  // Fails closed: one job cannot run on two runners, and no darwin legs is a broken matrix.
+  assert.throws(() => darwinDryRun([{ target: 'a-apple-darwin', os: 'macos-14' }, { target: 'b-apple-darwin', os: 'macos-15' }]));
+  assert.throws(() => darwinDryRun([{ target: 'x86_64-unknown-linux-gnu', os: 'ubuntu-24.04' }]));
 });

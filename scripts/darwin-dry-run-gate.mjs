@@ -29,14 +29,20 @@ export const DARWIN_PREFIXES = ['server/crates/nano-tls/'];
 export const LOCKFILE = 'server/Cargo.lock';
 export const NATIVE_BUILD_TOOLS = ['cc', 'cmake', 'bindgen'];
 
-/** Parses a Cargo.lock into [{ name, version, source, dependencies }]. */
+/**
+ * Parses a Cargo.lock into [{ name, version, source, dependencies, depRefs }].
+ * `dependencies` holds the bare crate names (for native classification);
+ * `depRefs` keeps the full references (`cc 1.2.0`, with any source), so a
+ * switch between two versions already in the lockfile still counts as a change.
+ */
 export function parseLockfile(text) {
   const packages = [];
   for (const chunk of (text ?? '').split(/^\[\[package\]\]\s*$/m).slice(1)) {
     const field = (k) => chunk.match(new RegExp(`^${k} = "([^"]*)"`, 'm'))?.[1] ?? '';
     const deps = chunk.match(/^dependencies = \[([\s\S]*?)\]/m)?.[1] ?? '';
-    const dependencies = [...deps.matchAll(/"([^"]+)"/g)].map((m) => m[1].split(' ')[0]);
-    packages.push({ name: field('name'), version: field('version'), source: field('source'), dependencies });
+    const depRefs = [...deps.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    const dependencies = depRefs.map((r) => r.split(' ')[0]);
+    packages.push({ name: field('name'), version: field('version'), source: field('source'), dependencies, depRefs });
   }
   return packages;
 }
@@ -49,7 +55,7 @@ export function isNative(pkg) {
   );
 }
 
-const identity = (p) => [p.name, p.version, p.source, [...p.dependencies].sort().join(',')].join('|');
+const identity = (p) => [p.name, p.version, p.source, [...p.depRefs].sort().join(',')].join('|');
 
 /** Packages added or changed (version, source or dependency list) in head. */
 export function changedNativePackages(baseLock, headLock) {
@@ -72,10 +78,6 @@ export function decide(changedFiles, baseLock, headLock) {
     return { darwin: false, reason: `${LOCKFILE} changes no native crate` };
   }
   return { darwin: false, reason: 'no darwin-relevant change' };
-}
-
-function git(...args) {
-  return gitIn(undefined, ...args);
 }
 
 function gitIn(cwd, ...args) {
