@@ -419,3 +419,27 @@ test("sameJob matches an unexpanded matrix placeholder to its expansions only", 
   assert.equal(sameJob("Build ${{ matrix.asset }}", "Report"), false);
   assert.equal(sameJob("a.b", "axb"), false);
 });
+
+test("a same-id partial rerun keeps an unreplaced failure of the earlier attempt", () => {
+  const pr = green();
+  const at = (c, s, e) => ({ ...c, startedAt: s, completedAt: e });
+  pr.statusCheckRollup.push(
+    at(job(100, "Build linux", "FAILURE"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+    at(job(100, "Build darwin", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+    at(job(100, "Build darwin", "SUCCESS"), "2026-01-01T01:00:00Z", "2026-01-01T01:05:00Z"));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.match(d.reason, /failing: Build linux/);
+});
+
+test("a same-id partial rerun keeps an unreplaced cancellation of the earlier attempt", () => {
+  const pr = green();
+  const at = (c, s, e) => ({ ...c, startedAt: s, completedAt: e });
+  pr.statusCheckRollup.push(
+    at(job(100, "Build linux", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+    at(job(100, "Build darwin", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+    at(job(100, "Build darwin", "SUCCESS"), "2026-01-01T01:00:00Z", "2026-01-01T01:05:00Z"));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.match(d.reason, /failing: Build linux/);
+});

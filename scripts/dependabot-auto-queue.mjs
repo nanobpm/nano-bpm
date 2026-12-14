@@ -135,10 +135,17 @@ export function dropSupersededRuns(checks) {
     // later run (one job before r's rerun, one after) does not hide r's rerun.
     const later = (s) =>
       (s.run > r.run || (s.run === r.run && s.attempt > r.attempt)) && firstStart(s) >= lastStart(r);
-    if (!units.some((s) => s.workflow === r.workflow && finished(s) && later(s))) continue;
+    const supersedors = units.filter((s) => s.workflow === r.workflow && finished(s) && later(s));
+    if (!supersedors.length) continue;
+    // A later run id is a fresh run of the whole workflow, so it replaces all of
+    // r. A later attempt of the SAME run id may be a partial rerun (only some
+    // jobs re-executed), so it replaces only the jobs it repeats: an unreplaced
+    // failure or cancellation of r still blocks.
+    const wholeRun = supersedors.some((s) => s.run > r.run);
+    const replaced = (j) => wholeRun || supersedors.some((s) => s.jobs.some((x) => sameJob(x.name, j.name)));
     // Drop only r's non-passing jobs: its passing ones can only report green
     // and are still out-ranked per name by any newer execution.
-    for (const j of r.jobs) if (!PASSING.has(j.conclusion)) dropped.add(j);
+    for (const j of r.jobs) if (!PASSING.has(j.conclusion) && replaced(j)) dropped.add(j);
   }
   return checks.filter((c) => !dropped.has(c));
 }
