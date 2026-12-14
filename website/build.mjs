@@ -1808,7 +1808,7 @@ function harnessDesignPostBody() {
   <h2>Try it</h2>
   <figure class="code"><pre><code>${esc(F.install)}
 ${esc(F.brew)}</code></pre></figure>
-  <p>The <a href="${NANO_CODER_DOCS_ROUTE}">docs</a> cover every feature above. Source is on
+  <p>${nanoCoderDocsVersion ? `The <a href="${NANO_CODER_DOCS_ROUTE}">docs</a> cover every feature above. ` : ""}Source is on
   <a href="${F.repo}">GitHub</a>.</p>`;
 }
 
