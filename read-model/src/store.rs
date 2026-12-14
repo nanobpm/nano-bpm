@@ -17952,6 +17952,14 @@ mod decision_deletion_tests {
             }
             store.reset().unwrap();
             store.replay_terminal_archive().unwrap();
+            // Instance 6's row lives only in the archive; instance 5's stays
+            // live, so a live-only early return would drop owner 6.
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute("DELETE FROM decision_instances WHERE instance_key = 6", [])
+                .unwrap();
             let mut owners: Vec<u64> = store
                 .try_decision_instances_by_evaluation_key(ROOT_DECISION_KEY)
                 .unwrap()
