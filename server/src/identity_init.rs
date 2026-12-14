@@ -291,6 +291,46 @@ pub fn bootstrap_retryable(status: u16) -> bool {
     status >= 500 || status == 408 || status == 429
 }
 
+/// What the identity bootstrap does after one `Initialize` submission
+/// (#2804). The pure decision behind `spawn_identity_bootstrap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootstrapStep {
+    /// The submission committed and was distributed: done.
+    Done,
+    /// The submission was a no-op (initialization already committed, maybe
+    /// by an earlier attempt whose distribution was skipped after a
+    /// submission timeout): repair the committed state onto every other
+    /// partition, then done; a failed repair retries the whole step.
+    RepairThenDone,
+    /// A transient failure: submit again.
+    Retry,
+    /// A deterministic engine rejection: stop and report (fail closed).
+    FailClosed,
+}
+
+/// Classifies one submission outcome: `Ok(records)` committed `records`
+/// events, `Err(status)` was refused with `status`.
+pub fn bootstrap_step(outcome: Result<usize, u16>) -> BootstrapStep {
+    match outcome {
+        Ok(0) => BootstrapStep::RepairThenDone,
+        Ok(_) => BootstrapStep::Done,
+        Err(status) if bootstrap_retryable(status) => BootstrapStep::Retry,
+        Err(_) => BootstrapStep::FailClosed,
+    }
+}
+
+/// Whether an identity submission's outcome is unknown (#2804): refused
+/// with `ambiguous_status` and no engine rejection class, so it may still
+/// commit on partition 0 while its distribution was skipped. Such an
+/// outcome must schedule the other partitions' repair.
+pub fn submission_uncertain(
+    status: u16,
+    kind: Option<nanobpmn_engine_core::ProblemKind>,
+    ambiguous_status: u16,
+) -> bool {
+    status == ambiguous_status && kind.is_none()
+}
+
 /// Builds the initialization. `hash` turns a plaintext initial password
 /// into an argon2id PHC string (the gateway hashes; the engine never sees a
 /// plaintext password).
@@ -666,6 +706,29 @@ mod tests {
         for s in [400, 401, 403, 404, 409, 422] {
             assert!(!bootstrap_retryable(s), "{s} is a permanent rejection");
         }
+    }
+
+    #[test]
+    fn a_no_op_initialize_repairs_before_exiting() {
+        // #2804: a retry after a timed-out-but-committed Initialize returns
+        // no events; the bootstrap must repair, not just exit.
+        assert_eq!(bootstrap_step(Ok(0)), BootstrapStep::RepairThenDone);
+        assert_eq!(bootstrap_step(Ok(3)), BootstrapStep::Done);
+        assert_eq!(bootstrap_step(Err(503)), BootstrapStep::Retry);
+        assert_eq!(bootstrap_step(Err(500)), BootstrapStep::Retry);
+        assert_eq!(bootstrap_step(Err(409)), BootstrapStep::FailClosed);
+    }
+
+    #[test]
+    fn only_an_unclassified_ambiguous_refusal_is_uncertain() {
+        use nanobpmn_engine_core::ProblemKind;
+        assert!(submission_uncertain(500, None, 500));
+        assert!(!submission_uncertain(503, None, 500));
+        assert!(!submission_uncertain(
+            500,
+            Some(ProblemKind::InvalidArgument),
+            500
+        ));
     }
 
     #[test]
