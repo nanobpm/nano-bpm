@@ -95,6 +95,7 @@ ALL_HARNESSES=(
   authorizer_decide_sound_and_complete
   engine_authz_decide_sound_and_complete
   policy_transition_rolls_forward_only
+  identity_revision_admission_never_rewinds
   cluster_tls_select_mode_is_fail_closed
   cluster_tls_scalar_check_is_sound
   cluster_tls_expiry_is_total

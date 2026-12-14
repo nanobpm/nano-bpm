@@ -3824,7 +3824,12 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
                 .identity
                 .sync_records()
                 .into_iter()
-                .map(|record| Event::IdentityChanged { record }),
+                // #2803: a sync's revision rides inside the synced state, so
+                // a seed captured before a later change is skipped as stale.
+                .map(|record| Event::IdentityChanged {
+                    record,
+                    revision: 0,
+                }),
         );
     }
     seeded
@@ -21830,6 +21835,12 @@ impl ServerImpl {
         let caller = nano_server_storage::caller_scope::current();
         let task = tokio::spawn(async move {
             let _serial = owner.deploy_pipeline.clone().lock_owned().await;
+            // #2803: decided under the pipeline lock, so no proposal queued
+            // behind a stamped one carries a stale decision.
+            let stamp_revisions = owner
+                .identity_stamp_decision()
+                .await
+                .map_err(|(status, message)| (status, message, None))?;
             let events = Arc::new(
                 nano_server_storage::caller_scope::scope(
                     caller,
@@ -21842,6 +21853,7 @@ impl ServerImpl {
                             // authorization or membership may live elsewhere, as
                             // with Camunda under OIDC.
                             local_users_enabled: false,
+                            stamp_revisions,
                         },
                         None,
                         IDENTITY_AMBIGUOUS_STATUS,
@@ -21882,6 +21894,51 @@ impl ServerImpl {
                 None,
             )),
         }
+    }
+
+    /// Whether partition 0 stamps the next identity command's records with
+    /// revisions (#2803). Stamping starts once every peer decodes revisions,
+    /// and is one-way: once partition 0 holds a stamped change (the sticky
+    /// `identity_revision_required` latch, or the peer registry already
+    /// requiring the feature), an unreachable or legacy peer refuses the
+    /// command 503 rather than falling back to revision 0, which an earlier
+    /// sync at the same revision could undo. Unknown latch state also fails
+    /// closed. Call under `deploy_pipeline`.
+    async fn identity_stamp_decision(&self) -> Result<bool, (u16, String)> {
+        let feature = nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION;
+        let supported = self.peers.all_peers_support(feature).await;
+        if supported {
+            // Latch the requirement BEFORE stamping (#2803 review): from now
+            // on every redial (the non-Raft broadcast included) is refused
+            // by a peer restarted on a binary that would discard revisions.
+            self.peers.require_feature(feature).await;
+            return Ok(true);
+        }
+        // A newly elected partition-0 leader may not yet have applied a
+        // committed stamped entry, so an unset latch is trusted only after
+        // the bounded read barrier proves every prior entry applied.
+        let mut barrier_ok = true;
+        let latched = if self.peers.requires_feature(feature) {
+            Some(true)
+        } else {
+            if self.deploys_through_raft() {
+                barrier_ok = self.partition0_read_barrier().await;
+            }
+            match self.engine_handle_for(0) {
+                // Bounded: a live but wedged actor must not hold
+                // `deploy_pipeline` forever; a timeout is unknown, so the
+                // kernel refuses 503 and the lock is released.
+                Some(handle) => tokio::time::timeout(
+                    ENGINE_HEALTH_PROBE_BOUND,
+                    handle.try_with(|journal| journal.engine().identity_revision_required()),
+                )
+                .await
+                .ok()
+                .flatten(),
+                None => None,
+            }
+        };
+        identity_stamp_kernel(supported, latched, barrier_ok)
     }
 
     /// Rolling-upgrade gate of identity (#2701, ADR 0071): an identity
@@ -24208,6 +24265,20 @@ impl ServerImpl {
         }
     }
 
+    /// Re-latches, before a startup seed is sent, the peer requirements the
+    /// recovered state depends on (#2803 review): identity revisions first,
+    /// so a peer lacking `identity-revision-v1` is never dialled for a seed.
+    async fn restore_seed_requirements(&self, revision_required: bool) {
+        if revision_required {
+            self.peers
+                .require_feature(nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION)
+                .await;
+        }
+        // Best effort for the rest: an unknown answer still latched every
+        // feature a live partition reported, and the periodic sync retries.
+        let _ = self.required_cluster_features().await;
+    }
+
     /// Spawns a background task — on the partition-0 owner of a clustered node —
     /// that broadcasts this node's current deployment definitions to every peer,
     /// retrying each until it acknowledges. Run at startup so peers receive the
@@ -24220,14 +24291,24 @@ impl ServerImpl {
         }
         let server = self.clone();
         tokio::spawn(async move {
-            let events: Vec<Event> = server
+            let (events, revision_required): (Vec<Event>, bool) = server
                 .engine
                 .deploy_partition()
-                .with(|journal| deployment_replication_events(journal))
+                .with(|journal| {
+                    (
+                        deployment_replication_events(journal),
+                        journal.engine().identity_revision_required(),
+                    )
+                })
                 .await;
             if events.is_empty() {
                 return;
             }
+            // #2803 review: a seed carrying identity revisions must never be
+            // acknowledged by a peer that decodes them away. Restore the
+            // sticky requirements BEFORE any link is handed out, so a peer
+            // lacking identity-revision-v1 is refused by the dial itself.
+            server.restore_seed_requirements(revision_required).await;
             let batches = chunk_seed_events(events, SEED_BATCH_MAX_BYTES);
             let topology = server.engine.topology().clone();
             for node in 0..topology.num_nodes() {
@@ -27135,10 +27216,11 @@ impl ServerImpl {
             FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, FEATURE_CLUSTER_VARIABLES as CV,
             FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
-            FEATURE_FANOUT_BOUNDS as FB, FEATURE_IDENTITY as ID, FEATURE_MESSAGE_BUFFERING as MB,
-            FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
-            FEATURE_RECEIVE_TASK as RT, FEATURE_REPLICATED_LENIENT_COMPLETION as LC,
-            FEATURE_RESOURCE_DELETION as RD, FEATURE_RESOURCE_DELETION_FENCE as RDF,
+            FEATURE_FANOUT_BOUNDS as FB, FEATURE_IDENTITY as ID, FEATURE_IDENTITY_REVISION as IR,
+            FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
+            FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2, FEATURE_RECEIVE_TASK as RT,
+            FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
+            FEATURE_RESOURCE_DELETION_FENCE as RDF,
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
             FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI, FEATURE_START_DISPATCH_ACK as SDA,
         };
@@ -27149,8 +27231,8 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 17] = [
-            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, RT,
+        const FEATURES: [&str; 18] = [
+            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, IR, RT,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -27219,6 +27301,11 @@ impl ServerImpl {
                         // a snapshot-only recovery (policy entries purged)
                         // still requires it before Raft starts.
                         engine.enforcement_policy_required(),
+                        // #2803: a (possibly retained) snapshot holding
+                        // identity revisions is dropped by a pre-#2803
+                        // peer; sticky, so a snapshot-only recovery (stamped
+                        // entries compacted) still requires it.
+                        engine.identity_revision_required(),
                         // #2751: a (possibly retained) snapshot or log holding
                         // a receive-task definition is undecodable by a
                         // pre-#2751 peer; sticky, so a snapshot-only recovery
@@ -41541,6 +41628,60 @@ mod shared_shutdown_tests {
 #[cfg(test)]
 #[path = "audit_log_tests.rs"]
 mod audit_log_tests;
+
+/// Pure decision behind `ServerImpl::identity_stamp_decision` (#2803):
+/// `latched` is partition 0's one-way revision latch (`None` = unknown);
+/// `barrier_ok` is whether partition 0's read barrier proved the latch read
+/// reflects every committed entry (always `true` off the Raft path). An
+/// unset latch read before the barrier is unknown, so it fails closed.
+fn identity_stamp_kernel(
+    supported: bool,
+    latched: Option<bool>,
+    barrier_ok: bool,
+) -> Result<bool, (u16, String)> {
+    match (supported, latched, barrier_ok) {
+        (true, _, _) => Ok(true),
+        (false, Some(false), true) => Ok(false),
+        (false, _, _) => Err((
+            503,
+            "identity revisions are active on partition 0, but a peer is unreachable or \
+             lacks identity-revision-v1; retry once every peer is reachable"
+                .to_string(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod identity_stamp_kernel_tests {
+    use super::identity_stamp_kernel;
+
+    #[test]
+    fn stamping_is_one_way_once_latched() {
+        assert_eq!(identity_stamp_kernel(true, Some(false), true), Ok(true));
+        assert_eq!(identity_stamp_kernel(true, None, false), Ok(true));
+        assert_eq!(identity_stamp_kernel(false, Some(false), true), Ok(false));
+        // Latched (or unknown) and a peer unreachable: refuse, never revision 0.
+        assert_eq!(
+            identity_stamp_kernel(false, Some(true), true).map_err(|e| e.0),
+            Err(503)
+        );
+        assert_eq!(
+            identity_stamp_kernel(false, None, true).map_err(|e| e.0),
+            Err(503)
+        );
+    }
+
+    /// #2803 review: an unset latch read by a new partition-0 leader before
+    /// its read barrier (a committed stamped entry possibly unapplied) is
+    /// unknown, so it refuses rather than permitting an unstamped change.
+    #[test]
+    fn unset_latch_without_read_barrier_fails_closed() {
+        assert_eq!(
+            identity_stamp_kernel(false, Some(false), false).map_err(|e| e.0),
+            Err(503)
+        );
+    }
+}
 
 /// One message subscription row as seen by the message-subscription reads.
 struct MsgSubEntry {
