@@ -663,7 +663,10 @@ jobs:
         # Every third-party `uses:` must be a 40-hex SHA (version in a trailing
         # comment) and every workflow must declare top-level `permissions:`.
         # Also: no dispatch/caller input reaches a run: script via ${{ }}.
-        run: node --test scripts/workflow-hardening.test.mjs
+        # Trigger maps are decoded with the pinned `yaml` parser (#3068).
+        run: |
+          npm ci --prefix scripts --no-audit --no-fund
+          node --test scripts/workflow-hardening.test.mjs
       - name: Bootstrap never runs a failed/partial installer download (#2286)
         run: node --test scripts/bootstrap-fetch-installer.test.mjs
       - name: armv6 ARM-RTABI shim wired into every zigbuild (#1322)
