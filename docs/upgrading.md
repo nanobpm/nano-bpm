@@ -52,7 +52,7 @@ that log. Roll the whole cluster forward.
 This release reports an ad-hoc sub-process container as `AD_HOC_SUB_PROCESS`
 (as Zeebe does). The previous release wrote it to the read database as
 `SERVICE_TASK`. The read model uses a **migration**, not dual-type readers:
-the first open under this release (read-model schema version 34) retypes the
+the first open under this release (read-model schema version 35) retypes the
 container's `definition_elements` row and all of its `element_instances` rows,
 live and completed, to `AD_HOC_SUB_PROCESS`. A container is the element whose
 synthetic `<container>#innerInstance` row exists in the same definition, so
