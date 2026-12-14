@@ -4317,11 +4317,54 @@ pub fn clear_reseed_pending(path: &Path) -> io::Result<()> {
 }
 
 fn remove_marker(path: &Path) -> io::Result<()> {
+    remove_if_present(path)?;
+    remove_if_present(&based_path(path))
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// The suffix of a marker's "adoption checkpointed" sidecar (#2589 review).
+/// It never parses as a marker generation, so the marker scan skips it.
+const RESEED_BASED_SUFFIX: &str = ".based";
+
+fn based_path(marker: &Path) -> PathBuf {
+    let mut name = marker.as_os_str().to_owned();
+    name.push(RESEED_BASED_SUFFIX);
+    PathBuf::from(name)
+}
+
+/// Durably records that the adoption behind `marker` is checkpointed as the
+/// journal's recovery base (#2589 review), so the recovered boot engine state
+/// covers it and boot may reconcile against it
+/// ([`finish_pending_reseeds`]). A marker the exporter already cleared needs
+/// no confirmation.
+pub fn confirm_reseed_based(marker: &Path) -> io::Result<()> {
+    if !marker.exists() {
+        return Ok(());
+    }
+    let based = based_path(marker);
+    fs::File::create(&based)?.sync_all()?;
+    if let Some(dir) = marker.parent() {
+        sync_marker_dir(dir)?;
+    }
+    // The exporter may have cleared the marker meanwhile: drop the sidecar
+    // rather than leave it orphaned.
+    if !marker.exists() {
+        remove_if_present(&based)?;
+    }
+    Ok(())
+}
+
+/// Whether the adoption behind `marker` was checkpointed as the recovery
+/// base (see [`confirm_reseed_based`]).
+fn reseed_is_based(marker: &Path) -> bool {
+    based_path(marker).exists()
 }
 
 /// Boot step that must run BEFORE [`catch_up_shard`] replays the surviving
@@ -4395,6 +4438,24 @@ pub fn finish_pending_reseeds(
 ) -> io::Result<bool> {
     let pending = pending_reseeds(dir, partition)?;
     if pending.is_empty() {
+        return Ok(false);
+    }
+    // #2589 review: a crash after the marker was written but before its
+    // adoption became the recovery base boots an engine OLDER than the
+    // adopted state the marker restored. Reconciling that state would
+    // terminate the adoption's active elements, and a later re-adoption
+    // cannot reopen terminal rows, so defer: keep the markers (the restored
+    // snapshot rows stand) until an authoritative adoption supersedes them.
+    if route == TailRoute::Local
+        && pending
+            .last()
+            .is_some_and(|newest| !reseed_is_based(newest))
+    {
+        tracing::warn!(
+            partition,
+            "read-model reconcile deferred: the newest adopted snapshot was never \
+             checkpointed as the recovery base (#2589)"
+        );
         return Ok(false);
     }
     let mut ran = false;
@@ -7637,6 +7698,59 @@ mod tests {
         assert!(job.end_ms.is_some());
     }
 
+    /// #2589 review: a crash after the marker was written but before the
+    /// adoption was checkpointed boots an engine older than the adopted
+    /// state. Boot must not reconcile that stale state (it would terminate
+    /// the adoption's active rows) and keeps the marker; once confirmed, the
+    /// reconcile runs and clears it together with its sidecar.
+    #[test]
+    fn boot_defers_reconcile_of_an_uncheckpointed_adoption() {
+        use nanobpmn_engine_core::Command;
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-unbased-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let _ = leader.apply_synced(Command::DeployProcess(demo())).unwrap();
+        let stale = leader.engine_state().clone();
+        let _ = leader
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        let marker = mark_reseed_pending(&dir, 0, 0, leader.engine_state()).unwrap();
+        let store = ReadStore::open(None).expect("read store");
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &[], TailRoute::Local).unwrap();
+        assert_eq!(store.process_instances().len(), 1);
+        assert!(
+            !finish_pending_reseeds(&store, &dir, 0, Some(&stale), TailRoute::Local).unwrap(),
+            "a stale boot state is never reconciled"
+        );
+        assert_eq!(
+            store.process_instances()[0].state,
+            nanobpmn_engine_core::ProcessInstanceState::Active,
+            "the adopted active instance is not terminated"
+        );
+        assert_eq!(pending_reseeds(&dir, 0).unwrap(), vec![marker.clone()]);
+
+        confirm_reseed_based(&marker).unwrap();
+        assert!(based_path(&marker).exists());
+        assert!(
+            finish_pending_reseeds(
+                &store,
+                &dir,
+                0,
+                Some(leader.engine_state()),
+                TailRoute::Local
+            )
+            .unwrap()
+        );
+        assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
+        assert!(!based_path(&marker).exists(), "the sidecar is cleared too");
+        confirm_reseed_based(&marker).expect("confirming a cleared marker is a no-op");
+        assert!(!based_path(&marker).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// #2589 review: an adoption whose exporter reconcile never committed
     /// before a restart left its durable marker; boot catch-up reconciles the
     /// shard with the recovered engine state and clears the marker. With the
@@ -7673,6 +7787,7 @@ mod tests {
         let first = mark_reseed_pending(&dir, 0, 0, leader.engine_state()).unwrap();
         let second = mark_reseed_pending(&dir, 0, 0, leader.engine_state()).unwrap();
         assert_ne!(first, second, "each adoption gets its own marker");
+        confirm_reseed_based(&second).unwrap();
         assert!(
             finish_pending_reseeds(
                 &store,
@@ -7687,7 +7802,8 @@ mod tests {
         assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
         assert!(other.exists(), "another partition's marker is untouched");
 
-        let _ = mark_reseed_pending(&dir, 0, 0, leader.engine_state()).unwrap();
+        let third = mark_reseed_pending(&dir, 0, 0, leader.engine_state()).unwrap();
+        confirm_reseed_based(&third).unwrap();
         let fresh = ReadStore::open(None).expect("read store");
         assert!(
             !finish_pending_reseeds(
@@ -8137,7 +8253,8 @@ mod tests {
         );
         // The snapshot covers every event so far; none was projected.
         let fence = tail.len() as u64;
-        mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+        let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+        confirm_reseed_based(&marker).unwrap();
         // Post-adoption: a second instance, its job activated.
         tail.extend(journal_events(
             &mut leader,
@@ -8224,7 +8341,8 @@ mod tests {
         ));
         let mut second_state = leader.engine_state().clone();
         second_state.instances.remove(&first_key);
-        mark_reseed_pending(&dir, 0, tail.len() as u64, &second_state).unwrap();
+        let marker = mark_reseed_pending(&dir, 0, tail.len() as u64, &second_state).unwrap();
+        confirm_reseed_based(&marker).unwrap();
 
         let store = ReadStore::open(None).expect("read store");
         let surviving: Vec<&Event> = tail.iter().collect();

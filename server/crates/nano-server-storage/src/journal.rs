@@ -1809,6 +1809,18 @@ impl Journal {
         &mut self,
         snapshot: nanobpmn_engine_core::EngineSnapshot,
     ) -> io::Result<()> {
+        self.restore_engine_from_snapshot_marked(snapshot)
+            .map(|_| ())
+    }
+
+    /// [`restore_engine_from_snapshot`](Self::restore_engine_from_snapshot),
+    /// returning the durable reconcile marker (#2589) it wrote, if any, so
+    /// [`adopt_snapshot_as_base`](Self::adopt_snapshot_as_base) can confirm it
+    /// once the adopted state is checkpointed.
+    fn restore_engine_from_snapshot_marked(
+        &mut self,
+        snapshot: nanobpmn_engine_core::EngineSnapshot,
+    ) -> io::Result<Option<std::path::PathBuf>> {
         // The REPLICATED lenient flag (#1661) is in the snapshot body; only the
         // pre-cutover legacy host flag is config to re-apply.
         let legacy = self.legacy_lenient_completion;
@@ -1962,6 +1974,7 @@ impl Journal {
             _ => None,
         };
         self.evict_completed_retaining_cold_parents();
+        let marker = pending.clone();
         if let Some(state) = adopted {
             let _ = self.enqueue_export_marker(ExportBatch::snapshot_adopted(state, pending));
         }
@@ -1971,7 +1984,7 @@ impl Journal {
         // surviving tail or the loss is never reported after a failover.
         self.rebuild_orphan_backlog();
         self.fresh = false;
-        Ok(())
+        Ok(marker)
     }
 
     /// Adopts an AUTHORITATIVE snapshot (a leader's Raft snapshot) and
@@ -1992,16 +2005,27 @@ impl Journal {
         snapshot: nanobpmn_engine_core::EngineSnapshot,
         permit: Option<&crate::seglog::CheckpointPermit>,
     ) -> io::Result<()> {
-        if let Err(e) = self.restore_engine_from_snapshot(snapshot) {
-            // The live state is no longer what the durable journal recovers.
-            self.fenced = true;
-            return Err(e);
-        }
+        let marker = match self.restore_engine_from_snapshot_marked(snapshot) {
+            Ok(marker) => marker,
+            Err(e) => {
+                // The live state is no longer what the durable journal recovers.
+                self.fenced = true;
+                return Err(e);
+            }
+        };
         self.raft_entry = None;
         self.fenced = false;
+        // #2589 review: only once the adopted state is the durable recovery
+        // base may boot reconcile the read model against the recovered engine
+        // state; until then that state predates the marker, and reconciling
+        // it would terminate the adoption's still-active elements.
         let published = self
             .checkpoint_base(permit)
-            .and_then(|()| self.fence_diverged_history());
+            .and_then(|()| self.fence_diverged_history())
+            .and_then(|()| match &marker {
+                Some(path) => crate::seglog::confirm_reseed_based(path),
+                None => Ok(()),
+            });
         if published.is_err() {
             self.fenced = true;
         }
