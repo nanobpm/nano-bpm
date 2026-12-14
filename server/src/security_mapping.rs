@@ -370,6 +370,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         F::AwaitInstance { .. } | F::ListDefinitionInstances { .. } => {
             (Action::Read, R::ProcessInstance)
         }
+        F::ListDecisionRequirementsEvaluations { .. } => (Action::Read, R::Decision),
         F::GetByKey { kind, .. } => (Action::Read, read_kind_resource(*kind)),
         F::Heartbeat => (Action::Read, R::System),
         F::Deploy { .. } => (Action::Create, R::Deployment),
@@ -377,6 +378,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         F::BroadcastSignal { .. } => (Action::Correlate, R::Signal),
         F::CancelInstance { .. } => (Action::CancelProcessInstance, R::ProcessInstance),
         F::DeleteInstanceHistory { .. } => (Action::DeleteProcessInstance, R::ProcessInstance),
+        F::DeleteDecisionInstance { .. } => (Action::Delete, R::Decision),
         F::SuspendInstance { .. }
         | F::ResumeInstance { .. }
         | F::MigrateInstance { .. }

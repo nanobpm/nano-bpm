@@ -893,6 +893,48 @@ impl ReadModel {
             .collect()
     }
 
+    /// The distinct decision evaluation keys evaluated from
+    /// `decision_requirements_key` across shards, ascending (#2478): each
+    /// shard answers through its index, never a decision-table scan.
+    pub fn decision_evaluation_keys_by_requirements(
+        &self,
+        decision_requirements_key: Key,
+    ) -> Vec<Key> {
+        let keys: std::collections::BTreeSet<Key> = self
+            .shards
+            .iter()
+            .flat_map(|s| s.decision_evaluation_keys_by_requirements(decision_requirements_key))
+            .collect();
+        keys.into_iter().collect()
+    }
+
+    /// Archive-aware [`Self::decision_instances_by_evaluation_key`] across
+    /// shards (#2478 review); any shard's archive-read failure fails the call.
+    pub fn try_decision_instances_by_evaluation_key(
+        &self,
+        decision_evaluation_key: Key,
+    ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
+        let mut out = Vec::new();
+        for s in &self.shards {
+            out.extend(s.try_decision_instances_by_evaluation_key(decision_evaluation_key)?);
+        }
+        Ok(out)
+    }
+
+    /// Archive-aware [`Self::decision_evaluation_keys_by_requirements`]
+    /// across shards (#2478 review), ascending; fails closed on any shard's
+    /// archive-read error.
+    pub fn try_decision_evaluation_keys_by_requirements(
+        &self,
+        decision_requirements_key: Key,
+    ) -> rusqlite::Result<Vec<Key>> {
+        let mut keys = std::collections::BTreeSet::new();
+        for s in &self.shards {
+            keys.extend(s.try_decision_evaluation_keys_by_requirements(decision_requirements_key)?);
+        }
+        Ok(keys.into_iter().collect())
+    }
+
     pub fn variables(&self) -> Vec<VariableRow> {
         self.shards.iter().flat_map(|s| s.variables()).collect()
     }

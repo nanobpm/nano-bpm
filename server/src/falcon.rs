@@ -1499,8 +1499,12 @@ async fn handle_client_frame(
         ClientFrame::SuspendInstance { .. } => "suspend_instance",
         ClientFrame::ResumeInstance { .. } => "resume_instance",
         ClientFrame::DeleteInstanceHistory { .. } => "delete_instance_history",
+        ClientFrame::DeleteDecisionInstance { .. } => "delete_decision_instance",
         ClientFrame::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
         ClientFrame::ListDefinitionInstances { .. } => "list_definition_instances",
+        ClientFrame::ListDecisionRequirementsEvaluations { .. } => {
+            "list_decision_requirements_evaluations"
+        }
         ClientFrame::DeleteResource { .. } => "delete_resource",
         ClientFrame::MigrateInstance { .. } => "migrate_instance",
         ClientFrame::ModifyInstance { .. } => "modify_instance",
@@ -2281,6 +2285,30 @@ async fn handle_client_frame(
             };
             conn.send(frame);
         }
+        ClientFrame::ListDecisionRequirementsEvaluations {
+            corr,
+            decision_requirements_key,
+        } => {
+            // A gateway collecting a DRD `deleteHistory` batch (#2478
+            // review): this node's evaluations, live and archived, behind its
+            // own Raft fence — or a non-200, never a partial list.
+            let frame = match server
+                .local_decision_requirements_history_keys(decision_requirements_key)
+                .await
+            {
+                Ok(keys) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(Value::from(keys)),
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            conn.send(frame);
+        }
         ClientFrame::ListDefinitionInstances {
             corr,
             process_definition_keys,
@@ -2593,6 +2621,34 @@ async fn handle_client_frame(
                 server
                     .delete_process_instance_history_local(key, operation_reference)
                     .await
+            })
+            .await;
+        }
+        ClientFrame::DeleteDecisionInstance {
+            corr,
+            decision_evaluation_key,
+            instance_key,
+            operation_reference,
+        } => {
+            // An empty `instance_key` (#2478 review): the gateway holds no row
+            // of the evaluation, so this owner resolves it from its read
+            // model (forwarding on to the partition leader if needed).
+            let instance_key = (!instance_key.is_empty()).then(|| instance_key.parse::<u64>());
+            forward_by_key_reply(conn, corr, &decision_evaluation_key, |key| async move {
+                match instance_key {
+                    None => {
+                        server
+                            .delete_decision_instance_core(key, operation_reference)
+                            .await
+                    }
+                    Some(parsed) => {
+                        let instance_key = parsed
+                            .map_err(|_| (404, "Instance key is not a valid key.".to_string()))?;
+                        server
+                            .delete_decision_instance_local(instance_key, key, operation_reference)
+                            .await
+                    }
+                }
             })
             .await;
         }
