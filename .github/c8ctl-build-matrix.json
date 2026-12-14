@@ -1,0 +1,48 @@
+[
+  {
+    "target": "aarch64-apple-darwin",
+    "os": "macos-15",
+    "asset": "nanobpm-gateway-rest-server-darwin-arm64"
+  },
+  {
+    "target": "x86_64-apple-darwin",
+    "os": "macos-15",
+    "asset": "nanobpm-gateway-rest-server-darwin-x64"
+  },
+  {
+    "target": "x86_64-unknown-linux-gnu",
+    "os": "ubuntu-24.04",
+    "asset": "nanobpm-gateway-rest-server-linux-x64",
+    "zig": true,
+    "glibc": "2.31"
+  },
+  {
+    "target": "aarch64-unknown-linux-gnu",
+    "os": "ubuntu-24.04",
+    "asset": "nanobpm-gateway-rest-server-linux-arm64",
+    "zig": true,
+    "glibc": "2.31",
+    "lto_fast": true
+  },
+  {
+    "target": "armv7-unknown-linux-gnueabihf",
+    "os": "ubuntu-24.04",
+    "asset": "nanobpm-gateway-rest-server-linux-armv7",
+    "zig": true,
+    "glibc": "2.31",
+    "lto_fast": true
+  },
+  {
+    "target": "arm-unknown-linux-gnueabihf",
+    "os": "ubuntu-24.04",
+    "asset": "nanobpm-gateway-rest-server-linux-armv6",
+    "zig": true,
+    "glibc": "2.31",
+    "lto_fast": true
+  },
+  {
+    "target": "x86_64-pc-windows-msvc",
+    "os": "windows-2022",
+    "asset": "nanobpm-gateway-rest-server-win32-x64.exe"
+  }
+]
