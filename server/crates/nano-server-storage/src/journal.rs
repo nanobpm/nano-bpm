@@ -6187,6 +6187,16 @@ impl Journal {
         self.engine.set_fanout_cap(cap);
     }
 
+    /// Sets, for the NEXT applied command, the #2584 fan-out emitted-bytes
+    /// budget marked into its replicated entry (see
+    /// [`Engine::set_fanout_byte_budget`]): an unmarked entry (`u64::MAX`)
+    /// chunks a broadcast by count only, as the previous release did. Reset
+    /// to the bounded budget at the entry boundary, so no local command
+    /// inherits a legacy mark.
+    pub fn set_fanout_byte_budget(&mut self, budget: u64) {
+        self.engine.set_fanout_byte_budget(budget);
+    }
+
     /// Sets, for the NEXT applied command, the #632 ad-hoc tool-boundary
     /// semantics marked into its replicated entry (see
     /// [`Engine::set_adhoc_tool_boundaries`]): applied as written on every
@@ -6311,6 +6321,8 @@ impl Journal {
                 .set_budget_scope(nanobpmn_engine_core::BudgetScope::default());
             self.engine
                 .set_fanout_cap(nanobpmn_engine_core::MAX_FANOUT_PER_COMMAND);
+            self.engine
+                .set_fanout_byte_budget(nanobpmn_engine_core::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND);
             self.engine
                 .set_input_bounds(nanobpmn_engine_core::InputBounds::default());
             self.engine.set_adhoc_tool_boundaries(true);

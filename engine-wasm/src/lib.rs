@@ -660,9 +660,10 @@ impl TestEngine {
         let events: Vec<_> = records.iter().map(|record| record.event.clone()).collect();
         let mut restored = Self::new();
         restored.engine = Engine::replay(events);
-        // Replay restores the default cap; the simulator has no tick to drive
-        // continuations, so keep it unbounded like `new` (#2578).
-        restored.engine.set_fanout_cap(usize::MAX);
+        // Replay restores the default bounds; the simulator has no tick to
+        // drive continuations, so lift every fan-out bound like `new`
+        // (#2578, #2584 review).
+        restored.engine.unbound_fanout();
         for record in records {
             restored.now = record.now;
             restored.seq = record.seq;
@@ -2684,6 +2685,28 @@ mod tests {
     use serde_json::Value as J;
 
     use super::*;
+
+    /// #2584 review: `replayEvents` must leave the simulator with exactly
+    /// the fan-out bounds a fresh `TestEngine` has (every bound lifted, the
+    /// recipient cap AND the emitted-bytes budget), since it has no tick to
+    /// drain continuations.
+    #[test]
+    fn replay_events_restores_the_unbounded_fanout_of_new() {
+        let fresh = TestEngine::new();
+        assert_eq!(
+            fresh.engine.fanout_bounds(),
+            (
+                usize::MAX,
+                nanobpmn_engine_core::UNBOUNDED_FANOUT_BYTE_BUDGET
+            )
+        );
+        let mut replayed = TestEngine::new();
+        replayed.replay_events(&fresh.events().unwrap()).unwrap();
+        assert_eq!(
+            replayed.engine.fanout_bounds(),
+            fresh.engine.fanout_bounds()
+        );
+    }
 
     fn parse(s: &str) -> J {
         serde_json::from_str(s).expect("valid JSON")
