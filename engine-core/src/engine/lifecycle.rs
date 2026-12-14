@@ -3881,7 +3881,7 @@ impl Engine {
         cancels.extend(
             user_tasks
                 .iter()
-                .map(|t| user_task_cancel_event(t, instance_key)),
+                .map(|t| user_task_cancel_event(t, instance_key, self.now)),
         );
 
         cancels

@@ -672,6 +672,11 @@ pub struct Journal {
     /// persist that partial prefix under the previous applied index, and a
     /// restart would re-execute the entry on top of it.
     fenced: bool,
+    /// #2847: job-lock expiries this journal counted into
+    /// `nanobpm_job_lock_expirations_total` — a per-journal tally so tests can
+    /// assert exact increments per expiry path, independent of the
+    /// process-global counter other tests also feed.
+    job_lock_expirations: u64,
     /// Test-only instrumentation: how many times the cold-descendant traversal
     /// scanned the resident instance set per visited descendant (the O(N × D)
     /// shape Copilot flagged on #1418). The indexed traversal never scans, so a
@@ -1674,6 +1679,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
@@ -1725,6 +1731,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
@@ -2073,6 +2080,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
@@ -2133,6 +2141,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
@@ -2201,6 +2210,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
@@ -2263,6 +2273,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
@@ -4415,6 +4426,13 @@ impl Journal {
     /// refcount bump rather than a deep copy of the (up to 50 KB) payloads — the
     /// single command thread never clones them. Empty batches and in-memory
     /// journals are already durable, so they return a ready commit.
+    /// #2847: the single counting step for job-lock expiries — feeds the
+    /// process-global metric and this journal's own tally.
+    fn record_job_lock_expirations(&mut self, events: &[Event]) {
+        let n = crate::metrics::record_job_lock_expirations(events);
+        self.job_lock_expirations = self.job_lock_expirations.saturating_add(n);
+    }
+
     fn persist(&mut self, events: &Arc<Vec<Event>>) -> Result<Commit, EngineError> {
         self.persist_with(events, None)
     }
@@ -4773,6 +4791,9 @@ impl Journal {
                 self.orphan_stamp_superseded(*instance_key);
             }
         }
+        // #2847: durable lock expiries are counted here, the one journal
+        // apply body every command goes through.
+        self.record_job_lock_expirations(&events);
         if let Some(key) = orphan_settled
             && !superseded
         {
@@ -5008,6 +5029,9 @@ impl Journal {
             self.engine
                 .apply_command_attributed(command, caller.as_ref())?,
         );
+        // #2847: this entry point bypasses the shared apply body, so it
+        // counts its own lock expiries.
+        self.record_job_lock_expirations(&events);
         let commit = self.persist(&events)?;
         self.charge_spill_window(&events);
         self.maybe_spill();
@@ -5909,7 +5933,9 @@ impl Journal {
         if self.admit_write().is_err() {
             return Vec::new();
         }
-        self.engine.expire_jobs_by_durability(now, false)
+        let events = self.engine.expire_jobs_by_durability(now, false);
+        self.record_job_lock_expirations(&events);
+        events
     }
 
     /// Read-only access to the underlying engine (for projections that take an
@@ -7916,6 +7942,122 @@ mod tests {
         assert_eq!(expired.len(), 1);
         assert!(journal.state().jobs[&leased].deadline.is_some());
         assert!(journal.state().jobs[&soft].deadline.is_none());
+    }
+
+    /// #2847: every job-lock expiry — the leader-local soft sweep and the
+    /// journaled durable one — is counted in
+    /// `nanobpm_job_lock_expirations_total`, so 404s on late completes can be
+    /// tied to activation timeouts and re-activation.
+    #[test]
+    fn job_lock_expirations_are_counted_on_both_expiry_paths() {
+        let mut journal = Journal::in_memory();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        for _ in 0..2 {
+            let _ = journal
+                .apply_synced(Command::create_instance("demo"))
+                .unwrap();
+        }
+        let leased = nanobpmn_engine_core::JobActivationOptions {
+            with_lease: true,
+            ..Default::default()
+        };
+        let _ = journal
+            .apply_command_at(
+                Command::activate_jobs_with_options(
+                    "demo-work",
+                    "leased",
+                    1,
+                    10,
+                    0,
+                    leased.clone(),
+                ),
+                0,
+            )
+            .unwrap();
+        let _ = journal.activate_jobs("demo-work", "soft", 1, 10, 0);
+
+        // A second durable lease, expired through `apply_synced` (the
+        // `apply_command` entry point, which bypasses the shared apply body).
+        let _ = journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        let _ = journal
+            .apply_command_at(
+                Command::activate_jobs_with_options(
+                    "demo-work",
+                    "leased2",
+                    1,
+                    10,
+                    0,
+                    leased.clone(),
+                ),
+                0,
+            )
+            .unwrap();
+
+        // The per-journal tally is test-local, so each path is asserted to
+        // add EXACTLY its own expiries: a missing or doubled increment on any
+        // one path fails here regardless of concurrent tests.
+        assert_eq!(journal.job_lock_expirations, 0);
+        assert_eq!(journal.expire_jobs(10).len(), 1, "soft lock expires");
+        assert_eq!(journal.job_lock_expirations, 1, "soft sweep counts once");
+        assert!(journal.expire_jobs(10).is_empty(), "nothing left to sweep");
+        assert_eq!(
+            journal.job_lock_expirations, 1,
+            "empty sweep counts nothing"
+        );
+
+        let (durable, _) = journal
+            .apply_command_at(
+                Command::ExpireJobsByDurability {
+                    now: 10,
+                    durable: true,
+                },
+                10,
+            )
+            .unwrap();
+        let durable_n = durable
+            .iter()
+            .filter(|e| matches!(e, Event::JobLockExpired { .. }))
+            .count() as u64;
+        assert_eq!(durable_n, 2, "both durable leases expire");
+        assert_eq!(
+            journal.job_lock_expirations, 3,
+            "durable apply body counts once each"
+        );
+
+        // Re-lease one job, then expire it through `apply_synced`.
+        let _ = journal
+            .apply_command_at(
+                Command::activate_jobs_with_options("demo-work", "leased3", 1, 10, 20, leased),
+                20,
+            )
+            .unwrap();
+        let synced = journal
+            .apply_synced(Command::ExpireJobsByDurability {
+                now: 1_000_000,
+                durable: true,
+            })
+            .unwrap();
+        let synced_n = synced
+            .iter()
+            .filter(|e| matches!(e, Event::JobLockExpired { .. }))
+            .count() as u64;
+        assert_eq!(synced_n, 1, "apply_synced expiry");
+        assert_eq!(journal.job_lock_expirations, 4, "apply_synced counts once");
+        let empty = journal
+            .apply_synced(Command::ExpireJobsByDurability {
+                now: 1_000_000,
+                durable: true,
+            })
+            .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(
+            journal.job_lock_expirations, 4,
+            "empty durable sweep counts nothing"
+        );
     }
 
     /// #1181 regression: an eventless success (an idempotent settlement replay)

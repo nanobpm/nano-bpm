@@ -1333,11 +1333,22 @@ pub enum Event {
     UserTaskCompleted {
         user_task_key: Key,
         instance_key: Key,
+        /// The logical instant of the completion (the completing command's
+        /// `now`, #3026), so every projection of the same log derives the same
+        /// `completionDate` instead of stamping its own wall clock. `0` for
+        /// events serialized before this field existed (unknown).
+        #[cfg_attr(feature = "serde", serde(default))]
+        completed_at: u64,
     },
     /// A user task was cancelled because its activity/instance was terminated.
     UserTaskCanceled {
         user_task_key: Key,
         instance_key: Key,
+        /// The logical instant of the cancellation (the canceling command's
+        /// `now`, #3026); see `Event::UserTaskCompleted::completed_at`. `0` for
+        /// events serialized before this field existed (unknown).
+        #[cfg_attr(feature = "serde", serde(default))]
+        canceled_at: u64,
     },
 
     /// A task-listener job was created for one listener in a user task's
@@ -1556,6 +1567,15 @@ pub enum Event {
             serde(default, skip_serializing_if = "std::ops::Not::not")
         )]
         identity: bool,
+        /// The model-shape capabilities (#2750) of the record `bytes` is a
+        /// slice of, copied from
+        /// [`crate::InstallFragment::model_capabilities`]. Additive: older
+        /// records decode as empty.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Vec::is_empty")
+        )]
+        model_capabilities: Vec<String>,
     },
 
     /// The deployment partition recorded that this cluster crossed the
@@ -3063,11 +3083,13 @@ impl Event {
                 seq,
                 bytes,
                 identity,
+                model_capabilities,
             } if !bytes.is_empty() => Cow::Owned(Event::DeploymentInstallFragmentStaged {
                 unit: *unit,
                 seq: *seq,
                 bytes: String::new(),
                 identity: *identity,
+                model_capabilities: model_capabilities.clone(),
             }),
             _ => Cow::Borrowed(self),
         }

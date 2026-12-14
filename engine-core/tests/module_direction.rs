@@ -82,6 +82,7 @@ const MODULES: &[&str] = &[
     "lease",
     "validate",
     "bpmn",
+    "model_capability",
     "engine",
     "ffi",
     "problem",
@@ -96,7 +97,9 @@ fn module_level(module: &str) -> Option<u32> {
         "state" => 2,
         "event" => 3,
         "command" | "agent" | "lease" => 4,
-        "validate" | "bpmn" => 5,
+        // model_capability classifies definitions carried by events,
+        // commands and retained state (#2750).
+        "validate" | "bpmn" | "model_capability" => 5,
         "engine" | "ffi" | "problem" => 6,
         _ => return None,
     })

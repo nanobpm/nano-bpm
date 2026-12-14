@@ -1056,3 +1056,87 @@ async fn explorer_deletes_one_version_with_history_and_keeps_the_other() {
         assert_eq!(versions, vec![2], "only v2 remains in the version selector");
     }
 }
+
+/// The deletion fence held attempt for `key` on partition `p` of `node`.
+async fn held_fence(node: &ServerImpl, p: u64, key: Key) -> Option<u64> {
+    node.engine_handle_for(p)
+        .expect("partition hosted")
+        .with(move |journal| journal.engine().state().deletion_fence_held_attempt(key))
+        .await
+}
+
+/// #2473 regression: in a multi-node RF=1 cluster, partition 0's owner
+/// crashed after opening a deletion attempt and fencing a partition it
+/// does not host, before any decision. Recovery on partition 0's leader
+/// cannot read that partition's fences (`engine_handle_for` is `None`
+/// there); it must still release the fence, through the durable outbox
+/// delivered to the remote partition's owner, so creation is not blocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recovery_releases_a_fence_on_a_partition_the_deployment_leader_does_not_host() {
+    let (n0, n1) = crate::subscription_placement_tests::two_node_cluster().await;
+    n0.deploy_centralized(
+        vec![(
+            "straight.bpmn".into(),
+            crate::subscription_placement_tests::STRAIGHT_THROUGH_BPMN.into(),
+        )],
+        "<default>".into(),
+    )
+    .await
+    .expect("deploy");
+    let remote = (1..4)
+        .find(|p| n0.engine_handle_for(*p).is_none())
+        .expect("node 0 does not host every partition");
+    assert!(n1.engine_handle_for(remote).is_some(), "node 1 owns it");
+    let key = n0
+        .engine_handle_for(0)
+        .expect("node 0 hosts partition 0")
+        .with(|j| {
+            j.engine()
+                .state()
+                .latest_active_process("straight-through")
+                .map(|p| p.key)
+        })
+        .await
+        .expect("deployed on partition 0");
+    // The crashed owner's footprint: attempt 1 opened on partition 0 and
+    // fenced on the remote partition, no decision or abort.
+    n0.engine_handle_for(0)
+        .expect("hosted")
+        .with(move |j| j.apply_synced(Command::BeginResourceDeletion { resource_key: key }))
+        .await
+        .expect("begin applies");
+    n1.engine_handle_for(remote)
+        .expect("hosted")
+        .with(move |j| {
+            j.apply_synced(Command::FenceResourceDeletion {
+                resource_key: key,
+                release: false,
+                attempt: 1,
+            })
+        })
+        .await
+        .expect("fence applies");
+    assert_eq!(held_fence(&n1, remote, key).await, Some(1));
+
+    assert!(n0.leads_deployment_partition());
+    assert_eq!(n0.reconcile_resource_deletion_attempts().await, 1);
+    for _ in 0..300 {
+        if held_fence(&n1, remote, key).await.is_none() {
+            break;
+        }
+        n0.drain_resource_deletion_release_outbox().await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        held_fence(&n1, remote, key).await,
+        None,
+        "the remote partition's fence is released by recovery"
+    );
+    assert!(
+        n0.engine_handle_for(0)
+            .expect("hosted")
+            .with(|j| j.engine().state().deletion_release_outbox.is_empty())
+            .await,
+        "the release was acknowledged"
+    );
+}
