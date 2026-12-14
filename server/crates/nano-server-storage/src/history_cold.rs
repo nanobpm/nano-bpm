@@ -2492,6 +2492,11 @@ mod tests {
             "UPDATE records SET instance_key = 1 WHERE instance_key = 2;",
             // Two rows swap keys.
             "UPDATE records SET instance_key = 4 - instance_key WHERE instance_key IN (1, 3);",
+            // Moved, with a payload whose key cannot be read (#2677): the
+            // seal admits only decodable records, so this is damage.
+            "UPDATE records SET instance_key = 9, record = 'not json' WHERE instance_key = 2;",
+            "UPDATE records SET instance_key = 9, record = '{}' WHERE instance_key = 2;",
+            "UPDATE records SET instance_key = 9, record = '{\"instanceKey\":\"x\"}' WHERE instance_key = 2;",
         ] {
             let (d, seg) = sealed_dir(&[&[1, 2], &[3]]);
             sidecar_exec(&seg, sql);

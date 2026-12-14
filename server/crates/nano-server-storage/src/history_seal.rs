@@ -406,7 +406,8 @@ fn payload_key(body: &str) -> Option<u64> {
 /// (#2677). Lookups select by the column, so a row filed under the wrong key
 /// would be silently missed by a point lookup that the gzip read serves.
 /// `Some(false)` on any mismatch; `None` when the scan could not finish
-/// (deadline, read error): both make the sidecar unusable.
+/// (deadline, read error): both make the sidecar unusable. A payload
+/// with no readable key counts as a mismatch.
 fn keys_match_payloads(conn: &Connection, deadline: Option<std::time::Instant>) -> Option<bool> {
     let mut stmt = conn
         .prepare("SELECT instance_key, record FROM records")
@@ -418,10 +419,12 @@ fn keys_match_payloads(conn: &Connection, deadline: Option<std::time::Instant>) 
         }
         let col: i64 = row.get(0).ok()?;
         let body = row.get_ref(1).ok()?.as_str().ok()?;
-        if let Some(k) = payload_key(body)
-            && key_to_sql(k) != col
-        {
-            return Some(false);
+        // Fail closed (#2677): the seal admits only decodable records, so a
+        // payload whose key is missing or unreadable is damage, and its row
+        // could be filed under any key. Refuse the sidecar; gzip serves it.
+        match payload_key(body) {
+            Some(k) if key_to_sql(k) == col => {}
+            _ => return Some(false),
         }
     }
     Some(true)
