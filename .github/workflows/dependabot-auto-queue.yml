@@ -91,11 +91,11 @@ jobs:
       startsWith(github.event.workflow_run.head_branch, 'dependabot/'))
     runs-on: ubuntu-24.04
     concurrency:
-      # Per PR branch, not per triggering SHA: a late completion for an older
-      # commit reads the same current head as a newer one, and both must not
-      # race past the marker check and post duplicate queue comments. The
-      # sweep has no branch and serializes in its own group.
-      group: dependabot-auto-queue-${{ github.event.workflow_run.head_branch || 'sweep' }}
+      # One shared group for every trigger (#2686): a per-branch run and the
+      # sweep evaluate the same PRs, so separate groups would let both pass
+      # the per-SHA marker check and post duplicate queue comments. A pending
+      # run GitHub replaces in this group is re-evaluated by the hourly sweep.
+      group: dependabot-auto-queue
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

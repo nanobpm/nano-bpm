@@ -277,6 +277,8 @@ test("the queue job also sweeps open Dependabot PRs on a schedule", () => {
   assert.match(guard, /github\.event_name == 'schedule'/);
   assert.match(job, /gh pr list -R "\$REPO" --author "app\/dependabot" --base main --state open/);
   assert.equal(wf.match(/node scripts\/dependabot-auto-queue\.mjs/g).length, 1);
-  // The sweep must not share a concurrency group with an empty branch name.
-  assert.match(job, /head_branch \|\| 'sweep'/);
+  // Sweep and per-PR runs must serialize in ONE group, or they race past the
+  // per-SHA marker check and both post a queue comment.
+  const groups = [...job.matchAll(/^\s*group:\s*(.+)$/gm)].map((m) => m[1].trim());
+  assert.deepEqual(groups, ["dependabot-auto-queue"]);
 });
