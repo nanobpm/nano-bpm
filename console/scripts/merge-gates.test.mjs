@@ -111,6 +111,52 @@ test("parity-coverage ratchet is a required merge gate (#1977)", () => {
   );
 });
 
+test("read-model wasm32 search-parity job is a required merge gate (#3086)", () => {
+  // #2932 broke the read-model search parity while this job was optional, and
+  // main stayed red for 12 hours (#3026).
+  assert.ok(
+    protocol.requiredChecks.some(
+      ({ name }) => name === "engine-wasm (read-model wasm32 type-check)",
+    ),
+    "engine-wasm (read-model wasm32 type-check) must be a required check",
+  );
+});
+
+test("guard rejects a CI job missing from both the required and optional lists (#3086)", () => {
+  const added = structuredClone(config);
+  added.workflow.jobs["brand-new"] = { name: "brand new (job)" };
+  assert.throws(
+    () => assertLocalGates(added),
+    /requiredChecks or optionalChecks/,
+  );
+
+  const unnamed = structuredClone(config);
+  unnamed.workflow.jobs["unnamed-job"] = {};
+  assert.throws(
+    () => assertLocalGates(unnamed),
+    /requiredChecks or optionalChecks/,
+  );
+
+  const renamed = structuredClone(config);
+  const optionalName = protocol.optionalChecks[0].name;
+  const id = Object.keys(renamed.workflow.jobs).find(
+    (id) => renamed.workflow.jobs[id].name === optionalName,
+  );
+  renamed.workflow.jobs[id].name += " renamed";
+  assert.throws(() => assertLocalGates(renamed));
+
+  const both = structuredClone(config);
+  both.protocol.optionalChecks.push({
+    name: protocol.requiredChecks[0].name,
+    reason: "x",
+  });
+  assert.throws(() => assertLocalGates(both), /both required and optional/);
+
+  const noReason = structuredClone(config);
+  noReason.protocol.optionalChecks[0].reason = " ";
+  assert.throws(() => assertLocalGates(noReason), /must state why/);
+});
+
 test("auto-merge stays off and no sunset Mergify pull_request_rules return (#2483)", () => {
   assert.equal(
     config.mergify.merge_protections_settings?.auto_merge_conditions,
