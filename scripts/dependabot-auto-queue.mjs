@@ -71,6 +71,21 @@ export function runIdOf(detailsUrl) {
 // (an unexpanded matrix placeholder such as `Build ${{ matrix.asset }}`, or a
 // job the later run names differently) is never replaced by a newer
 // same-named success and blocks the PR forever.
+// Whether two job names denote the same job across attempts. An unexpanded
+// matrix placeholder (`Build ${{ matrix.asset }}`, from an attempt cancelled
+// before expansion) matches any expansion of it (`Build linux`).
+export function sameJob(a, b) {
+  if (a === b) return true;
+  const pattern = (n) => {
+    const parts = String(n).split(/\$\{\{[^}]*\}\}/);
+    if (parts.length < 2) return null;
+    return new RegExp(`^${parts.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".+")}$`);
+  };
+  const pa = pattern(a);
+  const pb = pattern(b);
+  return Boolean((pa && pa.test(b)) || (pb && pb.test(a)));
+}
+
 export function dropSupersededRuns(checks) {
   const runs = new Map(); // `${workflow}\0${run}` -> jobs
   for (const c of checks) {
@@ -82,14 +97,17 @@ export function dropSupersededRuns(checks) {
   // Split each run into its attempts. The rollup carries no attempt number, but
   // a rerun can only start once the previous attempt has wholly finished, so a
   // job that starts after every earlier-starting job has completed opens a new
-  // attempt. Without completedAt no boundary is found (one attempt: fail safe).
+  // attempt — but only if it repeats a job name of the current attempt (a rerun
+  // re-executes the same jobs; a dependent `needs:` job with `if: always()` that
+  // starts after its predecessors finished is still the same attempt). Without
+  // completedAt or a repeated name no boundary is found (one attempt: fail safe).
   const units = []; // { workflow, run, attempt, jobs }
   for (const jobs of runs.values()) {
     const sorted = [...jobs].sort((a, b) => (a.startedAt < b.startedAt ? -1 : a.startedAt > b.startedAt ? 1 : 0));
     let unit = null;
     let lastEnd = "";
     for (const j of sorted) {
-      const boundary = unit && j.startedAt && lastEnd && unit.jobs.every((x) => x.done && x.completedAt) && j.startedAt > lastEnd;
+      const boundary = unit && j.startedAt && lastEnd && unit.jobs.every((x) => x.done && x.completedAt) && j.startedAt > lastEnd && unit.jobs.some((x) => sameJob(x.name, j.name));
       if (!unit || boundary) {
         unit = { workflow: j.workflow, run: j.run, attempt: units.filter((u) => u.workflow === j.workflow && u.run === j.run).length, jobs: [] };
         units.push(unit);
@@ -98,8 +116,14 @@ export function dropSupersededRuns(checks) {
       if (j.completedAt > lastEnd) lastEnd = j.completedAt;
     }
   }
-  const firstStart = (u) => u.jobs.reduce((m, j) => (m === null || j.startedAt < m ? j.startedAt : m), null) ?? "";
-  const lastStart = (u) => u.jobs.reduce((m, j) => (j.startedAt > m ? j.startedAt : m), "");
+  // A skipped job never ran: GitHub stamps it with placeholder times (often
+  // completedAt < startedAt), so only jobs that ran define a unit's time span.
+  const ran = (u) => {
+    const r = u.jobs.filter((j) => j.conclusion !== "skipped");
+    return r.length ? r : u.jobs;
+  };
+  const firstStart = (u) => ran(u).reduce((m, j) => (m === null || j.startedAt < m ? j.startedAt : m), null) ?? "";
+  const lastStart = (u) => ran(u).reduce((m, j) => (j.startedAt > m ? j.startedAt : m), "");
   const finished = (u) => u.jobs.every((j) => j.done);
   const dropped = new Set();
   for (const r of units) {

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { QUEUE_APP_LOGIN, decide, markerFor, queueComment, readRequiredChecks } from "./dependabot-auto-queue.mjs";
+import { QUEUE_APP_LOGIN, decide, markerFor, queueComment, readRequiredChecks, sameJob } from "./dependabot-auto-queue.mjs";
 
 const BOT = "nano-release";
 
@@ -400,4 +400,22 @@ test("a failed later attempt of the same run id still blocks", () => {
   const d = decide(pr, required, BOT);
   assert.equal(d.queue, false);
   assert.match(d.reason, /failing: Build linux/);
+});
+
+test("a needs-chain job after a cancelled job is the same attempt, not a rerun", () => {
+  const pr = green();
+  const at = (c, s, e) => ({ ...c, startedAt: s, completedAt: e });
+  pr.statusCheckRollup.push(
+    at(job(100, "build", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
+    at(job(100, "report", "SUCCESS"), "2026-01-01T00:02:00Z", "2026-01-01T00:03:00Z"));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.match(d.reason, /failing: build/);
+});
+
+test("sameJob matches an unexpanded matrix placeholder to its expansions only", () => {
+  assert.equal(sameJob("Build ${{ matrix.asset }}", "Build linux"), true);
+  assert.equal(sameJob("Build linux", "Build ${{ matrix.asset }}"), true);
+  assert.equal(sameJob("Build ${{ matrix.asset }}", "Report"), false);
+  assert.equal(sameJob("a.b", "axb"), false);
 });
