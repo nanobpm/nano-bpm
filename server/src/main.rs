@@ -17330,7 +17330,15 @@ impl ServerImpl {
             .store
             .try_decision_instances_by_evaluation_key(decision_evaluation_key)
             .map_err(|e| (503, format!("terminal archive unreadable: {e}")))?;
-        let Some(instance_key) = rows.first().map(|r| r.instance_key) else {
+        // #2478 review: legacy (pre-#1292) archived rows of several process
+        // instances can share one root-definition-keyed evaluation key, so
+        // delete the evaluation under EVERY owning instance, never only the
+        // first row's — else a DRD `deleteHistory` reports success while other
+        // instances' archived history survives.
+        let mut instance_keys: Vec<u64> = rows.iter().map(|r| r.instance_key).collect();
+        instance_keys.sort_unstable();
+        instance_keys.dedup();
+        if instance_keys.is_empty() {
             // #2478 review: only a partition's static owner projects its rows,
             // so a gateway that does not host the evaluation's partition (the
             // evaluation key is minted on it) has none. Forward the by-key
@@ -17350,7 +17358,27 @@ impl ServerImpl {
                 404,
                 format!("No decision instance for evaluation key '{decision_evaluation_key}'."),
             ));
-        };
+        }
+        for instance_key in instance_keys {
+            self.delete_decision_instance_of(
+                instance_key,
+                decision_evaluation_key,
+                operation_reference,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Deletes evaluation `decision_evaluation_key` of one owning
+    /// `instance_key`: on its partition's leader (forwarding when that is
+    /// another node), else locally (#2478).
+    async fn delete_decision_instance_of(
+        &self,
+        instance_key: u64,
+        decision_evaluation_key: u64,
+        operation_reference: Option<i64>,
+    ) -> Result<(), (u16, String)> {
         let owner = nanobpmn_engine_core::dmn::decision_instance_owner_key(
             instance_key,
             decision_evaluation_key,

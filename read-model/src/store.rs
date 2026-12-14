@@ -1617,6 +1617,26 @@ fn retract_decision_evaluation(
     Ok(())
 }
 
+/// Retracts one RESOLVED (concrete) evaluation key exactly: never the
+/// legacy root-definition wildcard of [`retract_decision_evaluation`], so a
+/// resolved legacy key (equal to its root definition key) cannot erase a
+/// newer evaluation of the same decision (#2478 review). Used for every key
+/// that went through [`concrete_decision_keys`] resolution (the outbox
+/// drain and the tail retraction).
+fn retract_resolved_decision_evaluation(
+    conn: &Connection,
+    schema: &str,
+    instance_key: Key,
+    decision_evaluation_key: Key,
+) -> rusqlite::Result<()> {
+    conn.prepare_cached(&format!(
+        "DELETE FROM {schema}.decision_instances \
+         WHERE decision_evaluation_key = ?1 AND instance_key = ?2"
+    ))?
+    .execute(params![decision_evaluation_key as i64, instance_key as i64])?;
+    Ok(())
+}
+
 /// The outbox's queued decision-evaluation retractions, as
 /// `(instance_key, decision_evaluation_key)` (see
 /// [`ARCHIVE_DECISION_RETRACTION_PREFIX`]). An entry whose key does not parse
@@ -1718,13 +1738,14 @@ fn chronological_decision_deletions(
             else {
                 continue;
             };
-            let Some(future) = later.get(instance_key).filter(|f| !f.is_empty()) else {
-                resolved.push(vec![(*instance_key, *decision_evaluation_key)]);
-                continue;
-            };
+            let empty = std::collections::HashSet::new();
+            let future = later.get(instance_key).unwrap_or(&empty);
             let mut schemas = vec!["main"];
+            // An unreadable archive is not resolved here: the deletion still
+            // resolves against the live store (raw key kept for a gone
+            // instance) and is queued, and the drain then fails closed.
             if let Some(a) = archive
-                && archive_present(a)?
+                && archive_present(a).unwrap_or(false)
             {
                 if !attached {
                     attach_archive(conn, a)?;
@@ -1741,6 +1762,12 @@ fn chronological_decision_deletions(
                         here.push((*instance_key, k));
                     }
                 }
+            }
+            // Nothing matched: keep the raw key only for an instance the live
+            // store no longer holds (cannot be re-evaluated); retraction of a
+            // resolved key is exact, never a wildcard (#2478 review).
+            if here.is_empty() && !live_process_instance(conn, *instance_key)? {
+                here.push((*instance_key, *decision_evaluation_key));
             }
             resolved.push(here);
         }
@@ -1838,7 +1865,7 @@ fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusql
                     )?;
                 }
                 for &(instance_key, evaluation) in &evaluations {
-                    retract_decision_evaluation(
+                    retract_resolved_decision_evaluation(
                         conn,
                         "terminal_archive",
                         instance_key,
@@ -4776,7 +4803,7 @@ impl ReadStore {
             let body = evaluations
                 .iter()
                 .try_for_each(|&(instance_key, evaluation)| {
-                    retract_decision_evaluation(&conn, "main", instance_key, evaluation)
+                    retract_resolved_decision_evaluation(&conn, "main", instance_key, evaluation)
                 });
             let body = body.and_then(|()| {
                 if self.archive_path.is_some() {
@@ -6236,20 +6263,26 @@ impl ReadStore {
         &self,
         decision_evaluation_key: Key,
     ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
-        let live = self.decision_instances_by_evaluation_key(decision_evaluation_key);
-        if !live.is_empty() {
-            return Ok(live);
-        }
+        // #2478 review: the union of live and archived rows, never live-only
+        // when live has some: legacy archived rows of OTHER instances can
+        // share a root-definition-keyed evaluation key, and each owning
+        // instance must be deleted. Archived rows queued for retraction are
+        // excluded per (instance, key), not per key alone.
+        let mut live = self.decision_instances_by_evaluation_key(decision_evaluation_key);
         let Some(archive) = self.archive_path.as_deref() else {
             return Ok(live);
         };
         if !archive_present(archive)? {
             return Ok(live);
         }
-        let pending = self.pending_decision_retraction_evaluations()?;
-        if pending.contains(&decision_evaluation_key) {
-            return Ok(Vec::new());
-        }
+        let pending: std::collections::HashSet<(Key, Key)> = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            pending_archive_decision_retractions(&conn)?
+                .into_iter()
+                .collect()
+        };
+        let live_instances: std::collections::HashSet<Key> =
+            live.iter().map(|r| r.instance_key).collect();
         let conn =
             Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let sql = format!(
@@ -6263,7 +6296,11 @@ impl ReadStore {
                 map_decision_instance,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        live.extend(rows.into_iter().filter(|r| {
+            !live_instances.contains(&r.instance_key)
+                && !pending.contains(&(r.instance_key, decision_evaluation_key))
+        }));
+        Ok(live)
     }
 
     /// Archive-aware [`Self::decision_evaluation_keys_by_requirements`]
@@ -17829,6 +17866,101 @@ mod decision_deletion_tests {
                     && store.decision_instances_by_evaluation_key(100).is_empty(),
                 "legacy-keyed archive rows resurrected after their deletion"
             );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: a queued retraction of a RESOLVED legacy key (equal to
+    /// its root definition key) is exact: draining it must not treat the key
+    /// as a `root_decision_key` wildcard and erase a newer archived
+    /// evaluation of the same decision.
+    #[test]
+    fn resolved_legacy_retraction_spares_newer_archived_evaluation() {
+        let dir = temp_dir("legacy-exact");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[
+                    &created,
+                    &evaluated_event(5, 100, 1),
+                    &evaluated_event(5, 101, 1),
+                    &completed,
+                ])
+                .unwrap();
+            let conn = store.conn.lock().unwrap();
+            super::attach_archive(&conn, store.archive_path.as_deref().unwrap()).unwrap();
+            let n = conn
+                .execute(
+                    "UPDATE terminal_archive.decision_instances \
+                     SET decision_evaluation_key = ?1 \
+                     WHERE instance_key = 5 AND decision_evaluation_key = 100",
+                    rusqlite::params![ROOT_DECISION_KEY as i64],
+                )
+                .unwrap();
+            assert!(n > 0, "the evaluation must have been archived");
+            conn.execute_batch("DETACH DATABASE terminal_archive")
+                .unwrap();
+            super::enqueue_archive_decision_retractions(&conn, &[(5, ROOT_DECISION_KEY)]).unwrap();
+        }
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert!(pending(&store).is_empty(), "open did not drain");
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            assert!(
+                store
+                    .decision_instances_by_evaluation_key(ROOT_DECISION_KEY)
+                    .is_empty()
+            );
+            assert_eq!(
+                store.decision_instances_by_evaluation_key(101).len(),
+                1,
+                "newer evaluation erased by a resolved legacy key"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: legacy archived rows of several instances can share a
+    /// root-definition-keyed evaluation key; the by-key lookup must surface
+    /// every owning instance (live and archived together), so a deletion can
+    /// cover them all instead of only the first row's instance.
+    #[test]
+    fn legacy_shared_evaluation_key_lookup_spans_every_instance() {
+        let dir = temp_dir("legacy-shared");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            for (i, k) in [(5u64, 100u64), (6, 200)] {
+                let [created, completed] = instance(i);
+                store
+                    .export(&[&created, &evaluated_event(i, k, 1), &completed])
+                    .unwrap();
+            }
+            {
+                let conn = store.conn.lock().unwrap();
+                super::attach_archive(&conn, store.archive_path.as_deref().unwrap()).unwrap();
+                conn.execute(
+                    "UPDATE terminal_archive.decision_instances SET decision_evaluation_key = ?1",
+                    rusqlite::params![ROOT_DECISION_KEY as i64],
+                )
+                .unwrap();
+                conn.execute_batch("DETACH DATABASE terminal_archive")
+                    .unwrap();
+            }
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            let mut owners: Vec<u64> = store
+                .try_decision_instances_by_evaluation_key(ROOT_DECISION_KEY)
+                .unwrap()
+                .iter()
+                .map(|r| r.instance_key)
+                .collect();
+            owners.sort_unstable();
+            owners.dedup();
+            assert_eq!(owners, vec![5, 6], "an owning instance was dropped");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
