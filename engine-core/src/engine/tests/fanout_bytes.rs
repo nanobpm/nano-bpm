@@ -514,3 +514,70 @@ fn below_the_byte_budget_the_broadcast_is_one_command() {
         assert_eq!(b[0].len(), u[0].len(), "{shape}: the same records");
     }
 }
+
+/// #2584 adversarial review: signal recipients are drained one at a time, so a
+/// recipient whose drain ends an instance (here a terminate end) must
+/// cascade-cancel that instance's call-activity children BEFORE the next
+/// recipient is admitted — the sibling of the timer batch's guard
+/// (r4642239002). Otherwise the next recipient, waiting in the dead child,
+/// would still correlate.
+#[test]
+fn a_signal_recipient_that_ends_a_parent_cancels_its_child_before_the_next_recipient() {
+    // parent: start -> fork -+-> stop_wait (signal) -> stop (terminate end)
+    //                        +-> call (child)
+    // child:  start -> cw (signal) -> work
+    let parent = ProcessBuilder::new("sig-parent")
+        .start_event("start")
+        .parallel_gateway("fork")
+        .signal_intermediate_catch_event("stop_wait", "all-clear")
+        .terminate_end_event("stop")
+        .call_activity("call", "sig-child")
+        .end_event("end")
+        .connect("start", "fork")
+        .connect("fork", "stop_wait")
+        .connect("fork", "call")
+        .connect("stop_wait", "stop")
+        .connect("call", "end")
+        .build()
+        .unwrap();
+    let child = ProcessBuilder::new("sig-child")
+        .start_event("cs")
+        .signal_intermediate_catch_event("cw", "all-clear")
+        .service_task("work", "work")
+        .end_event("ce")
+        .connect("cs", "cw")
+        .connect("cw", "work")
+        .connect("work", "ce")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.set_fanout_byte_budget(u64::MAX / 4);
+    for def in [parent, child] {
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+    }
+    engine
+        .apply_command(Command::create_instance("sig-parent"))
+        .unwrap();
+    let out = drive(&mut engine, &BTreeMap::new());
+    assert_eq!(out.len(), 1, "both recipients fit one chunk");
+    let fired = &out[0];
+    assert_eq!(
+        correlated(fired),
+        1,
+        "the child's catch is cancelled by the cascade, not correlated: {fired:#?}"
+    );
+    assert!(
+        !fired.iter().any(
+            |e| matches!(e, Event::ElementActivated { element_id, .. } if element_id == "work")
+        ),
+        "no work may start in a torn-down child: {fired:#?}"
+    );
+    assert_eq!(
+        fired
+            .iter()
+            .filter(|e| matches!(e, Event::ProcessInstanceTerminated { .. }))
+            .count(),
+        1,
+        "the child is terminated by the cascade (the parent's terminate end completes it)"
+    );
+}
