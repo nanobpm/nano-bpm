@@ -48,6 +48,7 @@ inductive BpmnTag where
   | intermediateThrowEvent
   | subProcess
   | task
+  | receiveTask
   | scriptTask
   | callActivity
   deriving DecidableEq, Repr, Inhabited
@@ -117,6 +118,7 @@ def toBpmn : Kind → BpmnShape
   | .intermediateThrowEvent => ⟨.intermediateThrowEvent, .none, false⟩
   | .linkIntermediateThrowEvent => ⟨.intermediateThrowEvent, .link, false⟩
   | .linkIntermediateCatchEvent => ⟨.intermediateCatchEvent, .link, false⟩
+  | .receiveTask => ⟨.receiveTask, .none, false⟩
   | .task => ⟨.task, .none, false⟩
   | .scriptTask => ⟨.scriptTask, .none, false⟩
   | .callActivity => ⟨.callActivity, .none, false⟩
@@ -181,6 +183,7 @@ def fromBpmn : BpmnShape → Option Kind
   | ⟨.subProcess, .none, false⟩ => some .subProcess
   | ⟨.subProcess, .none, true⟩ => some .eventSubProcess
   | ⟨.task, .none, false⟩ => some .task
+  | ⟨.receiveTask, .none, false⟩ => some .receiveTask
   | ⟨.scriptTask, .none, false⟩ => some .scriptTask
   | ⟨.callActivity, .none, false⟩ => some .callActivity
   | _ => none

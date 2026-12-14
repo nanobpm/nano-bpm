@@ -843,6 +843,7 @@ fn element_kind_family(kind: &ElementKind) -> ElementFamily {
         | ElementKind::UserTask(_)
         | ElementKind::ScriptTask { .. }
         | ElementKind::AgentTask { .. }
+        | ElementKind::ReceiveTask { .. }
         | ElementKind::Task => ElementFamily::Task,
         ElementKind::ExclusiveGateway
         | ElementKind::ParallelGateway

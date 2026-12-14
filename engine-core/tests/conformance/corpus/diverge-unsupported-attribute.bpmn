@@ -1,10 +1,10 @@
 <!-- verdict: diverge | category: UnsupportedAttribute -->
-<!-- oracle: INTENTIONAL Nano/Zeebe divergence, not parity. Zeebe accepts (and
-     executes) a receive task's `messageRef`, waiting for the message; Nano
-     parses a receive task as an inert pass-through that does not wait yet, so
-     ignoring the attribute would deploy a task that silently never waits. Nano
-     rejects any BPMN attribute its attribute table neither models nor lists as
-     having no effect, rather than silently dropping it (#2710). -->
+<!-- oracle: INTENTIONAL Nano/Zeebe divergence, not parity. Zeebe accepts a
+     receive task's BPMN `instantiate="true"` (and ignores it: Zeebe starts
+     instances only from start events); Nano's attribute table neither models
+     it nor lists it as having no effect, so Nano rejects it rather than
+     silently dropping it (#2710). A receive task's `messageRef` is modelled
+     since #2751 and is accepted. -->
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
                   xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
                   xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
@@ -15,7 +15,7 @@
   </bpmn:message>
   <bpmn:process id="diverge_unsupported_attribute" isExecutable="true">
     <bpmn:startEvent id="s"><bpmn:outgoing>f0</bpmn:outgoing></bpmn:startEvent>
-    <bpmn:receiveTask id="wait" messageRef="msg">
+    <bpmn:receiveTask id="wait" messageRef="msg" instantiate="true">
       <bpmn:incoming>f0</bpmn:incoming>
       <bpmn:outgoing>f1</bpmn:outgoing>
     </bpmn:receiveTask>

@@ -21,8 +21,14 @@ use crate::model::{ElementKind, ProcessDefinition};
 
 /// Every capability [`element_kind_capability`] can return: the single
 /// source of truth the cluster handshake advertises for model shapes.
-/// Empty while every shape is part of the released baseline (v0.21.0).
-pub const MODEL_CAPABILITIES: &[&str] = &[];
+pub const MODEL_CAPABILITIES: &[&str] = &[RECEIVE_TASK_CAPABILITY];
+
+/// The capability a peer must advertise to decode `ElementKind::ReceiveTask`
+/// (#2751). The cluster handshake's `FEATURE_RECEIVE_TASK` is defined as this
+/// constant, so the dedicated feature and the model-shape table share one
+/// name: install fragments are stamped with it like any model shape, and the
+/// sticky fragment latch keeps it required after a fragment-only recovery.
+pub const RECEIVE_TASK_CAPABILITY: &str = "receive-task-v1";
 
 /// The requirement a model capability this build does not know resolves to
 /// ([`resolve_model_capability`]). No peer ever advertises it, so a record
@@ -91,6 +97,9 @@ pub fn element_kind_capability(kind: &ElementKind) -> Option<&'static str> {
         | ElementKind::CompensationThrowEvent
         | ElementKind::CompensationActivityThrowEvent { .. }
         | ElementKind::AgentTask { .. } => None,
+        // #2751: the same name as the cluster feature `FEATURE_RECEIVE_TASK`,
+        // so every install fragment of a receive-task record is stamped.
+        ElementKind::ReceiveTask { .. } => Some(RECEIVE_TASK_CAPABILITY),
     }
 }
 
@@ -305,7 +314,7 @@ mod tests {
 
     #[test]
     fn every_released_shape_needs_no_capability() {
-        assert!(MODEL_CAPABILITIES.is_empty());
+        assert_eq!(MODEL_CAPABILITIES, &[RECEIVE_TASK_CAPABILITY]);
         assert!(def(true).required_model_capabilities().is_empty());
         assert!(def(false).required_model_capabilities().is_empty());
     }
@@ -497,6 +506,51 @@ mod tests {
             for cap in s2.required_model_capabilities_with(element_kind_capability) {
                 assert!(latched.contains(&cap), "{cap}");
             }
+        }
+    }
+
+    /// r4906311469: a receive-task record is classified by the production
+    /// table, so every install fragment of it is stamped, and a replica that
+    /// only ever staged its fragments (fragment-only recovery, the whole
+    /// record never applied) still requires the receive-task capability.
+    #[test]
+    fn receive_task_install_fragments_carry_and_latch_the_capability() {
+        let rt = ProcessBuilder::new("p")
+            .start_event("s")
+            .receive_task("r", "M", "=k")
+            .end_event("e")
+            .connect("s", "r")
+            .connect("r", "e")
+            .build()
+            .unwrap();
+        assert_eq!(
+            rt.required_model_capabilities(),
+            vec![RECEIVE_TASK_CAPABILITY]
+        );
+        let record = Event::ProcessDeployed {
+            deployment_key: 1,
+            process_definition_key: 2,
+            version: 1,
+            process: rt,
+        };
+        let stamp: Vec<&str> = event_model_capabilities(&record, element_kind_capability);
+        assert_eq!(stamp, vec![RECEIVE_TASK_CAPABILITY]);
+        assert_eq!(resolve_model_capability(stamp[0]), RECEIVE_TASK_CAPABILITY);
+
+        let mut state = crate::state::State::default();
+        crate::state::apply(&mut state, &fragment_event(&stamp));
+        assert_eq!(
+            state.latched_model_capabilities(),
+            vec![RECEIVE_TASK_CAPABILITY]
+        );
+        #[cfg(feature = "serde")]
+        {
+            let json = serde_json::to_string(&state).unwrap();
+            let restored: crate::state::State = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                restored.latched_model_capabilities(),
+                vec![RECEIVE_TASK_CAPABILITY]
+            );
         }
     }
 }

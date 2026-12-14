@@ -487,6 +487,25 @@ pub const ELEMENT_KIND_SPECS: &[KindSpec] = &[
         }],
     },
     KindSpec {
+        keyword: "receiveTask",
+        doc: "Message receive task. An activity that opens a subscription and rests until a \
+              correlated message arrives; may carry boundaries and multi-instance.",
+        attrs: &[
+            AttrSpec {
+                key: "message",
+                required: true,
+                ty: AttrType::Str,
+                doc: "The BPMN message name this task subscribes to.",
+            },
+            AttrSpec {
+                key: "correlationKey",
+                required: true,
+                ty: AttrType::Str,
+                doc: "Name of the instance variable whose value identifies the target instance.",
+            },
+        ],
+    },
+    KindSpec {
         keyword: "task",
         doc: "Abstract task (also manualTask). No execution semantics — pure pass-through.",
         attrs: &[],
@@ -1010,6 +1029,7 @@ fn variant_witness(k: &nanobpmn_engine_core::ElementKind) -> &'static str {
         TimerIntermediateCatchEvent { .. } => "timerIntermediateCatchEvent",
         TimerBoundaryEvent { .. } => "timerBoundaryEvent",
         MessageIntermediateCatchEvent { .. } => "messageIntermediateCatchEvent",
+        ReceiveTask { .. } => "receiveTask",
         MessageBoundaryEvent { .. } => "messageBoundaryEvent",
         MessageStartEvent { .. } => "messageStartEvent",
         TimerStartEvent { .. } => "timerStartEvent",
@@ -1191,6 +1211,13 @@ pub fn sample_instances() -> Vec<(&'static str, nanobpmn_engine_core::ElementKin
             "linkIntermediateCatchEvent",
             ElementKind::LinkIntermediateCatchEvent {
                 link_name: "hop".into(),
+            },
+        ),
+        (
+            "receiveTask",
+            ElementKind::ReceiveTask {
+                message_name: "order_ready".into(),
+                correlation_key: "orderId".into(),
             },
         ),
         ("task", ElementKind::Task),
