@@ -397,12 +397,20 @@ impl ReadModel {
     }
 
     /// Routes [`ReadStore::try_is_instance_history_deleted`] (#1783) to the
-    /// key's owning shard; a key no local shard owns is not tombstoned here.
-    pub fn try_is_instance_history_deleted(&self, key: Key) -> rusqlite::Result<bool> {
+    /// key's owning shard. `None` when no local shard owns the key: its
+    /// deletion state lives on the owning node and is *unknown* here, never
+    /// "not deleted" (#2717).
+    pub fn try_is_instance_history_deleted(&self, key: Key) -> rusqlite::Result<Option<bool>> {
         match self.shard_for(key) {
-            Some(shard) => shard.try_is_instance_history_deleted(key),
-            None => Ok(false),
+            Some(shard) => shard.try_is_instance_history_deleted(key).map(Some),
+            None => Ok(None),
         }
+    }
+
+    /// Whether this node holds partition `pid`'s read-model shard, and with it
+    /// that partition's deletion tombstones (#2717).
+    pub fn owns_partition(&self, pid: u64) -> bool {
+        self.slot_by_partition.contains_key(&pid)
     }
 
     /// Fallible twin of [`Self::process_instance`]: routes to the key's owning
