@@ -21841,29 +21841,41 @@ impl ServerImpl {
                 .identity_stamp_decision()
                 .await
                 .map_err(|(status, message)| (status, message, None))?;
-            let events = Arc::new(
-                nano_server_storage::caller_scope::scope(
-                    caller,
-                    owner.apply_on_deploy_partition_kinded(
-                        Command::Identity {
-                            command,
-                            // Camunda's `isCamundaUsersEnabled`: false, because no
-                            // Nano provider authenticates against engine users
-                            // (`basic` reads its own file), so a user named in an
-                            // authorization or membership may live elsewhere, as
-                            // with Camunda under OIDC.
-                            local_users_enabled: false,
-                            stamp_revisions,
-                        },
-                        None,
-                        IDENTITY_AMBIGUOUS_STATUS,
-                        // Unbounded: a timed-out caller must not stop the
-                        // apply nor its distribution below (#2702 review).
-                        None,
-                    ),
-                )
-                .await?,
-            );
+            let applied = nano_server_storage::caller_scope::scope(
+                caller,
+                owner.apply_on_deploy_partition_kinded(
+                    Command::Identity {
+                        command,
+                        // Camunda's `isCamundaUsersEnabled`: false, because no
+                        // Nano provider authenticates against engine users
+                        // (`basic` reads its own file), so a user named in an
+                        // authorization or membership may live elsewhere, as
+                        // with Camunda under OIDC.
+                        local_users_enabled: false,
+                        stamp_revisions,
+                    },
+                    None,
+                    IDENTITY_AMBIGUOUS_STATUS,
+                    // Unbounded: a timed-out caller must not stop the
+                    // apply nor its distribution below (#2702 review).
+                    None,
+                ),
+            )
+            .await;
+            let events = match applied {
+                Ok(events) => Arc::new(events),
+                Err((status, message, kind)) => {
+                    // #2804: an unknown outcome may still commit on partition
+                    // 0 with its distribution below skipped; re-arm the
+                    // whole-set reconcile so the other partitions converge
+                    // even when this term's pass already ran.
+                    if identity_init::submission_uncertain(status, kind, IDENTITY_AMBIGUOUS_STATUS)
+                    {
+                        owner.rearm_deployment_reconcile();
+                    }
+                    return Err((status, message, kind));
+                }
+            };
             if events.is_empty() {
                 return Ok(events);
             }
@@ -22035,17 +22047,33 @@ impl ServerImpl {
                 }
                 let command =
                     nanobpmn_engine_core::identity::IdentityCommand::Initialize(init.clone());
-                match server.apply_identity_command(command).await {
-                    Ok(events) => {
-                        if !events.is_empty() {
-                            tracing::info!(
-                                records = events.len(),
-                                "identity initialized on partition 0 and distributed"
-                            );
-                        }
+                let outcome = server.apply_identity_command(command).await;
+                let step = identity_init::bootstrap_step(
+                    outcome.as_ref().map(|e| e.len()).map_err(|(s, _, _)| *s),
+                );
+                match (step, outcome) {
+                    (identity_init::BootstrapStep::Done, Ok(events)) => {
+                        tracing::info!(
+                            records = events.len(),
+                            "identity initialized on partition 0 and distributed"
+                        );
                         return;
                     }
-                    Err((status, detail, _)) if !identity_init::bootstrap_retryable(status) => {
+                    (identity_init::BootstrapStep::RepairThenDone, _) => {
+                        // #2804: already initialized, possibly by an earlier
+                        // submission whose distribution a timeout skipped:
+                        // repair the committed state before exiting.
+                        match server.repair_identity_distribution().await {
+                            Ok(()) => return,
+                            Err(detail) => {
+                                if !warned {
+                                    tracing::warn!(%detail, "identity distribution repair not done yet; retrying");
+                                    warned = true;
+                                }
+                            }
+                        }
+                    }
+                    (identity_init::BootstrapStep::FailClosed, Err((status, detail, _))) => {
                         tracing::error!(
                             status,
                             %detail,
@@ -22054,12 +22082,13 @@ impl ServerImpl {
                         );
                         return;
                     }
-                    Err((status, detail, _)) => {
+                    (_, Err((status, detail, _))) => {
                         if !warned {
                             tracing::warn!(status, %detail, "identity initialization not committed yet; retrying");
                             warned = true;
                         }
                     }
+                    (_, Ok(_)) => return,
                 }
             }
         });
@@ -28508,6 +28537,26 @@ impl ServerImpl {
                 }
             }
         }
+    }
+
+    /// Re-arms the whole-set deployment-log reconcile (#2804): the next
+    /// background tick or in-request repair re-proposes partition 0's whole
+    /// state (identity's `Synced` included), even if this term's pass ran.
+    fn rearm_deployment_reconcile(&self) {
+        self.deployment_log_reconcile
+            .pending
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Repairs partition 0's committed identity state onto every other
+    /// partition before the identity bootstrap exits (#2804): a no-op
+    /// `Initialize` retry cannot tell whether an earlier, timed-out
+    /// submission was distributed. `Err` when the repair could not be
+    /// proven complete; the bootstrap then retries.
+    async fn repair_identity_distribution(&self) -> Result<(), String> {
+        self.rearm_deployment_reconcile();
+        let _serial = self.deploy_pipeline.clone().lock_owned().await;
+        self.ensure_deployment_logs_repaired_locked().await
     }
 
     /// The body of one reconcile pass for leader `term`; the caller holds
