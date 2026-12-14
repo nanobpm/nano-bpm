@@ -28598,10 +28598,57 @@ impl ServerImpl {
                     .to_string(),
             );
         };
+        let seeds_identity = events
+            .iter()
+            .any(|e| matches!(e, Event::IdentityChanged { .. }));
         let events = Arc::new(events);
         self.replicate_deployment(&events).await;
         self.install_into_raft_replicas(&events).await;
         self.broadcast_deployment(&events, None).await;
+        // The fan-out only logs a per-partition install refusal (a fenced
+        // journal, a failed durable install), so prove the outcome instead
+        // of trusting it (#2804 review): every local partition must now hold
+        // an initialized identity. Remote partitions are covered by their
+        // own node's bootstrap repair.
+        if !seeds_identity {
+            return Ok(());
+        }
+        for p in self.engine.topology().local_partitions() {
+            if p == 0 {
+                continue;
+            }
+            let Some(handle) = self.engine_handle_for(p) else {
+                continue;
+            };
+            let read = tokio::time::timeout(
+                ENGINE_HEALTH_PROBE_BOUND,
+                handle.try_with(|journal| {
+                    (
+                        journal.is_fenced(),
+                        journal.engine().state().identity.is_unused(),
+                    )
+                }),
+            )
+            .await
+            .ok()
+            .flatten();
+            match read {
+                Some((false, false)) => {}
+                Some((true, _)) => {
+                    return Err(format!(
+                        "partition {p} is fenced and did not take the repaired identity"
+                    ));
+                }
+                Some((false, true)) => {
+                    return Err(format!("partition {p} did not take the repaired identity"));
+                }
+                None => {
+                    return Err(format!(
+                        "partition {p}'s state could not be read after the repair"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 

@@ -25584,3 +25584,47 @@ async fn identity_bootstrap_repair_redistributes_without_raft() {
         .expect("repair establishes distribution");
     assert!(!unused(1).await, "the repair reached partition 1");
 }
+
+/// #2804 adversarial review: the non-Raft repair must fail closed when a
+/// local partition refuses the redistributed identity (a fenced journal),
+/// rather than reporting success with that partition still uninitialized.
+#[tokio::test]
+async fn identity_bootstrap_repair_fails_closed_on_a_fenced_partition() {
+    let server = build_server_in_memory(
+        vec![
+            Journal::in_memory_partition(0),
+            Journal::in_memory_partition(1),
+        ],
+        cluster::Topology::single(2),
+    );
+    assert!(!server.deploys_through_raft());
+    server
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| {
+            j.apply_synced(Command::Identity {
+                command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(
+                    Default::default(),
+                ),
+                local_users_enabled: false,
+                stamp_revisions: false,
+            })
+            .map(|_| ())
+        })
+        .await
+        .expect("partition 0 initializes");
+    server
+        .engine_handle_for(1)
+        .expect("hosted")
+        .with(|j| {
+            j.abort_raft_entry();
+            Ok::<_, ()>(())
+        })
+        .await
+        .expect("fence partition 1");
+    let err = server
+        .repair_identity_distribution()
+        .await
+        .expect_err("a fenced partition must fail the repair");
+    assert!(err.contains("partition 1"), "{err}");
+}
