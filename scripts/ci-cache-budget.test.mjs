@@ -17,13 +17,48 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (p) => readFileSync(join(root, p), 'utf8');
 const MAIN_ONLY = "save-if: ${{ github.ref == 'refs/heads/main' }}";
 
-/** Files that run on pull_request: ci.yml and every composite action. */
+/** True when a workflow's top-level `on:` triggers include pull_request. */
+export function triggersOnPullRequest(text) {
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^(?:on|"on"|'on'):(.*)$/);
+    if (!m) continue;
+    if (/\bpull_request\b/.test(m[1])) return true;
+    for (let j = i + 1; j < lines.length; j++) {
+      const l = lines[j];
+      if (l.trim() && !l.trim().startsWith('#') && !/^\s/.test(l)) break;
+      if (/^\s+-?\s*pull_request\b/.test(l)) return true;
+    }
+  }
+  return false;
+}
+
+/** Files that run on pull_request: every PR-triggered workflow and every composite action. */
 function prSurfaces() {
+  const wfDir = join(root, '.github', 'workflows');
+  const workflows = readdirSync(wfDir)
+    .filter((f) => /\.ya?ml$/.test(f))
+    .map((f) => join('.github', 'workflows', f))
+    .filter((p) => triggersOnPullRequest(read(p)));
   const actions = readdirSync(join(root, '.github', 'actions'))
     .map((d) => join('.github', 'actions', d, 'action.yml'))
     .filter((p) => existsSync(join(root, p)));
-  return ['.github/workflows/ci.yml', ...actions];
+  return [...workflows, ...actions];
 }
+
+test('triggersOnPullRequest reads the top-level on: block', () => {
+  assert.ok(triggersOnPullRequest('on:\n  pull_request:\n    paths: [x]\njobs: {}\n'));
+  assert.ok(triggersOnPullRequest('on: [push, pull_request]\n'));
+  assert.ok(triggersOnPullRequest('on:\n  - push\n  - pull_request\n'));
+  assert.ok(!triggersOnPullRequest('on:\n  schedule:\n    - cron: x\njobs:\n  pull_request: {}\n'));
+  assert.ok(!triggersOnPullRequest('on:\n  pull_request_target:\n'));
+});
+
+test('prSurfaces covers every PR-triggered workflow, not only ci.yml', () => {
+  const s = prSurfaces();
+  assert.ok(s.includes('.github/workflows/ci.yml'));
+  assert.ok(s.includes('.github/workflows/zeebe-fuzz-nightly.yml'));
+});
 
 /** Swatinem/rust-cache uses whose `with:` block lacks the main-only save-if. */
 export function rustCacheWithoutSaveIf(text) {
