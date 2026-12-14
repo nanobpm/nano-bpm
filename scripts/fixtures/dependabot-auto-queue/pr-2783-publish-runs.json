@@ -1,0 +1,162 @@
+[
+  {
+    "__typename": "CheckRun",
+    "completedAt": "2026-12-13T06:05:54Z",
+    "conclusion": "CANCELLED",
+    "detailsUrl": "https://github.com/nanobpm/nano-bpm/actions/runs/49074670899/job/150955803403",
+    "name": "Generate REST layer + build console",
+    "startedAt": "2026-12-13T06:03:23Z",
+    "status": "COMPLETED",
+    "workflowName": "Publish c8ctl binaries"
+  },
+  {
+    "__typename": "CheckRun",
+    "completedAt": "2026-12-13T06:18:24Z",
+    "conclusion": "SUCCESS",
+    "detailsUrl": "https://github.com/nanobpm/nano-bpm/actions/runs/49074889013/job/150956565458",
+    "name": "Generate REST layer + build console",
+    "startedAt": "2026-12-13T06:06:07Z",
+    "status": "COMPLETED",
+    "workflowName": "Publish c8ctl binaries"
+  },
+  {
+    "__typename": "CheckRun",
+    "completedAt": "2026-12-13T06:03:07Z",
+    "conclusion": "SKIPPED",
+    "detailsUrl": "https://github.com/nanobpm/nano-bpm/actions/runs/49074670899/job/150955804484",
+    "name": "Prune expired determinism allowlist entries",
+    "startedAt": "2026-12-13T06:03:07Z",
+    "status": "COMPLETED",
+    "workflowName": "Publish c8ctl binaries"
+  },
+  {
+    "__typename": "CheckRun",
+    "completedAt": "2026-12-13T06:05:55Z",
+    "conclusion": "SKIPPED",
+    "detailsUrl": "https://github.com/nanobpm/nano-bpm/actions/runs/49074889013/job/150956600534",
+    "name": "Prune expired determinism allowlist entries",
+    "startedAt": "2026-12-13T06:06:03Z",
+    "status": "COMPLETED",
+    "workflowName": "Publish c8ctl binaries"
+  },
+  {
+    "__typename": "CheckRun",
+    "completedAt": "2026-12-13T06:03:07Z",
+    "conclusion": "SKIPPED",
+    "detailsUrl": "https://github.com/nanobpm/nano-bpm/actions/runs/49074670899/job/150955804628",
+    "name": "security-gate",
+    "startedAt": "2026-12-13T06:03:07Z",
+    "status": "COMPLETED",
+    "workflowName": "Publish c8ctl binaries"
+  },
+  {
+    "__typename": "CheckRun",
+    "completedAt": "2026-12-13T06:05:55Z",
+    "conclusion": "SKIPPED",
+    "detailsUrl": "https://github.com/nanobpm/nano-bpm/actions/runs/49074889013/job/150956566328",
+    "name": "security-gate",
+    "startedAt": "2026-12-13T06:05:55Z",
+    "status": "COMPLETED",
+    "workflowName": "Publish c8ctl binaries"
+  },
+  {
+    "__typename": "CheckRun",
+    "completedAt": "2026-12-13T06:05:54Z",
+    "conclusion": "CANCELLED",
+    "detailsUrl": "https://github.com/nanobpm/nano-bpm/actions/runs/49074670899/job/150956563891",
+    "name": "Build ${{ matrix.asset }}",
+    "startedAt": "2026-12-13T06:05:55Z",
+    "status": "COMPLETED",
+    "workflowName": "Publish c8ctl binaries"
+  },
+  {
+    "__typename": "CheckRun",
+    "completedAt": "2026-12-13T06:47:10Z",
+    "conclusion": "CANCELLED",
+    "detailsUrl": "https://github.com/nanobpm/nano-bpm/actions/runs/49074889013/job/150959924499",
+    "name": "Build nanobpm-gateway-rest-server-darwin-arm64",
+    "startedAt": "2026-12-13T06:18:29Z",
+    "status": "COMPLETED",
+    "workflowName": "Publish c8ctl binaries"
+  },
+  {
+    "__typename": "CheckRun",
+    "completedAt": "2026-12-13T06:47:06Z",
+    "conclusion": "CANCELLED",
+    "detailsUrl": "https://github.com/nanobpm/nano-bpm/actions/runs/49074889013/job/150959924503",
+    "name": "Build nanobpm-gateway-rest-server-darwin-x64",
+    "startedAt": "2026-12-13T06:18:40Z",
+    "status": "COMPLETED",
+    "workflowName": "Publish c8ctl binaries"
+  },
+  {
+    "__typename": "CheckRun",
+    "completedAt": "2026-12-13T06:42:37Z",
+    "conclusion": "SUCCESS",
+    "detailsUrl": "https://github.com/nanobpm/nano-bpm/actions/runs/49074889013/job/150959924493",
+    "name": "Build nanobpm-gateway-rest-server-linux-x64",
+    "startedAt": "2026-12-13T06:18:27Z",
+    "status": "COMPLETED",
+    "workflowName": "Publish c8ctl binaries"
+  },
+  {
+    "__typename": "CheckRun",
+    "completedAt": "2026-12-13T06:32:27Z",
+    "conclusion": "SUCCESS",
+    "detailsUrl": "https://github.com/nanobpm/nano-bpm/actions/runs/49074889013/job/150959924496",
+    "name": "Build nanobpm-gateway-rest-server-linux-arm64",
+    "startedAt": "2026-12-13T06:20:34Z",
+    "status": "COMPLETED",
+    "workflowName": "Publish c8ctl binaries"
+  },
+  {
+    "__typename": "CheckRun",
+    "completedAt": "2026-12-13T06:32:16Z",
+    "conclusion": "SUCCESS",
+    "detailsUrl": "https://github.com/nanobpm/nano-bpm/actions/runs/49074889013/job/150959924522",
+    "name": "Build nanobpm-gateway-rest-server-linux-armv7",
+    "startedAt": "2026-12-13T06:19:19Z",
+    "status": "COMPLETED",
+    "workflowName": "Publish c8ctl binaries"
+  },
+  {
+    "__typename": "CheckRun",
+    "completedAt": "2026-12-13T06:33:33Z",
+    "conclusion": "SUCCESS",
+    "detailsUrl": "https://github.com/nanobpm/nano-bpm/actions/runs/49074889013/job/150959924516",
+    "name": "Build nanobpm-gateway-rest-server-linux-armv6",
+    "startedAt": "2026-12-13T06:21:22Z",
+    "status": "COMPLETED",
+    "workflowName": "Publish c8ctl binaries"
+  },
+  {
+    "__typename": "CheckRun",
+    "completedAt": "2026-12-13T06:45:07Z",
+    "conclusion": "SUCCESS",
+    "detailsUrl": "https://github.com/nanobpm/nano-bpm/actions/runs/49074889013/job/150959924511",
+    "name": "Build nanobpm-gateway-rest-server-win32-x64.exe",
+    "startedAt": "2026-12-13T06:18:30Z",
+    "status": "COMPLETED",
+    "workflowName": "Publish c8ctl binaries"
+  },
+  {
+    "__typename": "CheckRun",
+    "completedAt": "2026-12-13T06:05:54Z",
+    "conclusion": "CANCELLED",
+    "detailsUrl": "https://github.com/nanobpm/nano-bpm/actions/runs/49074670899/job/150956564567",
+    "name": "Upload binaries + trigger plugin release",
+    "startedAt": "2026-12-13T06:05:55Z",
+    "status": "COMPLETED",
+    "workflowName": "Publish c8ctl binaries"
+  },
+  {
+    "__typename": "CheckRun",
+    "completedAt": "2026-12-13T06:47:10Z",
+    "conclusion": "CANCELLED",
+    "detailsUrl": "https://github.com/nanobpm/nano-bpm/actions/runs/49074889013/job/150967621421",
+    "name": "Upload binaries + trigger plugin release",
+    "startedAt": "2026-12-13T06:47:10Z",
+    "status": "COMPLETED",
+    "workflowName": "Publish c8ctl binaries"
+  }
+]
