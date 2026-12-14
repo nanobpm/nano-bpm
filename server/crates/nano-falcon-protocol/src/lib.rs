@@ -783,6 +783,101 @@ pub fn tenant_scope_admits(
     }
 }
 
+/// Keeps a present field as its raw JSON, `null` included: absent is `None`,
+/// any present value (even `null` or a wrongly-typed one) is `Some`. The frame
+/// decoder never type-checks these fields — a typing failure there would lose
+/// the frame's `corr` and leave the client's request pending — so the REST
+/// decoder validates them and answers a correlated 400, exactly as REST does
+/// (#2619).
+fn present_raw<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// The REST `createProcessInstance` (`ProcessInstanceCreationInstruction`)
+/// fields a `createInstance` frame carries beyond the stream fast-path ones
+/// (#2619). A frame that sets any of them is decoded as the REST request and
+/// applied through the REST create path, so FALCON and REST share one
+/// behaviour; a frame that sets none keeps the stream fast path.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateInstanceRestFields {
+    /// Business id of the new instance (REST `businessId`).
+    #[serde(
+        default,
+        deserialize_with = "present_raw",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Option<String>>")]
+    pub business_id: Option<Value>,
+    /// Caller operation reference stamped on every produced record (REST
+    /// `operationReference`).
+    #[serde(
+        default,
+        deserialize_with = "present_raw",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Option<i64>>")]
+    pub operation_reference: Option<Value>,
+    /// Definition version for a by-id create (REST `processDefinitionVersion`).
+    #[serde(
+        default,
+        deserialize_with = "present_raw",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Option<i32>>")]
+    pub process_definition_version: Option<Value>,
+    /// Definition version tag (REST `processDefinitionVersionTag`).
+    #[serde(
+        default,
+        deserialize_with = "present_raw",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Option<String>>")]
+    pub process_definition_version_tag: Option<Value>,
+    /// Instance tags (REST `tags`).
+    #[serde(
+        default,
+        deserialize_with = "present_raw",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Option<Vec<String>>>")]
+    pub tags: Option<Value>,
+    /// Tenant of the new instance (REST `tenantId`).
+    #[serde(
+        default,
+        deserialize_with = "present_raw",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Option<String>>")]
+    pub tenant_id: Option<Value>,
+    /// REST `startInstructions`, passed to the REST decoder verbatim.
+    #[serde(
+        default,
+        deserialize_with = "present_raw",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Option<Vec<Value>>>")]
+    pub start_instructions: Option<Value>,
+    /// REST `runtimeInstructions`, passed to the REST decoder verbatim.
+    #[serde(
+        default,
+        deserialize_with = "present_raw",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Option<Vec<Value>>>")]
+    pub runtime_instructions: Option<Value>,
+}
+
+impl CreateInstanceRestFields {
+    /// Whether no REST-only field is set (the stream fast path applies).
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Client → server frames.
 ///
 /// `Serialize` is derived so a node can act as a falcon *client* to its
@@ -837,6 +932,9 @@ pub enum ClientFrame {
         fetch_variables: Option<Vec<String>>,
         #[serde(default)]
         request_timeout: Option<i64>,
+        /// The remaining REST `createProcessInstance` fields (#2619).
+        #[serde(flatten)]
+        rest: CreateInstanceRestFields,
     },
     /// Complete an activated job (unmetered drain).
     #[serde(rename_all = "camelCase")]
