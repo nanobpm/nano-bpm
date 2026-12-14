@@ -4504,7 +4504,9 @@ impl ReadStore {
         let has_deletion =
             has_history_deletion || !decision_deletions(events.iter().copied()).is_empty();
         let archived = match self.archive_path.as_deref() {
-            Some(a) if has_history_deletion && archive_present(a)? => {
+            // #2478 review: decision deletions attach it too, so their
+            // concrete keys are resolved in the archive as well as live.
+            Some(a) if has_deletion && archive_present(a)? => {
                 attach_archive(&conn, a)?;
                 true
             }
@@ -4617,8 +4619,24 @@ impl ReadStore {
                 // be re-evaluated); for a live instance it is a true no-op and
                 // queues nothing, so a failed drain can never later retract a
                 // re-evaluation archived after it.
+                // With the archive attached, its rows are resolved too: after a
+                // legacy journal replay the live rows can carry derived
+                // evaluation keys while the preserved archive still carries
+                // the root definition key (#2478 review).
                 let mut keys =
                     concrete_decision_keys(&tx, "main", *instance_key, *decision_evaluation_key)?;
+                if archived {
+                    for k in concrete_decision_keys(
+                        &tx,
+                        "terminal_archive",
+                        *instance_key,
+                        *decision_evaluation_key,
+                    )? {
+                        if !keys.contains(&k) {
+                            keys.push(k);
+                        }
+                    }
+                }
                 if keys.is_empty() && !live_process_instance(&tx, *instance_key)? {
                     keys.push(*decision_evaluation_key);
                 }
@@ -17760,6 +17778,56 @@ mod decision_deletion_tests {
                 store.decision_instances_by_evaluation_key(200).len(),
                 1,
                 "unrelated archived evaluation must still be restored"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: after a legacy journal replay the live rows carry a
+    /// derived evaluation key while the preserved archive still carries the
+    /// root definition key. A deletion by that definition key must retract
+    /// the differently keyed archive rows too, or archive recovery
+    /// resurrects them.
+    #[test]
+    fn legacy_keyed_archive_rows_are_retracted_alongside_reprojected_live_rows() {
+        let dir = temp_dir("legacy-archive");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_event(5, 100, 1), &completed])
+                .unwrap();
+            // The preserved archive predates #1292: its rows are keyed by the
+            // root definition key, unlike the reprojected live rows.
+            {
+                let conn = store.conn.lock().unwrap();
+                super::attach_archive(&conn, store.archive_path.as_deref().unwrap()).unwrap();
+                let n = conn
+                    .execute(
+                        "UPDATE terminal_archive.decision_instances \
+                         SET decision_evaluation_key = ?1 WHERE instance_key = 5",
+                        rusqlite::params![ROOT_DECISION_KEY as i64],
+                    )
+                    .unwrap();
+                assert!(n > 0, "the evaluation must have been archived");
+                conn.execute_batch("DETACH DATABASE terminal_archive")
+                    .unwrap();
+            }
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: ROOT_DECISION_KEY,
+                }])
+                .unwrap();
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            assert!(
+                store
+                    .decision_instances_by_evaluation_key(ROOT_DECISION_KEY)
+                    .is_empty()
+                    && store.decision_instances_by_evaluation_key(100).is_empty(),
+                "legacy-keyed archive rows resurrected after their deletion"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
