@@ -7235,7 +7235,15 @@ fn redact_exported_config(name: &str, entries: &mut [(String, Vec<u8>)]) {
     for (path, bytes) in entries.iter_mut() {
         // Case-insensitive, like the file-API guard: on a case-insensitive
         // filesystem `NANOBPM.project.JSON` is the same config file.
-        if !path.eq_ignore_ascii_case(&config_entry) {
+        // Also by file identity: a hard-linked alias (`config-alias.json`)
+        // is a regular file `collect_files` includes, and carries the same
+        // plaintext bytes as the config (#3085).
+        let is_alias = || {
+            path.strip_prefix(&format!("{name}/"))
+                .and_then(|rel| project_dir(name).map(|d| d.join(rel)))
+                .is_some_and(|fs| is_project_config_path(name, &fs))
+        };
+        if !path.eq_ignore_ascii_case(&config_entry) && !is_alias() {
             continue;
         }
         *bytes = match read_config(name)
@@ -12712,6 +12720,33 @@ mod tests {
         .to_string();
         assert!(with_dot.contains("DOTENV-SECRET"));
         assert!(!with_dot.contains("VCS-CONFIG"));
+    }
+
+    /// #3085: a hard-linked alias of the config is a regular file the export
+    /// includes, so it must be redacted by identity, not only by name.
+    #[cfg(unix)]
+    #[test]
+    fn export_redacts_hard_linked_config_alias() {
+        let _g = lock();
+        let root = temp_root();
+        create_project("zhard", "", "starter").unwrap();
+        let dir = root.join("zhard");
+        let mut cfg = read_config("zhard").unwrap();
+        cfg.env
+            .insert("NANO_AGENTIC_SECRET".into(), "HARDLINK-PLAINTEXT".into());
+        std::fs::write(
+            dir.join(CONFIG_FILE),
+            serde_json::to_string_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        std::fs::hard_link(dir.join(CONFIG_FILE), dir.join("config-alias.json")).unwrap();
+        let blob = String::from_utf8_lossy(&export_zip("zhard", ExportOptions::default()).unwrap())
+            .to_string();
+        assert!(blob.contains("zhard/config-alias.json"));
+        assert!(
+            !blob.contains("HARDLINK-PLAINTEXT"),
+            "hard-linked config leaked"
+        );
     }
 
     /// Guard for the containment defect class (issue #2299): a symlink inside
