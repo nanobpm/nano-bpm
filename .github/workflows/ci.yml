@@ -642,6 +642,8 @@ jobs:
         run: node --test scripts/ci-needs-gate.test.mjs
       - name: Dependabot auto-queue decision (#2483)
         run: node --test scripts/dependabot-auto-queue.test.mjs
+      - name: Closed-PR run cancellation selects only that PR's runs (#3146)
+        run: node --test scripts/cancel-closed-pr-runs.test.mjs
       - name: Intermittent-test watcher parsing, classification and upsert (#2528)
         # Every test failure on any branch is tracked as an `intermittent-test`
         # issue unless the change touches the test or its subject.

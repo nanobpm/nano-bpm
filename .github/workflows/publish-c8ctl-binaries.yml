@@ -84,6 +84,10 @@ jobs:
   # ---------------------------------------------------------------------------
   prepare:
     name: Generate REST layer + build console
+    # Skip Mergify batch drafts (#3146): the PR itself already ran this
+    # non-required dry run, and each draft run holds several macOS runners.
+    # Every other job needs this one, so the whole run is skipped.
+    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
     runs-on: ubuntu-24.04
     steps:
       # Full history + tags (#2807): console/scripts/build-changelog.mjs derives

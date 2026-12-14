@@ -189,6 +189,9 @@ test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
     .filter((f) => /\.ya?ml$/.test(f))
     .map((f) => yaml.load(readFileSync(new URL(f, wfDir), "utf8")))
     .filter((w) => w?.on && typeof w.on === "object" && "pull_request" in w.on)
+    // A closed-only workflow (cancel-closed-pr-runs.yml, #3146) never reports
+    // a check on an open PR, so it cannot leave a PR unqueued.
+    .filter((w) => String(w.on.pull_request?.types) !== "closed")
     .map((w) => w.name)
     .sort();
   assert.ok(prWorkflows.includes(config.workflow.name));

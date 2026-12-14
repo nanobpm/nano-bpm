@@ -1,0 +1,65 @@
+# Cancel a closed PR's in-flight runs (#3146).
+#
+# CI and Publish c8ctl binaries give every pull_request run its own concurrency
+# group (#2768), so closing a PR never cancels its runs. Mergify batch drafts
+# (`mergify/merge-queue/*`) that were evicted or replaced kept their queued
+# macOS jobs, and the macOS determinism cells of every live PR waited 3+ hours.
+# This workflow cancels every queued or in-progress CI / Publish c8ctl binaries
+# run that belongs to the closed PR (or the deleted merge-queue branch). Open
+# PRs keep #2768's duplicate-run behaviour.
+#
+# The selection is scripts/cancel-closed-pr-runs.mjs (tested by
+# scripts/cancel-closed-pr-runs.test.mjs): only active pull_request runs from
+# this repository attributed to the closed PR, never the default branch and
+# never a run linked to another PR. The job checks out the default branch's
+# scripts only and never runs PR code; its token has `actions: write` only.
+
+name: Cancel closed PR runs
+
+on:
+  pull_request:
+    types: [closed]
+  delete:
+
+permissions:
+  actions: write
+
+jobs:
+  cancel:
+    name: cancel the closed PR's runs
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'delete' && github.event.ref_type == 'branch' &&
+       startsWith(github.event.ref, 'mergify/merge-queue/'))
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Cancel the selected runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_BRANCH: ${{ github.event.pull_request.head.ref || github.event.ref }}
+        run: |
+          set -euo pipefail
+          for status in queued in_progress waiting pending requested; do
+            gh api --paginate "repos/$REPO/actions/runs?event=pull_request&status=$status&per_page=100" \
+              --jq '.workflow_runs[]'
+          done | jq -s 'unique_by(.id)' > runs.json
+          ids=$(node scripts/cancel-closed-pr-runs.mjs runs.json)
+          if [ -z "$ids" ]; then
+            echo "no in-flight runs for ${PR_NUMBER:+PR #$PR_NUMBER }$HEAD_BRANCH"
+            exit 0
+          fi
+          for id in $ids; do
+            echo "cancelling run $id"
+            # A run can finish between listing and cancelling (409): not an error.
+            gh api -X POST "repos/$REPO/actions/runs/$id/cancel" || echo "::warning::could not cancel run $id"
+          done
