@@ -82,3 +82,9 @@ test("the workflow re-checks the PR is still closed and passes the close time", 
   assert.match(wf, /CLOSED_AT: \$\{\{ github\.event\.pull_request\.closed_at \}\}/);
   assert.match(wf, /pulls\/\$PR_NUMBER" --jq \.state/);
 });
+
+test("a run linked to the closed PR and another PR is never selected (#3147 review)", () => {
+  const mixed = run({ pull_requests: [{ number: 42 }, { number: 43 }] });
+  const mixedRev = run({ pull_requests: [{ number: 43 }, { number: 42 }] });
+  assert.deepEqual(selectRuns([mixed, mixedRev], pr), []);
+});

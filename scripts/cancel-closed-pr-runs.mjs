@@ -27,7 +27,7 @@ export const ACTIVE = new Set(["queued", "in_progress", "waiting", "pending", "r
  * workflow from this repository, and it belongs to the closed PR: its
  * `pull_requests` names the PR, or (when it names no PR at all, as for a
  * Mergify draft) its head SHA or head branch is the PR's. A run of the default
- * branch, or one attributed to a different PR, is never selected. When
+ * branch, or one attributed to a different PR (even alongside this one), is never selected. When
  * `pr.closedAt` is set, only runs created at or before the close are selected,
  * so a delayed handler never cancels fresh CI of a reopened PR (a run with no
  * parseable `created_at`, or an unparseable cutoff, is never selected).
@@ -51,7 +51,7 @@ export function selectRuns(runs, pr) {
     const linked = (run.pull_requests ?? []).map((p) => Number(p.number));
     let mine;
     if (linked.length > 0) {
-      mine = number !== null && linked.includes(number);
+      mine = number !== null && linked.every((n) => n === number);
     } else {
       mine =
         (Boolean(pr.headSha) && run.head_sha === pr.headSha) ||
