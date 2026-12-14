@@ -18,16 +18,31 @@ fn scope_captures_matches_legacy_walk_rule() {
     }
 }
 
+/// #2906 review: an equal value held by a task-local input mapping (no path
+/// seed) is dropped when the tool's output mappings capture the result, like
+/// job completion's equal-write suppression — never an unchanged record.
+#[test]
+fn equal_input_mapped_value_is_dropped_without_a_path_seed() {
+    assert_eq!(
+        script_result_route(true, false, true, true),
+        ScriptResultRoute::Drop
+    );
+    assert_eq!(
+        script_result_route(true, false, true, false),
+        ScriptResultRoute::WriteLocal
+    );
+    assert_eq!(
+        script_result_route(false, false, true, true),
+        ScriptResultRoute::Propagate
+    );
+}
+
 #[test]
 fn script_result_route_matches_legacy_adhoc_rule() {
     for has_outputs in B {
         for declared in B {
             for equal in B {
                 for suppress in B {
-                    // `equal` implies `declared` (an undeclared name has no value).
-                    if equal && !declared {
-                        continue;
-                    }
                     let captured = has_outputs || (declared && (!equal || !suppress));
                     let legacy = if !captured {
                         ScriptResultRoute::Propagate

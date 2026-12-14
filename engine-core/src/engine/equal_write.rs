@@ -27,15 +27,17 @@ pub enum ScriptResultRoute {
     Propagate,
     /// Captured and changed: write it to the tool's own scope.
     WriteLocal,
-    /// Captured, but the tool scope already holds an equal value and equal
-    /// writes are suppressed: no record (#1537).
+    /// Captured, but the tool scope already holds an equal value (a path
+    /// seed or a task-local input mapping) and equal writes are suppressed:
+    /// no record (#1537, #2906 review).
     Drop,
 }
 
 /// The script result's route. `has_outputs`: the tool's output mappings own
 /// the projection, so the tool scope always captures; `declared` / `equal`:
-/// the tool scope's seed holds the name / an equal value; `suppress` as in
-/// [`scope_captures`].
+/// the tool scope's PATH seed declares the name / the tool scope (path seed
+/// or task-local input mapping) already holds an equal value — so `equal`
+/// may hold without `declared`; `suppress` as in [`scope_captures`].
 pub fn script_result_route(
     has_outputs: bool,
     declared: bool,
@@ -44,7 +46,7 @@ pub fn script_result_route(
 ) -> ScriptResultRoute {
     if !(has_outputs || scope_captures(declared, equal, suppress)) {
         ScriptResultRoute::Propagate
-    } else if declared && equal && suppress {
+    } else if equal && suppress {
         ScriptResultRoute::Drop
     } else {
         ScriptResultRoute::WriteLocal

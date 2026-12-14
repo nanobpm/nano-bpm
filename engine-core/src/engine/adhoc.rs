@@ -1899,6 +1899,44 @@ impl Engine {
         }]
     }
 
+    /// A completing tool's output-mapping projection (ADR 0023 seam 4), sourced
+    /// from the container catalog (the pruned tool has no element entry, so
+    /// `io_outputs` cannot see it) and evaluated in the child's still-resident
+    /// local scope. A call-activity tool's projection was already evaluated
+    /// once (#1159) and is used verbatim — re-evaluating it against the seeded
+    /// child scope would double-apply chained mappings. A mapping that fails to
+    /// evaluate yields the tool's incident (#939); resolution re-drives the
+    /// completion.
+    fn adhoc_tool_output_updates(
+        &mut self,
+        instance_key: Key,
+        child_eik: Key,
+        container_element_id: &str,
+        tool_element_id: &str,
+        precomputed_output: Option<BTreeMap<String, Value>>,
+    ) -> Result<BTreeMap<String, Value>, Box<Event>> {
+        if let Some(updates) = precomputed_output {
+            return Ok(updates);
+        }
+        let outputs = self
+            .adhoc_tool_io(instance_key, container_element_id, tool_element_id)
+            .outputs;
+        if outputs.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let vars = self.variables_for_element(instance_key, child_eik);
+        self.eval_io_mappings_in(&vars, &outputs)
+            .map_err(|failure| {
+                Box::new(self.io_mapping_incident(
+                    instance_key,
+                    child_eik,
+                    tool_element_id.to_string(),
+                    failure,
+                    state::IoMappingRedrive::Completion,
+                ))
+            })
+    }
+
     pub(super) fn complete_adhoc_tool(
         &mut self,
         instance_key: Key,
@@ -1969,46 +2007,28 @@ impl Engine {
         // tool's completion (reusing a call-activity tool's single-pass output
         // projection, #1176).
         // Tool output mappings (ADR 0023 seam 4): project the tool's result into
-        // the container scope, sourced from the container catalog (the pruned tool
-        // has no element entry, so `io_outputs` cannot see it). Evaluated in the
-        // child's local scope while it is still resident, BEFORE `outputElement`
-        // below, which reads this projection. Kept for an incident's redrive
-        // (#1398).
+        // the container scope (see `adhoc_tool_output_updates`). Under a marked
+        // (`adhoc-script-tools-v1`) entry they are evaluated BEFORE
+        // `outputElement`, which reads this projection (Zeebe, #2906). An
+        // unmarked entry keeps the previous release's order and scope exactly —
+        // `outputElement` reads the bare tool scope and the mappings are
+        // evaluated after the type guard — so a mixed-version cluster applying
+        // the same unmarked command reaches the same state (#2906 review).
         let precomputed_ref = precomputed_output.clone();
-        let output_updates = match precomputed_output {
-            // Call-activity tool bridge (#1159): the output mapping was already
-            // projected ONCE against the child's real produced variables. Use it
-            // verbatim — re-evaluating it here against the seeded child scope would
-            // double-apply chained mappings.
-            Some(updates) => updates,
-            None => {
-                let outputs = self
-                    .adhoc_tool_io(instance_key, &container_element_id, &tool_element_id)
-                    .outputs;
-                if outputs.is_empty() {
-                    BTreeMap::new()
-                } else {
-                    let vars = self.variables_for_element(instance_key, child_eik);
-                    match self.eval_io_mappings_in(&vars, &outputs) {
-                        Ok(updates) => updates,
-                        Err(failure) => {
-                            // A tool output mapping that fails to evaluate halts the
-                            // tool with an incident instead of completing it with a
-                            // silently-unset output (#939). The tool does not complete;
-                            // resolution re-drives its completion.
-                            let event = self.io_mapping_incident(
-                                instance_key,
-                                child_eik,
-                                tool_element_id,
-                                failure,
-                                state::IoMappingRedrive::Completion,
-                            );
-                            return (vec![event], Vec::new());
-                        }
-                    }
-                }
+        let overlay_outputs = self.adhoc_script_tools;
+        let mut early_updates: Option<BTreeMap<String, Value>> = None;
+        if overlay_outputs {
+            match self.adhoc_tool_output_updates(
+                instance_key,
+                child_eik,
+                &container_element_id,
+                &tool_element_id,
+                precomputed_output.clone(),
+            ) {
+                Ok(updates) => early_updates = Some(updates),
+                Err(event) => return (vec![*event], Vec::new()),
             }
-        };
+        }
         let output = match output_element.as_deref() {
             None => None,
             Some(expr) => {
@@ -2016,7 +2036,9 @@ impl Engine {
                 // tool's output mappings merged into it (Zeebe), so it reads the
                 // single-pass projection, not the pre-mapping tool scope (#2906).
                 let mut vars = (*self.variables_for_element(instance_key, child_eik)).clone();
-                vars.extend(output_updates.iter().map(|(k, v)| (k.clone(), v.clone())));
+                if let Some(updates) = &early_updates {
+                    vars.extend(updates.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
                 match expression::evaluate_collection_element(expr, &vars) {
                     Ok(evaluated) => Some(evaluated.value),
                     Err(failure) => {
@@ -2113,6 +2135,19 @@ impl Engine {
                 }
             }
         }
+        let output_updates = match early_updates {
+            Some(updates) => updates,
+            None => match self.adhoc_tool_output_updates(
+                instance_key,
+                child_eik,
+                &container_element_id,
+                &tool_element_id,
+                precomputed_output,
+            ) {
+                Ok(updates) => updates,
+                Err(event) => return (vec![*event], Vec::new()),
+            },
+        };
         // The append is safe — complete the child now. `ElementCompleted` tears
         // its scope down when the caller applies these events, so any read of the
         // child scope (output mappings / completion condition below) must precede

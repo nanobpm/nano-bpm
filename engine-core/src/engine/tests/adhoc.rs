@@ -7108,6 +7108,12 @@ fn agent_job_incident_after_an_interrupting_tool_boundary_releases_the_tool() {
 /// tool and a job-based service-task tool, both reporting through
 /// `outputElement` the `toolCallResult` the agent seeds empty per tool call.
 fn ai_agent_tool_process(script_outputs: &str) -> ProcessDefinition {
+    ai_agent_tool_process_with(script_outputs, "")
+}
+
+/// [`ai_agent_tool_process`] with `job_io` placed in the service tool
+/// `JobTool`'s extension elements (e.g. a `<zeebe:ioMapping>`).
+fn ai_agent_tool_process_with(script_outputs: &str, job_io: &str) -> ProcessDefinition {
     let xml = format!(
         r#"
       <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
@@ -7133,6 +7139,7 @@ fn ai_agent_tool_process(script_outputs: &str) -> ProcessDefinition {
             <bpmn:serviceTask id="JobTool">
               <bpmn:extensionElements>
                 <zeebe:taskDefinition type="tool" />
+                {job_io}
               </bpmn:extensionElements>
             </bpmn:serviceTask>
           </bpmn:adHocSubProcess>
@@ -7515,6 +7522,56 @@ fn adhoc_job_tool_result_routing_follows_the_script_tools_mark() {
             Value::Int(24)
         } else {
             Value::Str(String::new())
+        };
+        assert_eq!(
+            agent.variables.get("toolCallResults"),
+            Some(&Value::List(vec![tool_result_entry(
+                "call-1",
+                expected_content
+            )])),
+            "marked={marked}"
+        );
+    }
+}
+
+/// #2906 review: `outputElement` reads the tool's output-mapping projection
+/// only under a marked `adhoc-script-tools-v1` entry. An unmarked entry keeps
+/// the previous release's order and scope (`outputElement` on the bare tool
+/// scope, mappings after), so mixed-version replicas applying the same
+/// unmarked `CompleteJob` collect the same entry.
+#[test]
+fn adhoc_output_element_projection_overlay_follows_the_script_tools_mark() {
+    let job_io = r#"<zeebe:ioMapping>
+                  <zeebe:output source="=toolCallResult * 2" target="toolCallResult" />
+                </zeebe:ioMapping>"#;
+    for marked in [false, true] {
+        let mut engine = Engine::new();
+        start_ai_agent_turn(
+            &mut engine,
+            ai_agent_tool_process_with("", job_io),
+            "JobTool",
+        );
+        let job = engine
+            .activate_jobs("tool", "W", 10, 1_000, 0)
+            .pop()
+            .unwrap();
+        engine.set_adhoc_script_tools(marked);
+        engine
+            .apply_command(Command::complete_job_with(
+                job.key,
+                vars(&[("toolCallResult", Value::Int(24))]),
+            ))
+            .unwrap();
+        engine.set_adhoc_script_tools(true);
+        let agent = engine
+            .activate_jobs("agent", "W", 10, 1_000, 0)
+            .pop()
+            .expect("agent job re-emitted");
+        let expected_content = if marked {
+            Value::Int(48)
+        } else {
+            // Legacy: the bare tool scope (the job's result), before any mapping.
+            Value::Int(24)
         };
         assert_eq!(
             agent.variables.get("toolCallResults"),
