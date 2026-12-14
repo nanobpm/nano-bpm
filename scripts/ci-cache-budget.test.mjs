@@ -158,6 +158,30 @@ test('fetch-feel-scala.sh stops with one clear error when a download fails', () 
   assert.equal(existsSync(join(cache, 'feel-engine-1.2.3-complete.jar.sha1')), false);
 });
 
+test('fetch-feel-scala.sh fails cleanly on a completely cold cache (#3087)', () => {
+  const pin = JSON.parse(read('formal/parity/zeebe-pin.json'));
+  const dir = mkdtempSync(join(tmpdir(), 'feel-fetch-cold-'));
+  const bin = join(dir, 'bin');
+  const cache = join(dir, 'cache');
+  mkdirSync(bin);
+  mkdirSync(cache);
+  // No seeded pom: the parent-pom download goes through fetch(), and every curl "429s".
+  writeFileSync(join(bin, 'curl'), '#!/bin/sh\necho "curl: (22) The requested URL returned error: 429" >&2\nexit 22\n');
+  chmodSync(join(bin, 'curl'), 0o755);
+  const r = spawnSync('bash', [join(root, 'formal/feel-scala/fetch-feel-scala.sh')], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, FEEL_SCALA_CACHE: cache },
+  });
+  assert.notEqual(r.status, 0);
+  assert.equal(r.stdout, '');
+  assert.match(r.stderr, /FAIL: download failed: /);
+  assert.doesNotMatch(r.stderr, /No such file|cut:|could not derive/);
+  assert.equal((r.stderr.match(/FAIL:/g) || []).length, 1);
+  assert.equal(existsSync(join(cache, `parent-pom-${pin.sha}.xml`)), false);
+  assert.equal(existsSync(join(cache, `parent-pom-${pin.sha}.xml.tmp`)), false);
+  assert.deepEqual(readdirSync(cache), []);
+});
+
 test("no workflow overrides the Maven retry policy from .mvn/maven.config (#3087)", () => {
   for (const f of readdirSync(join(root, ".github/workflows")).filter((n) => /\.ya?ml$/.test(n))) {
     const text = read(`.github/workflows/${f}`);
