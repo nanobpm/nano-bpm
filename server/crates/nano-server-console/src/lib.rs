@@ -7586,6 +7586,53 @@ mod inbox_memo_invalidation_tests {
         project_file_save("fapi", "README.md", "hi").unwrap();
     }
 
+    /// #3085: an in-project symlink alias (file or directory) of the config
+    /// resolves to the config file and is refused like the real name.
+    #[cfg(unix)]
+    #[test]
+    fn file_api_refuses_symlink_aliases_of_the_project_config() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        seed_secret_env("falias");
+        let dir = projects::project_dir("falias").unwrap();
+        std::os::unix::fs::symlink(dir.join(projects::CONFIG_FILE), dir.join("alias.json"))
+            .unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("d")).unwrap();
+        for rel in [
+            "alias.json",
+            "d/nanobpm.project.json",
+            "d/NANOBPM.project.JSON",
+        ] {
+            assert_eq!(
+                projects::file_api_path("falias", rel),
+                Err(projects::FileApiPathError::ConfigFile),
+                "{rel}"
+            );
+            assert_eq!(
+                project_file_save("falias", rel, "{}").unwrap_err().0,
+                StatusCode::FORBIDDEN,
+                "{rel}"
+            );
+        }
+        assert_eq!(
+            projects::read_config("falias").unwrap().env["NANO_AGENTIC_SECRET"],
+            "s3cr3t-agentic"
+        );
+        project_file_save("falias", "d/README.md", "ok").unwrap();
+    }
+
+    /// #3085: a config stored under different casing (case-insensitive
+    /// filesystems) is still redacted in the ZIP export.
+    #[test]
+    fn export_redacts_differently_cased_config_entry() {
+        let mut entries = vec![(
+            "ecase/NANOBPM.project.JSON".to_string(),
+            b"{\"env\":{\"NANO_AGENTIC_SECRET\":\"plain\"}}".to_vec(),
+        )];
+        projects::redact_exported_config_for_test("ecase", &mut entries);
+        assert!(!String::from_utf8_lossy(&entries[0].1).contains("plain"));
+    }
+
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn file_api_read_of_project_config_is_forbidden() {

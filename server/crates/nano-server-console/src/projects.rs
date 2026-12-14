@@ -1065,11 +1065,47 @@ pub fn is_project_config_path(name: &str, path: &std::path::Path) -> bool {
     let Some(dir) = project_dir(name) else {
         return false;
     };
-    path.parent() == Some(dir.as_path())
-        && path
-            .file_name()
+    let is_config_name = |p: &std::path::Path| {
+        p.file_name()
             .and_then(|f| f.to_str())
             .is_some_and(|f| f.eq_ignore_ascii_case(CONFIG_FILE))
+    };
+    if path.parent() == Some(dir.as_path()) && is_config_name(path) {
+        return true;
+    }
+    // Aliases: an in-project file or directory symlink (`alias.json ->
+    // nanobpm.project.json`, `d -> .`) passes the lexical check above, so
+    // compare the resolved identity too. A path that does not exist yet is
+    // judged by its resolved parent (creating through a directory alias).
+    let Ok(dir_c) = dir.canonicalize() else {
+        return false;
+    };
+    if let Ok(resolved) = path.canonicalize() {
+        if resolved.parent() == Some(dir_c.as_path()) && is_config_name(&resolved) {
+            return true;
+        }
+        return same_file(&resolved, &dir_c.join(CONFIG_FILE));
+    }
+    match path.parent().map(std::path::Path::canonicalize) {
+        Some(Ok(parent)) => parent == dir_c && is_config_name(path),
+        _ => false,
+    }
+}
+
+/// Whether two existing paths are the same file (hard links included).
+#[cfg(unix)]
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
+/// Whether two existing paths are the same file (by resolved path).
+#[cfg(not(unix))]
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
 }
 
 /// Why the generic file API refused a path.
@@ -7197,7 +7233,9 @@ pub fn export_zip(name: &str, opts: ExportOptions) -> Result<Vec<u8>, String> {
 fn redact_exported_config(name: &str, entries: &mut [(String, Vec<u8>)]) {
     let config_entry = format!("{name}/{CONFIG_FILE}");
     for (path, bytes) in entries.iter_mut() {
-        if *path != config_entry {
+        // Case-insensitive, like the file-API guard: on a case-insensitive
+        // filesystem `NANOBPM.project.JSON` is the same config file.
+        if !path.eq_ignore_ascii_case(&config_entry) {
             continue;
         }
         *bytes = match read_config(name)
@@ -7208,6 +7246,12 @@ fn redact_exported_config(name: &str, entries: &mut [(String, Vec<u8>)]) {
             None => b"{}\n".to_vec(),
         };
     }
+}
+
+/// Test hook for [`redact_exported_config`].
+#[cfg(test)]
+pub(crate) fn redact_exported_config_for_test(name: &str, entries: &mut [(String, Vec<u8>)]) {
+    redact_exported_config(name, entries);
 }
 
 /// The download filename for a project export.

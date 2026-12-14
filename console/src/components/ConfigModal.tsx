@@ -141,6 +141,15 @@ export function ConfigModal({
               <input
                 value={row.key}
                 onChange={(e) => setEnvRow(i, { key: e.target.value })}
+                // A hidden secret's key is fixed until Replace: renaming it
+                // would submit `NEW: "***"`, which the server drops while
+                // deleting the old key — silently losing the secret (#3085).
+                readOnly={row.value === REDACTED_ENV_VALUE}
+                title={
+                  row.value === REDACTED_ENV_VALUE
+                    ? "Replace the value to rename this secret"
+                    : undefined
+                }
                 placeholder="KEY"
                 className={`${inputClass} font-mono w-2/5`}
               />

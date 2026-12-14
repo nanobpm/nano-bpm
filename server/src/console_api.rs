@@ -1313,6 +1313,9 @@ impl apis::projects::Projects for ServerImpl {
             Err((code, msg)) if code == http::StatusCode::CONFLICT => {
                 Ok(apis::projects::CreateProjectPathResponse::Status409_AlreadyExists(msg))
             }
+            Err((code, msg)) if code == http::StatusCode::FORBIDDEN => {
+                Ok(apis::projects::CreateProjectPathResponse::Status403_Forbidden(msg))
+            }
             Err((_, msg)) => {
                 Ok(apis::projects::CreateProjectPathResponse::Status400_InvalidRequest(msg))
             }
@@ -1344,6 +1347,9 @@ impl apis::projects::Projects for ServerImpl {
     ) -> Result<apis::projects::DeleteProjectPathResponse, ()> {
         match nano_server_console::project_path_delete(&path_params.name, &query_params.path) {
             Ok(_) => Ok(apis::projects::DeleteProjectPathResponse::Status204_Deleted),
+            Err((code, msg)) if code == http::StatusCode::FORBIDDEN => {
+                Ok(apis::projects::DeleteProjectPathResponse::Status403_Forbidden(msg))
+            }
             Err((_, msg)) => {
                 Ok(apis::projects::DeleteProjectPathResponse::Status400_InvalidRequest(msg))
             }
@@ -1601,6 +1607,9 @@ serde-derived struct that always serializes to Value"
                     });
                 }
                 Ok(apis::projects::SaveProjectFileResponse::Status204_Saved)
+            }
+            Err((code, msg)) if code == http::StatusCode::FORBIDDEN => {
+                Ok(apis::projects::SaveProjectFileResponse::Status403_Forbidden(msg))
             }
             Err((_, msg)) => {
                 Ok(apis::projects::SaveProjectFileResponse::Status400_InvalidRequest(msg))
@@ -2114,6 +2123,87 @@ impl nano_server_console::ConsoleServer for ServerImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3085: the generic file API's config-file deny is a 403 on the wire
+    /// for every mutating route (save, create, delete), not a 400.
+    #[tokio::test]
+    async fn file_api_config_denials_are_403_through_the_adapters() {
+        let root = std::env::temp_dir().join(format!("nano-3085-403-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("p")).unwrap();
+        std::fs::write(
+            root.join("p").join("nanobpm.project.json"),
+            "{\"name\":\"p\"}",
+        )
+        .unwrap();
+        // SAFETY: nextest runs each test in its own process; no other thread
+        // reads the environment concurrently in this test.
+        unsafe { std::env::set_var("NANOBPMN_PROJECTS_DIR", &root) };
+        let srv = crate::build_server_in_memory(
+            vec![crate::Journal::in_memory()],
+            crate::cluster::Topology::single(1),
+        );
+        let host = Host::from(http::uri::Authority::from_static("localhost"));
+        let jar = CookieJar::new();
+        let rel = "nanobpm.project.json".to_string();
+        let save = apis::projects::Projects::save_project_file(
+            &srv,
+            &Method::PUT,
+            &host,
+            &jar,
+            &models::SaveProjectFilePathParams { name: "p".into() },
+            &models::SaveProjectFileQueryParams { path: rel.clone() },
+            &"{}".to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                save,
+                apis::projects::SaveProjectFileResponse::Status403_Forbidden(_)
+            ),
+            "save"
+        );
+        let create = apis::projects::Projects::create_project_path(
+            &srv,
+            &Method::POST,
+            &host,
+            &jar,
+            &models::CreateProjectPathPathParams { name: "p".into() },
+            &models::CreateProjectPathRequest {
+                path: "NANOBPM.project.JSON".into(),
+                dir: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                create,
+                apis::projects::CreateProjectPathResponse::Status403_Forbidden(_)
+            ),
+            "create"
+        );
+        let delete = apis::projects::Projects::delete_project_path(
+            &srv,
+            &Method::DELETE,
+            &host,
+            &jar,
+            &models::DeleteProjectPathPathParams { name: "p".into() },
+            &models::DeleteProjectPathQueryParams { path: rel },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                delete,
+                apis::projects::DeleteProjectPathResponse::Status403_Forbidden(_)
+            ),
+            "delete"
+        );
+        assert!(root.join("p").join("nanobpm.project.json").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// #1783 end to end through the generated console handlers: an instance
     /// that exists only in the history archive is served by get-by-key with

@@ -3049,6 +3049,10 @@ export type DeleteProjectPathErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
 };
 
 export type DeleteProjectPathError = DeleteProjectPathErrors[keyof DeleteProjectPathErrors];
@@ -3076,6 +3080,10 @@ export type CreateProjectPathErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
     /**
      * Already exists
      */
@@ -3110,6 +3118,10 @@ export type SaveProjectFileErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
 };
 
 export type SaveProjectFileError = SaveProjectFileErrors[keyof SaveProjectFileErrors];

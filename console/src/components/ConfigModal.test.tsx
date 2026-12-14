@@ -128,4 +128,9 @@ test("a redacted secret env value renders as set (hidden) with Replace", () => {
   assert.ok(html.includes(">Replace<"), html);
   assert.ok(!html.includes('value="***"'), "placeholder must not be editable");
   assert.ok(html.includes('value="bar"'), "non-secret values stay editable");
+  // A hidden secret's key cannot be renamed (that would drop the secret).
+  const keyInput = (k: string) =>
+    html.match(new RegExp(`<input[^>]*value="${k}"[^>]*>`))?.[0] ?? "";
+  assert.ok(keyInput("API_TOKEN").includes("readonly"), html);
+  assert.ok(!keyInput("FOO").includes("readonly"), "plain keys stay editable");
 });
