@@ -61,8 +61,10 @@ test('offline harvest builds processos with cargo --offline', () => {
 })
 
 // The defect class: any workflow that runs capture.sh with the read/write
-// cache action (or without NANO_TRACES_OFFLINE) brings the network back into
-// the check. Only the warmer may save the zeebe-traces cache.
+// cache action (or without NANO_TRACES_OFFLINE on a hit) brings the network
+// back into the check. Only the warmer may save the zeebe-traces cache. A
+// consumer sets NANO_TRACES_OFFLINE only on a cache hit, so a miss (main's
+// entry evicted or not yet written) falls back to the cold build (#3087).
 test('only zeebe-traces-cache.yml writes the zeebe-traces cache; capture runs offline elsewhere', () => {
   const dir = path.join(repo, '.github/workflows')
   const warmer = 'zeebe-traces-cache.yml'
@@ -77,7 +79,12 @@ test('only zeebe-traces-cache.yml writes the zeebe-traces cache; capture runs of
     }
     consumers++
     assert.equal(writers.length, 0, `${f} must only restore the zeebe-traces cache (actions/cache/restore)`)
-    assert.match(y, /NANO_TRACES_OFFLINE: '1'/, `${f} must run capture.sh offline`)
+    assert.match(
+      y,
+      /NANO_TRACES_OFFLINE: \$\{\{ steps\.traces-cache\.outputs\.cache-hit == 'true' && '1' \|\| '' \}\}/,
+      `${f} must run capture.sh offline on a cache hit (and only then)`
+    )
+    assert.match(y, /id: traces-cache\n\s+uses: actions\/cache\/restore@/, `${f} must restore the cache as step traces-cache`)
     assert.match(y, /uses: \.\/\.github\/workflows\/zeebe-traces-cache\.yml/, `${f} must warm via the warmer job`)
   }
   assert.ok(consumers >= 2, 'expected the conformance and fuzz workflows')
