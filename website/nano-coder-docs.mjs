@@ -9,7 +9,9 @@
 //
 // Source resolution (resolveNanoCoderDocs):
 //   - live: GET /repos/nanobpm/nano-coder/releases/latest, then the tag's
-//     tarball, `docs/` extracted (GITHUB_TOKEN used when present);
+//     tarball, `docs/` extracted (NANO_CODER_DOCS_TOKEN, else GITHUB_TOKEN,
+//     used when present). An exhausted rate limit that resets within 15
+//     minutes is waited out and retried once (#3068), never served stale;
 //   - fallback: the vendored snapshot website/data/nano-coder-docs/ (+ VERSION),
 //     refreshed by `node website/scripts/update-nano-coder-docs.mjs`, with a
 //     warning. In CI (CI=true) a failed fetch is fatal instead, so a broken
@@ -372,11 +374,55 @@ export function renderNanoCoderDocs({ MarkdownIt, docsDir, version, siteOut }) {
 
 // --- Source resolution -----------------------------------------------------------
 
+/**
+ * The token for the live-docs fetch (#3068): `NANO_CODER_DOCS_TOKEN` (a GitHub
+ * App token minted for this job, so it does not share the GITHUB_TOKEN quota)
+ * wins over `GITHUB_TOKEN`.
+ */
+export function ghToken(env) {
+  return env.NANO_CODER_DOCS_TOKEN || env.GITHUB_TOKEN || "";
+}
+
 function ghHeaders(env) {
   const h = { Accept: "application/vnd.github+json", "User-Agent": "nanobpm-website-build" };
-  if (env.GITHUB_TOKEN) h.Authorization = `Bearer ${env.GITHUB_TOKEN}`;
+  const token = ghToken(env);
+  if (token) h.Authorization = `Bearer ${token}`;
   return h;
 }
+
+/** Longest wait for a rate-limit reset before failing (#3068). */
+export const MAX_RATE_LIMIT_WAIT_MS = 15 * 60 * 1000;
+
+/**
+ * Milliseconds to wait before retrying `res`, or null when it is not an
+ * exhausted primary rate limit (403/429 with remaining 0) whose reset is
+ * within `maxWaitMs`.
+ */
+export function rateLimitWaitMs(res, nowMs, maxWaitMs = MAX_RATE_LIMIT_WAIT_MS) {
+  if (res.status !== 403 && res.status !== 429) return null;
+  const h = res.headers;
+  const get = (k) => (h && typeof h.get === "function" ? h.get(k) : null);
+  if (get("x-ratelimit-remaining") !== "0") return null;
+  const reset = get("x-ratelimit-reset");
+  if (reset === null || !/^\d+$/.test(reset)) return null;
+  const wait = Math.max(0, Number(reset) * 1000 - nowMs) + 1000;
+  return wait <= maxWaitMs ? wait : null;
+}
+
+/**
+ * GET a GitHub API URL; on an exhausted rate limit that resets soon, wait for
+ * the reset and retry once. Any other failure is returned to the caller as is.
+ */
+async function ghFetch(url, { env, fetchImpl, sleep, now, warn }) {
+  const res = await fetchImpl(url, { headers: ghHeaders(env) });
+  const wait = rateLimitWaitMs(res, now());
+  if (wait === null) return res;
+  warn(`warning: nano-coder docs: GitHub API rate limit exhausted; waiting ${Math.ceil(wait / 1000)}s for the reset`);
+  await sleep(wait);
+  return fetchImpl(url, { headers: ghHeaders(env) });
+}
+
+const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Describe a non-2xx GitHub API response (#3035): the status, whether a token
@@ -423,17 +469,20 @@ export async function describeGhError(what, res, { authenticated = false } = {})
  * Resolves `{ version, docsDir }` (`docsDir` null when the tag has no docs/);
  * rejects on any network/API failure.
  */
-export async function fetchLatestDocs({ env = process.env, fetchImpl = fetch } = {}) {
-  const rel = await fetchImpl(`https://api.github.com/repos/${NANO_CODER_REPO}/releases/latest`, {
-    headers: ghHeaders(env),
-  });
-  const authenticated = Boolean(env.GITHUB_TOKEN);
+export async function fetchLatestDocs({
+  env = process.env,
+  fetchImpl = fetch,
+  sleep = realSleep,
+  now = Date.now,
+  warn = console.warn,
+} = {}) {
+  const opts = { env, fetchImpl, sleep, now, warn };
+  const rel = await ghFetch(`https://api.github.com/repos/${NANO_CODER_REPO}/releases/latest`, opts);
+  const authenticated = Boolean(ghToken(env));
   if (!rel.ok) throw new Error(await describeGhError("releases/latest", rel, { authenticated }));
   const { tag_name: version } = await rel.json();
   if (!/^v\d/.test(version ?? "")) throw new Error(`unexpected latest release tag ${JSON.stringify(version)}`);
-  const tar = await fetchImpl(`https://api.github.com/repos/${NANO_CODER_REPO}/tarball/${version}`, {
-    headers: ghHeaders(env),
-  });
+  const tar = await ghFetch(`https://api.github.com/repos/${NANO_CODER_REPO}/tarball/${version}`, opts);
   if (!tar.ok) throw new Error(await describeGhError(`tarball ${version}`, tar, { authenticated }));
   const work = mkdtempSync(join(tmpdir(), "nano-coder-docs-"));
   const src = join(work, "src");
@@ -463,7 +512,13 @@ export function readSnapshot(dir = DEFAULT_SNAPSHOT_DIR) {
  * Returns `{ version, docsDir, source, cleanup? }`, or `null` to skip the
  * section. Throws only in CI when the live fetch fails.
  */
-export async function resolveNanoCoderDocs({ env = process.env, fetchImpl = fetch, warn = console.warn } = {}) {
+export async function resolveNanoCoderDocs({
+  env = process.env,
+  fetchImpl = fetch,
+  warn = console.warn,
+  sleep = realSleep,
+  now = Date.now,
+} = {}) {
   const snapshotDir = env.NANO_CODER_DOCS_SNAPSHOT || DEFAULT_SNAPSHOT_DIR;
   const fromSnapshot = (why) => {
     const snap = readSnapshot(snapshotDir);
@@ -477,7 +532,7 @@ export async function resolveNanoCoderDocs({ env = process.env, fetchImpl = fetc
   if (env.NANO_CODER_DOCS_OFFLINE === "1") return fromSnapshot("offline build (NANO_CODER_DOCS_OFFLINE=1)");
   let got;
   try {
-    got = await fetchLatestDocs({ env, fetchImpl });
+    got = await fetchLatestDocs({ env, fetchImpl, sleep, now, warn });
   } catch (e) {
     if (env.CI === "true") {
       throw new Error(`nano-coder docs: live fetch failed in CI (${e.message}); refusing to deploy a stale or missing /nano-coder/docs/`);

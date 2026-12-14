@@ -693,3 +693,41 @@ test('the PR-concurrency guard flags PR-cancelling concurrency and accepts non-c
   for (const n of PR_QUEUE_EXEMPT) assert.ok(names.has(n), `stale PR_QUEUE_EXEMPT entry ${n}`);
   assert.deepEqual(prConcurrencyViolations('d', `on:\n  push:\nconcurrency:\n  group: x\n  cancel-in-progress: true\n`), []);
 });
+
+// Scheduled-suite PR trigger lint (#3068). A nightly/daily suite that also runs
+// on pull_request must not run on every push (`synchronize`, the default when
+// `types:` is absent): the fleet pushes many PR commits an hour, and each rerun
+// spends the repository's shared GITHUB_TOKEN API quota, which then fails the
+// site build on main and CodeQL on PRs.
+export const SCHEDULED_PR_TYPES = ['opened', 'reopened', 'ready_for_review'];
+
+/** Violations of the scheduled-suite PR trigger rule in one workflow text. */
+export function scheduledPrTriggerViolations(name, text) {
+  const on = text.match(/^on:\n((?:[ \t]+.*\n|\n)*)/m);
+  if (!on) return [];
+  const block = on[1];
+  if (!/^  schedule:/m.test(block)) return [];
+  const pr = block.match(/^  pull_request:[ \t]*\n((?:    .*\n|[ \t]*#.*\n|\n)*)/m);
+  if (!pr) return [];
+  const types = pr[1].match(/^    types:\s*\[([^\]]*)\]/m);
+  if (!types) return [`${name}: scheduled suite runs on every PR push (pull_request has no types:)`];
+  const got = types[1].split(',').map((s) => s.trim()).filter(Boolean);
+  const extra = got.filter((t) => !SCHEDULED_PR_TYPES.includes(t));
+  return extra.length ? [`${name}: scheduled suite pull_request types include ${extra.join(', ')}`] : [];
+}
+
+test('scheduled suites do not run on every PR push (#3068)', () => {
+  const bad = yamlFiles()
+    .filter((f) => f.workflow)
+    .flatMap(({ name, path }) => scheduledPrTriggerViolations(name, readFileSync(path, 'utf8')));
+  assert.deepEqual(bad, []);
+});
+
+test('scheduledPrTriggerViolations flags untyped and synchronize triggers', () => {
+  const head = "on:\n  schedule:\n    - cron: '1 2 * * *'\n  pull_request:\n";
+  assert.equal(scheduledPrTriggerViolations('a', `${head}    paths:\n      - 'x/**'\npermissions: {}\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('b', `${head}    types: [opened, synchronize]\npermissions: {}\n`).length, 1);
+  assert.deepEqual(scheduledPrTriggerViolations('c', `${head}    # why\n    types: [opened, reopened, ready_for_review]\n    paths:\n      - 'x'\n`), []);
+  // Not scheduled: CI-style per-PR workflows are out of scope for this rule.
+  assert.deepEqual(scheduledPrTriggerViolations('d', 'on:\n  pull_request:\n  push:\n'), []);
+});

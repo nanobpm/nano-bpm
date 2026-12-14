@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { buildSite } from "./test-build.mjs";
-import { describeGhError, fetchLatestDocs, parseFrontMatter, resolveNanoCoderDocs, rewriteDocsTarget, routeFor } from "./nano-coder-docs.mjs";
+import { describeGhError, fetchLatestDocs, rateLimitWaitMs, parseFrontMatter, resolveNanoCoderDocs, rewriteDocsTarget, routeFor } from "./nano-coder-docs.mjs";
 
 const FIXTURE = fileURLToPath(new URL("./test-fixtures/nano-coder-docs/", import.meta.url));
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -230,7 +230,7 @@ test("a non-2xx release response reports its cause: status, token, rate limit, m
       },
     });
   await assert.rejects(
-    resolveNanoCoderDocs({ env: { CI: "true", GITHUB_TOKEN: "t" }, fetchImpl, warn: () => {} }),
+    resolveNanoCoderDocs({ env: { CI: "true", GITHUB_TOKEN: "t" }, fetchImpl, warn: () => {}, sleep: async () => {} }),
     (e) => {
       assert.match(e.message, /releases\/latest: HTTP 403/);
       assert.match(e.message, /token: yes/);
@@ -245,4 +245,59 @@ test("a non-2xx release response reports its cause: status, token, rate limit, m
 test("describeGhError: non-JSON body and no rate-limit headers", async () => {
   const msg = await describeGhError("tarball v1", new Response("nope", { status: 403 }));
   assert.equal(msg, 'tarball v1: HTTP 403; token: no; message: "nope"');
+});
+
+const limited = (resetS) =>
+  new Response(JSON.stringify({ message: "API rate limit exceeded" }), {
+    status: 403,
+    headers: { "x-ratelimit-remaining": "0", "x-ratelimit-limit": "5000", "x-ratelimit-reset": String(resetS) },
+  });
+
+test("rateLimitWaitMs: waits only for an exhausted limit that resets soon (#3068)", () => {
+  const now = 1_000_000_000_000;
+  assert.equal(rateLimitWaitMs(limited(now / 1000 + 60), now), 61_000);
+  assert.equal(rateLimitWaitMs(limited(now / 1000 + 3600), now), null); // too far off
+  assert.equal(rateLimitWaitMs(new Response("x", { status: 403 }), now), null); // not a rate limit
+  assert.equal(rateLimitWaitMs(new Response("x", { status: 500, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": "1" } }), now), null);
+});
+
+test("an exhausted rate limit is waited out and the fetch retried, still live (#3068)", async () => {
+  const now = 1_000_000_000_000;
+  const slept = [];
+  const seen = [];
+  let calls = 0;
+  const fetchImpl = async (url, init) => {
+    seen.push(init.headers.Authorization);
+    calls++;
+    if (calls === 1) return limited(now / 1000 + 120);
+    if (url.endsWith("/releases/latest")) return new Response(JSON.stringify({ tag_name: "v1.0.0" }));
+    return new Response("not a tarball"); // extract fails: we only assert the retry path
+  };
+  await assert.rejects(
+    fetchLatestDocs({
+      env: { GITHUB_TOKEN: "gh", NANO_CODER_DOCS_TOKEN: "app" },
+      fetchImpl,
+      sleep: async (ms) => slept.push(ms),
+      now: () => now,
+      warn: () => {},
+    }),
+  );
+  assert.deepEqual(slept, [121_000]);
+  assert.equal(calls, 3); // limited, retried releases/latest, tarball
+  assert.ok(seen.every((a) => a === "Bearer app"), "the docs token wins over GITHUB_TOKEN");
+});
+
+test("a rate limit resetting beyond the wait cap still fails in CI, never stale (#3068)", async () => {
+  const now = 1_000_000_000_000;
+  const fetchImpl = async () => limited(now / 1000 + 3600);
+  await assert.rejects(
+    resolveNanoCoderDocs({
+      env: { CI: "true", NANO_CODER_DOCS_SNAPSHOT: FIXTURE },
+      fetchImpl,
+      warn: () => {},
+      sleep: async () => assert.fail("must not wait"),
+      now: () => now,
+    }),
+    /live fetch failed in CI/,
+  );
 });
