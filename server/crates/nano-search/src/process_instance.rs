@@ -84,7 +84,9 @@ fn unfiltered_store_page<S: ReadSource + ?Sized>(
         .iter()
         .map(|inst| process_instance_result(inst, &roots))
         .collect();
-    Some(models::ProcessInstanceSearchQueryResult::new(response, items))
+    Some(models::ProcessInstanceSearchQueryResult::new(
+        response, items,
+    ))
 }
 
 /// The indexed candidate rows for `filter` (#1890): every instance when
@@ -1226,7 +1228,11 @@ mod scan_guard_tests {
         fn instance_count(&self) -> usize {
             self.inner.instance_count()
         }
-        fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<nanobpmn_read_model::ProcessInstanceRow> {
+        fn newest_process_instances(
+            &self,
+            offset: usize,
+            limit: usize,
+        ) -> Vec<nanobpmn_read_model::ProcessInstanceRow> {
             self.n(self.inner.newest_process_instances(offset, limit))
         }
         fn oldest_process_instances(
@@ -1269,7 +1275,10 @@ mod scan_guard_tests {
         ) -> Vec<nanobpmn_read_model::ElementInstanceRow> {
             self.n(self.inner.element_instances_matching(p))
         }
-        fn jobs_matching(&self, p: &nanobpmn_read_model::RowPushdown) -> Vec<nanobpmn_read_model::JobRow> {
+        fn jobs_matching(
+            &self,
+            p: &nanobpmn_read_model::RowPushdown,
+        ) -> Vec<nanobpmn_read_model::JobRow> {
             self.n(self.inner.jobs_matching(p))
         }
         fn incidents_matching(
