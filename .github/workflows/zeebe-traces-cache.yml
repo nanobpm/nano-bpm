@@ -9,6 +9,11 @@
 # restore it and run capture.sh with NANO_TRACES_OFFLINE=1, which fails with a
 # distinct "cache miss" message rather than building cold.
 #
+# Only main writes the cache (#3087): a PR run's cache is scoped to its merge
+# ref and never reused, so off main the cold build is skipped rather than
+# paying (and failing on) a network-bound Maven build. Callers' checks then
+# report the distinct "cache miss" message on a PR that bumps the pin.
+#
 # No retries: a failed warm is a visible failure of THIS workflow, not of a check.
 
 name: Zeebe traces cache (warm)
@@ -51,18 +56,18 @@ jobs:
             ~/.m2/repository
           key: zeebe-traces-m2-${{ hashFiles('formal/parity/zeebe-pin.json') }}
       - name: Build the pinned Zeebe engine (cold path, network allowed)
-        if: steps.restore.outputs.cache-hit != 'true'
+        if: steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         env:
           ZEEBE_TRACES_JAVA_HOME: ${{ env.JAVA_HOME }}
         # `test` compiles and unit-tests the harness against the fresh build.
         run: formal/traces/capture.sh test
       - name: The warmed cache satisfies an offline capture
-        if: steps.restore.outputs.cache-hit != 'true'
+        if: steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         env:
           ZEEBE_TRACES_JAVA_HOME: ${{ env.JAVA_HOME }}
           NANO_TRACES_OFFLINE: '1'
         run: formal/traces/capture.sh test
-      - if: steps.restore.outputs.cache-hit != 'true'
+      - if: steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
