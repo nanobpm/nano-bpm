@@ -233,9 +233,9 @@ mod tests {
                         .body(Body::empty())
                         .unwrap_or_default(),
                 )
-                .await
-                .map_err(|e| e.to_string());
-            assert_eq!(resp.map(|r| r.status().as_u16()), Ok(200));
+                .await;
+            let Ok(resp) = resp;
+            assert_eq!(resp.status().as_u16(), 200);
         }
         assert!(render().contains(
             "nanobpm_http_requests_total{method=\"GET\",route=\"/v2/route-metrics-test/{key}\",status=\"2xx\"} 2\n"
