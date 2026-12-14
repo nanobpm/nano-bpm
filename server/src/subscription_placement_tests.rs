@@ -6999,3 +6999,17 @@ async fn decision_requirements_history_collection_fails_closed() {
         .expect_err("a lagging owner must fail the listing");
     assert_eq!(err.0, 503, "{err:?}");
 }
+
+/// #2478 review: a DRD `deleteHistory` item whose enumerated holders all
+/// answer 404 (a sibling item — e.g. the modern key of a legacy archive
+/// alias — already retracted the rows) is cleaned up, not FAILED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decision_history_item_already_deleted_by_a_sibling_is_success() {
+    let (n0, _n1) = two_node_cluster().await;
+    let p0 = n0.engine.topology().local_partitions()[0];
+    let gone = nanobpmn_engine_core::compose_key(p0, 4_500);
+    let holders: std::collections::BTreeSet<Option<u32>> = [None].into_iter().collect();
+    n0.delete_decision_history_item(gone, &holders, None)
+        .await
+        .expect("an enumerated key whose rows a sibling deletion removed is success");
+}

@@ -21318,8 +21318,11 @@ impl ServerImpl {
     /// [`Self::delete_decision_instance_core`], on each peer through the
     /// forwarded by-key deletion (which resolves the peer's own rows), so
     /// legacy evaluations sharing one key on several nodes are all deleted. A
-    /// holder answering 404 already lost its rows (a sibling deletion reached
-    /// them first) and is not an error unless no holder deleted anything.
+    /// holder answering 404 already lost its rows: the key was enumerated, so a
+    /// sibling item (e.g. the modern key of a legacy archive alias, which
+    /// retracts both copies) deleted them first. That is success for the batch
+    /// item even when EVERY holder answers 404 — unlike the standalone
+    /// endpoint, which still answers 404 for a key it never saw.
     async fn delete_decision_history_item(
         &self,
         key: u64,
@@ -21331,8 +21334,6 @@ impl ServerImpl {
                 .delete_decision_instance_core(key, operation_reference)
                 .await;
         }
-        let mut deleted_any = false;
-        let mut not_found = None;
         for holder in holders {
             let res = match holder {
                 None => {
@@ -21345,15 +21346,11 @@ impl ServerImpl {
                 }
             };
             match res {
-                Ok(()) => deleted_any = true,
-                Err((404, detail)) => not_found = Some(detail),
+                Ok(()) | Err((404, _)) => {}
                 Err(e) => return Err(e),
             }
         }
-        match not_found {
-            Some(detail) if !deleted_any => Err((404, detail)),
-            _ => Ok(()),
-        }
+        Ok(())
     }
 
     /// The per-item step of every `DELETE_PROCESS_INSTANCE` batch (#1948,
