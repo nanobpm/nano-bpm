@@ -31,6 +31,8 @@ const ALLOWED: &[&str] = &[
     // Background loops and bootstrap: no request, so no caller.
     "ServerImpl::spawn_identity_bootstrap",
     "ServerImpl::spawn_seed_broadcast",
+    // Non-Raft identity delivery pump (#2805): cluster work, no caller.
+    "ServerImpl::request_identity_sync",
     "ServerImpl::spawn_raft_bootstrap",
     "ServerImpl::spawn_leader_durable_recovery",
     "ServerImpl::spawn_pressure_gossip",

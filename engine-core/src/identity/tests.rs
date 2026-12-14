@@ -118,3 +118,41 @@ fn default_role_grant_sets_match_upstream_exactly() {
         ])
     );
 }
+
+/// #2805: a synced identity state decodes when it is buffered by an
+/// internally tagged envelope (the falcon `installDeployment` frame), where
+/// serde hands the JSON object keys of `authorizations` over as strings.
+/// Before the fix every non-Raft seed or sync carrying an authorization was
+/// refused by the receiving peer as a malformed frame.
+#[cfg(feature = "serde")]
+#[test]
+fn identity_state_decodes_inside_an_internally_tagged_envelope() {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(tag = "type")]
+    enum Envelope {
+        Install { records: Vec<IdentityRecord> },
+    }
+    let mut state = IdentityState::default();
+    state.authorizations.insert(
+        5,
+        Authorization {
+            key: 5,
+            owner_type: OwnerType::Role,
+            owner_id: "admin".into(),
+            resource_type: AuthorizationResourceType::ALL[0],
+            resource: ResourceMatcher::Any,
+            permissions: BTreeSet::new(),
+        },
+    );
+    let wire = serde_json::to_string(&Envelope::Install {
+        records: state.sync_records(),
+    })
+    .expect("encodes");
+    let Envelope::Install { records } = serde_json::from_str(&wire).expect("decodes");
+    match records.first() {
+        Some(IdentityRecord::Synced(decoded)) => {
+            assert_eq!(decoded.authorizations, state.authorizations)
+        }
+        other => panic!("expected a sync, got {other:?}"),
+    }
+}
