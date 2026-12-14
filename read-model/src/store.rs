@@ -1979,17 +1979,44 @@ fn legacy_copy_exists(
 /// legacy deletion queues instead. The one predicate every archive read
 /// shares, so the read filters cannot drift from the drain.
 fn archived_row_pending(
-    pending: &std::collections::HashSet<(Key, Key)>,
+    pending: &PendingRetractions,
     instance_key: Key,
     decision_evaluation_key: Key,
     element_instance_key: Key,
     root_decision_key: Key,
 ) -> bool {
-    pending.contains(&(instance_key, decision_evaluation_key))
+    (instance_key != 0 && pending.instances.contains(&instance_key))
+        || pending
+            .evaluations
+            .contains(&(instance_key, decision_evaluation_key))
         || (instance_key != 0
             && element_instance_key != 0
             && decision_evaluation_key == root_decision_key
-            && pending.contains(&(instance_key, element_instance_key)))
+            && pending
+                .evaluations
+                .contains(&(instance_key, element_instance_key)))
+}
+
+/// Everything queued in the archive-retraction outbox (#2478 review): the
+/// decision-evaluation retractions AND the whole-instance history
+/// retractions. Once a history deletion is accepted its archived rows are
+/// deleted history even while the drain is pending (Zeebe parity: reads
+/// never return them), so every archive read filters by both.
+#[derive(Default)]
+struct PendingRetractions {
+    evaluations: std::collections::HashSet<(Key, Key)>,
+    instances: std::collections::HashSet<Key>,
+}
+
+impl PendingRetractions {
+    fn load(conn: &Connection) -> rusqlite::Result<Self> {
+        Ok(Self {
+            evaluations: pending_archive_decision_retractions(conn)?
+                .into_iter()
+                .collect(),
+            instances: pending_archive_retractions(conn)?.into_iter().collect(),
+        })
+    }
 }
 
 /// Whether the live store holds process instance `instance_key` (standalone
@@ -4723,9 +4750,10 @@ impl ReadStore {
             self.active_count_snapshot
                 .store(n, std::sync::atomic::Ordering::Relaxed);
         }
-        if has_deletion
-            && let Err(e) = drain_archive_retractions(&conn, self.archive_path.as_deref())
-        {
+        // #2478 review: drained on EVERY export, not only one carrying a
+        // deletion, so a retraction whose drain failed is retried promptly
+        // (a no-op on an empty outbox) instead of waiting for a restart.
+        if let Err(e) = drain_archive_retractions(&conn, self.archive_path.as_deref()) {
             // The deletion is committed and queued; the outbox is drained again
             // before anything can restore archived history (open / reset /
             // archive replay), so this is retried, never lost.
@@ -6447,11 +6475,9 @@ impl ReadStore {
         if !archive_present(archive)? {
             return Ok(live);
         }
-        let pending: std::collections::HashSet<(Key, Key)> = {
+        let pending = {
             let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            pending_archive_decision_retractions(&conn)?
-                .into_iter()
-                .collect()
+            PendingRetractions::load(&conn)?
         };
         let live_instances: std::collections::HashSet<Key> =
             live.iter().map(|r| r.instance_key).collect();
@@ -6502,7 +6528,10 @@ impl ReadStore {
             _ => None,
         };
         if let Some(archive) = archive {
-            let pending = self.pending_decision_retraction_evaluations()?;
+            let pending = {
+                let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                PendingRetractions::load(&conn)?
+            };
             let conn =
                 Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             // Filter by the full (instance, evaluation) pair BEFORE collapsing
@@ -6533,6 +6562,7 @@ impl ReadStore {
 
     /// `(instance_key, decision_evaluation_key)` pairs queued in the
     /// archive-retraction outbox (#2478).
+    #[cfg(test)]
     fn pending_decision_retraction_evaluations(
         &self,
     ) -> rusqlite::Result<std::collections::HashSet<(Key, Key)>> {
@@ -18446,6 +18476,62 @@ mod decision_deletion_tests {
                 restored_rows(&store, 5, 80),
                 1,
                 "a legacy alias re-evaluated by a later modern event was retracted"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: a FAILED archive drain after a whole-instance history
+    /// deletion keeps the retraction queued; meanwhile neither archive-aware
+    /// lookup returns the instance's archived evaluations (a DRD batch skips
+    /// them instead of answering 404 per item), and the next export retries
+    /// the drain.
+    #[test]
+    fn failed_drain_of_an_instance_history_deletion_hides_its_evaluations() {
+        let dir = temp_dir("instance-failed-drain");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[&created, &evaluated_event(5, 100, 2), &completed])
+                .unwrap();
+            super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(true));
+            store
+                .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 5 }])
+                .unwrap();
+            let queued = || {
+                let conn = store.conn.lock().unwrap();
+                super::pending_archive_retractions(&conn).unwrap()
+            };
+            assert_eq!(queued(), vec![5], "retraction not kept pending");
+            assert!(
+                store
+                    .try_decision_instances_by_evaluation_key(100)
+                    .unwrap()
+                    .is_empty(),
+                "pending-retracted evaluation returned by lookup"
+            );
+            assert!(
+                store
+                    .try_decision_evaluation_keys_by_requirements(77)
+                    .unwrap()
+                    .is_empty(),
+                "pending-retracted evaluation listed for a DRD batch"
+            );
+            // Still failing: a later export keeps it queued, never drops it.
+            let [other, _] = instance(6);
+            store.export(&[&other]).unwrap();
+            assert_eq!(queued(), vec![5], "failed retry dropped the retraction");
+            super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(false));
+            let [other2, _] = instance(7);
+            store.export(&[&other2]).unwrap();
+            assert!(queued().is_empty(), "next export did not retry the drain");
+            assert!(
+                store
+                    .try_decision_instances_by_evaluation_key(100)
+                    .unwrap()
+                    .is_empty()
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
