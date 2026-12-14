@@ -87,6 +87,10 @@ use command::{
 use debug::Paused;
 pub use debug::{BreakCondition, DebugSession};
 use event_subprocess::sorted_referenced_vars;
+pub use fanout::{
+    ENTRY_OUTPUT_AMPLIFICATION, LEGACY_FANOUT_BYTE_BUDGET, MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
+    UNBOUNDED_FANOUT_BYTE_BUDGET,
+};
 pub use fanout_budget::MAX_FANOUT_PER_COMMAND;
 pub(crate) use incidents::IoMappingFailure;
 pub use jobs::LEASE_DIGEST_WORKER;
@@ -311,6 +315,17 @@ pub struct Engine {
     /// before the next, mirroring Zeebe's one-TRIGGER-command-per-timer
     /// processing. Per-command scratch: cleared by every `plan_command_at`.
     pending_timer_fires: VecDeque<PendingTimerFire>,
+    /// The byte-bounded `BroadcastSignal` chunk being delivered one
+    /// recipient at a time (#2584): the fixpoint loop admits its next
+    /// recipient at quiescence while the command's measured output is below
+    /// the budget. Per-command scratch: cleared by every `plan_command_at`.
+    pending_signal_delivery: Option<Box<fanout::PendingSignalDelivery>>,
+    /// Open conditional subscriptions grouped by instance, built lazily while a
+    /// byte-bounded signal chunk drains (r4908279999), so each recipient's
+    /// conditional re-evaluation visits only its own instance's subscriptions
+    /// plus any minted after the index (keys are monotonic), never all of them.
+    /// Per-command scratch: cleared by every `plan_command_at`.
+    conditional_index: Option<Box<timers_catch::ConditionalIndex>>,
     /// Instances whose due timers the NEXT `TriggerTimers` skips (they stay
     /// armed for a later tick). Set by a host that cannot safely fire them
     /// yet — e.g. part of the instance's call-activity tree is unreadable in
@@ -404,6 +419,14 @@ pub struct Engine {
     /// Test-only upper bound on [`Self::fanout_cap`] (#2578); `usize::MAX`
     /// in production. Host-local, never persisted.
     fanout_cap_ceiling: usize,
+    /// The emitted-bytes budget one fan-out chunk is sized under (#2584;
+    /// see [`fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND`]): a
+    /// `BroadcastSignal` chunk takes only as many recipients as their
+    /// payload copies fit, so a large payload broadcast to many catches is
+    /// split across journal frames instead of overflowing one. `u64::MAX`
+    /// (unbounded) for an entry a pre-#2584 leader wrote. Host-set per
+    /// command from the Raft entry, never persisted.
+    fanout_byte_budget: u64,
     /// Whether the next command runs the #632 ad-hoc tool-boundary semantics
     /// (`CLUSTER_VERSION` 8): an interrupting boundary on a tool takes over
     /// the tool's execution path (releasing the tool and re-driving the

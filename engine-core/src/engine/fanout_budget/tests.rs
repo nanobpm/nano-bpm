@@ -1,4 +1,4 @@
-use super::{plan_chunk, share_tick_budget, truncate, Chunk, TICK_SOURCES};
+use super::{admit_recipient, plan_chunk, share_tick_budget, truncate, Chunk, TICK_SOURCES};
 
 /// Reference: the chunk spelled out with iterator adaptors, over the same
 /// inputs, so the indexed kernel is pinned to the obvious definition.
@@ -181,4 +181,18 @@ fn oldest_source_picks_the_oldest_head() {
     assert_eq!(oldest_source([None, None, None, Some(u64::MAX)]), 3);
     assert_eq!(oldest_source([Some(5), None, Some(5), Some(5)]), 0);
     assert_eq!(oldest_source([None, Some(4), Some(2), Some(2)]), 2);
+}
+
+/// #2584: a chunk admits its first recipient unconditionally and every
+/// later one only while the measured bytes are below the budget.
+#[test]
+fn admit_recipient_progresses_and_stops_at_the_budget() {
+    for spent in [0u64, 1, 9, 10, 11, u64::MAX] {
+        for budget in [0u64, 10, u64::MAX] {
+            assert!(admit_recipient(spent, budget, 0));
+            for delivered in [1usize, 2, usize::MAX] {
+                assert_eq!(admit_recipient(spent, budget, delivered), spent < budget);
+            }
+        }
+    }
 }
