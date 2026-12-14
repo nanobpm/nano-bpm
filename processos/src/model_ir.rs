@@ -182,6 +182,7 @@ fn kind_keyword(kind: &ElementKind) -> &'static str {
         ElementKind::LinkIntermediateThrowEvent { .. } => "linkIntermediateThrowEvent",
         ElementKind::LinkIntermediateCatchEvent { .. } => "linkIntermediateCatchEvent",
         ElementKind::Task => "task",
+        ElementKind::ReceiveTask { .. } => "receiveTask",
         ElementKind::ScriptTask { .. } => "scriptTask",
         ElementKind::CallActivity { .. } => "callActivity",
         ElementKind::SignalIntermediateCatchEvent { .. } => "signalIntermediateCatchEvent",
@@ -309,6 +310,10 @@ fn render_kind_attrs(kind: &ElementKind, attrs: &mut Vec<String>) {
             attrs.push(format!("repeating {repeating}"));
         }
         ElementKind::MessageIntermediateCatchEvent {
+            message_name,
+            correlation_key,
+        }
+        | ElementKind::ReceiveTask {
             message_name,
             correlation_key,
         } => {
@@ -1495,6 +1500,10 @@ fn build_kind(keyword: &str, id: &str, attrs: &mut NodeAttrs) -> Result<ElementK
             }
         }
         "messageIntermediateCatchEvent" => ElementKind::MessageIntermediateCatchEvent {
+            message_name: attrs.require("message", id)?,
+            correlation_key: attrs.require("correlationKey", id)?,
+        },
+        "receiveTask" => ElementKind::ReceiveTask {
             message_name: attrs.require("message", id)?,
             correlation_key: attrs.require("correlationKey", id)?,
         },

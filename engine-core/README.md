@@ -496,7 +496,8 @@ ACTIVATING -> ACTIVATED -> COMPLETING -> COMPLETED --(take outgoing flow)--> ACT
 > that same subset (including `subProcess`, `boundaryEvent`/`errorEventDefinition`,
 > `boundaryEvent`/`escalationEventDefinition`, `intermediateThrowEvent`/`escalationEventDefinition`,
 > `intermediateCatchEvent`/`timerEventDefinition`, `messageEventDefinition`/
-> `zeebe:subscription` and `startEvent` message/timer definitions) via the
+> `zeebe:subscription`, `receiveTask` with a `messageRef` (a message wait, #2751)
+> and `startEvent` message/timer definitions) via the
 > [`bpmn`] module (`bpmn::parse_bpmn`), a tiny dependency-free scanner.
 > `zeebe:executionListeners` (`start`/`end`, ADR 0037) are parsed on tasks
 > (including `receiveTask`, which pushes onto the io_stack so its listener lands
