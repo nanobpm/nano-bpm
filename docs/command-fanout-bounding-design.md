@@ -115,7 +115,7 @@ therefore also sized by bytes:
   catch, event-based gateway outputs, literal mappings).
 - Rolling upgrade: a separate replicated mark `fanout_byte_bounds`, gated on
   `FEATURE_FANOUT_BYTE_BOUNDS` (`fanout-byte-bounds-v1`) and stamped
-  `CLUSTER_VERSION_FANOUT_BYTE_BOUNDS` (9). An unmarked entry applies with
+  `CLUSTER_VERSION_FANOUT_BYTE_BOUNDS` (10). An unmarked entry applies with
   an unbounded byte budget (`fanout_byte_budget_for`), as the previous release
   did.
 
