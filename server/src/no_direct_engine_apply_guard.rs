@@ -154,9 +154,15 @@ fn contains_call_token(line: &str, token: &str) -> bool {
     line.contains(&method) || line.contains(&ufcs)
 }
 
-#[test]
-fn no_direct_engine_apply_in_durable_mutation_handlers() {
-    let src = include_str!("main.rs");
+/// Every production (non-`#[cfg(test)]`-module) line of `src` matching
+/// `is_call` whose enclosing `Type::method` (or bare fn name) is not in
+/// `allowed`, as `(1-based line, key)`. Shared by the source-scan guards over
+/// `main.rs` (this one and `bare_spawn_caller_guard`, #2801).
+pub(super) fn offending_sites(
+    src: &str,
+    is_call: impl Fn(&str) -> bool,
+    allowed: &[&str],
+) -> Vec<(usize, String)> {
     let lines: Vec<&str> = src.lines().collect();
 
     // Mark every line that lives inside a top-level `#[cfg(test)]` module so
@@ -199,7 +205,7 @@ fn no_direct_engine_apply_in_durable_mutation_handlers() {
         // either receiver form — method (`.apply_command_at(`) or UFCS
         // (`Journal::apply_command_at(`) — so a durable handler cannot
         // bypass the guard by spelling the call without a leading dot.
-        if in_test[idx] || !is_direct_apply_call(line) {
+        if in_test[idx] || !is_call(line) {
             continue;
         }
         // Walk back to the nearest enclosing fn and the nearest enclosing
@@ -244,11 +250,16 @@ fn no_direct_engine_apply_in_durable_mutation_handlers() {
             (None, Some(f)) => f,
             _ => String::from("<unknown>"),
         };
-        if !ALLOWED.contains(&key.as_str()) {
+        if !allowed.contains(&key.as_str()) {
             offenders.push((idx + 1, key));
         }
     }
+    offenders
+}
 
+#[test]
+fn no_direct_engine_apply_in_durable_mutation_handlers() {
+    let offenders = offending_sites(include_str!("main.rs"), is_direct_apply_call, ALLOWED);
     assert!(
         offenders.is_empty(),
         "direct `apply_command_at`/`apply_command` in non-allowlisted production function(s): \

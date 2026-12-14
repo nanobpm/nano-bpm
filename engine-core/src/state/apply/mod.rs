@@ -40,9 +40,14 @@ fn clear_staged_install(state: &mut State) {
 /// state; the processor never mutates [`State`] directly.
 pub fn apply(state: &mut State, event: &Event) {
     match event {
-        Event::DeploymentCreated { .. }
-        | Event::ProcessDeployed { .. }
-        | Event::ProcessDefinitionSuspensionChanged { .. } => process::apply_process(state, event),
+        Event::ProcessDeployed { process, .. } => {
+            // #2751: one-way, a deleted definition stays in retained data.
+            state.receive_task_latched |= process.carries_receive_task();
+            process::apply_process(state, event)
+        }
+        Event::DeploymentCreated { .. } | Event::ProcessDefinitionSuspensionChanged { .. } => {
+            process::apply_process(state, event)
+        }
         Event::ResourceDeleted { .. } => resource::apply_resource_deleted(state, event),
         Event::FanoutContinuationRecorded {
             key, continuation, ..
@@ -124,7 +129,14 @@ pub fn apply(state: &mut State, event: &Event) {
             // unit commits, so the policy fence latches from staging.
             state.enforcement_policy_latched |=
                 records.iter().any(Event::carries_enforcement_policy);
+            // #2751: a staged receive-task definition sits in every snapshot
+            // before its unit commits, so the latch sets from staging.
+            state.receive_task_latched |= records.iter().any(Event::carries_receive_task);
             for record in records {
+                // #2750: sticky, so a replacement unit clearing the buffer
+                // never drops a whole record's model-shape requirement from
+                // a snapshot that captured it.
+                state.latch_model_capabilities(record);
                 state.staged_deployment_install_bytes = state
                     .staged_deployment_install_bytes
                     .saturating_add(record.install_record_frame_bytes());
@@ -140,8 +152,14 @@ pub fn apply(state: &mut State, event: &Event) {
             seq,
             bytes,
             identity,
+            model_capabilities,
         } => {
             state.staged_identity_ever_used |= *identity;
+            // #2750: sticky, so a restart mid-fragment (or a snapshot
+            // retained across it) keeps the model-shape peer requirement.
+            state
+                .model_capabilities_ever_used
+                .extend(model_capabilities.iter().cloned());
             state.staged_deployment_install_unit = *unit;
             state.staged_deployment_install_marked = true;
             state.staged_deployment_install_marker_ever_used = true;

@@ -1,5 +1,6 @@
 import { FalconClient, CommandError, ConnectionClosedError } from './falconClient.js';
 import { detectNanobpm } from './detect.js';
+import type { TenantFilter } from './frames.js';
 
 /**
  * Opaque receipt returned by job action methods. Identical in value to the
@@ -80,6 +81,13 @@ export interface StreamingJobWorkerOptions {
   worker?: string;
   /** Restrict fetched variables to these names. */
   fetchVariables?: string[];
+  /**
+   * Tenants whose jobs this worker receives (REST `tenantIds`). Forwarded
+   * on both transports; omitted/empty means the default tenant.
+   */
+  tenantIds?: string[];
+  /** Tenant-scoping strategy (REST `tenantFilter`, default `'PROVIDED'`). */
+  tenantFilter?: TenantFilter;
   /** Headers for the WebSocket upgrade (e.g. `Authorization`). */
   headers?: Record<string, string>;
   /**
@@ -154,6 +162,8 @@ export async function createStreamingJobWorker(
       jobTimeoutMs: options.jobTimeoutMs,
       workerName: options.worker,
       fetchVariables: options.fetchVariables,
+      tenantIds: options.tenantIds,
+      tenantFilter: options.tenantFilter,
       autoStart: options.autoStart ?? true,
     }),
   );
@@ -217,6 +227,8 @@ export class StreamingJobWorker implements JobWorkerHandle {
       worker: this.options.worker ?? null,
       timeout: this.options.jobTimeoutMs ?? 60_000,
       fetchVariable: this.options.fetchVariables ?? null,
+      tenantIds: this.options.tenantIds ?? null,
+      tenantFilter: this.options.tenantFilter ?? null,
     });
   }
 

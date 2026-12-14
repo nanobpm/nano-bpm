@@ -866,11 +866,30 @@ fn range_contains(ranges: &[(u64, u64)], k: u64) -> bool {
 
 /// Bounds the read model's instance-history deletion tombstones (#1783) by
 /// the archive's retention: drops every tombstone whose key no retained
-/// segment under `dir` can hold. Returns how many were dropped; `Ok(0)` and
-/// nothing dropped when the retained ranges cannot be decided. A tombstone
+/// segment under `dir` can hold. Returns how many were dropped; `Ok(Some(0))`
+/// and nothing dropped when the retained ranges cannot be decided. A tombstone
 /// younger than `min_age_ms` is kept regardless (see
 /// [`TOMBSTONE_GRACE_MS`]).
+///
+/// `Ok(None)`: deferred, nothing dropped, because an archive append to `dir`
+/// is still in flight (#2716). Such an append may have captured a record
+/// before its deletion and can still make it manifest-listed after its caller
+/// timed out; reclaiming the tombstone first would make the deleted history
+/// readable again. The whole sweep runs under
+/// [`crate::history_archive::exclusive_sweep`], so no capture can register
+/// between the in-flight check and the reclamation: a capture that starts
+/// after the sweep sees every tombstone the sweep kept, and none it dropped
+/// can be re-exposed by an append it never overlapped.
 pub fn sweep_instance_history_tombstones(
+    model: &crate::readstore::ReadModel,
+    dir: &Path,
+    min_age_ms: u64,
+) -> rusqlite::Result<Option<usize>> {
+    crate::history_archive::exclusive_sweep(dir, || sweep_unguarded(model, dir, min_age_ms))
+        .transpose()
+}
+
+fn sweep_unguarded(
     model: &crate::readstore::ReadModel,
     dir: &Path,
     min_age_ms: u64,
@@ -1556,13 +1575,13 @@ mod tests {
         let deleted = |k| shard.try_is_instance_history_deleted(k).unwrap();
         assert_eq!(
             sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
-            1
+            Some(1)
         );
         assert!(deleted(10) && deleted(20) && !deleted(99));
         // Within the grace period nothing is dropped.
         assert_eq!(
             sweep_instance_history_tombstones(&model, d.path(), TOMBSTONE_GRACE_MS).unwrap(),
-            0
+            Some(0)
         );
         // Retention removes the segment holding 20..=21.
         let seg20 = std::fs::read_dir(d.path())
@@ -1579,7 +1598,7 @@ mod tests {
         std::fs::remove_file(seg20).unwrap();
         assert_eq!(
             sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
-            1
+            Some(1)
         );
         assert!(deleted(10) && !deleted(20));
         // A partition whose manifest is gone: undecidable, nothing dropped.
@@ -1587,8 +1606,149 @@ mod tests {
         assert_eq!(retained_key_ranges(d.path()), None);
         assert_eq!(
             sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
-            0
+            Some(0)
         );
         assert!(deleted(10));
+    }
+
+    /// #2716: an archive append that timed out but is still running may yet
+    /// make a deleted record manifest-listed, so the sweep keeps every
+    /// tombstone for that directory until the append has finished.
+    #[test]
+    fn tombstone_sweep_waits_for_in_flight_archive_appends() {
+        use std::sync::{Arc, Mutex};
+
+        use nanobpmn_engine_core::Event;
+
+        use crate::history_archive::{BoundedArchive, in_flight_appends};
+        let d = tmp();
+        seeded(d.path());
+        let model = crate::readstore::ReadModel::single_in_memory();
+        let shard = model.shards().remove(0).1;
+        shard
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 99 }])
+            .unwrap();
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let g = gate.clone();
+        let mut archive = BoundedArchive::spawn_tracked(
+            Box::new(move |_: &[String]| {
+                drop(g.lock().unwrap());
+                Ok(())
+            }),
+            Duration::from_millis(50),
+            Some(d.path()),
+        )
+        .unwrap();
+        let err = archive.append(&["{}".to_string()]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(in_flight_appends(d.path()), 1);
+        assert_eq!(
+            sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
+            None
+        );
+        assert!(shard.try_is_instance_history_deleted(99).unwrap());
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while in_flight_appends(d.path()) > 0 {
+            assert!(Instant::now() < deadline, "append never finished");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
+            Some(1)
+        );
+        assert!(!shard.try_is_instance_history_deleted(99).unwrap());
+    }
+
+    /// #2716: a capture or append attempted while a sweep is running is
+    /// refused at once (never waits), so it can neither overlap the
+    /// reclamation nor stall the pruner's WAL checkpoint behind a stuck sweep.
+    #[test]
+    fn capture_started_mid_sweep_is_refused_without_blocking() {
+        use std::sync::mpsc;
+
+        use crate::history_archive::{BoundedArchive, exclusive_sweep, in_flight_appends};
+        let d = tmp();
+        let path = d.path().to_path_buf();
+        let (in_sweep, sweep_entered) = mpsc::channel();
+        let (finish, finish_rx) = mpsc::channel::<()>();
+        let sweeper = std::thread::spawn(move || {
+            exclusive_sweep(&path, || {
+                in_sweep.send(()).unwrap();
+                finish_rx.recv().unwrap();
+            })
+        });
+        sweep_entered.recv().unwrap();
+        let archive = BoundedArchive::spawn_tracked(
+            Box::new(|_: &[String]| Ok(())),
+            Duration::from_secs(5),
+            Some(d.path()),
+        )
+        .unwrap();
+        let (captured, captured_rx) = mpsc::channel();
+        // Refused at once, never waited for: a sweep stuck on a stalled
+        // archive mount must not stall the pruner's WAL checkpoint.
+        let capturer = std::thread::spawn(move || {
+            let mut archive = archive;
+            let refused = archive.begin_capture().map(|_| ()).map_err(|e| e.kind());
+            let appended = archive.append(&["x".to_string()]).map_err(|e| e.kind());
+            captured.send((refused, appended)).unwrap();
+            archive
+        });
+        let (refused, appended) = captured_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("capture admission blocked while the sweep held the directory");
+        assert_eq!(refused, Err(std::io::ErrorKind::WouldBlock));
+        assert_eq!(appended, Err(std::io::ErrorKind::WouldBlock));
+        assert_eq!(in_flight_appends(d.path()), 0);
+        finish.send(()).unwrap();
+        assert_eq!(sweeper.join().unwrap(), Some(()));
+        let archive = capturer.join().unwrap();
+        assert!(archive.begin_capture().unwrap().is_some());
+    }
+
+    /// #2716: the window between capturing records and handing them to the
+    /// archive worker is covered too — a capture guard taken before capture
+    /// blocks the sweep until the pass releases it.
+    #[test]
+    fn tombstone_sweep_waits_for_an_open_capture_window() {
+        use nanobpmn_engine_core::Event;
+
+        use crate::history_archive::{BoundedArchive, in_flight_appends};
+        let d = tmp();
+        seeded(d.path());
+        let model = crate::readstore::ReadModel::single_in_memory();
+        let shard = model.shards().remove(0).1;
+        shard
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 99 }])
+            .unwrap();
+        let archive = BoundedArchive::spawn_tracked(
+            Box::new(|_: &[String]| Ok(())),
+            Duration::from_secs(5),
+            Some(d.path()),
+        )
+        .unwrap();
+        let capture = archive.begin_capture().unwrap();
+        assert!(capture.is_some());
+        assert_eq!(in_flight_appends(d.path()), 1);
+        assert_eq!(
+            sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
+            None
+        );
+        assert!(shard.try_is_instance_history_deleted(99).unwrap());
+        drop(capture);
+        assert_eq!(in_flight_appends(d.path()), 0);
+        assert_eq!(
+            sweep_instance_history_tombstones(&model, d.path(), 0).unwrap(),
+            Some(1)
+        );
+        assert!(
+            BoundedArchive::spawn(Box::new(|_: &[String]| Ok(())), Duration::from_secs(1))
+                .unwrap()
+                .begin_capture()
+                .unwrap()
+                .is_none()
+        );
     }
 }

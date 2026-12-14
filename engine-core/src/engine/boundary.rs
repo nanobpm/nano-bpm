@@ -188,10 +188,11 @@ pub(super) fn conditional_cancel_event(
         element_id: s.element_id.clone(),
     }
 }
-pub(super) fn user_task_cancel_event(t: &state::UserTask, instance_key: Key) -> Event {
+pub(super) fn user_task_cancel_event(t: &state::UserTask, instance_key: Key, now: u64) -> Event {
     Event::UserTaskCanceled {
         user_task_key: t.key,
         instance_key,
+        canceled_at: now,
     }
 }
 
@@ -1324,6 +1325,7 @@ impl Engine {
             .map(|t| Event::UserTaskCanceled {
                 user_task_key: t.key,
                 instance_key: t.instance_key,
+                canceled_at: self.now,
             })
             .collect()
     }
@@ -1937,7 +1939,14 @@ impl Engine {
                     repetitions: None,
                 }]
             }
+            // A message receive task (#2751) waits exactly like a message
+            // catch event: same subscription, same `IntermediateCatch` kind
+            // (correlating completes the task itself).
             ElementKind::MessageIntermediateCatchEvent {
+                message_name,
+                correlation_key,
+            }
+            | ElementKind::ReceiveTask {
                 message_name,
                 correlation_key,
             } => {
@@ -2187,6 +2196,13 @@ impl Engine {
                 },
             );
         }
+        // Withdraw the interrupted element's OWN message subscription — a
+        // message receive task (#2751) waits on one, keyed to itself — so a
+        // later message cannot correlate to the terminated task. An element
+        // that holds none yields nothing.
+        for ev in self.cancel_own_message_subscriptions_on(element_instance_key) {
+            self.emit(log, ev);
+        }
         // Cancel a resting user task on the interrupted element (#1535, Zeebe
         // parity: `USER_TASK CANCELED` precedes the task's TERMINATED). The
         // token removal alone leaves the task `Created` — still listed,
@@ -2297,6 +2313,34 @@ impl Engine {
                         state::MessageSubscriptionKind::InterruptingBoundary { .. }
                             | state::MessageSubscriptionKind::NonInterruptingBoundary { .. }
                     )
+            })
+            .collect();
+        subs.sort_by_key(|s| s.key);
+        subs.into_iter()
+            .map(Self::disarm_subscription_event)
+            .collect()
+    }
+
+    /// Cancels the open `IntermediateCatch` message subscription(s) owned by
+    /// `element_instance_key` itself (a message receive task's wait, #2751),
+    /// returning the disarm events. The boundary subscriptions on the same
+    /// key are left to [`Self::cancel_boundary_message_subscriptions_on`].
+    pub(crate) fn cancel_own_message_subscriptions_on(
+        &self,
+        element_instance_key: Key,
+    ) -> Vec<Event> {
+        let mut subs: Vec<&state::MessageSubscription> = self
+            .state
+            .message_subscriptions
+            .values()
+            .filter(|s| {
+                s.element_instance_key == element_instance_key
+                    && matches!(
+                        s.state,
+                        state::MessageSubscriptionState::Open
+                            | state::MessageSubscriptionState::Opening
+                    )
+                    && s.kind == state::MessageSubscriptionKind::IntermediateCatch
             })
             .collect();
         subs.sort_by_key(|s| s.key);
@@ -2530,6 +2574,7 @@ impl Engine {
                 Event::UserTaskCanceled {
                     user_task_key,
                     instance_key,
+                    canceled_at: self.now,
                 },
             );
         }

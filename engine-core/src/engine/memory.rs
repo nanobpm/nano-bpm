@@ -724,19 +724,30 @@ impl Engine {
     /// would let an async resumption read the empty placeholder variables, so
     /// they are kept resident.
     pub fn spillable_instances(&self, limit: usize) -> Vec<Key> {
+        self.spillable_instances_from(Key::MIN, limit)
+    }
+
+    /// [`spillable_instances`](Engine::spillable_instances) restricted to keys
+    /// `>= from`. Lets a host continue a chunked shed (#2879) where the previous
+    /// chunk stopped instead of re-walking the already-spilled oldest prefix.
+    pub fn spillable_instances_from(&self, from: Key, limit: usize) -> Vec<Key> {
         if limit == 0 {
             return Vec::new();
         }
         let guarded = self.instances_with_async_token();
-        let mut candidates: Vec<Key> = self
-            .state
-            .instances
-            .iter()
-            .filter(|(key, i)| self.is_spillable(key, i, &guarded))
-            .map(|(key, _)| *key)
-            .collect();
-        candidates.sort_unstable();
-        candidates.truncate(limit);
+        // `instances` is a BTreeMap keyed by monotonic `Key`, so iteration is
+        // already oldest-first: stop at `limit` instead of collecting and sorting
+        // every candidate (#2879: that full collect+sort was part of the
+        // backstop's synchronous shed stall at a deep backlog).
+        let mut candidates: Vec<Key> = Vec::with_capacity(limit.min(self.state.instances.len()));
+        for (key, instance) in self.state.instances.range(from..) {
+            if candidates.len() >= limit {
+                break;
+            }
+            if self.is_spillable(key, instance, &guarded) {
+                candidates.push(*key);
+            }
+        }
         candidates
     }
 
@@ -1352,6 +1363,17 @@ impl State {
     /// since the policy only rolls forward.
     pub fn enforcement_policy_required(&self) -> bool {
         self.enforcement_policy_latched || !self.identity.enforcement.is_off()
+    }
+
+    /// Whether this state depends on `receive-task-v1` (#2751): the sticky
+    /// latch, or a deployed definition holding a receive task (covers a state
+    /// restored from a snapshot written before the latch existed). One-way.
+    pub fn receive_task_required(&self) -> bool {
+        self.receive_task_latched
+            || self
+                .processes
+                .values()
+                .any(|p| p.definition.carries_receive_task())
     }
 }
 

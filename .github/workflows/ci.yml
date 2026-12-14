@@ -49,8 +49,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # PR runs get one group per run (#2768): a duplicate run on the same head
+  # (e.g. `opened` then `ready_for_review`) never cancels the first, running or
+  # pending (GitHub keeps only one pending run per group and replaces it), so no
+  # CANCELLED check stays on the PR to block the merge.
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}-{1}', github.event.pull_request.number, github.run_id) || format('ci-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name != 'pull_request' }}
 
 jobs:
   # Cheap change-detection so the expensive per-crate jobs only run when their
@@ -625,6 +629,8 @@ jobs:
         run: node --test scripts/cargo-build-dir-layout.test.mjs
       - name: Codegen postprocess fails closed on infallible FromStr
         run: node --test scripts/postprocess-infallible.test.mjs
+      - name: Codegen postprocess removes the input XSS guard (#2918)
+        run: node --test scripts/postprocess-xss.test.mjs
       - name: Every Linux Rust job provisions mold (#1964)
         # .cargo/config.toml forces -fuse-ld=mold on x86_64-linux; a job that
         # installs Rust without mold dies with `cannot find 'ld'` (zeebe-fuzz).
@@ -1132,8 +1138,8 @@ jobs:
         # The tests above build offline (NANO_CODER_DOCS_OFFLINE=1, fixture
         # docs). This is the same live fetch pages.yml deploys with: CI=true
         # makes a failed fetch of nano-coder's latest release docs/ fatal.
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # No GITHUB_TOKEN: the fetch uses no REST API (web redirect + codeload),
+        # so it never draws on the installation's shared core quota (#3035).
         run: node website/build.mjs
       - name: Fail if the console landscape/videos artifacts are stale
         # website/build.mjs also renders the shared landscape table into
@@ -1158,8 +1164,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/site-build
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Every demo scenario runs to completion (#2689)
         # site-build installed website/demo's deps; this drives each scripted
         # scenario headless on the real wasm engine, so a script that no longer

@@ -131,6 +131,9 @@ function capture (root, log) {
     env: { ...process.env, NANO_TRACES_CAPTURE_DIR: root }
   })
   fs.writeFileSync(log, r.out)
+  // Exit 3 = capture.sh's NANO_TRACES_OFFLINE cache miss (#2693): an infra
+  // state with its own message, not a Zeebe capture failure.
+  if (r.code === 3) throw new Error(r.out.trim())
   if (r.code !== 0) {
     const last = [...r.out.matchAll(/^capture (\S+)$/gm)].pop()
     throw runnerFailure(`Zeebe capture failed${last ? ` on ${last[1]}` : ''} (a generated case Zeebe rejects is a generator defect)`, log, r.out)

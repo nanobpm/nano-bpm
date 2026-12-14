@@ -13,7 +13,9 @@
 //!
 //! ## Supported subset
 //!
-//! * `process` (one or more per file) with its `id`.
+//! * `process` (one or more per file) with its `id`; a process marked
+//!   `isExecutable="false"` is skipped, and a file with no executable process
+//!   is rejected (Zeebe parity, #2771).
 //! * Flow nodes: `startEvent`, `endEvent` (plain none end; with a nested
 //!   `terminateEventDefinition` — a terminate end that kills the remaining
 //!   tokens in its enclosing scope; or with a nested `errorEventDefinition`
@@ -24,8 +26,11 @@
 //!   pass-through), `serviceTask`, `sendTask` (a job-based service task — its
 //!   throwing cousin of `receiveTask`; a message `intermediateThrowEvent` /
 //!   `endEvent` carrying a `zeebe:taskDefinition` is the same job worker),
-//!   `userTask`, `exclusiveGateway`,
-//!   `parallelGateway`, `inclusiveGateway`, `eventBasedGateway`.
+//!   `userTask`, `receiveTask` (with a `messageRef`: a message wait — an
+//!   activity that subscribes like a message catch event and completes when
+//!   the message correlates, #2751; without one, an inert pass-through),
+//!   `exclusiveGateway`, `parallelGateway`, `inclusiveGateway`,
+//!   `eventBasedGateway`.
 //! * `subProcess` (embedded): its nested flow nodes/flows are scoped to it, and
 //!   a `boundaryEvent` with an `errorEventDefinition` attached to it becomes an
 //!   interrupting error boundary on the sub-process.
@@ -162,6 +167,7 @@ use crate::xml::{attr, local_name, tokenize, Token};
 
 mod build;
 mod expr_depth;
+mod ns_scope;
 mod walk;
 /// Re-exported from [`walk`] so [`parse_bpmn`] and the parser tests keep
 /// calling the streaming parse entry unqualified after the split (#1207).
@@ -271,7 +277,10 @@ fn is_ignorable_tag(tag: &str) -> bool {
 
 /// Parses BPMN 2.0 XML into the executable [`ProcessDefinition`]s it contains.
 ///
-/// Returns one definition per `<process>` element, in document order.
+/// Returns one definition per executable `<process>` element, in document
+/// order. A process marked `isExecutable="false"` is skipped (Zeebe parity,
+/// #2771); a document with no executable process is rejected with
+/// [`ParseError::NoProcess`].
 ///
 /// ```
 /// use nanobpmn_engine_core::bpmn::parse_bpmn;

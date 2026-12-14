@@ -205,7 +205,7 @@ pub(crate) fn parse_with_captures(
     // to its namespace URI. Only BPMN-namespace `*EventDefinition` children
     // count as event definitions (#2710): a `zeebe:`/`camunda:`/custom element
     // with a matching local name is foreign metadata.
-    let mut ns_stack: Vec<Vec<(String, String)>> = Vec::new();
+    let mut ns_stack = super::ns_scope::NsScopes::default();
 
     for token in &tokens {
         match token {
@@ -234,6 +234,11 @@ pub(crate) fn parse_with_captures(
                 if ignored_depth > 0
                     || foreign_def
                     || (!expr_open && matches!(local_name(name), "documentation" | "BPMNDiagram"))
+                    // A non-executable process is skipped whole, before any of
+                    // its children are dispatched or validated (Zeebe parity,
+                    // #2771); a resource left with no executable process is
+                    // then rejected as `NoProcess`.
+                    || (local_name(name) == "process" && crate::xml::attr_is_xsd_false(attrs, "isExecutable"))
                 {
                     if !*self_closing {
                         ignored_depth += 1;
@@ -1308,8 +1313,21 @@ pub(crate) fn parse_with_captures(
                             // gate — otherwise its listeners would fall through to
                             // `io_stack.last()` and be dropped at process root or
                             // hoisted onto the enclosing sub-process (#1197).
+                            //
+                            // A receive task WITH a `messageRef` executes as a
+                            // message wait (#2751): `NodeKind::Receive`, built
+                            // into `ElementKind::ReceiveTask`.
                             "receiveTask" => {
-                                let idx = acc.add_node(attrs, NodeKind::IntermediateThrow);
+                                let message_ref = attr(attrs, "messageRef").map(str::to_string);
+                                let kind = if message_ref.is_some() {
+                                    NodeKind::Receive
+                                } else {
+                                    NodeKind::IntermediateThrow
+                                };
+                                let idx = acc.add_node(attrs, kind);
+                                if let Some(i) = idx {
+                                    acc.nodes[i].message_ref = message_ref;
+                                }
                                 if !self_closing {
                                     cur_plain_task = idx;
                                     if let Some(i) = idx {
@@ -1968,6 +1986,8 @@ pub(crate) fn parse_with_captures(
             }
             Token::End { name } => match local_name(name) {
                 "process" => {
+                    // Non-executable processes never reach here: their whole
+                    // subtree is ignored at the start tag (#2771).
                     if let Some(acc) = current.take() {
                         processes.push(acc);
                     }
@@ -2363,10 +2383,14 @@ const BPMN_MODEL_NS: &str = "http://www.omg.org/spec/BPMN/20100524/MODEL";
 
 /// Whether the element `name` (`prefix:local` or `local`) is in the BPMN model
 /// namespace, resolving its prefix against the element's own bindings and then
-/// the open ancestors' (innermost first). An unbound prefix is treated as BPMN,
+/// the in-scope ancestor bindings (one map lookup, #2794). An unbound prefix is treated as BPMN,
 /// keeping the parser lenient for namespace-less fragments; a prefix bound to
 /// any other URI is foreign.
-fn is_bpmn_element(name: &str, own: &[(String, String)], scopes: &[Vec<(String, String)>]) -> bool {
+fn is_bpmn_element(
+    name: &str,
+    own: &[(String, String)],
+    scopes: &super::ns_scope::NsScopes,
+) -> bool {
     let prefix = match name.split_once(':') {
         Some((p, _)) => p,
         None => "",
@@ -2381,7 +2405,7 @@ fn is_bpmn_element(name: &str, own: &[(String, String)], scopes: &[Vec<(String, 
     }
     let uri: Option<&str> = match lookup(own, prefix) {
         Some(u) => Some(u),
-        None => scopes.iter().rev().find_map(|b| lookup(b, prefix)),
+        None => scopes.resolve(prefix),
     };
     match uri {
         Some(uri) => uri == BPMN_MODEL_NS,

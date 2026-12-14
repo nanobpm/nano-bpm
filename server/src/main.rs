@@ -20,10 +20,13 @@ mod identity_init;
 // that render the data stay feature-gated (issue #1294).
 mod consumers;
 mod deploy_leader_probe;
+mod documents;
 mod error_parity;
 mod falcon;
 #[cfg(test)]
 mod falcon_rest_field_guard;
+#[cfg(test)]
+mod free_text_input_tests;
 mod mcp;
 #[cfg(test)]
 mod optional_body_guard;
@@ -1384,6 +1387,10 @@ enum CorrelateError {
     /// A matching subscription open is still pending past the publication-gate
     /// deadline (#1604): retryable 503, never an unmatched apply.
     SubscriptionOpenPending,
+    /// A partition (local or a peer) definitely REJECTED the publication
+    /// before anything applied (#2609): its 4xx status and detail. Answered
+    /// with that rejection, never as an unknown outcome or a retryable 503.
+    Rejected(u16, String),
 }
 
 /// The Zeebe message-buffering options of one publication (#1874, #1943):
@@ -1517,6 +1524,7 @@ impl std::fmt::Display for CorrelateError {
             Self::SubscriptionOpenPending => f.write_str(
                 "a matching subscription open is still being routed; retry the publication",
             ),
+            Self::Rejected(_, detail) => f.write_str(detail),
         }
     }
 }
@@ -5011,7 +5019,9 @@ fn redeliver_boot_tail_windowed(
         let n = window.min(tail.len());
         // Take the next window in log order and release it from the tail.
         let batch: Vec<Event> = tail.drain(..n).collect();
-        tail.shrink_to(tail.len().saturating_mul(2));
+        if let Some(target) = boot_tail_shrink_target(tail.len(), tail.capacity()) {
+            tail.shrink_to(target);
+        }
         let refs: Vec<&Event> = batch.iter().collect();
         let outcome = retry_until_ok(
             || sink.export(&refs),
@@ -5032,6 +5042,23 @@ fn redeliver_boot_tail_windowed(
         total.terminal_keys.extend(outcome.terminal_keys);
     }
     total
+}
+
+/// Shrink policy for the draining boot tail (#2756). Shrinking to `2 * len`
+/// on every window reallocated and copied the whole remaining suffix each
+/// time (capacity `2 * old_len` always exceeds `2 * new_len`), making
+/// redelivery of a large tail quadratic in copies. Instead shrink only once
+/// the live length falls to a quarter of the capacity, halving it: each
+/// shrink copies at most a quarter of the previous buffer, so the total copy
+/// work over the whole drain is bounded by the tail length while freed
+/// memory is still returned geometrically.
+fn boot_tail_shrink_target(len: usize, capacity: usize) -> Option<usize> {
+    if len <= capacity / 4 {
+        let target = len.saturating_mul(2);
+        (target < capacity).then_some(target)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -5644,6 +5671,19 @@ fn spawn_adaptive_pruner(
                     Some(a) => {
                         // Bounded (#2304): a hung target times out instead of
                         // stalling this thread, which also reclaims the WAL below.
+                        // Registered before capture (#2716): the sweep must not
+                        // reclaim tombstones between capture and the append's own
+                        // in-flight registration.
+                        // Nonblocking: while a tombstone sweep holds the
+                        // archive directory, skip this pass (never capture
+                        // unregistered) but still reclaim the WAL.
+                        let _capture = match a.begin_capture() {
+                            Ok(g) => g,
+                            Err(_) => {
+                                store.maybe_checkpoint_wal(&conn);
+                                continue;
+                            }
+                        };
                         let mut hook = |lines: &[String]| a.append(lines);
                         store.adaptive_prune_once(
                             &mut conn,
@@ -5908,6 +5948,13 @@ const DEPLOY_INVALID: &str = "Invalid deployment";
 /// Title of a deployment partition 0's Raft leader could not take (503,
 /// retryable — #2224).
 const DEPLOY_PARTITION_UNAVAILABLE: &str = "Deployment partition unavailable";
+/// Title of a receive-task deployment refused while a peer does not advertise
+/// `receive-task-v1` (503, retryable — #2751).
+const DEPLOY_RECEIVE_TASK_UNAVAILABLE: &str = "Receive task unavailable";
+
+/// Title of a deployment carrying a model shape a peer does not support yet
+/// (503, retryable once the rolling upgrade completes — #2750).
+const DEPLOY_MODEL_CAPABILITY_UNAVAILABLE: &str = "Deployment model capability unavailable";
 
 /// Default cap on queued + running deploy owners (#1932).
 const DEFAULT_DEPLOY_OWNER_CAP: usize = 64;
@@ -5915,7 +5962,11 @@ const DEFAULT_DEPLOY_OWNER_CAP: usize = 64;
 /// HTTP status for a local deploy error title: owner saturation is a
 /// retryable 503, every other local deploy failure is a client 400.
 fn deploy_error_status(title: &str) -> u16 {
-    if title == DEPLOY_OWNERS_SATURATED || title == DEPLOY_PARTITION_UNAVAILABLE {
+    if title == DEPLOY_OWNERS_SATURATED
+        || title == DEPLOY_PARTITION_UNAVAILABLE
+        || title == DEPLOY_RECEIVE_TASK_UNAVAILABLE
+        || title == DEPLOY_MODEL_CAPABILITY_UNAVAILABLE
+    {
         503
     } else {
         400
@@ -7771,8 +7822,14 @@ fn spawn_tombstone_sweeper(store: Arc<ReadModel>, dir: PathBuf) {
                     &dir,
                     nano_server_storage::history_cold::TOMBSTONE_GRACE_MS,
                 ) {
-                    Ok(0) => {}
-                    Ok(n) => tracing::info!(
+                    // Deferred (#2716): an archive append is still in flight;
+                    // retry soon rather than skipping a whole interval.
+                    Ok(None) => {
+                        std::thread::sleep(std::time::Duration::from_secs(60));
+                        continue;
+                    }
+                    Ok(Some(0)) => {}
+                    Ok(Some(n)) => tracing::info!(
                         dropped = n,
                         "dropped instance-history tombstones no archive segment still covers"
                     ),
@@ -12025,7 +12082,7 @@ impl ServerImpl {
         // carries it, so even a first-attempt delivery that applies late is
         // checked against the ORIGINAL window, never one restarted there.
         let buffered_deadline = std::sync::Mutex::new(buffering.deadline);
-        let (events, applied, failed) =
+        let (events, applied, failed, rejected) =
             apply_publish_targets(targets, message_key, |target, key| {
                 let command = Command::CorrelateMessage {
                     message_name: name.to_string(),
@@ -12085,6 +12142,7 @@ impl ServerImpl {
             duplicate_of,
             retry_mismatch,
             resumed_key: None,
+            rejected,
         }
     }
 
@@ -12178,6 +12236,7 @@ impl ServerImpl {
             applied: outcome.applied,
             failed: outcome.failed,
             resumed_key: outcome.resumed_key,
+            rejected: outcome.rejected,
         })
     }
 
@@ -12486,6 +12545,11 @@ impl ServerImpl {
                         "message dedup pre-flight to node {node}: status {}, not applied",
                         res.status
                     );
+                    if is_definite_rejection(res.status) {
+                        // A definite refusal applied nothing (#2609): answer
+                        // it, never an "unknown" / retryable outcome.
+                        return Err(peer_publish_rejection(res.status, body));
+                    }
                     if res.status != 200 {
                         // Not provably a no-op: fail closed with a retryable
                         // error rather than applying partition 0 ahead of an
@@ -12529,6 +12593,10 @@ impl ServerImpl {
                         resume_remaining = Some((remaining_ttl, deadline));
                     }
                     Err(e) => return Err(e.into()),
+                    Ok(LocalPublish {
+                        rejected: Some((status, detail)),
+                        ..
+                    }) => return Err(CorrelateError::Rejected(status, detail)),
                     Ok(local) => {
                         if local.failed || (local.message_key.is_none() && local.instance.is_none())
                         {
@@ -12586,6 +12654,16 @@ impl ServerImpl {
                 // failed apply is indeterminate even though this node stays
                 // its writer (#1943 review).
                 completed.extend(local.applied.iter().copied());
+                // A definite rejection with nothing delivered anywhere is the
+                // publication's answer (#2609). After a pre-flight already
+                // delivered the hash partition it is a partial delivery,
+                // which stays the ambiguous failure it always was.
+                let partial_rejection = match local.rejected {
+                    Some((status, detail)) if completed.is_empty() => {
+                        return Err(CorrelateError::Rejected(status, detail));
+                    }
+                    rejected => rejected.is_some(),
+                };
                 if local.resumed_key.is_some() {
                     // The hash partition already held this publication.
                     completed.insert(hash_partition);
@@ -12593,7 +12671,7 @@ impl ServerImpl {
                 (
                     local.message_key.or(local.resumed_key),
                     local.instance,
-                    local.failed,
+                    local.failed || partial_rejection,
                 )
             };
         let mut message_key = pre_key.or(local_key);
@@ -12790,6 +12868,21 @@ impl ServerImpl {
                                     }
                                 }
                             }
+                            // A definite refusal while nothing was delivered
+                            // anywhere (#2609): the publication applied
+                            // nowhere, so answer the rejection rather than an
+                            // ambiguous outcome.
+                            Ok(res)
+                                if is_definite_rejection(res.status)
+                                    && message_key.is_none()
+                                    && instance.is_none()
+                                    && completed.is_empty() =>
+                            {
+                                return Err(peer_publish_rejection(
+                                    res.status,
+                                    res.body.as_ref(),
+                                ));
+                            }
                             Ok(res) => {
                                 ambiguous = true;
                                 tracing::warn!(
@@ -12864,8 +12957,9 @@ impl ServerImpl {
     /// (unless the cluster fan-out already did) and every later one reuses it.
     /// A partition this node does not lead is skipped (`NotHere`); the cluster
     /// fan-out reaches its leader. Returns the produced events, the partitions
-    /// that applied, and the partitions whose local apply FAILED (indeterminate:
-    /// each may have committed under a key it never returned).
+    /// that applied, the partitions whose local apply FAILED (indeterminate:
+    /// each may have committed under a key it never returned), and the
+    /// definite rejection (a 4xx) that ended the loop, if any (#2609).
     pub(crate) async fn broadcast_signal_local(
         &self,
         signal_name: String,
@@ -12873,23 +12967,22 @@ impl ServerImpl {
         partitions: Vec<u64>,
         operation_reference: Option<i64>,
         signal_key: Option<u64>,
-    ) -> (Vec<Event>, Vec<u64>, Vec<u64>) {
-        let (events, applied, failed) =
-            apply_keyed_targets(partitions, signal_key, signal_key_of, |target, key| {
-                let command = Command::BroadcastSignal {
-                    signal_name: signal_name.clone(),
-                    variables: variables.clone(),
-                    signal_key: key,
-                };
-                self.apply_routed_command(target, command, operation_reference)
-            })
-            .await;
+    ) -> KeyedApply {
+        let out = apply_keyed_targets(partitions, signal_key, signal_key_of, |target, key| {
+            let command = Command::BroadcastSignal {
+                signal_name: signal_name.clone(),
+                variables: variables.clone(),
+                signal_key: key,
+            };
+            self.apply_routed_command(target, command, operation_reference)
+        })
+        .await;
         // A correlated token may advance onto a catch whose subscription lives
         // on another partition. Those follow-ups are NOT routed here: this
         // future is a cancellable client request, so the detached task inside
         // `apply_routed_command` owns them from commit on (#2181), and has
         // already routed them (bounded barrier) before answering.
-        (events, applied, failed)
+        out
     }
 
     /// Broadcasts a signal across the **whole cluster** (#2168). Signal
@@ -12916,7 +13009,7 @@ impl ServerImpl {
     ) -> SignalBroadcastOutcome {
         let topology = self.engine.topology();
         let all: Vec<u64> = (0..topology.num_partitions).collect();
-        let (events, applied, local_failed) = self
+        let local = self
             .broadcast_signal_local(
                 signal_name.clone(),
                 falcon::to_engine_vars(variables.clone()),
@@ -12925,13 +13018,17 @@ impl ServerImpl {
                 None,
             )
             .await;
-        let mut signal_key = signal_key_of(&events);
-        let mut completed: std::collections::BTreeSet<u64> = applied.into_iter().collect();
-        let mut indeterminate: std::collections::BTreeSet<u64> = local_failed.into_iter().collect();
-        if !self.peers.has_peers() {
+        let mut signal_key = signal_key_of(&local.events);
+        let mut completed: std::collections::BTreeSet<u64> = local.applied.into_iter().collect();
+        let mut indeterminate: std::collections::BTreeSet<u64> = local.failed.into_iter().collect();
+        // The first definite refusal (a 4xx) anywhere (#2609): the same
+        // command would be refused on every partition, so the fan-out stops.
+        let mut rejected: Option<(u16, String)> = local.rejected;
+        if !self.peers.has_peers() || rejected.is_some() {
             return SignalBroadcastOutcome {
                 signal_key,
                 indeterminate: !indeterminate.is_empty(),
+                rejected,
             };
         }
 
@@ -12954,7 +13051,9 @@ impl ServerImpl {
                 }
             }
             for (node, partitions) in &sends {
-                if !publish_fanout_may_send(signal_key, !indeterminate.is_empty()) {
+                if rejected.is_some()
+                    || !publish_fanout_may_send(signal_key, !indeterminate.is_empty())
+                {
                     break;
                 }
                 match self.peers.link(*node).await {
@@ -12976,6 +13075,7 @@ impl ServerImpl {
                                 &mut signal_key,
                                 &mut completed,
                                 &mut indeterminate,
+                                &mut rejected,
                             ) {
                                 tracing::warn!(
                                     "signal fan-out to node {node}: status {}",
@@ -13008,13 +13108,15 @@ impl ServerImpl {
                 .filter(|p| signal_partition_owed(*p, &completed, &indeterminate))
                 .collect();
             let ambiguous = !indeterminate.is_empty();
-            if !signal_fanout_should_retry(
-                owed.len(),
-                signal_key.is_some(),
-                ambiguous,
-                attempt,
-                SIGNAL_FANOUT_ATTEMPTS,
-            ) {
+            if rejected.is_some()
+                || !signal_fanout_should_retry(
+                    owed.len(),
+                    signal_key.is_some(),
+                    ambiguous,
+                    attempt,
+                    SIGNAL_FANOUT_ATTEMPTS,
+                )
+            {
                 if !owed.is_empty() {
                     tracing::warn!(
                         signal_name = %signal_name,
@@ -13034,7 +13136,7 @@ impl ServerImpl {
                 .filter(|p| self.partition_write_node(*p) == topology.node_id)
                 .collect();
             if !local.is_empty() && publish_fanout_may_send(signal_key, ambiguous) {
-                let (events, applied, failed) = self
+                let out = self
                     .broadcast_signal_local(
                         signal_name.clone(),
                         falcon::to_engine_vars(variables.clone()),
@@ -13044,15 +13146,19 @@ impl ServerImpl {
                     )
                     .await;
                 if signal_key.is_none() {
-                    signal_key = signal_key_of(&events);
+                    signal_key = signal_key_of(&out.events);
                 }
-                completed.extend(applied);
-                indeterminate.extend(failed);
+                completed.extend(out.applied);
+                indeterminate.extend(out.failed);
+                if rejected.is_none() {
+                    rejected = out.rejected;
+                }
             }
         }
         SignalBroadcastOutcome {
             signal_key,
             indeterminate: !indeterminate.is_empty(),
+            rejected,
         }
     }
 
@@ -14185,7 +14291,9 @@ impl ServerImpl {
             let wants_barrier = matches!(command, Command::BroadcastSignal { .. });
             let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
             let server = self.clone();
-            tokio::spawn(async move {
+            // A signal broadcast is the client's command: keep its caller (#2801);
+            // a routed command from the pump runs with none, so carries none.
+            nano_server_storage::caller_scope::spawn(async move {
                 let result = part
                     .propose_result_ref(command, now_millis(), operation_reference)
                     .await;
@@ -14238,7 +14346,8 @@ impl ServerImpl {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let server = self.clone();
-        tokio::spawn(async move {
+        // A signal broadcast is the client's command: keep its caller (#2801).
+        nano_server_storage::caller_scope::spawn(async move {
             let applied = Self::apply_direct(&handle, target, command, operation_reference).await;
             let (applied, follow_ups) = match applied {
                 RoutedApply::Applied(mut events) => {
@@ -16353,6 +16462,18 @@ impl ServerImpl {
                     rejection(ProblemKind::AlreadyExists, e.to_string()),
                 ));
             }
+            Err(CorrelateError::Rejected(409, detail)) => {
+                return Ok(Resp::Status409_AMessageWithTheSameMessageIdIsStillBuffered(
+                    rejection(ProblemKind::AlreadyExists, detail),
+                ));
+            }
+            // A definite refusal by a partition that applied nothing (#2609).
+            Err(CorrelateError::Rejected(_, detail)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
+                    detail,
+                )));
+            }
             Err(e @ CorrelateError::SubscriptionOpenPending) => {
                 return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                     ProblemKind::Unavailable,
@@ -16451,6 +16572,13 @@ impl ServerImpl {
             // retry could fire an already-delivered boundary again, so report
             // the unknown outcome without advising one (mirrors the create
             // path, #1582).
+            // A definite refusal applied nothing anywhere (#2609).
+            SignalBroadcastReply::Rejected(detail) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
+                    detail,
+                )));
+            }
             SignalBroadcastReply::Unknown => {
                 return Ok(
                     Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
@@ -16500,6 +16628,13 @@ impl ServerImpl {
             .await
         {
             Ok(correlated) => correlated,
+            // A definite refusal by a partition that applied nothing (#2609).
+            Err(CorrelateError::Rejected(_, detail)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
+                    detail,
+                )));
+            }
             Err(e @ CorrelateError::SubscriptionOpenPending) => {
                 return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                     ProblemKind::Unavailable,
@@ -20001,7 +20136,7 @@ impl ServerImpl {
         };
         let owner = self.clone();
         let requested = selection.clone();
-        let task = tokio::spawn(async move {
+        let task = nano_server_storage::caller_scope::spawn(async move {
             let _owner_permit = owner_permit;
             // Detached like the deploy owner (#1855): a cancelled caller must not
             // leave partition 0 changed but the other partitions unreplicated.
@@ -21025,6 +21160,39 @@ impl ServerImpl {
         ))
     }
 
+    /// Rolling-upgrade gate of receive tasks (#2751): a deployment holding a
+    /// process definition with an `ElementKind::ReceiveTask` is refused 503
+    /// (retryable, before any proposal) while a peer does not advertise
+    /// [`FEATURE_RECEIVE_TASK`](nano_falcon_protocol::cluster_join::FEATURE_RECEIVE_TASK),
+    /// because a previous release cannot deserialize the variant in the
+    /// deploy entry, the install records or a snapshot. Enforced on the
+    /// deploy owner, so an older gateway forwarding to it is covered too. A
+    /// deployment without one needs nothing; trivially ready on a single
+    /// node.
+    async fn receive_task_cluster_ready(
+        &self,
+        processes: &[ProcessDefinition],
+    ) -> Result<(), (&'static str, String)> {
+        if !processes
+            .iter()
+            .any(ProcessDefinition::carries_receive_task)
+            || cluster_feature_gate(
+                self.engine.topology(),
+                &self.peers,
+                nano_falcon_protocol::cluster_join::FEATURE_RECEIVE_TASK,
+            )
+            .await
+        {
+            return Ok(());
+        }
+        Err((
+            DEPLOY_RECEIVE_TASK_UNAVAILABLE,
+            "receive tasks unavailable: a peer does not support them yet (rolling upgrade in \
+             progress) or is unreachable"
+                .to_string(),
+        ))
+    }
+
     /// Rolling-upgrade gate of failure variables (#2614): a variables-bearing
     /// `FailJob` is accepted only while every peer advertises
     /// [`FEATURE_FAIL_JOB_VARIABLES`](nano_falcon_protocol::cluster_join::FEATURE_FAIL_JOB_VARIABLES),
@@ -21464,6 +21632,29 @@ impl ServerImpl {
                  (rolling upgrade in progress) or is unreachable"
                     .to_string(),
             ));
+        }
+        Ok(())
+    }
+
+    /// Deployment admission of model shapes (#2750): `Err` names the first
+    /// capability (per `capability_of`) that `processes` need and a peer
+    /// does not advertise. Trivially ready on a single node.
+    pub(crate) async fn model_capabilities_ready(
+        &self,
+        processes: &[ProcessDefinition],
+        capability_of: nanobpmn_engine_core::model_capability::CapabilityOf,
+    ) -> Result<(), String> {
+        for cap in nanobpmn_engine_core::model_capability::definitions_capabilities(
+            processes,
+            capability_of,
+        ) {
+            if !self.peers.all_peers_support(cap).await {
+                return Err(format!(
+                    "the deployment uses a model element that needs cluster capability \
+                     `{cap}`, which a peer does not support yet (rolling upgrade in progress) \
+                     or is unreachable; retry once every node is upgraded"
+                ));
+            }
         }
         Ok(())
     }
@@ -23005,6 +23196,16 @@ impl ServerImpl {
     ) -> Result<(models::DeploymentResult, Arc<Vec<Event>>), (&'static str, String)> {
         check_replication_event_sizes(&processes, &decisions, &forms, &generic_resources)
             .map_err(|detail| ("Deployment too large", detail))?;
+        self.receive_task_cluster_ready(&processes).await?;
+        // #2750: a model shape newer than a peer's release would stall its
+        // replication, so admission refuses it (retryable) until every peer
+        // advertises the capability the shape was introduced under.
+        self.model_capabilities_ready(
+            &processes,
+            nanobpmn_engine_core::model_capability::element_kind_capability,
+        )
+        .await
+        .map_err(|detail| (DEPLOY_MODEL_CAPABILITY_UNAVAILABLE, detail))?;
         // The owner returns, besides the emitted events and commit, the
         // resolved (key, version) for every *requested* resource, read from the
         // state the deployment's own apply produced (#2244). An idempotent redeploy emits no event but must still
@@ -23602,6 +23803,18 @@ impl ServerImpl {
     /// (#1600): it rides the `InstallDeployment` frame so each peer's durable
     /// copies of the deployment records carry it.
     async fn broadcast_deployment(
+        &self,
+        events: &Arc<Vec<Event>>,
+        operation_reference: Option<i64>,
+    ) {
+        // Distribution is cluster work, never the requester's (#2801, ADR 0071).
+        nano_server_storage::caller_scope::internal(
+            self.broadcast_deployment_unattributed(events, operation_reference),
+        )
+        .await
+    }
+
+    async fn broadcast_deployment_unattributed(
         &self,
         events: &Arc<Vec<Event>>,
         operation_reference: Option<i64>,
@@ -26439,6 +26652,12 @@ impl ServerImpl {
     /// the `ProcessDeployed` events are installed (start subscriptions/timers stay
     /// owned by partition 0); `install_deployment` filters the rest.
     async fn replicate_deployment(&self, events: &Arc<Vec<Event>>) {
+        // Distribution is cluster work, never the requester's (#2801, ADR 0071).
+        nano_server_storage::caller_scope::internal(self.replicate_deployment_unattributed(events))
+            .await
+    }
+
+    async fn replicate_deployment_unattributed(&self, events: &Arc<Vec<Event>>) {
         if self.engine.is_single() {
             return;
         }
@@ -26569,8 +26788,8 @@ impl ServerImpl {
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
             FEATURE_FANOUT_BOUNDS as FB, FEATURE_IDENTITY as ID, FEATURE_MESSAGE_BUFFERING as MB,
             FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
-            FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
-            FEATURE_RESOURCE_DELETION_FENCE as RDF,
+            FEATURE_RECEIVE_TASK as RT, FEATURE_REPLICATED_LENIENT_COMPLETION as LC,
+            FEATURE_RESOURCE_DELETION as RD, FEATURE_RESOURCE_DELETION_FENCE as RDF,
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
             FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI, FEATURE_START_DISPATCH_ACK as SDA,
         };
@@ -26581,16 +26800,28 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 16] = [
-            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP,
+        const FEATURES: [&str; 17] = [
+            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, RT,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
             .filter(|f| self.peers.requires_feature(f))
             .collect();
-        if required.len() == FEATURES.len() {
-            return Some(required);
-        }
+        // #2750: no early return once every fixed feature is required — the
+        // model-shape capabilities of the retained state (definitions a
+        // snapshot holds after their deploy entry is compacted, staged
+        // records and fragment stamps) must still be probed and required.
+        // Seeded from every model capability ALREADY latched in the peer set
+        // (e.g. by the transport for a not-yet-applied deployment, or the
+        // fail-closed unknown sentinel), so `/cluster` admission never
+        // accepts a peer the outbound transport already rejects.
+        let mut models: Vec<&'static str> =
+            nanobpmn_engine_core::model_capability::MODEL_CAPABILITIES
+                .iter()
+                .copied()
+                .chain([nanobpmn_engine_core::model_capability::MODEL_CAPABILITY_UNKNOWN])
+                .filter(|cap| self.peers.requires_feature(cap))
+                .collect();
         let mut unknown = false;
         for p in 0..self.engine.topology().num_partitions {
             let Some(handle) = self.engine_handle_for(p) else {
@@ -26604,7 +26835,7 @@ impl ServerImpl {
                 ENGINE_HEALTH_PROBE_BOUND,
                 handle.try_with(|journal| {
                     let engine = journal.engine();
-                    [
+                    let flags = [
                         engine.replicated_lenient_completion(),
                         engine.cluster_variables_ever_used(),
                         engine.message_buffering_ever_used(),
@@ -26639,12 +26870,23 @@ impl ServerImpl {
                         // a snapshot-only recovery (policy entries purged)
                         // still requires it before Raft starts.
                         engine.enforcement_policy_required(),
-                    ]
+                        // #2751: a (possibly retained) snapshot or log holding
+                        // a receive-task definition is undecodable by a
+                        // pre-#2751 peer; sticky, so a snapshot-only recovery
+                        // (deploy entries purged) still requires it.
+                        engine.receive_task_required(),
+                    ];
+                    (flags, engine.model_capabilities_required())
                 }),
             )
             .await
             {
-                Ok(Some(flags)) => {
+                Ok(Some((flags, caps))) => {
+                    for cap in caps {
+                        if !models.contains(&cap) {
+                            models.push(cap);
+                        }
+                    }
                     for (feature, set) in FEATURES.into_iter().zip(flags) {
                         if set && !required.contains(&feature) {
                             self.peers.require_feature(feature).await;
@@ -26657,6 +26899,14 @@ impl ServerImpl {
         }
         // The order is canonical (FEATURES order) regardless of discovery order.
         required.sort_by_key(|f| FEATURES.iter().position(|g| g == f));
+        // Model-shape capabilities follow, in discovery order; sticky like
+        // the fixed features, so a later probe never drops one.
+        for cap in models {
+            if !required.contains(&cap) {
+                self.peers.require_feature(cap).await;
+                required.push(cap);
+            }
+        }
         if unknown { None } else { Some(required) }
     }
 
@@ -27494,6 +27744,14 @@ impl ServerImpl {
     /// re-proposes partition 0's whole deployment set to every partition
     /// (idempotent, applied in log order) until one pass lands everywhere.
     async fn install_through_partition_logs(&self, events: &Arc<Vec<Event>>) {
+        // Distribution is cluster work, never the requester's (#2801, ADR 0071).
+        nano_server_storage::caller_scope::internal(
+            self.install_through_partition_logs_unattributed(events),
+        )
+        .await
+    }
+
+    async fn install_through_partition_logs_unattributed(&self, events: &Arc<Vec<Event>>) {
         let carried: Vec<Event> = events
             .iter()
             .filter(|e| e.is_deployment())
@@ -27775,6 +28033,14 @@ impl ServerImpl {
     /// was deferred (`pending` re-armed), so the client retries instead of
     /// being told the change is everywhere.
     async fn ensure_deployment_logs_repaired_locked(&self) -> Result<(), String> {
+        // Distribution is cluster work, never the requester's (#2801, ADR 0071).
+        nano_server_storage::caller_scope::internal(
+            self.ensure_deployment_logs_repaired_locked_unattributed(),
+        )
+        .await
+    }
+
+    async fn ensure_deployment_logs_repaired_locked_unattributed(&self) -> Result<(), String> {
         match self.ensure_deployment_logs_reconciled_locked().await {
             // `Skipped` also covers "no longer leads partition 0" (#2252
             // review): leadership moved before the due check, so nothing
@@ -27936,6 +28202,14 @@ impl ServerImpl {
     /// every replica. A no-op (and zero overhead) when this node hosts no replica
     /// actors, i.e. single-node, RF=1, or Raft disabled.
     async fn install_into_raft_replicas(&self, events: &Arc<Vec<Event>>) {
+        // Distribution is cluster work, never the requester's (#2801, ADR 0071).
+        nano_server_storage::caller_scope::internal(
+            self.install_into_raft_replicas_unattributed(events),
+        )
+        .await
+    }
+
+    async fn install_into_raft_replicas_unattributed(&self, events: &Arc<Vec<Event>>) {
         // A replica of partition 0 never takes the fan-in: it folds every
         // deployment from partition 0's Raft log (#2224, #2229), and an engine
         // that already held the definition would apply the logged deploy as an
@@ -29690,7 +29964,7 @@ impl ServerImpl {
         let server = self.clone();
         let process_id_for_propose = process_id.clone();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        nano_server_storage::caller_scope::spawn(async move {
             let proposed = part
                 .propose_result_ref(
                     Command::create_instance_versioned(
@@ -30434,6 +30708,15 @@ impl ServerImpl {
     /// maintained for admission control. Used as a per-node backlog proxy for
     /// Stage 2 fairness routing (piggybacked to peers on activation responses). A
     /// relaxed atomic load; no engine round-trip.
+    ///
+    /// It counts PROJECTED instances: the read-model exporter moves it by each
+    /// batch's net create/terminal delta, so it trails the engine by the
+    /// exporter queue (#2847). During a large drain with the exporter still
+    /// projecting a pre-created backlog, the gauge holds while jobs complete,
+    /// then falls stepwise as their terminals are projected; it is not a
+    /// missed decrement (each completed single-task instance moves it by -1,
+    /// pinned by the read model's
+    /// `export_inflight_delta_falls_by_one_per_completed_single_task_instance`).
     pub(crate) fn active_backlog(&self) -> i64 {
         self.inflight.load(Ordering::Relaxed) as i64
     }
@@ -31470,7 +31753,7 @@ impl ServerImpl {
     {
         let key = self.batch_operations.create(op_type, items.clone());
         let server = self.clone();
-        tokio::spawn(async move {
+        nano_server_storage::caller_scope::spawn(async move {
             for BatchItem { item_key: item, .. } in items {
                 loop {
                     match server.batch_operations.state(key) {
@@ -32332,7 +32615,7 @@ impl ServerImpl {
         };
         let server = self.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        nano_server_storage::caller_scope::spawn(async move {
             let outcome = server.apply_create_command(command).await;
             drop(accounting);
             if let Ok(events) = &outcome {
@@ -34152,6 +34435,9 @@ fn signal_key_of(events: &[Event]) -> Option<u64> {
 /// delivered partitions or answer 503 despite delivery. Returns whether the
 /// outcome is ambiguous (any non-200: the failed part may have committed);
 /// then every asked partition it did not confirm becomes indeterminate.
+/// A 4xx is the exception (#2609): the peer DEFINITELY refused the
+/// broadcast, so it is recorded in `rejected` (with the peer's `rejection`
+/// detail) and is not ambiguous; unconfirmed partitions stay owed.
 fn absorb_signal_fanout_reply(
     status: u16,
     body: Option<&serde_json::Value>,
@@ -34159,6 +34445,7 @@ fn absorb_signal_fanout_reply(
     signal_key: &mut Option<u64>,
     completed: &mut std::collections::BTreeSet<u64>,
     indeterminate: &mut std::collections::BTreeSet<u64>,
+    rejected: &mut Option<(u16, String)>,
 ) -> bool {
     let (key, applied) = parse_signal_fanout_reply(body);
     if signal_key.is_none() {
@@ -34166,6 +34453,16 @@ fn absorb_signal_fanout_reply(
     }
     completed.extend(applied.into_iter().filter(|p| asked.contains(p)));
     if status == 200 {
+        return false;
+    }
+    if is_definite_rejection(status) {
+        if rejected.is_none() {
+            let detail = body
+                .and_then(|b| b.get(SIGNAL_REJECTION_FIELD).or(Some(b)))
+                .and_then(|v| v.as_str())
+                .map_or_else(|| format!("rejected by a peer ({status})"), str::to_string);
+            *rejected = Some((status, detail));
+        }
         return false;
     }
     match parse_signal_fanout_failed(body) {
@@ -34257,17 +34554,36 @@ mod signal_fanout_retry_tests {
     }
 }
 
+/// The peer `BroadcastSignal` reply field carrying a definite rejection's
+/// detail (#2609): the one spelling the peer handler writes and the
+/// originator reads.
+pub(crate) const SIGNAL_REJECTION_FIELD: &str = "rejection";
+
+/// The status a peer's `BroadcastSignal` handler answers with (#2609): an
+/// ambiguous failed apply is a 503 (see [`publish_peer_reply_status`]); else a
+/// definite rejection answers its own 4xx, so the originator reports it
+/// rather than an unknown outcome; else 200.
+pub(crate) fn signal_peer_reply_status(local_failed: bool, rejected: Option<u16>) -> u16 {
+    match (local_failed, rejected) {
+        (false, Some(status)) => status,
+        (failed, _) => publish_peer_reply_status(failed),
+    }
+}
+
 /// The cluster-wide result of a signal broadcast (#2168).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct SignalBroadcastOutcome {
     /// The broadcast's key, when any partition confirmed applying it.
     signal_key: Option<u64>,
     /// Whether any partition's outcome is unknown (it may have committed).
     indeterminate: bool,
+    /// The first definite rejection (a 4xx status and detail) any partition
+    /// answered (#2609): it applied nothing there.
+    rejected: Option<(u16, String)>,
 }
 
 /// How the gateway answers a signal broadcast (#2168).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum SignalBroadcastReply {
     /// Delivered under this key (200).
     Delivered(u64),
@@ -34276,14 +34592,19 @@ enum SignalBroadcastReply {
     /// Possibly delivered without a known key: a retry could deliver twice,
     /// so none is advised (500).
     Unknown,
+    /// Definitely refused before applying anywhere (#2609): the rejection's
+    /// detail, answered as a 400 — never as an unknown outcome.
+    Rejected(String),
 }
 
 impl SignalBroadcastOutcome {
     fn reply(self) -> SignalBroadcastReply {
-        match (self.signal_key, self.indeterminate) {
-            (Some(key), _) => SignalBroadcastReply::Delivered(key),
-            (None, false) => SignalBroadcastReply::NotDelivered,
-            (None, true) => SignalBroadcastReply::Unknown,
+        match (self.signal_key, self.indeterminate, self.rejected) {
+            (Some(key), _, _) => SignalBroadcastReply::Delivered(key),
+            // Another partition may still have committed: unknown wins.
+            (None, true, _) => SignalBroadcastReply::Unknown,
+            (None, false, Some((_, detail))) => SignalBroadcastReply::Rejected(detail),
+            (None, false, None) => SignalBroadcastReply::NotDelivered,
         }
     }
 }
@@ -34792,7 +35113,8 @@ async fn metrics_body(server: &ServerImpl) -> String {
              (created, not yet completed), computed on scrape.\n\
          # TYPE nanobpm_active_instances gauge\n\
          nanobpm_active_instances {}\n",
-        server.store.active_instance_count(),
+        // Never block on a shard connection an export batch holds (#2836).
+        server.store.active_instance_count_nonblocking(),
     );
 
     // Scrape-computed per-partition recovery/leadership, so a console reading a
@@ -36444,24 +36766,28 @@ fn build_security_gate_or_exit(
     }
 }
 
-/// Paths the remote-peer bearer layer exempts (issue #2299): the liveness
-/// probe, and the webhook ingresses, which authenticate producers with their
-/// own per-trigger secret.
-fn remote_auth_exempt(path: &str) -> bool {
-    path == "/health" || is_webhook_ingress_path(path)
+/// Requests the remote-peer bearer layer exempts (issue #2299): the liveness
+/// probe, a signed document link, which carries its own credential (#2905),
+/// and the self-authenticating console routes (the webhook ingresses, which
+/// carry their own per-trigger secret, and an app's agentic WebSocket upgrade,
+/// which the app authenticates, issue #2917).
+fn remote_auth_exempt(req: &nano_server_net::security::RequestParts<'_>) -> bool {
+    req.path == "/health"
+        || req.path.starts_with(documents::LINK_PREFIX)
+        || is_self_authenticating_request(req)
 }
 
-/// Webhook ingresses exist only with the `console` feature. Gating a helper
+/// Those routes exist only with the `console` feature. Gating a helper
 /// (rather than a statement inside `remote_auth_exempt`) keeps both feature
 /// builds a single boolean expression, which `clippy::needless_bool` (Rust
 /// 1.100, #2540) otherwise flags in the default build.
 #[cfg(feature = "console")]
-fn is_webhook_ingress_path(path: &str) -> bool {
-    nano_server_console::local_operator::is_webhook_ingress_path(path)
+fn is_self_authenticating_request(req: &nano_server_net::security::RequestParts<'_>) -> bool {
+    nano_server_console::local_operator::is_self_authenticating_request(req)
 }
 
 #[cfg(not(feature = "console"))]
-fn is_webhook_ingress_path(_path: &str) -> bool {
+fn is_self_authenticating_request(_req: &nano_server_net::security::RequestParts<'_>) -> bool {
     false
 }
 
@@ -36544,6 +36870,12 @@ async fn main() {
         .with_writer(log_writer)
         .init();
     install_panic_hook();
+    // Document store (#2905): an invalid NANOBPM_DOCUMENT_* config refuses to start.
+    if let Err(e) = documents::install_from_env() {
+        tracing::error!("{e}");
+        eprintln!("nanobpm: refusing to start: {e}");
+        std::process::exit(2);
+    }
     // Security config file (epic #2533): `--config <file.toml>` or
     // NANOBPM_CONFIG; absent = today's env-only behaviour. Installs the
     // cluster secret set and TLS paths before anything reads them.
@@ -37665,6 +37997,9 @@ async fn main() {
         });
     }
 
+    // Document retention (#2905): remove expired documents every minute.
+    documents::spawn_sweeper(std::time::Duration::from_secs(60));
+
     // Read-model reconciliation sweep. Retires orphaned Active rows (creates whose
     // terminal event was never projected — the leadership-churn residual) against
     // authoritative engine state on a slow cadence, keeping the active-backlog
@@ -37747,6 +38082,11 @@ async fn main() {
                     }
                 }),
             )
+            // Signed, time-limited document links (#2905).
+            .route(
+                &format!("{}{{token}}", documents::LINK_PREFIX),
+                axum::routing::get(documents::link_handler),
+            )
             .route(
                 "/v2/system/memory",
                 axum::routing::get(system_memory_handler),
@@ -37779,6 +38119,8 @@ async fn main() {
     // deliberately outside its scope. Off/lenient/strict via
     // NANOBPM_RESPONSE_VALIDATION (default: strict).
     app = app.layer(axum::middleware::from_fn(response_contract::guard));
+    // Document uploads may exceed axum's default 2 MiB body limit (#2905).
+    app = app.layer(axum::middleware::from_fn(documents::body_limit_layer));
     // Camunda-shaped problem details for every `/v2` error the extractors,
     // router or body limit answer before a handler runs (#1799). Outside the
     // contract guard so it also covers the guard's own pass-through errors.
@@ -38446,6 +38788,7 @@ async fn main() {
                         s.current_job_ms(),
                         s.hi_depth.load(std::sync::atomic::Ordering::Relaxed),
                         s.lo_depth.load(std::sync::atomic::Ordering::Relaxed),
+                        s.busy_nanos.load(std::sync::atomic::Ordering::Relaxed),
                     );
                 }
 
@@ -38874,6 +39217,7 @@ async fn main() {
     } else {
         "http"
     };
+    documents::set_link_scheme(scheme);
     tracing::info!(
         tls = public_tls.is_some(),
         "NanoBPM gateway REST stub server listening on {scheme}://{addr}{}",
@@ -40066,6 +40410,9 @@ mod provisioning_endpoint_tests {
 mod no_direct_engine_apply_guard;
 
 #[cfg(test)]
+mod bare_spawn_caller_guard;
+
+#[cfg(test)]
 mod inline_test_module_guard;
 
 /// Whether the cluster publish fan-out may rotate a non-replica gateway's
@@ -40112,20 +40459,33 @@ fn publish_fanout_should_retry(
 /// have exported records under a key it never returned, so no later target is
 /// applied unkeyed (that would mint a second identity). Returns the produced
 /// events, the targets that provably applied, and whether any target
-/// failed. Skipping a target this node does not
+/// failed, and the definite rejection (a 4xx) that ended the loop, if any
+/// (#2609). Skipping a target this node does not
 /// lead (`NotHere`) is not a failure: the cluster fan-out reaches its leader.
+/// A rejection is reported only while NOTHING applied or failed ambiguously:
+/// one after an earlier target applied (or may have) leaves the publication partially delivered, which stays
+/// the ambiguous `failed` outcome it always was.
 async fn apply_publish_targets<F, Fut>(
     targets: Vec<u64>,
     message_key: Option<u64>,
     apply: F,
-) -> (Vec<Event>, Vec<u64>, bool)
+) -> (Vec<Event>, Vec<u64>, bool, Option<(u16, String)>)
 where
     F: FnMut(u64, Option<u64>) -> Fut,
     Fut: std::future::Future<Output = RoutedApply>,
 {
-    let (events, applied, failed) =
-        apply_keyed_targets(targets, message_key, message_key_of, apply).await;
-    (events, applied, !failed.is_empty())
+    let out = apply_keyed_targets(targets, message_key, message_key_of, apply).await;
+    // A rejection after an apply, or after an ambiguous failure (which may
+    // have committed, e.g. a 503 with a supplied key — #3001 review), leaves
+    // the publication possibly delivered: never report it as a rejection.
+    let partial = out.rejected.is_some() && (!out.applied.is_empty() || !out.failed.is_empty());
+    let rejected = if partial { None } else { out.rejected };
+    (
+        out.events,
+        out.applied,
+        !out.failed.is_empty() || partial,
+        rejected,
+    )
 }
 
 /// One local publication apply (#1943): its events, the local targets that
@@ -40143,6 +40503,8 @@ struct PublishApply {
     /// that must never resume the original's delivery.
     retry_mismatch: Option<EngineError>,
     resumed_key: Option<u64>,
+    /// A definite rejection (a 4xx) of a publication nothing applied (#2609).
+    rejected: Option<(u16, String)>,
 }
 
 /// [`ServerImpl::correlate_message_local_tracked`]'s outcome: the
@@ -40159,6 +40521,10 @@ pub(crate) struct LocalPublish {
     pub(crate) applied: Vec<u64>,
     pub(crate) failed: bool,
     pub(crate) resumed_key: Option<u64>,
+    /// A definite rejection (a 4xx status and detail) of a publication that
+    /// applied NOWHERE here (#2609): a deterministic refusal, never an
+    /// ambiguous failure, so the caller answers it rather than "unknown".
+    pub(crate) rejected: Option<(u16, String)>,
 }
 
 /// The peer `PublishMessage` reply field carrying [`LocalPublish::deadline`]
@@ -40190,28 +40556,77 @@ fn buffered_deadline_of(events: &[Event]) -> Option<u64> {
     })
 }
 
+/// Whether a [`RoutedApply::Failed`] status is a DEFINITE rejection (#2609):
+/// a 4xx is the engine refusing the command (validation, a duplicate, a
+/// conflict), deterministically and with no state change — nothing was
+/// committed under any key, so it is never indeterminate. Every other status
+/// (a 5xx: a timed-out observation, a non-durable write, a dead proposal
+/// task) may have committed. The same split [`RouteAttempt::from_status`]
+/// makes for routed follow-ups.
+///
+/// Only 400 (invalid data) and 409 (a duplicate/conflict) qualify — exactly
+/// the statuses the fan-out callers map a rejection to. Any other 4xx is NOT
+/// definite: 408/429 are transient back-pressure (falcon answers 429 when the
+/// submission window or await cap is exhausted) and must stay retryable, and
+/// a 403/404 from a peer is a routing/auth fault, not "invalid data".
+fn is_definite_rejection(status: u16) -> bool {
+    matches!(status, 400 | 409)
+}
+
+#[cfg(test)]
+mod definite_rejection_tests {
+    use super::is_definite_rejection;
+
+    #[test]
+    fn only_mapped_refusals_are_definite() {
+        assert!(is_definite_rejection(400));
+        assert!(is_definite_rejection(409));
+        for s in [200u16, 401, 403, 404, 408, 413, 429, 500, 502, 503, 504] {
+            assert!(
+                !is_definite_rejection(s),
+                "{s} must not be a definite rejection"
+            );
+        }
+    }
+}
+
+/// The outcome of [`apply_keyed_targets`] (#2609).
+#[derive(Debug, Default)]
+pub(crate) struct KeyedApply {
+    /// The events every applied target produced.
+    pub(crate) events: Vec<Event>,
+    /// The targets that provably applied.
+    pub(crate) applied: Vec<u64>,
+    /// The targets whose apply FAILED ambiguously (indeterminate: each may
+    /// have committed under a key it never returned).
+    pub(crate) failed: Vec<u64>,
+    /// The first DEFINITE rejection (a 4xx, see [`is_definite_rejection`]):
+    /// that target applied nothing. The loop stops at it, so later targets
+    /// stay untouched (owed, never indeterminate).
+    pub(crate) rejected: Option<(u16, String)>,
+}
+
 /// The single keyed per-partition apply loop shared by the message publish
 /// (#1434) and the signal broadcast (#2168): applies `apply` on each target
 /// in order, threading the one key `key_of` reads from the first applied
 /// partition's events. Once a target FAILS without a known key, no later
-/// target is applied unkeyed. Returns the produced events, the targets that
-/// applied, and the targets that FAILED (indeterminate: each may have
-/// committed under a key it never returned).
+/// target is applied unkeyed. A target that definitely REJECTS the command
+/// (a 4xx) ends the loop without counting as a failure (#2609): the same
+/// command would be refused again, and a duplicate-`messageId` refusal must
+/// not be followed by a fresh apply elsewhere.
 async fn apply_keyed_targets<F, Fut>(
     targets: Vec<u64>,
     mut key: Option<u64>,
     key_of: fn(&[Event]) -> Option<u64>,
     mut apply: F,
-) -> (Vec<Event>, Vec<u64>, Vec<u64>)
+) -> KeyedApply
 where
     F: FnMut(u64, Option<u64>) -> Fut,
     Fut: std::future::Future<Output = RoutedApply>,
 {
-    let mut all_events: Vec<Event> = Vec::new();
-    let mut applied: Vec<u64> = Vec::new();
-    let mut failed: Vec<u64> = Vec::new();
+    let mut out = KeyedApply::default();
     for target in targets {
-        if !publish_fanout_may_send(key, !failed.is_empty()) {
+        if !publish_fanout_may_send(key, !out.failed.is_empty()) {
             break;
         }
         match apply(target, key).await {
@@ -40219,17 +40634,22 @@ where
                 if key.is_none() {
                     key = key_of(&events);
                 }
-                applied.push(target);
-                all_events.extend(events)
+                out.applied.push(target);
+                out.events.extend(events)
             }
             RoutedApply::NotHere => {}
+            RoutedApply::Failed(status, message) if is_definite_rejection(status) => {
+                tracing::debug!("keyed apply on partition {target} rejected ({status}): {message}");
+                out.rejected = Some((status, message));
+                break;
+            }
             RoutedApply::Failed(status, message) => {
-                failed.push(target);
+                out.failed.push(target);
                 tracing::warn!("keyed apply on partition {target} failed ({status}): {message}");
             }
         }
     }
-    (all_events, applied, failed)
+    out
 }
 
 /// The status a peer's `PublishMessage` handler answers with. A failed local
@@ -40239,6 +40659,15 @@ where
 /// on the originator, ending the unkeyed fan-out (PR #1786 review).
 pub(crate) fn publish_peer_reply_status(local_failed: bool) -> u16 {
     if local_failed { 503 } else { 200 }
+}
+
+/// A peer's definite `PublishMessage` refusal (#2609) as the publication's
+/// error: the peer answers a rejection with its detail as a JSON string body.
+fn peer_publish_rejection(status: u16, body: Option<&serde_json::Value>) -> CorrelateError {
+    let detail = body
+        .and_then(|b| b.as_str())
+        .map_or_else(|| format!("rejected by a peer ({status})"), str::to_string);
+    CorrelateError::Rejected(status, detail)
 }
 
 /// Whether the fan-out may send to the next peer. Once an outcome is

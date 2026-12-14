@@ -283,6 +283,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("pending_fanouts", FieldRule::Exact),
     ("fanout_continuations_latched", FieldRule::Exact),
     ("enforcement_policy_latched", FieldRule::Exact),
+    ("receive_task_latched", FieldRule::Exact),
     ("signal_subscriptions", FieldRule::EntityMap),
     ("conditional_subscriptions", FieldRule::EntityMap),
     ("message_start_subscriptions", FieldRule::Exact),
@@ -305,6 +306,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
         FieldRule::Exact,
     ),
     ("staged_identity_ever_used", FieldRule::Exact),
+    ("model_capabilities_ever_used", FieldRule::Exact),
     (
         "staged_deployment_install_marker_ever_used",
         FieldRule::Exact,
@@ -1435,12 +1437,19 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/cluster_vars.rs"),
     include_str!("../../src/identity/mod.rs"),
     include_str!("../../src/identity/permissions.rs"),
+    // `AuthorizationIndex::by_owner` (initialization's duplicate index,
+    // #2823); not serialized, listed so the map-field coverage guard stays a
+    // superset.
+    include_str!("../../src/identity/validate.rs"),
     include_str!("../../src/engine/call_activity.rs"),
     include_str!("../../src/engine/adhoc.rs"),
     include_str!("../../src/engine/command.rs"),
     include_str!("../../src/engine/install_stage.rs"),
     include_str!("../../src/engine/boundary.rs"),
     include_str!("../../src/bpmn/build.rs"),
+    // `NsScopes::by_prefix` (#2794), parser-transient; not serialized, listed
+    // so the map-field coverage guard stays a superset.
+    include_str!("../../src/bpmn/ns_scope.rs"),
     include_str!("../../src/validate/mod.rs"),
     include_str!("../../src/agent.rs"),
     include_str!("../../src/dmn/model.rs"),

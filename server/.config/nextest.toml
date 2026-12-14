@@ -1,3 +1,6 @@
+# Wrapper scripts (macOS inherited-pipe closer, #2641) — see the end of this file.
+experimental = ["wrapper-scripts"]
+
 # The heavy server integration tests each spin up a multi-node Raft cluster on a
 # `worker_threads = 4` runtime (the `cluster_e2e` binary) or drive snapshot+tail
 # journal recovery (`seglog::tests`, which live in the `nano-server-storage`
@@ -76,3 +79,16 @@ test-group = 'real-binary-security'
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 3 }
 leak-timeout = { period = "500ms", result = "fail" }
+
+# macOS only (#2641): run every test binary through a tiny shell that closes
+# inherited FIFOs before exec-ing it. The pre-main sanitiser alone left a
+# 0.25-3 s window on a freshly linked binary (see the script). Linux creates
+# the runner's pipes atomically with O_CLOEXEC, so it needs no wrapper.
+# Guarded by tests/nextest_wrapper_guard.rs.
+[scripts.wrapper.close-inherited-pipes]
+command = { command-line = ".config/close-inherited-pipes.sh", relative-to = "workspace-root" }
+
+[[profile.default.scripts]]
+platform = 'cfg(target_os = "macos")'
+filter = 'all()'
+run-wrapper = 'close-inherited-pipes'

@@ -907,6 +907,13 @@ pub struct UserTask {
     /// flight; serialized-before-task-listeners records load as `None`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub pending: Option<PendingUserTaskTransition>,
+    /// The logical instant the task reached its terminal state (the
+    /// `completed_at` / `canceled_at` of its first terminal event, #3026), so a
+    /// snapshot-seeded read model derives the same `completionDate` as the
+    /// event-driven projection. `None` while open, and for snapshots (or
+    /// terminal events) written before this field existed.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub terminal_at: Option<u64>,
 }
 /// A running (or completed) process instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3200,6 +3207,18 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub staged_identity_ever_used: bool,
+    /// The model-shape capabilities (#2750) of every definition EVER
+    /// deployed here and every install record EVER staged here (whole, or as
+    /// a fragment's stamp). One-way and snapshot-persisted: it outlives the
+    /// staging buffer (a replacement unit clears it), compaction and
+    /// restart, and it is the O(1) cache the per-tick peer requirement
+    /// reads instead of rescanning every retained definition. Omitted when
+    /// empty.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeSet::is_empty")
+    )]
+    pub model_capabilities_ever_used: BTreeSet<String>,
     /// Tombstones of deleted resources (#1954): resource key → the kind
     /// `ResourceDeleted` removed. A deploy record for a tombstoned key is
     /// ignored, so an out-of-order durable copy or a re-seed can never
@@ -3566,6 +3585,18 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub enforcement_policy_latched: bool,
+    /// Whether this partition has EVER applied or staged a process definition
+    /// holding an [`crate::model::ElementKind::ReceiveTask`] (#2751). Never
+    /// cleared (a deleted definition still sits in a retained snapshot or log
+    /// prefix), so the host re-derives the `receive-task-v1` peer requirement
+    /// from it after a restart or snapshot install. A pre-#2751 build refuses
+    /// such a snapshot on the unknown variant. Read through
+    /// [`Self::receive_task_required`]. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub receive_task_latched: bool,
     /// Open and settled **conditional** subscriptions, keyed by subscription key.
     /// A fired interrupting subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) so it never fires twice; a

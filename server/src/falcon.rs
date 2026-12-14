@@ -241,6 +241,21 @@ struct Subscription {
     fetch_variable: Option<Vec<String>>,
     /// Outstanding job-delivery demand: push only while > 0.
     credits: AtomicI64,
+    /// The caller the `Subscribe` frame was admitted under (#2800). The
+    /// dispatcher activates jobs outside that frame's caller scope, so each
+    /// activation (local or peer-pulled) runs scoped to this caller.
+    caller: Option<nanobpmn_engine_core::CallerClaims>,
+    /// Whether the subscription's tenant scope (`tenantIds` / `tenantFilter`,
+    /// #2620) admits the engine's jobs. Every Nano job is owned by
+    /// `DEFAULT_TENANT`; a scope that excludes it is never a dispatch target (no
+    /// job is leased for it). Fixed at subscribe time for an explicit/`PROVIDED`
+    /// scope; re-evaluated before every dispatch pass for an `ASSIGNED` one
+    /// (`assigned`), so a membership or policy change while connected takes
+    /// effect without a resubscribe.
+    serves_tenant: AtomicBool,
+    /// The subscription requested the `ASSIGNED` tenant filter (#2620): its
+    /// eligibility follows the caller's live tenant memberships.
+    assigned: bool,
 }
 
 /// One connected client.
@@ -465,13 +480,48 @@ impl Registry {
     /// fan out to). Feeds the ~1 Hz worker-provisioning monitor so a job type
     /// with waiting jobs but zero workers can be flagged as starved. A cheap
     /// snapshot under the `by_type` lock; called off the hot path.
+    ///
+    /// Only subscriptions whose tenant scope admits the engine's jobs
+    /// (`serves_tenant`, #2620) count: a worker scoped to another tenant is
+    /// never a dispatch target, so counting it would mask a zero-worker type.
+    /// Decided from each connection's *current* subscription, so a re-subscribe
+    /// that changes the scope is reflected immediately.
     pub fn workers_per_type(&self) -> HashMap<String, usize> {
-        self.by_type
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        // Lock order `conns → by_type` matches `index` / `dispatch_plan`.
+        let conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        let by_type = self.by_type.lock().unwrap_or_else(|e| e.into_inner());
+        by_type
             .iter()
-            .map(|(job_type, ids)| (job_type.clone(), ids.len()))
+            .map(|(job_type, ids)| {
+                let serving = ids
+                    .iter()
+                    .filter(|id| {
+                        // An indexed id with no recorded subscription keeps the
+                        // roster count (index always follows the subscription
+                        // insert); only an explicit tenant exclusion drops it.
+                        conns.get(id).is_none_or(|conn| {
+                            conn.subs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(job_type)
+                                .is_none_or(|sub| sub.serves_tenant.load(Ordering::Relaxed))
+                        })
+                    })
+                    .count();
+                (job_type.clone(), serving)
+            })
             .collect()
+    }
+
+    /// Every live `ASSIGNED`-scoped subscription (#2620), served or not, so the
+    /// dispatcher can re-evaluate its eligibility against current memberships.
+    fn assigned_subscriptions(&self) -> Vec<Arc<Subscription>> {
+        let mut out = Vec::new();
+        for conn in self.all_connections() {
+            let subs = conn.subs.lock().unwrap_or_else(|e| e.into_inner());
+            out.extend(subs.values().filter(|s| s.assigned).cloned());
+        }
+        out
     }
 
     /// Builds a round-robin–ordered dispatch plan: for each job type, up to
@@ -540,6 +590,11 @@ impl Registry {
                     // dead subscriber never replenishes credits, so this is what
                     // drops it from the rotation on its own.
                     if sub.credits.load(Ordering::Relaxed) <= 0 {
+                        continue;
+                    }
+                    // Tenant scope (#2620): a subscription scoped away from the
+                    // engine's tenant must never have a job leased for it.
+                    if !sub.serves_tenant.load(Ordering::Relaxed) {
                         continue;
                     }
                     targets.push((conn.clone(), sub));
@@ -1362,8 +1417,30 @@ async fn handle_client_frame(
             fetch_variable,
             timeout,
             worker,
+            tenant_ids,
+            tenant_filter,
         } => {
+            let caller = nano_server_raft::caller::current();
+            // `ASSIGNED` admits the subscriber's tenant memberships when tenant
+            // checks are enforced (#2620), resolved from replicated identity.
+            let assigned = match tenant_filter {
+                Some(nano_falcon_protocol::TenantFilter::Assigned) => {
+                    server.subscriber_assigned_tenants(caller.clone()).await
+                }
+                _ => None,
+            };
             let sub = Arc::new(Subscription {
+                serves_tenant: AtomicBool::new(nano_falcon_protocol::tenant_scope_admits(
+                    tenant_ids.as_deref(),
+                    tenant_filter,
+                    assigned.as_deref(),
+                    nanobpmn_engine_core::DEFAULT_TENANT,
+                    nanobpmn_engine_core::DEFAULT_TENANT,
+                )),
+                assigned: matches!(
+                    tenant_filter,
+                    Some(nano_falcon_protocol::TenantFilter::Assigned)
+                ),
                 with_lease,
                 worker: worker.unwrap_or_else(|| {
                     if default_worker.is_empty() {
@@ -1375,6 +1452,7 @@ async fn handle_client_frame(
                 timeout: timeout.filter(|&t| t > 0).unwrap_or(DEFAULT_JOB_LOCK_MS),
                 fetch_variable: fetch_variable.filter(|names| !names.is_empty()),
                 credits: AtomicI64::new(job_credits.max(0)),
+                caller,
             });
             {
                 let mut subs = conn.subs.lock().unwrap_or_else(|e| e.into_inner());
@@ -2165,6 +2243,7 @@ async fn handle_client_frame(
                 instance,
                 deadline: message_deadline,
                 failed: local_failed,
+                rejected,
                 ..
             } = match server
                 .correlate_message_local_tracked(
@@ -2197,6 +2276,17 @@ async fn handle_client_frame(
                     return;
                 }
             };
+            // A definite refusal that applied nothing here (#2609): answer its
+            // own 4xx so the originator reports the rejection, not an
+            // ambiguous (possibly committed) outcome.
+            if let Some((status, detail)) = rejected {
+                conn.send(ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(detail)),
+                });
+                return;
+            }
             // Correlation may have advanced a token onto a service task on one of
             // this peer's partitions, creating an activatable job: wake pollers.
             server.signal_jobs_available();
@@ -2247,7 +2337,12 @@ async fn handle_client_frame(
             let server = server.clone();
             let conn = conn.clone();
             nano_server_raft::caller::spawn(async move {
-                let (events, applied, local_failed) = server
+                let crate::KeyedApply {
+                    events,
+                    applied,
+                    failed: local_failed,
+                    rejected,
+                } = server
                     .broadcast_signal_local(
                         signal_name,
                         to_engine_vars(variables),
@@ -2262,8 +2357,12 @@ async fn handle_client_frame(
                 conn.send(ServerFrame::CommandResult {
                     corr,
                     // A failed local apply is ambiguous: never a 200 (see
-                    // `publish_peer_reply_status`).
-                    status: crate::publish_peer_reply_status(!local_failed.is_empty()),
+                    // `publish_peer_reply_status`); a definite rejection
+                    // answers its own 4xx (#2609).
+                    status: crate::signal_peer_reply_status(
+                        !local_failed.is_empty(),
+                        rejected.as_ref().map(|(status, _)| *status),
+                    ),
                     body: Some(serde_json::json!({
                         "signalKey": signal_key
                             .filter(|_| !applied.is_empty())
@@ -2271,6 +2370,7 @@ async fn handle_client_frame(
                         "appliedPartitions": applied,
                         // Itemised so the originator marks only these indeterminate.
                         "failedPartitions": local_failed,
+                        (crate::SIGNAL_REJECTION_FIELD): rejected.map(|(_, detail)| detail),
                     })),
                 });
             });
@@ -3382,6 +3482,7 @@ fn now_millis() -> u64 {
 /// because the work is sharded by connection. Bounding the concurrency keeps the
 /// activation (High-priority) load from swamping completions in the engine mailbox.
 async fn dispatch_jobs(server: &ServerImpl, registry: &Arc<Registry>) {
+    refresh_assigned_scopes(server, registry).await;
     // Regroup the round-robin plan by connection so each connection's whole
     // workload (every job type it subscribes to) is handled by a single task,
     // keeping its credit and socket-room mutations race-free across the pass.
@@ -3427,6 +3528,32 @@ async fn dispatch_jobs(server: &ServerImpl, registry: &Arc<Registry>) {
     while set.join_next().await.is_some() {}
 }
 
+/// Re-evaluates every `ASSIGNED` subscription's tenant eligibility against the
+/// current replicated identity state (#2620) before a dispatch pass, so a
+/// membership grant/revoke or a tenant-policy change applies to connected
+/// subscribers — including currently excluded ones — without a resubscribe.
+/// One batched identity read per pass, and none when no `ASSIGNED` scope exists.
+async fn refresh_assigned_scopes(server: &ServerImpl, registry: &Registry) {
+    let subs = registry.assigned_subscriptions();
+    if subs.is_empty() {
+        return;
+    }
+    let callers = subs.iter().map(|s| s.caller.clone()).collect();
+    let resolved = server.subscribers_assigned_tenants(callers).await;
+    for (sub, members) in subs.iter().zip(resolved) {
+        sub.serves_tenant.store(
+            nano_falcon_protocol::tenant_scope_admits(
+                None,
+                Some(nano_falcon_protocol::TenantFilter::Assigned),
+                members.as_deref(),
+                nanobpmn_engine_core::DEFAULT_TENANT,
+                nanobpmn_engine_core::DEFAULT_TENANT,
+            ),
+            Ordering::Relaxed,
+        );
+    }
+}
+
 /// Serializes an activated job exactly once — directly to a raw JSON value,
 /// skipping the intermediate `serde_json::Value` tree the old path allocated —
 /// and enqueues it to the connection. The writer then emits the raw bytes
@@ -3457,138 +3584,74 @@ async fn dispatch_to_connection(
     // runs and this pass is byte-identical to the pre-cluster dispatcher.
     let peers = server.peer_nodes();
     for (job_type, sub) in work {
-        let credits = sub.credits.load(Ordering::Relaxed);
-        if credits <= 0 {
-            continue;
-        }
-        // Never lease more than we can immediately enqueue to this socket.
-        let room = conn.tx.capacity() as i64;
-        if room <= 0 {
-            // Credited demand we cannot satisfy because the outbound buffer is
-            // full: arm a redispatch so the writer wakes us the moment a slot
-            // frees, instead of relying on the backstop tick.
-            conn.wants_redispatch.store(true, Ordering::Relaxed);
-            continue;
-        }
-        let want = credits.min(room).min(PER_STREAM_BATCH as i64) as usize;
-        if want == 0 {
-            continue;
-        }
-        let mut pushed = 0i64;
+        // #2800: activate as the subscriber, not as no one.
+        nano_server_raft::caller::scope(
+            sub.caller.clone(),
+            dispatch_job_type(server, &conn, &peers, job_type, sub),
+        )
+        .await;
+    }
+}
 
-        let mode = activation_mode();
-        if mode == FairnessMode::Off || peers.is_empty() {
-            // Historical local-first dispatch (and the only path on a single
-            // node, where `peers` is empty): drain local, then pull the
-            // shortfall from peers in fixed id order.
+/// Services one subscribed job type of a connection for a dispatch pass (see
+/// [`dispatch_to_connection`]).
+async fn dispatch_job_type(
+    server: &ServerImpl,
+    conn: &Arc<Connection>,
+    peers: &[u32],
+    job_type: String,
+    sub: Arc<Subscription>,
+) {
+    let credits = sub.credits.load(Ordering::Relaxed);
+    if credits <= 0 {
+        return;
+    }
+    // Never lease more than we can immediately enqueue to this socket.
+    let room = conn.tx.capacity() as i64;
+    if room <= 0 {
+        // Credited demand we cannot satisfy because the outbound buffer is
+        // full: arm a redispatch so the writer wakes us the moment a slot
+        // frees, instead of relying on the backstop tick.
+        conn.wants_redispatch.store(true, Ordering::Relaxed);
+        return;
+    }
+    let want = credits.min(room).min(PER_STREAM_BATCH as i64) as usize;
+    if want == 0 {
+        return;
+    }
+    let mut pushed = 0i64;
 
-            // 1. Local partitions first — the hot path, no network hop.
-            let local = server
-                .activate_for_stream_with_lease(
-                    &job_type,
-                    &sub.worker,
-                    want,
-                    sub.timeout,
-                    sub.fetch_variable.as_deref(),
-                    sub.with_lease,
-                )
-                .await;
-            for job in local {
-                if send_job(&conn, &job) {
-                    pushed += 1;
-                }
+    let mode = activation_mode();
+    if mode == FairnessMode::Off || peers.is_empty() {
+        // Historical local-first dispatch (and the only path on a single
+        // node, where `peers` is empty): drain local, then pull the
+        // shortfall from peers in fixed id order.
+
+        // 1. Local partitions first — the hot path, no network hop.
+        let local = server
+            .activate_for_stream_with_lease(
+                &job_type,
+                &sub.worker,
+                want,
+                sub.timeout,
+                sub.fetch_variable.as_deref(),
+                sub.with_lease,
+            )
+            .await;
+        for job in local {
+            if send_job(conn, &job) {
+                pushed += 1;
             }
+        }
 
-            // 2. Cluster: pull the shortfall from peers' partitions so a worker
-            //    attached to this gateway is fed by the whole cluster. The peer
-            //    leases each job under `sub.timeout`, preserving at-least-once if
-            //    this gateway dies before the worker completes (the lease expires
-            //    on the owner).
-            let mut remaining = want.saturating_sub(pushed as usize);
-            if remaining > 0 && !peers.is_empty() {
-                for &node in &peers {
-                    if remaining == 0 {
-                        break;
-                    }
-                    let room_now = conn.tx.capacity() as i64;
-                    if room_now <= 0 {
-                        conn.wants_redispatch.store(true, Ordering::Relaxed);
-                        break;
-                    }
-                    let ask = remaining.min(room_now as usize);
-                    let jobs = server
-                        .activate_from_peer(
-                            node,
-                            &job_type,
-                            &sub.worker,
-                            ask,
-                            sub.timeout,
-                            sub.fetch_variable.as_deref(),
-                            sub.with_lease,
-                        )
-                        .await;
-                    for job in jobs {
-                        if send_job(&conn, &job) {
-                            pushed += 1;
-                            remaining = remaining.saturating_sub(1);
-                        }
-                    }
-                }
-            }
-        } else {
-            // Fairness-aware dispatch (multi-node). Sources are the local engine
-            // (index 0) and each peer (1..=peers.len()). The plan is an ordered list
-            // of `(source, cap)` probes that the loop walks until `want` is met.
-            //   * Stage 1 (`=1`): `fair_plan` rotates the source order and quota-caps
-            //     each source equally so a fat backlog on one node cannot consume the
-            //     whole budget — purely stateless.
-            //   * Stage 2 (`=2`): `fair_plan_weighted` caps each source proportional
-            //     to its current backlog (local read live, peers piggybacked on their
-            //     activation responses — no extra round-trip), so budget is steered
-            //     toward where the jobs actually are — fewer wasted probes on
-            //     shallow/empty sources and faster drain of the deepest. Collapses to
-            //     Stage 1 when backlogs are balanced.
-            // Leases remain exclusive on each owner's single-writer actor, so this
-            // only redistributes *where* a worker draws from, never correctness.
-            let num_sources = peers.len() + 1;
-            let start = (DISPATCH_ROTATION.fetch_add(1, Ordering::Relaxed) as usize) % num_sources;
-            let plan = if mode == FairnessMode::Stage2 {
-                // Source backlogs: local is read live (cheap atomic); peers come
-                // from the value each piggybacked on its last activation response,
-                // but only while that sample is still fresh (see
-                // `read_peer_backlog`). A peer with a stale or absent hint — the
-                // signature of a node that was down and has just rejoined, whose
-                // reclaimed backlog postdates its last sample — is seeded to the
-                // deepest currently-known source so `fair_plan_weighted` gives it a
-                // real probe share this lap. That re-probe discovers its true depth
-                // (refreshing the hint) so the next lap weights it accurately and
-                // drains it; a genuinely-empty peer records 0 and stops being
-                // over-probed until its hint next goes stale. This is what re-engages
-                // a recovered node's stranded backlog without any client signal.
-                let local = server.active_backlog();
-                let fresh: Vec<Option<i64>> = (0..num_sources)
-                    .map(|s| {
-                        if s == 0 {
-                            Some(local)
-                        } else {
-                            read_peer_backlog(source_node(s, &peers))
-                        }
-                    })
-                    .collect();
-                let probe_seed = fresh
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .max()
-                    .unwrap_or(local)
-                    .max(1);
-                let hints: Vec<i64> = fresh.iter().map(|h| h.unwrap_or(probe_seed)).collect();
-                fair_plan_weighted(want, &hints, start)
-            } else {
-                fair_plan(want, num_sources, start)
-            };
-            for (src, cap) in plan {
-                let remaining = want.saturating_sub(pushed as usize);
+        // 2. Cluster: pull the shortfall from peers' partitions so a worker
+        //    attached to this gateway is fed by the whole cluster. The peer
+        //    leases each job under `sub.timeout`, preserving at-least-once if
+        //    this gateway dies before the worker completes (the lease expires
+        //    on the owner).
+        let mut remaining = want.saturating_sub(pushed as usize);
+        if remaining > 0 && !peers.is_empty() {
+            for &node in peers {
                 if remaining == 0 {
                     break;
                 }
@@ -3597,48 +3660,129 @@ async fn dispatch_to_connection(
                     conn.wants_redispatch.store(true, Ordering::Relaxed);
                     break;
                 }
-                let ask = cap.min(remaining).min(room_now as usize);
-                if ask == 0 {
-                    continue;
-                }
-                let jobs = if src == 0 {
-                    server
-                        .activate_for_stream_with_lease(
-                            &job_type,
-                            &sub.worker,
-                            ask,
-                            sub.timeout,
-                            sub.fetch_variable.as_deref(),
-                            sub.with_lease,
-                        )
-                        .await
-                } else {
-                    // `activate_from_peer` records the peer's piggybacked backlog
-                    // into the cache, refreshing this source's hint for free.
-                    server
-                        .activate_from_peer(
-                            peers[src - 1],
-                            &job_type,
-                            &sub.worker,
-                            ask,
-                            sub.timeout,
-                            sub.fetch_variable.as_deref(),
-                            sub.with_lease,
-                        )
-                        .await
-                };
+                let ask = remaining.min(room_now as usize);
+                let jobs = server
+                    .activate_from_peer(
+                        node,
+                        &job_type,
+                        &sub.worker,
+                        ask,
+                        sub.timeout,
+                        sub.fetch_variable.as_deref(),
+                        sub.with_lease,
+                    )
+                    .await;
                 for job in jobs {
-                    if send_job(&conn, &job) {
+                    if send_job(conn, &job) {
                         pushed += 1;
+                        remaining = remaining.saturating_sub(1);
                     }
                 }
             }
         }
-
-        if pushed > 0 {
-            saturating_credit_sub(&sub.credits, pushed);
-            crate::metrics::record_jobs_dispatched(&job_type, pushed as u64);
+    } else {
+        // Fairness-aware dispatch (multi-node). Sources are the local engine
+        // (index 0) and each peer (1..=peers.len()). The plan is an ordered list
+        // of `(source, cap)` probes that the loop walks until `want` is met.
+        //   * Stage 1 (`=1`): `fair_plan` rotates the source order and quota-caps
+        //     each source equally so a fat backlog on one node cannot consume the
+        //     whole budget — purely stateless.
+        //   * Stage 2 (`=2`): `fair_plan_weighted` caps each source proportional
+        //     to its current backlog (local read live, peers piggybacked on their
+        //     activation responses — no extra round-trip), so budget is steered
+        //     toward where the jobs actually are — fewer wasted probes on
+        //     shallow/empty sources and faster drain of the deepest. Collapses to
+        //     Stage 1 when backlogs are balanced.
+        // Leases remain exclusive on each owner's single-writer actor, so this
+        // only redistributes *where* a worker draws from, never correctness.
+        let num_sources = peers.len() + 1;
+        let start = (DISPATCH_ROTATION.fetch_add(1, Ordering::Relaxed) as usize) % num_sources;
+        let plan = if mode == FairnessMode::Stage2 {
+            // Source backlogs: local is read live (cheap atomic); peers come
+            // from the value each piggybacked on its last activation response,
+            // but only while that sample is still fresh (see
+            // `read_peer_backlog`). A peer with a stale or absent hint — the
+            // signature of a node that was down and has just rejoined, whose
+            // reclaimed backlog postdates its last sample — is seeded to the
+            // deepest currently-known source so `fair_plan_weighted` gives it a
+            // real probe share this lap. That re-probe discovers its true depth
+            // (refreshing the hint) so the next lap weights it accurately and
+            // drains it; a genuinely-empty peer records 0 and stops being
+            // over-probed until its hint next goes stale. This is what re-engages
+            // a recovered node's stranded backlog without any client signal.
+            let local = server.active_backlog();
+            let fresh: Vec<Option<i64>> = (0..num_sources)
+                .map(|s| {
+                    if s == 0 {
+                        Some(local)
+                    } else {
+                        read_peer_backlog(source_node(s, peers))
+                    }
+                })
+                .collect();
+            let probe_seed = fresh
+                .iter()
+                .flatten()
+                .copied()
+                .max()
+                .unwrap_or(local)
+                .max(1);
+            let hints: Vec<i64> = fresh.iter().map(|h| h.unwrap_or(probe_seed)).collect();
+            fair_plan_weighted(want, &hints, start)
+        } else {
+            fair_plan(want, num_sources, start)
+        };
+        for (src, cap) in plan {
+            let remaining = want.saturating_sub(pushed as usize);
+            if remaining == 0 {
+                break;
+            }
+            let room_now = conn.tx.capacity() as i64;
+            if room_now <= 0 {
+                conn.wants_redispatch.store(true, Ordering::Relaxed);
+                break;
+            }
+            let ask = cap.min(remaining).min(room_now as usize);
+            if ask == 0 {
+                continue;
+            }
+            let jobs = if src == 0 {
+                server
+                    .activate_for_stream_with_lease(
+                        &job_type,
+                        &sub.worker,
+                        ask,
+                        sub.timeout,
+                        sub.fetch_variable.as_deref(),
+                        sub.with_lease,
+                    )
+                    .await
+            } else {
+                // `activate_from_peer` records the peer's piggybacked backlog
+                // into the cache, refreshing this source's hint for free.
+                server
+                    .activate_from_peer(
+                        peers[src - 1],
+                        &job_type,
+                        &sub.worker,
+                        ask,
+                        sub.timeout,
+                        sub.fetch_variable.as_deref(),
+                        sub.with_lease,
+                    )
+                    .await
+            };
+            for job in jobs {
+                if send_job(conn, &job) {
+                    pushed += 1;
+                }
+            }
         }
+    }
+
+    if pushed > 0 {
+        saturating_credit_sub(&sub.credits, pushed);
+        crate::metrics::record_jobs_dispatched(&job_type, pushed as u64);
     }
 }
 
@@ -4361,6 +4505,9 @@ mod registry_tests {
                 fetch_variable: None,
                 with_lease: false,
                 credits: AtomicI64::new(0),
+                caller: None,
+                serves_tenant: AtomicBool::new(true),
+                assigned: false,
             }),
         );
         registry.register(conn);
@@ -4734,10 +4881,47 @@ mod registry_tests {
                 fetch_variable: None,
                 with_lease: false,
                 credits: AtomicI64::new(credits),
+                caller: None,
+                serves_tenant: AtomicBool::new(true),
+                assigned: false,
             }),
         );
         registry.register(conn.clone());
         registry.index(job, conn.id);
+    }
+
+    #[test]
+    fn workers_per_type_excludes_tenant_excluded_subscriptions() {
+        // #2620: a worker scoped only to another tenant is never a dispatch
+        // target, so it must not mask the zero-worker (starved) condition.
+        let registry = Registry::new();
+        let job = "tenant-type";
+        let scoped = test_connection_with_rx(1, 8).0;
+        subscribe(&registry, &scoped, job, 5);
+        let excluded = |conn: &Arc<Connection>, serves_tenant: bool| {
+            conn.subs.lock().unwrap().insert(
+                job.to_string(),
+                Arc::new(Subscription {
+                    worker: "w".to_string(),
+                    timeout: 0,
+                    fetch_variable: None,
+                    with_lease: false,
+                    credits: AtomicI64::new(5),
+                    serves_tenant: AtomicBool::new(serves_tenant),
+                    assigned: false,
+                    caller: None,
+                }),
+            );
+        };
+        // Initial subscription scoped away from the default tenant.
+        excluded(&scoped, false);
+        assert_eq!(registry.workers_per_type().get(job), Some(&0));
+        // Scope change back to admitting the default tenant.
+        excluded(&scoped, true);
+        assert_eq!(registry.workers_per_type().get(job), Some(&1));
+        // And scoped away again.
+        excluded(&scoped, false);
+        assert_eq!(registry.workers_per_type().get(job), Some(&0));
     }
 
     #[test]
@@ -4861,6 +5045,9 @@ mod registry_tests {
                 timeout: 0,
                 fetch_variable: None,
                 credits: AtomicI64::new(5),
+                caller: None,
+                serves_tenant: AtomicBool::new(true),
+                assigned: false,
             }),
         );
 
@@ -6063,6 +6250,9 @@ mod asyncapi_spec_guard {
     /// equal a Rust enum's value set.
     fn ts_literal_set_in(src: &str, ty: &str) -> Option<BTreeSet<String>> {
         let ty = ty.trim();
+        // A nullable alias (`Alias | null`) is a valid optional wire type: the
+        // `null` arm is absence, not a value, so strip it before resolving.
+        let ty = ty.strip_suffix("| null").map_or(ty, str::trim);
         let resolved = src
             .lines()
             .find_map(|l| {
@@ -6092,7 +6282,9 @@ mod asyncapi_spec_guard {
             ts_literal_set_in(src, "'green' | 'red'"),
             Some(want.clone())
         );
+        assert_eq!(ts_literal_set_in(src, "Level | null"), Some(want.clone()));
         assert_eq!(ts_literal_set_in(src, "string"), None);
+        assert_eq!(ts_literal_set_in(src, "string | null"), None);
         assert_ne!(ts_literal_set_in(src, "'red'"), Some(want.clone()));
         assert_ne!(ts_literal_set_in(src, "Wide"), Some(want.clone()));
         assert_ne!(
@@ -6245,6 +6437,7 @@ mod asyncapi_spec_guard {
             bytes: "{".to_string(),
             last: false,
             identity: false,
+            model_capabilities: Vec::new(),
         };
         let stage = nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 1, seq: 1 };
         assert_eq!(
@@ -6372,6 +6565,8 @@ mod limits_tests {
             fetch_variable: None,
             timeout: None,
             worker: None,
+            tenant_ids: None,
+            tenant_filter: None,
         }
     }
 
@@ -6458,6 +6653,198 @@ mod limits_tests {
         }
         assert_eq!(status(refused), 429);
         assert_eq!(conn.subs.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn subscribe_tenant_scope_gates_job_push() {
+        // #2620: `tenantIds` / `tenantFilter` on `subscribe` scope the job push.
+        // Every Nano job is owned by the default tenant, so a subscription scoped
+        // to other tenants must never be a dispatch target (nothing is leased for
+        // it), while the default / assigned scopes still are.
+        let server = ServerImpl::default();
+        let registry = Registry::new();
+        let (conn, _rx) = conn_with(limits(8), 1);
+        registry.register(conn.clone());
+        let scoped = |job: &str, ids: Option<&[&str]>, filter| ClientFrame::Subscribe {
+            job_type: job.into(),
+            with_lease: false,
+            job_credits: 1,
+            fetch_variable: None,
+            timeout: None,
+            worker: None,
+            tenant_ids: ids.map(|v| v.iter().map(|s| s.to_string()).collect()),
+            tenant_filter: filter,
+        };
+        use nano_falcon_protocol::TenantFilter;
+        let d = nanobpmn_engine_core::DEFAULT_TENANT;
+        for frame in [
+            scoped("other", Some(&["acme"]), None),
+            scoped("default", None, None),
+            scoped("listed", Some(&["acme", d]), Some(TenantFilter::Provided)),
+            scoped("assigned", Some(&["acme"]), Some(TenantFilter::Assigned)),
+        ] {
+            handle_client_frame(&server, &registry, &conn, "w", frame, Channel::Client).await;
+        }
+        let planned: std::collections::BTreeSet<String> = registry
+            .dispatch_plan(0)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(
+            planned,
+            ["assigned", "default", "listed"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            "only subscriptions whose tenant scope admits the engine's tenant are served"
+        );
+    }
+
+    #[tokio::test]
+    async fn assigned_tenant_scope_requires_membership_when_checks_are_enforced() {
+        // #2620: with tenant checks enforced, `ASSIGNED` admits the subscriber's
+        // resolved tenant memberships only — a principal not assigned to the
+        // default tenant must not receive default-tenant jobs.
+        use nano_falcon_protocol::TenantFilter;
+        use nanobpmn_engine_core::identity::IdentityCommand;
+        use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+        let server = ServerImpl::default();
+        server
+            .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+                authorizations_enabled: false,
+                multi_tenancy_checks_enabled: true,
+            }))
+            .await
+            .expect("policy applies");
+        let registry = Registry::new();
+        let (conn, _rx) = conn_with(limits(8), 1);
+        registry.register(conn.clone());
+        let assigned = |job: &str| ClientFrame::Subscribe {
+            job_type: job.into(),
+            with_lease: false,
+            job_credits: 1,
+            fetch_variable: None,
+            timeout: None,
+            worker: None,
+            tenant_ids: None,
+            tenant_filter: Some(TenantFilter::Assigned),
+        };
+        nano_server_storage::caller_scope::scope(
+            Some(nanobpmn_engine_core::CallerClaims::user("alice")),
+            handle_client_frame(
+                &server,
+                &registry,
+                &conn,
+                "w",
+                assigned("alice"),
+                Channel::Client,
+            ),
+        )
+        .await;
+        // No principal: tenant checks do not apply, so the default tenant stands.
+        handle_client_frame(
+            &server,
+            &registry,
+            &conn,
+            "w",
+            assigned("nobody"),
+            Channel::Client,
+        )
+        .await;
+        let planned: std::collections::BTreeSet<String> = registry
+            .dispatch_plan(0)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(
+            planned,
+            std::iter::once("nobody".to_string()).collect(),
+            "an ASSIGNED subscriber without default-tenant membership is never served"
+        );
+    }
+
+    #[tokio::test]
+    async fn assigned_tenant_scope_follows_membership_changes_while_connected() {
+        // #2620: `ASSIGNED` eligibility is re-evaluated before each dispatch
+        // pass, so granting default-tenant membership to an excluded subscriber
+        // serves it, and revoking it stops dispatch — without a resubscribe. Driven
+        // through `dispatch_jobs` itself (no manual refresh), so the test fails
+        // if the dispatcher stops refreshing ASSIGNED scopes.
+        use nano_falcon_protocol::TenantFilter;
+        use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+        use nanobpmn_engine_core::identity::{
+            EntityType, IdentityCommand, IdentityInitialization, Membership, MembershipTarget,
+        };
+        let server = ServerImpl::default();
+        for cmd in [
+            IdentityCommand::Initialize(IdentityInitialization::default()),
+            IdentityCommand::CreateUser {
+                username: "alice".into(),
+                name: "Alice".into(),
+                email: "alice@example.com".into(),
+                password_hash: String::new(),
+            },
+            IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+                authorizations_enabled: false,
+                multi_tenancy_checks_enabled: true,
+            }),
+        ] {
+            server
+                .apply_identity_command(cmd)
+                .await
+                .expect("identity applies");
+        }
+        let registry = Registry::new();
+        let (conn, _rx) = conn_with(limits(8), 1);
+        registry.register(conn.clone());
+        nano_server_storage::caller_scope::scope(
+            Some(nanobpmn_engine_core::CallerClaims::user("alice")),
+            handle_client_frame(
+                &server,
+                &registry,
+                &conn,
+                "w",
+                ClientFrame::Subscribe {
+                    job_type: "alice".into(),
+                    with_lease: false,
+                    job_credits: 1,
+                    fetch_variable: None,
+                    timeout: None,
+                    worker: None,
+                    tenant_ids: None,
+                    tenant_filter: Some(TenantFilter::Assigned),
+                },
+                Channel::Client,
+            ),
+        )
+        .await;
+        let planned = |registry: &Registry| registry.dispatch_plan(0).len();
+        dispatch_jobs(&server, &registry).await;
+        assert_eq!(planned(&registry), 0, "not a default-tenant member yet");
+        let membership = Membership {
+            target: MembershipTarget::Tenant,
+            target_id: nanobpmn_engine_core::DEFAULT_TENANT.into(),
+            entity_type: EntityType::User,
+            entity_id: "alice".into(),
+        };
+        server
+            .apply_identity_command(IdentityCommand::AddMember(membership.clone()))
+            .await
+            .expect("grant applies");
+        dispatch_jobs(&server, &registry).await;
+        assert_eq!(planned(&registry), 1, "a grant while connected serves it");
+        assert_eq!(registry.workers_per_type().get("alice"), Some(&1));
+        server
+            .apply_identity_command(IdentityCommand::RemoveMember(membership))
+            .await
+            .expect("revoke applies");
+        dispatch_jobs(&server, &registry).await;
+        assert_eq!(
+            planned(&registry),
+            0,
+            "a revoke while connected stops dispatch"
+        );
+        assert_eq!(registry.workers_per_type().get("alice"), Some(&0));
     }
 
     #[tokio::test]
@@ -6789,5 +7176,145 @@ mod reject_frame_tests {
             ServerFrame::CommandResult { corr, .. } => assert_eq!(corr, 0),
             other => panic!("unexpected frame {other:?}"),
         }
+    }
+}
+
+/// #2800: a subscription's job activations run on the global dispatcher,
+/// outside the `Subscribe` frame's caller scope, so they must carry the
+/// caller the subscription was admitted under.
+#[cfg(test)]
+mod subscription_caller_tests {
+    use nano_server_storage::caller_scope;
+    use nanobpm_gateway_rest::models;
+    use nanobpmn_engine_core::{CallerClaims, Event};
+
+    use super::*;
+    use crate::Journal;
+
+    const SERVICE_TASK_BPMN: &str = r#"
+  <bpmn:definitions
+      xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+      xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"
+      xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+      xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+      xmlns:di="http://www.omg.org/spec/DD/20100524/DI">
+    <bpmn:process id="sub-caller">
+      <bpmn:startEvent id="s" />
+      <bpmn:serviceTask id="t">
+        <bpmn:extensionElements><zeebe:taskDefinition type="sub-caller-work" /></bpmn:extensionElements>
+      </bpmn:serviceTask>
+      <bpmn:endEvent id="e" />
+      <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="t" />
+      <bpmn:sequenceFlow id="f1" sourceRef="t" targetRef="e" />
+    </bpmn:process>
+    <bpmndi:BPMNDiagram id="d">
+      <bpmndi:BPMNPlane id="p" bpmnElement="sub-caller">
+        <bpmndi:BPMNShape id="s_di" bpmnElement="s"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNShape id="t_di" bpmnElement="t"><dc:Bounds x="190" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNShape id="e_di" bpmnElement="e"><dc:Bounds x="350" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNEdge id="f0_di" bpmnElement="f0"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+        <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="290" y="118" /><di:waypoint x="350" y="118" /></bpmndi:BPMNEdge>
+      </bpmndi:BPMNPlane>
+    </bpmndi:BPMNDiagram>
+  </bpmn:definitions>"#;
+
+    #[tokio::test]
+    async fn subscription_driven_activation_journals_the_subscribers_caller() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("p1.journal");
+        let journal = Journal::open(&path).expect("journal");
+        let server =
+            crate::build_server_in_memory(vec![journal], crate::cluster::Topology::single(1));
+        server
+            .deploy_centralized(
+                vec![("sub-caller.bpmn".into(), SERVICE_TASK_BPMN.into())],
+                "<default>".into(),
+            )
+            .await
+            .expect("deploy");
+        let body =
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
+                models::ProcessInstanceCreationInstructionById::new("sub-caller".to_string()),
+            );
+        let _created = server
+            .create_process_instance_impl(&body)
+            .await
+            .expect("create");
+
+        let registry = Registry::new();
+        let (conn, mut rx) = test_connection(9);
+        registry.register(conn.clone());
+        let alice = CallerClaims::user("alice");
+        // The frame is handled in the caller's scope, as the reader loop does.
+        caller_scope::scope(
+            Some(alice.clone()),
+            handle_client_frame(
+                &server,
+                &registry,
+                &conn,
+                "w",
+                ClientFrame::Subscribe {
+                    job_type: "sub-caller-work".into(),
+                    // A leased activation is durable (journaled).
+                    with_lease: true,
+                    job_credits: 1,
+                    fetch_variable: None,
+                    timeout: None,
+                    worker: None,
+                    tenant_ids: None,
+                    tenant_filter: None,
+                },
+                Channel::Client,
+            ),
+        )
+        .await;
+        // The dispatcher runs later, in no caller scope.
+        let mut delivered = false;
+        for _ in 0..200 {
+            dispatch_jobs(&server, &registry).await;
+            if matches!(rx.try_recv(), Ok(ServerFrame::Job { .. })) {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(delivered, "the job is pushed to the subscriber");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let callers = loop {
+            let events = Journal::read_events(&path).expect("read journal");
+            let callers: Vec<CallerClaims> = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::CallerAttributed { caller, .. } => Some(caller.clone()),
+                    _ => None,
+                })
+                .collect();
+            if !callers.is_empty() || std::time::Instant::now() > deadline {
+                break callers;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(callers, vec![alice], "the activation is attributed");
+    }
+
+    fn test_connection(id: ConnId) -> (Arc<Connection>, mpsc::Receiver<ServerFrame>) {
+        let (tx, rx) = mpsc::channel::<ServerFrame>(8);
+        let conn = Arc::new(Connection {
+            id,
+            tx,
+            subs: Mutex::new(HashMap::new()),
+            submission_outstanding: AtomicI64::new(0),
+            submission_window: 0,
+            create_slots: Arc::new(tokio::sync::Semaphore::new(0)),
+            await_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            limits: FalconLimits::client_from_env(),
+            closed: AtomicBool::new(false),
+            disconnected: tokio::sync::watch::channel(false).0,
+            wants_redispatch: Arc::new(AtomicBool::new(false)),
+            last_seen_ms: AtomicU64::new(0),
+            shutdown: Notify::new(),
+        });
+        (conn, rx)
     }
 }

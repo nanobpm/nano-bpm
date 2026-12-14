@@ -213,6 +213,44 @@ test('an unknown --scenario name is rejected, even mixed with valid ones', async
   assert.ok(lines.some((l) => l.includes('unknown --scenario no-such')));
 });
 
+test('deploy steps upload step.bpmn, else scenario.bpmn, else the bpmn option, with ${run} substituted', async () => {
+  const { playScenario } = await import('./lib.mjs');
+  const uploaded = [];
+  const backend = {
+    baseUrl: 'http://x',
+    fetch: async (_url, init) => {
+      const files = init.body.getAll('resources');
+      uploaded.push(await files[0].text());
+      return new Response('{}', { status: 200 });
+    },
+  };
+  const deploy = { method: 'POST', path: '/v2/deployments', deploy: true, compare: false, expect: 200 };
+  const opts = { run: 'r1', actors: { admin: { username: 'a', password: 'b' } }, bpmn: 'option-${run}', pollMs: 0, pollLimit: 1 };
+  await playScenario({ name: 's', bpmn: 'scenario-${run}', steps: [{ ...deploy, bpmn: 'step-${run}' }, deploy] }, backend, opts);
+  await playScenario({ name: 't', steps: [deploy, { ...deploy, bpmn: 'other-${run}' }] }, backend, opts);
+  assert.deepEqual(uploaded, ['step-r1', 'scenario-r1', 'option-r1', 'other-r1']);
+});
+
+test('the cross-process leak scenario deploys two distinct processes', async () => {
+  const { playScenario } = await import('./lib.mjs');
+  const leak = SCENARIOS.find((s) => s.name === 'search-does-not-leak-across-processes');
+  const uploaded = [];
+  const backend = {
+    baseUrl: 'http://x',
+    fetch: async (_url, init) => {
+      if (init.body instanceof FormData) uploaded.push(await init.body.get('resources').text());
+      return new Response('{}', { status: 500 });
+    },
+  };
+  // Play only the deploy steps (every other step would stop on the 500).
+  const scenario = { ...leak, steps: leak.steps.filter((st) => st.deploy).map((st) => ({ ...st, expect: 500 })) };
+  await playScenario(scenario, backend, { run: 'r1', actors: { admin: { username: 'a', password: 'b' } }, bpmn: BPMN, pollMs: 0, pollLimit: 1 });
+  assert.equal(uploaded.length, 2);
+  const ids = uploaded.map((x) => /<bpmn:process id="([^"]+)"/.exec(x)?.[1]);
+  assert.deepEqual(new Set(ids).size, 2);
+  for (const id of ids) assert.ok(id && id.includes('r1') && !id.includes('${run}'), id);
+});
+
 test('a poll that exhausts its limit with the condition unmet is a setup failure', async () => {
   const { playScenario } = await import('./lib.mjs');
   const backend = {
@@ -334,4 +372,113 @@ test('every compared job activation compares job identity, not the 200 status al
     assert.ok(Array.isArray(st.fields) && st.fields.includes('jobs.0.processInstanceKey'), st.name);
     assert.ok(!st.fields.some((f) => f.endsWith('deadline')), st.name);
   }
+});
+
+test('a stalled request times out: its scenario is a reported failure and the run continues', async () => {
+  // https://github.com/nanobpm/nano-bpm/issues/2843: a hung backend request
+  // must not block the run (and lose its report) until the job timeout.
+  const stalled = createServer((req) => {
+    if (req.url === '/v2/topology') return req.socket.end('HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}');
+    if (req.url.startsWith('/v2/stall')) return; // never answers
+    req.socket.end('HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}');
+  });
+  await new Promise((r) => stalled.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${stalled.address().port}`;
+  try {
+    const scenarios = [
+      { name: 'hangs', covers: COVERAGE[0], steps: [{ method: 'GET', path: '/v2/stall', as: 'anonymous' }] },
+      { name: 'after', covers: COVERAGE[1], steps: [{ method: 'GET', path: '/v2/ok', as: 'anonymous' }] },
+      ...COVERAGE.slice(2).map((c) => ({ name: c, covers: c, steps: [{ method: 'GET', path: '/v2/ok', as: 'anonymous' }] })),
+    ];
+    const lines = [];
+    const started = Date.now();
+    const res = await main({
+      argv: ['--backend', 'camunda', '--request-timeout-ms', '200', '--scenario', 'hangs', '--scenario', 'after'],
+      env: { CAMUNDA_REST_ADDRESS: url },
+      scenarios,
+      log: (l) => lines.push(l),
+      runId: 't',
+    });
+    assert.ok(Date.now() - started < 5000, 'the stall is bounded by the request deadline');
+    assert.equal(res.exitCode, 1);
+    const [hangs, after] = res.report.scenarios;
+    assert.equal(hangs.verdict, 'request-timeout');
+    assert.match(hangs.requestErrors[0].problem, /timed out after 200 ms/);
+    assert.equal(after.verdict, 'single-backend', 'the next scenario still ran');
+    assert.ok(lines.some((l) => l.startsWith('FAIL hangs: request-timeout')));
+  } finally {
+    stalled.closeAllConnections();
+    await new Promise((r) => stalled.close(r));
+  }
+});
+
+test('a pending scenario whose request times out on Nano is still a failure', async () => {
+  // Through main: the timeout must override the pending scenario's non-failing verdict.
+  const stalled = createServer((req) => {
+    if (req.url === '/v2/topology') return req.socket.end('HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}');
+    if (req.url.startsWith('/v2/stall')) return; // never answers
+    req.socket.end('HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}');
+  });
+  await new Promise((r) => stalled.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${stalled.address().port}`;
+  try {
+    const scenarios = [
+      {
+        name: 'hangs',
+        covers: COVERAGE[0],
+        pending: { issues: [2843], reason: 'test' },
+        steps: [{ method: 'GET', path: '/v2/stall', as: 'anonymous' }],
+      },
+      { name: 'after', covers: COVERAGE[1], steps: [{ method: 'GET', path: '/v2/ok', as: 'anonymous' }] },
+      ...COVERAGE.slice(2).map((c) => ({ name: c, covers: c, steps: [{ method: 'GET', path: '/v2/ok', as: 'anonymous' }] })),
+    ];
+    const lines = [];
+    const res = await main({
+      argv: ['--backend', 'nano', '--include-pending', '--request-timeout-ms', '200', '--scenario', 'hangs', '--scenario', 'after'],
+      env: { NANO_REST_ADDRESS: url },
+      scenarios,
+      log: (l) => lines.push(l),
+      runId: 't',
+    });
+    assert.equal(res.exitCode, 1);
+    const [hangs, after] = res.report.scenarios;
+    assert.equal(hangs.verdict, 'request-timeout');
+    assert.ok(hangs.pending, 'the scenario was pending');
+    assert.equal(after.verdict, 'single-backend', 'the next scenario still ran');
+  } finally {
+    stalled.closeAllConnections();
+    await new Promise((r) => stalled.close(r));
+  }
+});
+
+test('--request-timeout-ms rejects a non-positive value', async () => {
+  await assert.rejects(main({ argv: ['--request-timeout-ms', '0'], env: {}, log: () => {} }), /bad --request-timeout-ms/);
+});
+
+test('the task-worker probe activates and completes a job, with a negative probe for a principal without the role', () => {
+  const s = SCENARIOS.find((x) => x.name === 'task-worker-activates-and-completes-a-job');
+  assert.ok(s);
+  const roleAssign = s.steps.findIndex((st) => st.method === 'PUT' && st.path === '/v2/roles/task-worker/users/alice-${run}');
+  assert.ok(roleAssign >= 0, 'alice gets the task-worker role');
+  assert.ok(!s.steps.some((st) => st.path.includes('bob-${run}') && st.path.startsWith('/v2/roles/')), 'bob has no role');
+  const compared = s.steps.filter((st) => st.compare !== false);
+  const byActor = (as, suffix) => compared.find((st) => st.as === as && st.path.endsWith(suffix));
+  for (const as of ['alice', 'bob']) {
+    assert.ok(byActor(as, '/v2/jobs/activation'), `${as} activation is compared`);
+    assert.ok(byActor(as, '/completion'), `${as} completion is compared`);
+  }
+  // bob tries first, so a wrongly allowed activation would take the job and mismatch.
+  assert.ok(s.steps.indexOf(byActor('bob', '/v2/jobs/activation')) < s.steps.indexOf(byActor('alice', '/v2/jobs/activation')));
+  assert.ok(s.steps.indexOf(byActor('bob', '/completion')) < s.steps.indexOf(byActor('alice', '/completion')));
+});
+
+test('completion authorization and cross-process search leaks are covered', () => {
+  const byName = (n) => SCENARIOS.find((s) => s.name === n);
+  const job = byName('job-completion-needs-grant');
+  assert.ok(job.steps.some((st) => st.compare !== false && st.as === 'alice' && /\/v2\/jobs\/.*\/completion$/.test(st.path)));
+  const task = byName('user-task-completion-needs-grant');
+  assert.ok(task.steps.some((st) => st.compare !== false && st.as === 'alice' && /\/completion$/.test(st.path)));
+  const leak = byName('search-does-not-leak-across-processes');
+  assert.equal(leak.steps.filter((st) => st.deploy).length, 2);
+  assert.ok(leak.steps.filter((st) => st.compare !== false && st.as === 'alice' && st.path.endsWith('/search')).length >= 2);
 });

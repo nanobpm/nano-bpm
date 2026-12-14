@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 
 import {
   e2eSubjectDirs,
+  rustPathDepDirs,
+  parseCargoDeps,
   harnessSource,
   changeSource,
   classify,
@@ -195,6 +197,26 @@ test("upsert: a recurrence on a closed issue reopens it (the fix did not hold)",
   const p = planUpsert(issues, T, run(2));
   assert.equal(p.action, "update");
   assert.equal(p.reopen, true);
+});
+
+test("upsert: closed-as-fixed reopens; closed-as-not-planned/duplicate records the run but stays closed (#2537)", () => {
+  const closed = (stateReason) => [{ number: 9, state: "CLOSED", stateReason, body: issueBody(T, [run(1)]) }];
+  for (const reason of ["COMPLETED", "completed", null, undefined]) {
+    const p = planUpsert(closed(reason), T, run(2));
+    assert.equal(p.action, "update");
+    assert.equal(p.reopen, true, `stateReason ${reason} reopens: the fix did not hold`);
+  }
+  for (const reason of ["NOT_PLANNED", "not_planned", "DUPLICATE"]) {
+    const p = planUpsert(closed(reason), T, run(2));
+    assert.equal(p.action, "update", "the recurrence is still recorded");
+    assert.ok(p.body.includes(run(2).url));
+    assert.equal(p.reopen, false, `stateReason ${reason} is a deliberate dismissal; never reopened`);
+  }
+});
+
+test("upsert: the tracked-issue list fetches stateReason so the reopen policy can see it (#2537)", () => {
+  const src = readFileSync(join(root, "scripts/intermittent-tests.mjs"), "utf8");
+  assert.match(src, /--json", "number,state,stateReason,body,title"/);
 });
 
 test("CLI argument parsing", () => {
@@ -1305,4 +1327,239 @@ test("classify: a spec in a testDir subfolder resolves to its source and is tied
   assert.deepEqual(subjectDirs, ["console", "process-explorer"]);
   const changed = ["process-explorer/src/Explorer.tsx", "console/src/lib/explorerSource.ts", "console/e2e/fixtures.ts"];
   assert.equal(classify(t, changed, { repoFiles, subjectDirs }).intermittent, false);
+});
+
+// #2776: identities are keyed by reporter plus fully qualified test, so two
+// different failures (one JUnit, one log-only) sharing a leaf never read each
+// other's diagnostics: a change to a file one names never suppresses the other.
+test("two different failures from different reporters sharing a diagnostic file stay apart", () => {
+  const junit = { name: "A > leaf", framework: "junit", file: "a/one.test.mjs" };
+  const logged = { name: "leaf", framework: "node", file: "b/two.test.mjs" };
+  const log = ["\u2716 leaf (1.2ms)", "  Error: broken at b/subject.mjs:3:1", "\u2714 other (0.1ms)"].join("\n");
+  const all = [junit, logged];
+  assert.equal(failureExcerpt(log, junit, all), "", "the JUnit failure never reads the log-only failure's diagnostics");
+  assert.equal(failureExcerpt(log, logged, all), "", "nor the reverse");
+  const out = classifyFailures(all, (t) => classify(t, ["b/subject.mjs"], { excerpt: failureExcerpt(log, t, all) }));
+  assert.equal(out.length, 2, "two identities");
+  assert.equal(out.find((o) => o.t.file === "a/one.test.mjs").c.intermittent, true, "the unrelated JUnit recurrence is kept");
+});
+
+test("a JUnit failure and its own log-only alias still share diagnostics", () => {
+  const junit = { name: "A > leaf", framework: "junit", file: "a/one.test.mjs" };
+  const logged = { name: "leaf", framework: "node", file: "a/one.test.mjs" };
+  const log = ["\u2716 leaf (1.2ms)", "  Error: broken at a/subject.mjs:3:1"].join("\n");
+  assert.match(failureExcerpt(log, junit, [junit, logged]), /a\/subject\.mjs/);
+});
+
+test("classify: the #2899 journeys spec is tied to the Explorer change that broke it", () => {
+  // #2899: journeys.spec.ts failed on the #2875 PR, whose diff changed the
+  // Explorer (console/src + the `file:../process-explorer` package) the spec
+  // drives by route — a deterministic red of the change, filed as intermittent.
+  const t = { name: "journeys.spec.ts > journey anchors resolve > explorer", framework: "playwright", file: "journeys.spec.ts" };
+  const repoFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/journeys.spec.ts", "process-explorer/package.json", "process-explorer/src/Explorer.tsx"];
+  const read = (p) =>
+    p === "console/package.json"
+      ? JSON.stringify({ dependencies: { "@nanobpm/process-explorer": "file:../process-explorer", react: "^19" } })
+      : p === "console/playwright.config.ts"
+        ? `export default defineConfig({ testDir: "./e2e" });`
+        : null;
+  const srcPath = testSourcePath(inferredIdentity(t, null), repoFiles);
+  assert.equal(srcPath, "console/e2e/journeys.spec.ts");
+  const ctx = { repoFiles, subjectDirs: e2eSubjectDirs(srcPath, repoFiles, read) };
+  const tied = classify(t, ["process-explorer/src/Explorer.tsx"], ctx);
+  assert.equal(tied.intermittent, false);
+  assert.match(tied.reason, /process-explorer/);
+  assert.equal(classify(t, ["console/src/lib/explorerSource.ts"], ctx).intermittent, false);
+  // Unrelated surfaces stay suspects.
+  assert.equal(classify(t, ["server/src/main_tests.rs"], ctx).intermittent, true);
+  assert.equal(classify(t, ["website/src/index.ts"], ctx).intermittent, true);
+});
+
+// #2816: an engine-core change broke a nano-server-storage unit test that
+// depends on it through a Cargo path dependency; the watcher filed it as
+// intermittent because the test's crate itself was untouched.
+test("a change to a Rust path dependency of the test's crate is not intermittent (#2816)", () => {
+  const repoFiles = [
+    "engine-core/Cargo.toml",
+    "engine-core/src/engine/fanout_budget.rs",
+    "read-model/Cargo.toml",
+    "server/crates/nano-server-storage/Cargo.toml",
+    "server/crates/nano-server-storage/src/journal.rs",
+    "server/crates/nano-tls/Cargo.toml",
+    "processos/Cargo.toml",
+  ];
+  const manifests = {
+    "server/crates/nano-server-storage/Cargo.toml":
+      '[package]\nname = "nano-server-storage"\n[lib]\npath = "src/lib.rs"\n[dependencies]\nnano-tls = { path = "../nano-tls" }\nnanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }\n',
+    "server/crates/nano-tls/Cargo.toml": '[dependencies]\nnanobpmn-read-model = { path = "../../../read-model" }\n',
+    "engine-core/Cargo.toml": "[dependencies]\n",
+    "read-model/Cargo.toml": "[dependencies]\n",
+  };
+  const read = (p) => manifests[p] ?? null;
+  const crateDirs = rustPathDepDirs("nano-server-storage", repoFiles, read);
+  assert.deepEqual([...crateDirs].sort(), ["engine-core", "read-model", "server/crates/nano-server-storage", "server/crates/nano-tls"]);
+  const t = { framework: "nextest", binary: "nano-server-storage", test: "journal::tests::has_due_timers_covers_due_start_timers", name: "nano-server-storage journal::tests::has_due_timers_covers_due_start_timers" };
+  const c = classify(t, ["engine-core/src/engine/fanout_budget.rs"], { repoFiles, crateDirs });
+  assert.equal(c.intermittent, false);
+  assert.match(c.reason, /path dependency/);
+  // A crate outside the dependency closure still classifies as intermittent.
+  assert.equal(classify(t, ["processos/src/main.rs"], { repoFiles, crateDirs }).intermittent, true);
+  // An unreadable manifest makes the closure unknown.
+  assert.equal(rustPathDepDirs("nano-server-storage", repoFiles, () => null), undefined);
+});
+
+// Review of PR 2934: a crate whose package name differs from its directory, and
+// a workspace `[patch]` path, are both part of the closure.
+test("rustPathDepDirs resolves roots by [package] name and follows workspace patches (#2816)", () => {
+  const repoFiles = [
+    "server/Cargo.toml",
+    "server/crates/nano-search/Cargo.toml",
+    "server/crates/nano-server-raft/Cargo.toml",
+    "engine-core/Cargo.toml",
+    "third_party/openraft-0.9.24/Cargo.toml",
+  ];
+  const manifests = {
+    "server/Cargo.toml": '[workspace]\nmembers = ["crates/*"]\n[patch.crates-io]\nopenraft = { path = "../third_party/openraft-0.9.24" }\n',
+    "server/crates/nano-search/Cargo.toml": '[package]\nname = "nanobpmn-search"\n[dependencies]\nnanobpmn-engine-core = { path = "../../../engine-core" }\n',
+    "server/crates/nano-server-raft/Cargo.toml": '[package]\nname = "nano-server-raft"\n[dependencies]\nopenraft = "0.9"\n',
+    "engine-core/Cargo.toml": '[package]\nname = "nanobpmn-engine-core"\n',
+    "third_party/openraft-0.9.24/Cargo.toml": '[package]\nname = "openraft"\n',
+  };
+  const read = (p) => manifests[p] ?? null;
+  const search = rustPathDepDirs("nanobpmn_search", repoFiles, read);
+  assert.ok(search?.has("server/crates/nano-search") && search.has("engine-core"));
+  assert.ok(!search.has("server"), "the workspace dir itself is not a dependency");
+  const raft = rustPathDepDirs("nano-server-raft", repoFiles, read);
+  assert.ok(raft?.has("third_party/openraft-0.9.24"));
+});
+
+// Review of PR 2934 (round 3): a workspace root package's own dependencies and
+// patches for packages the crate does not use must not enter its closure.
+test("rustPathDepDirs ignores root-package deps and unreachable patches (#2816)", () => {
+  const repoFiles = [
+    "server/Cargo.toml",
+    "server/crates/advisor/Cargo.toml",
+    "server/crates/nano-search/Cargo.toml",
+    "server/crates/ws-user/Cargo.toml",
+    "engine-core/Cargo.toml",
+    "third_party/openraft-0.9.24/Cargo.toml",
+  ];
+  const manifests = {
+    "server/Cargo.toml":
+      '[package]\nname = "nano-server"\n[workspace]\nmembers = ["crates/*"]\n[workspace.dependencies]\nnanobpmn-engine-core = { path = "../engine-core" }\n[dependencies]\nnanobpmn-engine-core = { path = "../engine-core" }\n[lib]\npath = "src/lib.rs"\n[patch.crates-io]\nopenraft = { path = "../third_party/openraft-0.9.24" }\n',
+    "server/crates/advisor/Cargo.toml": '[package]\nauthors = ["x"]\nname = "nano-provisioning-advisor"\n[dependencies]\nserde = "1"\n',
+    "server/crates/nano-search/Cargo.toml": '[package]\nname = "nanobpmn-search"\n[dependencies]\nserde = "1"\n',
+    "server/crates/ws-user/Cargo.toml": '[package]\nname = "ws-user"\n[dependencies]\nnanobpmn-engine-core.workspace = true\n',
+    "engine-core/Cargo.toml": '[package]\nname = "nanobpmn-engine-core"\n',
+    "third_party/openraft-0.9.24/Cargo.toml": '[package]\nname = "openraft"\n',
+  };
+  const read = (p) => manifests[p] ?? null;
+  const advisor = rustPathDepDirs("nano-provisioning-advisor", repoFiles, read);
+  assert.deepEqual([...advisor], ["server/crates/advisor"]);
+  const search = rustPathDepDirs("nanobpmn-search", repoFiles, read);
+  assert.deepEqual([...search], ["server/crates/nano-search"]);
+  const t = { framework: "nextest", binary: "nano-provisioning-advisor", test: "a::b", name: "nano-provisioning-advisor a::b" };
+  assert.equal(classify(t, ["engine-core/src/lib.rs"], { repoFiles, crateDirs: advisor }).intermittent, true);
+  // `workspace = true` resolves through `[workspace.dependencies]`.
+  assert.ok(rustPathDepDirs("ws-user", repoFiles, read)?.has("engine-core"));
+});
+
+// Adversarial review of PR 2934: Cargo builds dev-dependencies only for the
+// crate under test, so a dependency's dev-dep is not in the closure.
+test("rustPathDepDirs follows dev-dependencies of the root crate only (#2816)", () => {
+  const manifests = {
+    "a/Cargo.toml": '[package]\nname = "a"\n[dependencies]\nb = { path = "../b" }\n[dev-dependencies]\nt = { path = "../t" }\n',
+    "b/Cargo.toml": '[package]\nname = "b"\n[dev-dependencies]\nx = { path = "../x" }\n[target.\'cfg(unix)\'.dev-dependencies.y]\npath = "../y"\n',
+    "t/Cargo.toml": '[package]\nname = "t"\n',
+    "x/Cargo.toml": '[package]\nname = "x"\n',
+    "y/Cargo.toml": '[package]\nname = "y"\n',
+  };
+  const repoFiles = Object.keys(manifests);
+  const crateDirs = rustPathDepDirs("a", repoFiles, (p) => manifests[p] ?? null);
+  assert.deepEqual([...crateDirs].sort(), ["a", "b", "t"]);
+  const t = { framework: "nextest", binary: "a", test: "m::t", name: "a m::t" };
+  assert.equal(classify(t, ["x/src/lib.rs"], { repoFiles, crateDirs }).intermittent, true);
+});
+
+// Review of PR 2934 (round 5): a package at the repository root, and a
+// crate's own `[patch]` table (standalone crate / workspace root package).
+test("rustPathDepDirs keeps root packages and honours the crate's own patches (#2816)", () => {
+  const repoFiles = ["Cargo.toml", "crates/helper/Cargo.toml", "solo/Cargo.toml", "vendor/openraft/Cargo.toml"];
+  const manifests = {
+    "Cargo.toml": '[package]\nname = "rootpkg"\n[dependencies]\nhelper = { path = "crates/helper" }\n',
+    "crates/helper/Cargo.toml": '[package]\nname = "helper"\n',
+    "solo/Cargo.toml": '[package]\nname = "solo"\n[dependencies]\nopenraft = "0.9.24"\n[patch.crates-io]\nopenraft = { path = "../vendor/openraft" }\n',
+    "vendor/openraft/Cargo.toml": '[package]\nname = "openraft"\n',
+  };
+  const read = (p) => manifests[p] ?? null;
+  const root = rustPathDepDirs("rootpkg", repoFiles, read);
+  assert.ok(root?.has("") && root.has("crates/helper"));
+  const t = { framework: "nextest", binary: "rootpkg", test: "a::b", name: "rootpkg a::b" };
+  assert.equal(classify(t, ["crates/helper/src/lib.rs"], { repoFiles, crateDirs: root }).intermittent, false);
+  // A nested package outside the root package's closure is unrelated.
+  assert.equal(classify(t, ["solo/src/changed.rs"], { repoFiles, crateDirs: root }).intermittent, true);
+  assert.equal(classify(t, ["src/main.rs"], { repoFiles, crateDirs: root }).intermittent, false);
+  assert.ok(rustPathDepDirs("solo", repoFiles, read)?.has("vendor/openraft"));
+  // The root dir is not a directory-name fallback match for unknown crates.
+  assert.equal(rustPathDepDirs("unknown-crate", repoFiles, read), undefined);
+});
+
+test("parseCargoDeps accepts TOML literal (single-quoted) strings (#2816)", () => {
+  const { deps, patches } = parseCargoDeps(
+    ["[dependencies]", "a = { path = '../a' }", "b = { path = '../b', package = 'bee' }", "[patch.'https://x']", "c = { path = '../c' }"].join("\n"),
+  );
+  assert.equal(deps.find((d) => d.key === "a").path, "../a");
+  assert.equal(deps.find((d) => d.key === "b").pkg, "bee");
+  assert.equal(patches.find((d) => d.key === "c").path, "../c");
+});
+
+test("parseCargoDeps accepts quoted dependency keys and sub-table names (#2816)", () => {
+  const { deps, workspaceDeps } = parseCargoDeps(
+    [
+      "[dependencies]",
+      "\"q\" = { path = '../q' }",
+      "'l' = { path = \"../l\" }",
+      "[dependencies.\"s\"]",
+      "path = '../s'",
+      "[workspace.dependencies.'w']",
+      "path = '../w'",
+    ].join("\n"),
+  );
+  assert.equal(deps.find((d) => d.key === "q")?.path, "../q");
+  assert.equal(deps.find((d) => d.key === "l")?.path, "../l");
+  assert.equal(deps.find((d) => d.key === "s")?.path, "../s");
+  assert.equal(workspaceDeps.find((d) => d.key === "w")?.path, "../w");
+});
+
+test("parseCargoDeps marks quoted dev-dependency sub-tables as dev (#2816)", () => {
+  const { deps } = parseCargoDeps(
+    [
+      "[dev-dependencies.\"x\"]",
+      "path = '../x'",
+      "[target.'cfg(unix)'.dev-dependencies.'y']",
+      "path = '../y'",
+      "[dependencies.\"z\"]",
+      "path = '../z'",
+    ].join("\n"),
+  );
+  assert.equal(deps.find((d) => d.key === "x")?.dev, true);
+  assert.equal(deps.find((d) => d.key === "y")?.dev, true);
+  assert.equal(deps.find((d) => d.key === "z")?.dev, false);
+});
+
+// Review of PR 2934: a workspace-root package resolves `workspace = true`
+// through its own manifest, and `[patch]` comes only from the test build's
+// root (applied to sibling path deps; a dependency's own patch is ignored).
+test("rustPathDepDirs: workspace-root inheritance and effective root patches (#2816)", () => {
+  const manifests = {
+    "app/Cargo.toml":
+      '[package]\nname = "app"\n[workspace]\n[workspace.dependencies]\nh2 = { path = "../h2" }\n[dependencies]\nh2.workspace = true\nhelper = { path = "../helper" }\n[patch.crates-io]\nopenraft = { path = "../vendor/openraft" }\n',
+    "helper/Cargo.toml": '[package]\nname = "helper"\n[dependencies]\nopenraft = "0.9"\nserde = "1"\n[patch.crates-io]\nserde = { path = "../vendor/serde" }\n',
+    "h2/Cargo.toml": '[package]\nname = "h2"\n',
+    "vendor/openraft/Cargo.toml": '[package]\nname = "openraft"\n',
+    "vendor/serde/Cargo.toml": '[package]\nname = "serde"\n',
+  };
+  const repoFiles = Object.keys(manifests);
+  const dirs = rustPathDepDirs("app", repoFiles, (p) => manifests[p] ?? null);
+  assert.deepEqual([...dirs].sort(), ["app", "h2", "helper", "vendor/openraft"]);
 });
