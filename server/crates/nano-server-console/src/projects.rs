@@ -289,18 +289,21 @@ const APP_LOG_FLUSH_TIMEOUT_MS: u64 = 1_000;
 /// Waits until `inner` reaches a terminal phase, polling until `deadline`
 /// (the run task owns the `Child`, so we poll rather than join). On timeout
 /// the run task is stuck or was dropped without reaping, so hard-kill the
-/// child's process group via the stored leader pid and mark the project
-/// `Stopped` ourselves: the caller always gets a terminal phase back. Shared
+/// child's process group via the stored leader pid. With `forge_on_timeout`
+/// (shutdown) mark the project `Stopped` ourselves; without it, wait a short
+/// grace for the run task to reap and leave the phase live otherwise.
+/// Returns whether the project ended terminal. Shared
 /// by [`ProjectSupervisor::stop`] and [`ProjectSupervisor::stop_all`] (#3092).
 async fn await_terminal_or_hard_kill(
     name: &str,
     inner: &ProjectInner,
     deadline: std::time::Instant,
     caller: &'static str,
-) {
+    forge_on_timeout: bool,
+) -> bool {
     loop {
         if inner.phase.lock().await.is_terminal() {
-            return;
+            return true;
         }
         if std::time::Instant::now() >= deadline {
             let pid = inner.pid.load(Ordering::Relaxed);
@@ -315,6 +318,23 @@ async fn await_terminal_or_hard_kill(
             tokio::task::spawn_blocking(move || kill_group_by_pid(pid))
                 .await
                 .ok();
+            if !forge_on_timeout {
+                // Fail closed (#3092): the run task may still be mid-startup
+                // (pid 0, e.g. npm install / auto-deploy) or the kill may have
+                // failed, so we cannot prove the child is gone. Give the run
+                // task a short grace to reap after the kill, and otherwise
+                // leave the phase live (the project stays busy) and report
+                // failure instead of forging `Stopped`.
+                let grace = std::time::Instant::now()
+                    + std::time::Duration::from_millis(STOP_ALL_TIMEOUT_MS);
+                while std::time::Instant::now() < grace {
+                    if inner.phase.lock().await.is_terminal() {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                return inner.phase.lock().await.is_terminal();
+            }
             // The reap task never ran, so nothing else will clear the pid or
             // advance the phase: do it here so introspection doesn't report a
             // process we just killed as `Running`.
@@ -324,7 +344,7 @@ async fn await_terminal_or_hard_kill(
                 "{caller}: reap timed out; process group hard-killed"
             ));
             *inner.phase.lock().await = Phase::Stopped;
-            return;
+            return true;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
@@ -9257,12 +9277,19 @@ impl ProjectSupervisor {
         // terminal phase before returning, so a caller that stops and then
         // immediately edits the project (e.g. `PUT …/config`, delete, rename)
         // never races a still-`Running` phase. Shares `stop_all`'s wait and
-        // hard-kill backstop, so `stop` always returns with the project in a
-        // terminal phase.
+        // hard-kill backstop but, unlike shutdown, never forges `Stopped`: if
+        // the run task does not reach a terminal phase (startup still in
+        // flight with no pid, or a failed kill) `stop` returns an error and
+        // the project stays busy, so edits/deletes remain refused.
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(STOP_ALL_TIMEOUT_MS);
-        await_terminal_or_hard_kill(name, &inner, deadline, "stop").await;
-        Ok(())
+        if await_terminal_or_hard_kill(name, &inner, deadline, "stop", false).await {
+            Ok(())
+        } else {
+            Err(format!(
+                "project '{name}' did not stop in time; it is still shutting down"
+            ))
+        }
     }
 
     /// Stops **every** supervised project and waits, bounded, for each child
@@ -9309,7 +9336,7 @@ impl ProjectSupervisor {
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(STOP_ALL_TIMEOUT_MS);
         for (name, inner) in &entries {
-            await_terminal_or_hard_kill(name, inner, deadline, "stop_all").await;
+            await_terminal_or_hard_kill(name, inner, deadline, "stop_all", true).await;
         }
         // Children are reaped, so no new lines arrive: drain each on-disk app
         // log (#962) with a bounded wait so accepted records survive a
@@ -17556,11 +17583,14 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         assert!(!sup.is_busy("never-ran").await);
     }
 
-    /// #3092 timeout path: a run task that never reaps is hard-killed and the
-    /// project still comes back terminal from `stop`.
+    /// #3092 timeout path: a run task that never reaches a terminal phase
+    /// (here: startup still in flight, pid 0, so there is nothing to kill)
+    /// must make `stop` fail closed — an error, the phase left live and the
+    /// project still busy — rather than forge `Stopped` and unlock edits
+    /// while startup could still spawn the child.
     #[cfg(unix)]
     #[tokio::test]
-    async fn stop_timeout_hard_kills_and_marks_terminal() {
+    async fn stop_timeout_fails_closed_and_stays_busy() {
         let sup = ProjectSupervisor {
             projects: tokio::sync::Mutex::new(HashMap::new()),
         };
@@ -17571,16 +17601,11 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             .lock()
             .await
             .insert("stuck".to_string(), inner.clone());
-        sup.stop("stuck").await.expect("stop");
-        assert_eq!(*inner.phase.lock().await, Phase::Stopped);
-        assert!(
-            inner
-                .last_error
-                .lock()
-                .await
-                .as_deref()
-                .is_some_and(|e| e.contains("hard-killed"))
-        );
+        let res = sup.stop("stuck").await;
+        assert!(res.is_err(), "stop must fail closed on timeout: {res:?}");
+        assert_eq!(*inner.phase.lock().await, Phase::Running);
+        assert!(sup.is_busy("stuck").await, "project must stay busy");
+        assert!(inner.last_error.lock().await.is_none());
     }
 
     /// When the run task is stuck or was dropped without reaping (so the stop
