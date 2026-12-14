@@ -22002,12 +22002,16 @@ impl ServerImpl {
             if owner.deploys_through_raft() {
                 owner.install_through_partition_logs(&events).await;
             } else {
+                // #2805: the broadcast is single-shot; a peer that missed it
+                // gets partition 0's current state until it acknowledges.
+                // Owed before the fallible fan-out below: partition 0 has
+                // committed, so a panicking sibling `with` must not skip the
+                // wake-up. The pump waits on `deploy_pipeline`, which this
+                // task holds, so ordering is unchanged.
+                owner.request_identity_sync();
                 owner.replicate_deployment(&events).await;
                 owner.install_into_raft_replicas(&events).await;
                 owner.broadcast_deployment(&events, None).await;
-                // #2805: the broadcast is single-shot; a peer that missed it
-                // gets partition 0's current state until it acknowledges.
-                owner.request_identity_sync();
             }
             Ok(events)
         });
