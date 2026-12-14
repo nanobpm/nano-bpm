@@ -41,7 +41,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 36;
+const SCHEMA_VERSION: i64 = 37;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -115,7 +115,7 @@ const USER_TASK_COMPLETION_DATE_SCHEMA_VERSION: i64 = 34;
 /// container as `SERVICE_TASK` into `definition_elements` and
 /// `element_instances`; the migration across it retypes those rows in place
 /// ([`retype_legacy_adhoc_containers`]), keeping history and the cursor.
-const ADHOC_CONTAINER_TYPE_SCHEMA_VERSION: i64 = 35;
+const ADHOC_CONTAINER_TYPE_SCHEMA_VERSION: i64 = 37;
 /// `meta` key flagging that this store's DRG/decision version tables await an
 /// additive backfill from the boot engine snapshot before it resumes
 /// projecting (an upgrade boundary, #1954: see
@@ -12967,13 +12967,22 @@ mod writability_tests {
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
     }
 
-    /// #2906 upgrade: a pre-v35 read DB holds an ad-hoc container's
+    /// #2906 upgrade: a read DB stamped before
+    /// [`ADHOC_CONTAINER_TYPE_SCHEMA_VERSION`] (including v35 and v36, which
+    /// `main` shipped before this migration existed) holds an ad-hoc container's
     /// definition row and instances (one live, one completed) typed
     /// `SERVICE_TASK`. Opening it under this build retypes them to
     /// `AD_HOC_SUB_PROCESS`, leaves a genuine service task and every other
     /// column alone, and keeps the saved export cursor.
     #[test]
     fn migration_retypes_pre_2906_adhoc_containers() {
+        for stored in [33, 35, 36] {
+            assert!(stored < super::ADHOC_CONTAINER_TYPE_SCHEMA_VERSION);
+            migration_retypes_pre_2906_adhoc_containers_from(stored);
+        }
+    }
+
+    fn migration_retypes_pre_2906_adhoc_containers_from(stored_version: i64) {
         let path = scratch_db();
         {
             let store = ReadStore::open(Some(&path)).expect("fresh open");
@@ -13000,6 +13009,11 @@ mod writability_tests {
                     'AD_HOC_SUB_PROCESS_INNER_INSTANCE', 1, 11, 19, 105);
                  UPDATE meta SET v = 7 WHERE k = 'exported_position';
                  UPDATE meta SET v = 33 WHERE k = 'schema_version';",
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                rusqlite::params![stored_version],
             )
             .unwrap();
         }

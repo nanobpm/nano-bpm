@@ -827,6 +827,69 @@ impl Engine {
         Some(vec![event])
     }
 
+    /// Overlays onto `view` (the committed variables visible from `element`)
+    /// every write in `pending` — buffered, not-yet-applied events of the same
+    /// batch — that is visible from `element`'s scope chain: for each written
+    /// name, the nearest scope (innermost first) holding it after `pending`
+    /// applies supplies the value.
+    fn overlay_pending_writes(
+        &self,
+        instance_key: Key,
+        element: Key,
+        view: &mut BTreeMap<String, Value>,
+        pending: &[Event],
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            return;
+        };
+        let mut names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for event in pending {
+            match event {
+                Event::VariablesUpdated {
+                    instance_key: k,
+                    variables,
+                }
+                | Event::ScopedVariablesUpdated {
+                    instance_key: k,
+                    variables,
+                    ..
+                } if *k == instance_key => names.extend(variables.keys().map(String::as_str)),
+                _ => {}
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        let root = instance.key;
+        let mut chain = vec![self.variable_scope_of(instance, element)];
+        while let Some(&cur) = chain.last() {
+            if cur == root || chain.len() > instance.scope_parents.len().saturating_add(1) {
+                break;
+            }
+            match instance.scope_parents.get(&cur) {
+                Some(&parent) if parent != cur => {
+                    chain.push(if parent == 0 { root } else { parent })
+                }
+                _ => chain.push(root),
+            }
+        }
+        for name in names {
+            for &scope in &chain {
+                match Self::value_in_scope(instance, pending, scope, name) {
+                    Ok(Some(value)) => {
+                        view.insert(name.to_string(), value.clone());
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(()) => break,
+                }
+            }
+        }
+    }
+
     /// Activates one ad-hoc "tool" child (ADR 0023 seam 2): instantiates
     /// `element_id` inside the container scope, seeding the agent's
     /// activate-element `variables` as the child's local overlay, and marks it
@@ -852,6 +915,13 @@ impl Engine {
         // retries, priority) against: the container scope overlaid with the
         // instruction's seed variables (applied via `AdHocToolActivated` below).
         let mut child_vars = (*self.variables_for_element(instance_key, container_key)).clone();
+        // Earlier siblings of an inline fan-out have buffered writes that are
+        // not yet committed: the activating view must see them, or two
+        // dependent siblings (`r := r + 1`) both read the stale value (#2906
+        // review).
+        if self.adhoc_script_tools {
+            self.overlay_pending_writes(instance_key, container_key, &mut child_vars, pending);
+        }
         child_vars.extend(variables.clone());
 
         // The container element id anchors both the tool's catalog lookups (job
@@ -2058,7 +2128,30 @@ impl Engine {
                 // tool's output mappings merged into it (Zeebe), so it reads the
                 // single-pass projection, not the pre-mapping tool scope (#2906).
                 let mut vars = (*self.variables_for_element(instance_key, child_eik)).clone();
-                if let Some(updates) = &early_updates {
+                if let (Some(updates), Some(_)) = (&early_updates, &precomputed_ref) {
+                    // A call-activity bridge already projected the child's
+                    // result into this view (#1159): apply ONLY the mapped
+                    // output paths over it, never the stale seed (#2906).
+                    let io =
+                        self.adhoc_tool_io(instance_key, &container_element_id, &tool_element_id);
+                    for (k, v) in updates {
+                        if !vars.contains_key(k) {
+                            vars.insert(k.clone(), v.clone());
+                        }
+                    }
+                    Self::overlay_mapped_output_paths(&mut vars, &io.outputs, updates);
+                } else if early_updates.as_ref().is_some_and(BTreeMap::is_empty) {
+                    // No output mappings: read exactly what the hand-off would
+                    // carry (the same path-value rules), so a task-local input
+                    // binding's value dies with the task (#2906).
+                    vars.extend(self.adhoc_handoff_path_locals(
+                        instance_key,
+                        container_key,
+                        inner_key,
+                        Some((&container_element_id, &tool_element_id, child_eik)),
+                        None,
+                    ));
+                } else if let Some(updates) = &early_updates {
                     // A path-seeded root reads exactly what the hand-off would
                     // carry: its seed with ONLY the mapped target paths applied
                     // (task-local input siblings never reach the inner
