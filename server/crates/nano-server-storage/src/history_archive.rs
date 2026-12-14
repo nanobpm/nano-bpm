@@ -1823,16 +1823,8 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// Serializes the test that spawns a child process with the test that
-    /// reopens a shard after dropping its writer: a child forked from any
-    /// thread inherits every open fd (including another test's `.lock-p*`
-    /// flock) until it execs, so a concurrent spawn can make the "lock
-    /// released on drop" reopen fail spuriously.
-    static FORK_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn a_second_writer_on_the_same_shard_fails_fast_naming_the_holder() {
-        let _fork = FORK_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tmp("lock");
         let held = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
         // flock is per open file description, so a second open in this
@@ -1853,35 +1845,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Child half of the cross-process test: opens the shard and reports.
-    #[test]
-    fn lock_child_probe() {
-        let Ok(dir) = std::env::var("NANO_ARCHIVE_LOCK_PROBE_DIR") else {
-            return;
-        };
-        let res = DirArchive::open(Path::new(&dir), 0, DEFAULT_SEGMENT_BYTES);
-        assert!(res.is_err(), "second process must be refused");
-    }
-
-    #[test]
-    fn a_second_process_on_the_same_shard_fails_fast() {
-        let _fork = FORK_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = tmp("lock-proc");
-        let _held = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "history_archive::tests::lock_child_probe",
-                "--nocapture",
-            ])
-            .env("NANO_ARCHIVE_LOCK_PROBE_DIR", &dir)
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success(), "{stdout}");
-        assert!(stdout.contains("1 passed"), "{stdout}");
-        std::fs::remove_dir_all(&dir).ok();
-    }
+    // The cross-process lock test lives in its own test binary
+    // (`tests/archive_lock_process.rs`): a child spawned from this binary
+    // would inherit every other test's `.lock-p*` flock fd until it execs,
+    // making any concurrent drop-then-reopen test fail spuriously.
 
     #[test]
     fn manifest_tail_repair_scans_backward_across_chunks() {

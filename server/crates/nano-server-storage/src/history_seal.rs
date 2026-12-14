@@ -313,13 +313,17 @@ pub fn open_sealed_until(segment: &Path, deadline: Option<std::time::Instant>) -
     // takes its snapshot at the first read below and holds it until the
     // connection drops (which rolls it back).
     // SQLite waits out a lock in its busy handler, which the progress
-    // handler below never interrupts: cap that wait by the remaining budget
-    // (never above the five-second default) so lock contention falls back to
-    // gzip within the deadline (#2677).
-    let busy = deadline.map_or(SEAL_BUSY_TIMEOUT, |d| {
-        d.saturating_duration_since(std::time::Instant::now())
-            .min(SEAL_BUSY_TIMEOUT)
-    });
+    // handler below never interrupts, and whose sleeps are not bounded by
+    // the requested timeout (on macOS a 200 ms timeout was observed to
+    // block for ~2 s). A deadline-bounded read therefore never waits on a
+    // lock: contention makes the sidecar unusable at once and the caller
+    // falls back to the authoritative gzip segment within its budget
+    // (#2677). An unbounded read keeps the five-second default.
+    let busy = if deadline.is_some() {
+        std::time::Duration::ZERO
+    } else {
+        SEAL_BUSY_TIMEOUT
+    };
     conn.busy_timeout(busy).ok()?;
     conn.execute_batch("BEGIN DEFERRED").ok()?;
     if let Some(deadline) = deadline {
