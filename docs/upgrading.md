@@ -18,11 +18,11 @@ is a downgrade, and Nano BPM does not support downgrades.
   that committed the transition, or restore a backup taken before the
   upgrade.
 
-## Cluster version 10: ad-hoc script tools (#2906)
+## Cluster version 12: ad-hoc script tools (#2906)
 
-The release that ships #2906 bumps the supported cluster version to **10**
+The release that ships #2906 bumps the supported cluster version to **12**
 (`CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS`, capability `adhoc-script-tools-v1`) and
-the snapshot format to **9**. It adds two things:
+the snapshot format to **10**. It adds two things:
 
 - An **inline-FEEL script task** can be an ad-hoc tool. Its script runs
   inside the engine, without a job. The previous release cannot read such a
@@ -38,12 +38,12 @@ Both are gated per replicated entry:
   deployment that contains a script-task tool is rejected (`INVALID_ARGUMENT`)
   before it reaches the log. Redeploy it after the roll completes.
 - **Once every member advertises `adhoc-script-tools-v1`**, the leader marks
-  each new entry. A marked entry carries cluster version 10, and every replica
+  each new entry. A marked entry carries cluster version 12, and every replica
   applies the new routing to it.
 - **Entries already in the log** keep the previous routing on replay.
 
 Once a partition has deployed a script-task tool, its snapshots are written
-at format 9 and are sent only to peers that advertise the capability. After
+at format 10 and are sent only to peers that advertise the capability. After
 the first marked entry commits, a previous-release binary refuses to start on
 that log. Roll the whole cluster forward.
 

@@ -981,8 +981,12 @@ fn initialize(
                     ),
                 }
             })?;
+        // Planning, not delivery: these records were just decided against
+        // `scratch`, so fold them directly. Delivery admission (`apply`)
+        // would reject a revision-0 create once stamped history exists
+        // (#2803) and fail the default-role memberships with NOT_FOUND.
         for r in &records {
-            scratch.apply(r);
+            scratch.fold(r);
             index.apply(r);
         }
         out.extend(records);
@@ -1085,7 +1089,7 @@ mod authorization_index_tests {
             };
             if let Ok(records) = &r {
                 for rec in records {
-                    state.apply(rec);
+                    state.fold(rec);
                     index.apply(rec);
                 }
             }
@@ -1141,7 +1145,7 @@ mod authorization_index_tests {
             .expect("distinct grants initialize");
         let mut state = IdentityState::default();
         for r in &records {
-            state.apply(r);
+            state.fold(r);
         }
         let configured = state
             .authorizations

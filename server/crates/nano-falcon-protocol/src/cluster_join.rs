@@ -337,6 +337,14 @@ pub const FEATURE_IDENTITY: &str = "identity-v1";
 /// previous release refuses on log reload (roll forward only).
 pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v1";
 
+/// Identity revisions (#2803): this binary decodes and folds partition 0's
+/// identity revision on `Event::IdentityChanged`, `Command::Identity`'s
+/// `stamp_revisions` and a synced state's revisions. An older
+/// identity-capable binary drops them, so its replica (and digest chain)
+/// would diverge: identity commands stamp revisions only while every peer
+/// advertises this, and an entry or install carrying them never ships to a
+/// peer that does not.
+pub const FEATURE_IDENTITY_REVISION: &str = "identity-revision-v1";
 /// Remote leader-quorum probe (#2863, #2925 review): this binary answers the
 /// intra-cluster `ConfirmLeaderQuorum` frame. A follower's `getStatus` counts
 /// a partition healthy only when its leader confirms a live majority through
@@ -390,6 +398,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_IDENTITY,
     FEATURE_CALLER_ATTRIBUTION,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+    FEATURE_IDENTITY_REVISION,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
     FEATURE_LEADER_QUORUM_PROBE,
     FEATURE_ADHOC_SCRIPT_TOOLS,

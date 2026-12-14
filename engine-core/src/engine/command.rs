@@ -463,6 +463,7 @@ impl Engine {
             Command::Identity {
                 command,
                 local_users_enabled,
+                stamp_revisions,
             } => {
                 // Keys are minted from a local counter and committed only on
                 // acceptance, so a rejected command leaves the key space
@@ -481,7 +482,17 @@ impl Engine {
                     Ok(records) => {
                         self.next_local = next;
                         for record in records {
-                            self.emit(&mut log, Event::IdentityChanged { record });
+                            // #2803: stamp partition 0's next revision when
+                            // the proposer decided every replica stamps (the
+                            // flag rides the command, so all replicas emit
+                            // the same events); the emit folds it, so each
+                            // record gets its own.
+                            let revision = if stamp_revisions {
+                                self.state.identity.next_revision()
+                            } else {
+                                0
+                            };
+                            self.emit(&mut log, Event::IdentityChanged { record, revision });
                         }
                     }
                     Err(r) => {
@@ -4090,6 +4101,7 @@ impl Engine {
                                 bytes: f.bytes,
                                 identity: f.identity,
                                 model_capabilities: f.model_capabilities,
+                                revision: f.revision,
                             },
                         );
                     }

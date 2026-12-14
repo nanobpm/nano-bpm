@@ -33,6 +33,17 @@
 # and surfaces the embedded web console, both of which only exist when the server
 # is compiled with the `console` feature. A console-less binary would ship a
 # plugin missing its documented trace-readback surface, so the feature is on.
+#
+# No dry run on Mergify batch drafts (#3150)
+# ------------------------------------------
+# A pull_request run whose head is a Mergify batch draft
+# (`mergify/merge-queue/*`) skips `prepare` and `build` with a job-level `if`
+# (github.head_ref is empty on tag pushes and workflow_dispatch, so those are
+# unaffected). The PR's own run already cross-built the same lockfile, and the
+# next tag still builds for real; re-running the 2 macOS legs per batch only
+# competed with determinism cells and tag releases for macOS runners. None of
+# these jobs is a Mergify queue condition, and a job-level skip reports as
+# skipped (passing) anyway, so the queue still merges the batch.
 
 name: Publish c8ctl binaries
 
@@ -84,6 +95,8 @@ jobs:
   # ---------------------------------------------------------------------------
   prepare:
     name: Generate REST layer + build console
+    # Skip the dry run on Mergify batch drafts (#3150): see the header comment.
+    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
     runs-on: ubuntu-24.04
     steps:
       # Full history + tags (#2807): console/scripts/build-changelog.mjs derives
@@ -117,7 +130,7 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           # On by default on hosted runners, keyed like CI's cache (#2286).
           enable-cache: false
@@ -225,6 +238,8 @@ jobs:
 
   build:
     name: Build ${{ matrix.asset }}
+    # Skip the dry run on Mergify batch drafts (#3150): see the header comment.
+    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
     # linker: every Linux leg cross-builds with cargo-zigbuild (`--target`),
     # so the host-target mold rustflag never applies; zig is the linker.
     needs: prepare

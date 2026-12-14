@@ -1608,15 +1608,23 @@ fn snapshot_without_latch_field_relatches_from_pending_fanouts() {
 #[test]
 fn snapshot_format_version_orders_the_latches() {
     use crate::{
-        snapshot_format_version as v, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION as V8,
+        snapshot_format_version as v, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION as V9,
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION as V7,
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION as V6,
-        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V9,
+        PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION as V8,
+        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V10,
     };
-    for mask in 0u8..16 {
-        let (sda, fanout, policy, script) =
-            (mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
+    for mask in 0u8..32 {
+        let (sda, fanout, policy, revision, script) = (
+            mask & 1 != 0,
+            mask & 2 != 0,
+            mask & 4 != 0,
+            mask & 8 != 0,
+            mask & 16 != 0,
+        );
         let expected = if script {
+            V10
+        } else if revision {
             V9
         } else if policy {
             V8
@@ -1627,9 +1635,13 @@ fn snapshot_format_version_orders_the_latches() {
         } else {
             V5
         };
-        assert_eq!(v(sda, fanout, policy, script), expected, "{mask:04b}");
+        assert_eq!(
+            v(sda, fanout, policy, revision, script),
+            expected,
+            "{mask:05b}"
+        );
     }
-    const { assert!(V5 < V6 && V6 < V7 && V7 < V8 && V8 < V9) };
+    const { assert!(V5 < V6 && V6 < V7 && V7 < V8 && V8 < V9 && V9 < V10) };
 }
 
 /// #2663: the capped cancel collectors read each phase in key order and stop

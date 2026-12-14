@@ -360,6 +360,15 @@
     }
   },
   {
+    "DeploymentInstallFragmentStaged": {
+      "bytes": "{\"IdentityChanged\":",
+      "identity": true,
+      "revision": true,
+      "seq": 1,
+      "unit": 3
+    }
+  },
+  {
     "StartDispatchAckActivated": {
       "partition": 1
     }
@@ -1050,6 +1059,91 @@
               "name": "worker name"
             }
           },
+          "tenants": {
+            "acme": {
+              "description": "acme description",
+              "id": "acme",
+              "key": 43,
+              "name": "acme name"
+            }
+          },
+          "users": {
+            "demo": {
+              "email": "demo@example.com",
+              "key": 40,
+              "name": "Demo",
+              "password_hash": "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA",
+              "username": "demo"
+            }
+          }
+        }
+      }
+    }
+  },
+  {
+    "IdentityChanged": {
+      "record": "Initialized",
+      "revision": 7
+    }
+  },
+  {
+    "IdentityChanged": {
+      "record": {
+        "Synced": {
+          "authorizations": {
+            "45": {
+              "key": 45,
+              "owner_id": "worker",
+              "owner_type": "ROLE",
+              "permissions": [
+                "READ",
+                "CLAIM"
+              ],
+              "resource": {
+                "PROPERTY": "assignee"
+              },
+              "resource_type": "USER_TASK"
+            }
+          },
+          "entity_revisions": {
+            "user:witness-deleted": 5
+          },
+          "groups": {
+            "team": {
+              "description": "team description",
+              "id": "team",
+              "key": 41,
+              "name": "team name"
+            }
+          },
+          "initialized": true,
+          "mapping_rules": {
+            "rule": {
+              "claim_name": "sub",
+              "claim_value": "demo",
+              "key": 44,
+              "mapping_rule_id": "rule",
+              "name": "Rule"
+            }
+          },
+          "memberships": [
+            {
+              "entity_id": "demo",
+              "entity_type": "USER",
+              "target": "GROUP",
+              "target_id": "team"
+            }
+          ],
+          "revision": 7,
+          "roles": {
+            "worker": {
+              "description": "worker description",
+              "id": "worker",
+              "key": 42,
+              "name": "worker name"
+            }
+          },
+          "sync_baseline": 6,
           "tenants": {
             "acme": {
               "description": "acme description",

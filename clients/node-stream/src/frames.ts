@@ -85,6 +85,25 @@ export interface CreateInstanceFrame {
   fetchVariables?: string[] | null;
   /** Await timeout in milliseconds. */
   requestTimeout?: number | null;
+  /**
+   * REST `businessId`. Setting any REST-only field below applies the create
+   * through the REST `createProcessInstance` path (#2619).
+   */
+  businessId?: string;
+  /** REST `operationReference`, stamped on every produced record. */
+  operationReference?: number;
+  /** REST `processDefinitionVersion` (by-id creates). */
+  processDefinitionVersion?: number;
+  /** REST `processDefinitionVersionTag`. */
+  processDefinitionVersionTag?: string;
+  /** REST `tags`. */
+  tags?: string[];
+  /** REST `tenantId`. */
+  tenantId?: string;
+  /** REST `startInstructions`, decoded by the REST request decoder. */
+  startInstructions?: unknown[];
+  /** REST `runtimeInstructions`, decoded by the REST request decoder. */
+  runtimeInstructions?: unknown[];
 }
 
 /** Complete an activated job (unmetered drain). */

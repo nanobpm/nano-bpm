@@ -259,7 +259,7 @@ mod tests {
                 })
                 .expect("command accepted");
             for r in &records {
-                s.apply(r);
+                s.apply(r, 0);
             }
         }
         s

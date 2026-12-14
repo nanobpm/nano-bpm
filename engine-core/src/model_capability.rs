@@ -370,6 +370,7 @@ mod tests {
             bytes: "{".to_string(),
             identity: false,
             model_capabilities: caps.iter().map(|c| c.to_string()).collect(),
+            revision: false,
         }
     }
 
@@ -386,6 +387,7 @@ mod tests {
                 last: false,
                 identity: false,
                 model_capabilities: caps,
+                revision: false,
             }),
         };
         assert!(frag(Vec::new()).required_model_capabilities().is_empty());

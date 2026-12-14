@@ -962,6 +962,19 @@ pub enum Command {
         /// records written before the field existed.
         #[cfg_attr(feature = "serde", serde(default))]
         local_users_enabled: bool,
+        /// Whether the records this command commits are stamped with
+        /// partition 0's identity revision (#2803). Decided once, by the
+        /// proposer, from whether every peer advertises
+        /// `identity-revision-v1`, and replicated with the command, so every
+        /// replica emits the same events (a replica deriving it would diverge
+        /// from a pre-revision peer's digest chain). `false` (unstamped) for
+        /// records written before the field existed; omitted when false so
+        /// those keep their encoding.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        stamp_revisions: bool,
     },
     /// Migrate a running process instance to a target process definition
     /// (Zeebe process-instance migration). Each active element instance whose
@@ -1572,6 +1585,28 @@ impl Command {
                 .any(ProcessDefinition::has_adhoc_script_tools),
             Command::InstallDeployment { events, .. } => {
                 events.iter().any(crate::Event::carries_adhoc_script_tools)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this command carries partition 0's identity revisions
+    /// (#2803): an identity command that stamps them, or an install whose
+    /// records (nested staged ones included) hold a stamped
+    /// [`crate::Event::IdentityChanged`] or a whole-state sync carrying
+    /// revisions. A peer predating them drops the unknown fields and its
+    /// replica (and digest chain) diverges, so the transport requires
+    /// `identity-revision-v1` from it. The single derivation.
+    pub fn carries_identity_revision(&self) -> bool {
+        match self {
+            Command::Identity {
+                stamp_revisions, ..
+            } => *stamp_revisions,
+            Command::InstallDeployment {
+                events, fragment, ..
+            } => {
+                fragment.as_ref().is_some_and(|f| f.revision)
+                    || events.iter().any(crate::Event::carries_identity_revision)
             }
             _ => false,
         }

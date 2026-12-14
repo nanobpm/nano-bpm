@@ -95,13 +95,15 @@ pub fn apply(state: &mut State, event: &Event) {
         | Event::ClusterVariableCreated { .. }
         | Event::ClusterVariableUpdated { .. }
         | Event::ClusterVariableDeleted { .. } => resource::apply_resource(state, event),
-        Event::IdentityChanged { record } => {
+        Event::IdentityChanged { record, revision } => {
             // Latch (#2701): a create-then-delete nets `identity` back to
             // unused, but a snapshot retained in between still holds it.
             state.staged_identity_ever_used = true;
+            // #2803: one-way revision fence for snapshot peers.
+            state.identity_revision_latched |= *revision != 0 || record.carries_identity_revision();
             // #2827: one-way policy fence (the policy itself only joins).
             state.enforcement_policy_latched |= record.carries_enforcement_policy();
-            state.identity.apply(record)
+            state.identity.apply(record, *revision);
         }
         // A pure journal-order marker (#2114): the child instance and its
         // variables are materialised by the later `ProcessInstanceCreated`.
@@ -131,6 +133,8 @@ pub fn apply(state: &mut State, event: &Event) {
             // unit commits, so the policy fence latches from staging.
             state.enforcement_policy_latched |=
                 records.iter().any(Event::carries_enforcement_policy);
+            // #2803: likewise a staged stamped identity record.
+            state.identity_revision_latched |= records.iter().any(Event::carries_identity_revision);
             // #2751: a staged receive-task definition sits in every snapshot
             // before its unit commits, so the latch sets from staging.
             state.receive_task_latched |= records.iter().any(Event::carries_receive_task);
@@ -155,8 +159,10 @@ pub fn apply(state: &mut State, event: &Event) {
             bytes,
             identity,
             model_capabilities,
+            revision,
         } => {
             state.staged_identity_ever_used |= *identity;
+            state.identity_revision_latched |= *revision;
             // #2750: sticky, so a restart mid-fragment (or a snapshot
             // retained across it) keeps the model-shape peer requirement.
             state
