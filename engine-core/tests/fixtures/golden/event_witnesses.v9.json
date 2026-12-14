@@ -1105,6 +1105,9 @@
               "resource_type": "USER_TASK"
             }
           },
+          "entity_revisions": {
+            "user:witness-deleted": 5
+          },
           "groups": {
             "team": {
               "description": "team description",
@@ -1140,6 +1143,7 @@
               "name": "worker name"
             }
           },
+          "sync_baseline": 6,
           "tenants": {
             "acme": {
               "description": "acme description",

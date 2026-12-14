@@ -1943,6 +1943,12 @@ fn identity_witnesses() -> Vec<Event> {
     });
     let mut revised = state;
     revised.revision = 7;
+    // Pin the persisted tombstone map and full-sync baseline too, so a
+    // rename/removal of either field fails the drift guard.
+    revised
+        .entity_revisions
+        .insert("user:witness-deleted".to_string(), 5);
+    revised.sync_baseline = 6;
     out.push(Event::IdentityChanged {
         record: IdentityRecord::Synced(Box::new(revised)),
         revision: 0,
