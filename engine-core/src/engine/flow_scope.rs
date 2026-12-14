@@ -178,6 +178,86 @@ impl Engine {
             return Vec::new();
         }
         if !self.element_has_output_mappings(instance_key, element_instance_key, element_id) {
+            // An ad-hoc tool child owns the variable scope that stands in for
+            // its `AD_HOC_SUB_PROCESS_INNER_INSTANCE` (the agent's / hand-off's
+            // path seed, e.g. `toolCallResult`): Zeebe merges a tool's
+            // completion variables from the inner instance upward, so a SEEDED
+            // name lands there and reaches `outputElement` / the hand-off
+            // (#2906). Every other name — notably a task-local input mapping's
+            // target — is not part of the inner instance: it propagates from
+            // the flow scope exactly as before #2906, so an input-only binding
+            // never swallows the result. Gated on `adhoc_script_tools`.
+            if let Some(seeded) = self.adhoc_tool_seeded_names(instance_key, element_instance_key) {
+                let mut variables = variables;
+                let mut inner_events = Vec::new();
+                if let Some((container_key, inner_key)) =
+                    self.adhoc_tool_container_of(instance_key, element_instance_key)
+                {
+                    let container_element_id = self
+                        .state
+                        .instances
+                        .get(&instance_key)
+                        .and_then(|i| i.adhoc_instances.get(&container_key))
+                        .map(|a| a.element_id.clone());
+                    if let Some(cid) = container_element_id {
+                        let tool_view = self
+                            .state
+                            .instances
+                            .get(&instance_key)
+                            .and_then(|i| i.scope_variables.get(&element_instance_key))
+                            .cloned()
+                            .unwrap_or_default();
+                        let inner = self.adhoc_inner_seed_captures(
+                            instance_key,
+                            (container_key, inner_key),
+                            (&cid, element_id),
+                            &tool_view,
+                            None,
+                            &mut variables,
+                        );
+                        if !inner.is_empty() {
+                            // The `#innerInstance` seed captured an unchanged
+                            // input-mapped value (#2911 operator review).
+                            inner_events.push(Event::ScopedVariablesUpdated {
+                                instance_key,
+                                scope_key: inner_key,
+                                variables: inner,
+                            });
+                        }
+                    }
+                }
+                if variables.is_empty() {
+                    return inner_events;
+                }
+                let (captured, rest): (BTreeMap<_, _>, BTreeMap<_, _>) = variables
+                    .into_iter()
+                    .partition(|(name, _)| seeded.contains(name));
+                let mut events = inner_events;
+                events.extend(if captured.is_empty() {
+                    Vec::new()
+                } else {
+                    self.propagated_updates(
+                        instance_key,
+                        element_instance_key,
+                        captured,
+                        false,
+                        pending,
+                    )
+                });
+                if !rest.is_empty() {
+                    let flow_scope = self.scope_of(instance_key, element_instance_key);
+                    let mut batch = pending.to_vec();
+                    batch.extend(events.iter().cloned());
+                    events.extend(self.propagated_updates(
+                        instance_key,
+                        flow_scope,
+                        rest,
+                        false,
+                        &batch,
+                    ));
+                }
+                return events;
+            }
             let flow_scope = self.completion_scope(instance_key, element_instance_key);
             self.propagated_updates(instance_key, flow_scope, variables, false, pending)
         } else {

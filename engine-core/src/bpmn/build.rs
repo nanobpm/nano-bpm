@@ -1309,6 +1309,23 @@ impl ProcessAcc {
                     crate::model::AdHocToolKind::SubProcess { start_event }
                 } else {
                     match n.kind {
+                        // An inline `zeebe:script` is evaluated by the engine,
+                        // never a job (#2906) — the same precedence the
+                        // flat-graph `NodeKind::Service` dispatch applies (an
+                        // agent definition wins, then the inline script).
+                        NodeKind::Service
+                            if n.agent_type.is_none()
+                                && n.script_expression.is_some()
+                                && n.script_result_variable.is_some() =>
+                        {
+                            crate::model::AdHocToolKind::ScriptTask {
+                                expression: n.script_expression.clone().unwrap_or_default(),
+                                result_variable: n
+                                    .script_result_variable
+                                    .clone()
+                                    .unwrap_or_default(),
+                            }
+                        }
                         NodeKind::Service => crate::model::AdHocToolKind::ServiceTask {
                             job_type: n.job_type.clone().unwrap_or_else(|| n.id.clone()),
                         },
@@ -1427,6 +1444,7 @@ impl ProcessAcc {
                             t.kind,
                             crate::model::AdHocToolKind::ServiceTask { .. }
                                 | crate::model::AdHocToolKind::UserTask(_)
+                                | crate::model::AdHocToolKind::ScriptTask { .. }
                                 | crate::model::AdHocToolKind::CallActivity { .. }
                         ) && !adhoc_ids.contains(t.element_id.as_str())
                     })

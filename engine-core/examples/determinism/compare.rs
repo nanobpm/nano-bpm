@@ -283,6 +283,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("pending_fanouts", FieldRule::Exact),
     ("fanout_continuations_latched", FieldRule::Exact),
     ("enforcement_policy_latched", FieldRule::Exact),
+    ("adhoc_script_tools_latched", FieldRule::Exact),
     ("identity_revision_latched", FieldRule::Exact),
     ("receive_task_latched", FieldRule::Exact),
     ("signal_subscriptions", FieldRule::EntityMap),
@@ -415,6 +416,7 @@ pub const ADHOC_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("active", FieldRule::KeySet),
     ("iterations", FieldRule::Exact),
     ("completion_condition_fulfilled", FieldRule::Exact),
+    ("path_seeds", FieldRule::KeyedMap),
 ];
 
 /// Every serialized field of `CompensationWait` (`src/state/types.rs`). The

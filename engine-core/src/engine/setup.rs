@@ -109,6 +109,7 @@ impl Engine {
             fanout_cap_ceiling: usize::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             adhoc_tool_boundaries: true,
+            adhoc_script_tools: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
@@ -333,6 +334,31 @@ impl Engine {
     /// (see [`Self::set_adhoc_tool_boundaries`]).
     pub fn adhoc_tool_boundaries(&self) -> bool {
         self.adhoc_tool_boundaries
+    }
+
+    /// Sets whether the NEXT commands run the #2906 ad-hoc script-tool
+    /// semantics (`CLUSTER_VERSION` 9): script-task tool deployments are
+    /// accepted and an ad-hoc tool's job result lands in the tool's own
+    /// scope. The Raft apply loop sets it from each replicated entry's mark,
+    /// so an entry written before every member supports the semantics applies
+    /// exactly as the previous release did on every replica. Defaults to
+    /// `true` (the current semantics).
+    pub fn set_adhoc_script_tools(&mut self, enabled: bool) {
+        self.adhoc_script_tools = enabled;
+    }
+
+    /// Whether commands currently run the #2906 ad-hoc script-tool semantics
+    /// (see [`Self::set_adhoc_script_tools`]).
+    pub fn adhoc_script_tools(&self) -> bool {
+        self.adhoc_script_tools
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `adhoc-script-tools-v1` (#2906): a script-task ad-hoc tool definition
+    /// was ever deployed or staged here, so a snapshot carries a tool kind a
+    /// pre-#2906 peer cannot decode. One-way.
+    pub fn adhoc_script_tools_required(&self) -> bool {
+        self.state.adhoc_script_tools_latched
     }
 
     /// Sets the replicated envelope's `event-gateway-runtime-v1` bit (#2004).
@@ -771,6 +797,7 @@ impl Engine {
             fanout_cap_ceiling: usize::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             adhoc_tool_boundaries: true,
+            adhoc_script_tools: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,

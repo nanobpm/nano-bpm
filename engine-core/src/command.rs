@@ -1564,6 +1564,32 @@ impl Command {
         }
     }
 
+    /// Whether this command carries a process definition with an inline-FEEL
+    /// script-task ad-hoc tool (#2906): a deploy command, or an install whose
+    /// records hold one. A binary predating `adhoc-script-tools-v1` cannot
+    /// decode such a command, so the Raft host derives the peer requirement
+    /// and the pre-log refusal of an unmarked entry from it. A record
+    /// fragment is never classified (as for
+    /// [`Self::carries_enforcement_policy`]): its assembled record is staged
+    /// through a classified `DeploymentInstallStaged`, and a binary predating
+    /// the variant fails closed decoding it.
+    pub fn carries_adhoc_script_tools(&self) -> bool {
+        match self {
+            Command::DeployProcess(d) => d.has_adhoc_script_tools(),
+            Command::DeployResources(ds) => {
+                ds.iter().any(ProcessDefinition::has_adhoc_script_tools)
+            }
+            Command::DeployBundle(b) => b
+                .processes
+                .iter()
+                .any(ProcessDefinition::has_adhoc_script_tools),
+            Command::InstallDeployment { events, .. } => {
+                events.iter().any(crate::Event::carries_adhoc_script_tools)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether this command carries partition 0's identity revisions
     /// (#2803): an identity command that stamps them, or an install whose
     /// records (nested staged ones included) hold a stamped

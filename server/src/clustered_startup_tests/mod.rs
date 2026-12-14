@@ -17498,8 +17498,8 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
     // capability too (one-way, like lenience) — and likewise latched the
     // #2037 v2 ack output, the #2004 event-gateway runtime, the #2387
     // staged deployment install, the #2404 start-dispatch
-    // acknowledgement protocol and the #2660 sticky fan-out bounds
-    // latch, so all are required too.
+    // acknowledgement protocol, the #2660 sticky fan-out bounds
+    // latch and the #2906 ad-hoc script tools latch, so all are required too.
     assert_eq!(
         n0.required_cluster_features().await,
         Some(vec![
@@ -17510,6 +17510,7 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL,
             nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
             nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS,
+            nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS,
         ])
     );
     assert!(

@@ -190,6 +190,16 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                     for (k, v) in variables {
                         map.insert(k.clone(), v.clone());
                     }
+                } else if let Some(seed) = instance
+                    .adhoc_instances
+                    .values_mut()
+                    .find_map(|a| a.path_seeds.get_mut(scope_key))
+                {
+                    // An ad-hoc tool's `#innerInstance` holds its path seed
+                    // (#2906): a write it captured updates that seed (#2911).
+                    for (k, v) in variables {
+                        seed.insert(k.clone(), v.clone());
+                    }
                 } else {
                     let map = instance.scope_variables.entry(*scope_key).or_default();
                     for (k, v) in variables {

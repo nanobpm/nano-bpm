@@ -27921,8 +27921,8 @@ impl ServerImpl {
     /// on `None`; best-effort syncs simply retry on the next tick.
     async fn required_cluster_features(&self) -> Option<Vec<&'static str>> {
         use nano_falcon_protocol::cluster_join::{
-            FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, FEATURE_CLUSTER_VARIABLES as CV,
-            FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
+            FEATURE_ADHOC_SCRIPT_TOOLS as AST, FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
+            FEATURE_CLUSTER_VARIABLES as CV, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
             FEATURE_FANOUT_BOUNDS as FB, FEATURE_IDENTITY as ID, FEATURE_IDENTITY_REVISION as IR,
             FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
@@ -27939,8 +27939,8 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 18] = [
-            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, IR, RT,
+        const FEATURES: [&str; 19] = [
+            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, IR, AST, RT,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -28014,6 +28014,11 @@ impl ServerImpl {
                         // peer; sticky, so a snapshot-only recovery (stamped
                         // entries compacted) still requires it.
                         engine.identity_revision_required(),
+                        // #2906: a (possibly retained) snapshot holding a
+                        // script-task ad-hoc tool definition is undecodable
+                        // by a pre-#2906 peer; sticky, so it survives the
+                        // definition's deletion, compaction and restart.
+                        engine.adhoc_script_tools_required(),
                         // #2751: a (possibly retained) snapshot or log holding
                         // a receive-task definition is undecodable by a
                         // pre-#2751 peer; sticky, so a snapshot-only recovery
@@ -38060,6 +38065,7 @@ mod adhoc_metrics_tests {
                 container_key: 2,
                 child_key: 3,
                 local_variables: Default::default(),
+                path_seed: Default::default(),
             }),
             Some("tool_activation")
         );

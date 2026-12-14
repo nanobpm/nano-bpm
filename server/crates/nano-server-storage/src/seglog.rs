@@ -1535,7 +1535,7 @@ pub fn multi_snapshot_format_version<'a>(
         .map(nanobpmn_engine_core::State::snapshot_format_version)
         .max()
         .unwrap_or(nanobpmn_engine_core::snapshot_format_version(
-            false, false, false, false,
+            false, false, false, false, false,
         ))
 }
 
@@ -4632,7 +4632,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use nanobpmn_engine_core::{
-        Command, PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
+        Command, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
+        PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
         PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
         PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, ProcessBuilder,
@@ -9008,7 +9009,11 @@ mod tests {
     #[test]
     fn latched_snapshot_is_written_at_the_format_its_latch_requires() {
         const {
-            assert!(SNAPSHOT_FORMAT_VERSION > PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION);
+            assert!(SNAPSHOT_FORMAT_VERSION > PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION);
+            assert!(
+                PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
+                    > PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
+            );
             assert!(
                 PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
                     > PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION
@@ -9023,7 +9028,7 @@ mod tests {
             );
         };
         type Latch = fn(&mut EngineSnapshot);
-        let cases: [(&str, Latch, u32); 7] = [
+        let cases: [(&str, Latch, u32); 8] = [
             (
                 "start-dispatch",
                 |s| s.state.start_dispatch_ack_latched = true,
@@ -9057,16 +9062,24 @@ mod tests {
             ),
             // #2803: identity revisions (latched, or merely held as after a
             // snapshot-only recovery once the stamped log was compacted)
-            // select the current format, which a pre-#2803 build refuses
+            // select the pre-#2906 format, which a pre-#2803 build refuses
             // instead of dropping them.
             (
                 "revision-latch",
                 |s| s.state.identity_revision_latched = true,
-                SNAPSHOT_FORMAT_VERSION,
+                PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
             ),
             (
                 "revision-held",
                 |s| s.state.identity.revision = 3,
+                PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // #2906: a script-task ad-hoc tool definition ever deployed or
+            // staged selects the current format, which a pre-#2906 build
+            // refuses instead of failing to decode the tool kind.
+            (
+                "script-tools",
+                |s| s.state.adhoc_script_tools_latched = true,
                 SNAPSHOT_FORMAT_VERSION,
             ),
         ];

@@ -917,8 +917,9 @@ pub fn required_features_for_with(
     capability_of: nanobpmn_engine_core::model_capability::CapabilityOf,
 ) -> Vec<&'static str> {
     use nano_falcon_protocol::cluster_join::{
-        FEATURE_ADHOC_TOOL_BOUNDARIES, FEATURE_AUTHZ_ENFORCEMENT_POLICY,
-        FEATURE_CALLER_ATTRIBUTION, FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
+        FEATURE_ADHOC_SCRIPT_TOOLS, FEATURE_ADHOC_TOOL_BOUNDARIES,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_CALLER_ATTRIBUTION,
+        FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
         FEATURE_FANOUT_BYTE_BOUNDS, FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION,
@@ -1035,6 +1036,15 @@ pub fn required_features_for_with(
             // would chunk a broadcast by count only on a peer without it.
             if item.fanout_byte_bounds && !required.contains(&FEATURE_FANOUT_BYTE_BOUNDS) {
                 required.push(FEATURE_FANOUT_BYTE_BOUNDS);
+            }
+            // #2906: an entry marked for the ad-hoc script-tool semantics
+            // would route a tool's job result the previous way on a peer
+            // without them, and a script-task tool definition is undecodable
+            // there.
+            if (item.adhoc_script_tools || item.command.carries_adhoc_script_tools())
+                && !required.contains(&FEATURE_ADHOC_SCRIPT_TOOLS)
+            {
+                required.push(FEATURE_ADHOC_SCRIPT_TOOLS);
             }
             // #2701: identity records (a command, or an install carrying a
             // live copy or a whole-state sync, possibly as a fragment) are
@@ -1479,6 +1489,53 @@ mod codec_tests {
         );
     }
 
+    /// #2906: an entry marked for the ad-hoc script-tool semantics, or one
+    /// carrying a script-task ad-hoc tool definition (undecodable on a
+    /// previous release), never ships to a peer without
+    /// `adhoc-script-tools-v1`; an unmarked plain entry requires nothing.
+    #[test]
+    fn an_adhoc_script_tools_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        const AST: &str = nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS;
+        let req = |command: Command, marked| {
+            let mut item = crate::raft::ReplicatedCommand::new(command, 0);
+            item.adhoc_script_tools = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                          xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+          <bpmn:process id="agentic">
+            <bpmn:startEvent id="s" />
+            <bpmn:adHocSubProcess id="agent">
+              <bpmn:scriptTask id="tool">
+                <bpmn:extensionElements>
+                  <zeebe:script expression="=1" resultVariable="r" />
+                </bpmn:extensionElements>
+              </bpmn:scriptTask>
+            </bpmn:adHocSubProcess>
+            <bpmn:endEvent id="e" />
+            <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+            <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+          </bpmn:process>
+        </bpmn:definitions>"#;
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(xml)
+            .unwrap()
+            .remove(0);
+        let timers = Command::TriggerTimers { now: 1 };
+        assert_eq!(required_features_for(&req(timers.clone(), true)), vec![AST]);
+        assert!(required_features_for(&req(timers, false)).is_empty());
+        assert!(required_features_for(&req(Command::DeployProcess(def), false)).contains(&AST));
+    }
+
     /// #632: an entry marked for the ad-hoc tool-boundary semantics never
     /// ships to a peer without `adhoc-tool-boundaries-v1` (it would route an
     /// interrupting tool boundary the previous way and diverge); an unmarked
@@ -1690,6 +1747,7 @@ mod codec_tests {
                     start_admission_shed: false,
                     fanout_bounds: false,
                     adhoc_tool_boundaries: false,
+                    adhoc_script_tools: false,
                     fanout_byte_bounds: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                     entry_version: crate::raft::ENTRY_VERSION_LEGACY,
@@ -2502,6 +2560,7 @@ mod codec_tests {
                         start_admission_shed: false,
                         fanout_bounds: false,
                         adhoc_tool_boundaries: false,
+                        adhoc_script_tools: false,
                         fanout_byte_bounds: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                         entry_version: crate::raft::ENTRY_VERSION_LEGACY,
