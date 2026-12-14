@@ -2044,7 +2044,7 @@ mod tests {
             })
             .unwrap();
             assert_eq!(hits, 1, "key {k}");
-            let (found, cov) = find_instance(d.path(), *k, &ColdBudget::default());
+            let (found, cov) = find_instance(d.path(), &all, *k, &ColdBudget::default());
             assert_eq!(found.unwrap().0.instance_key, *k);
             assert!(cov.complete());
         }
@@ -2078,7 +2078,7 @@ mod tests {
         assert!(crate::history_seal::seal_segment(&seg, Some(2)).is_err());
         assert!(!tmp_side.exists(), "temp sidecar leaked");
         assert!(crate::history_seal::open_sealed(&seg).is_none());
-        let (found, cov) = find_instance(d.path(), 10, &ColdBudget::default());
+        let (found, cov) = find_instance(d.path(), &all, 10, &ColdBudget::default());
         assert_eq!(found.unwrap().0.instance_key, 10);
         assert!(cov.complete());
     }
@@ -2096,7 +2096,7 @@ mod tests {
             .filter(|p| crate::history_seal::open_sealed(p).is_some())
             .count();
         assert_eq!(sealed, 1);
-        let (found, _) = find_instance(&dir, 20, &ColdBudget::default());
+        let (found, _) = find_instance(&dir, &all, 20, &ColdBudget::default());
         assert_eq!(found.unwrap().0.instance_key, 20);
     }
 
@@ -2127,7 +2127,7 @@ mod tests {
             timeout: Duration::ZERO,
             ..ColdBudget::default()
         };
-        let (found, cov) = find_instance(d.path(), 10, &budget);
+        let (found, cov) = find_instance(d.path(), &all, 10, &budget);
         assert!(found.is_none());
         assert_eq!(cov.truncated, Some(Truncation::Timeout));
     }
@@ -2166,10 +2166,10 @@ mod tests {
             .into_iter()
             .find(|p| crate::history_seal::open_sealed(p).is_some())
             .unwrap();
-        let (before, _) = find_instance(d.path(), 11, &ColdBudget::default());
+        let (before, _) = find_instance(d.path(), &all, 11, &ColdBudget::default());
         let len = std::fs::metadata(&seg).unwrap().len();
         std::fs::write(&seg, vec![0u8; usize::try_from(len).unwrap()]).unwrap();
-        let (found, cov) = find_instance(d.path(), 11, &ColdBudget::default());
+        let (found, cov) = find_instance(d.path(), &all, 11, &ColdBudget::default());
         assert!(cov.complete(), "{cov:?}");
         assert_eq!(found, before);
         let (rec, at) = found.unwrap();
@@ -2177,7 +2177,7 @@ mod tests {
         assert_eq!(at.archived_at_ms, 1_700_000_000_000);
         // Scans read the sidecar too.
         let mut keys = Vec::new();
-        let cov = scan(d.path(), &ColdBudget::default(), |r, _| {
+        let cov = scan(d.path(), &all, &ColdBudget::default(), |r, _| {
             keys.push(r.instance_key);
             ControlFlow::Continue(())
         });
@@ -2198,7 +2198,7 @@ mod tests {
             .unwrap();
         std::fs::write(&seg, b"garbage").unwrap();
         assert!(crate::history_seal::open_sealed(&seg).is_none());
-        let (found, cov) = find_instance(d.path(), 11, &ColdBudget::default());
+        let (found, cov) = find_instance(d.path(), &all, 11, &ColdBudget::default());
         assert!(found.is_none());
         assert!(!cov.complete());
     }
@@ -2216,13 +2216,13 @@ mod tests {
         drop(a);
         let collect = |dir: &Path| {
             let mut out = Vec::new();
-            let cov = scan(dir, &ColdBudget::default(), |r, at| {
+            let cov = scan(dir, &all, &ColdBudget::default(), |r, at| {
                 out.push((r, at));
                 ControlFlow::Continue(())
             });
             assert!(cov.complete());
             let hits: Vec<_> = (1..=3)
-                .map(|k| find_instance(dir, k, &ColdBudget::default()).0)
+                .map(|k| find_instance(dir, &all, k, &ColdBudget::default()).0)
                 .collect();
             (out, hits)
         };
@@ -2290,11 +2290,11 @@ mod tests {
             max_record_bytes: 8,
             ..ColdBudget::default()
         };
-        let (found, cov) = find_instance(d.path(), 1, &budget);
+        let (found, cov) = find_instance(d.path(), &all, 1, &budget);
         assert!(found.is_none());
         assert_eq!(cov.corrupt_records, 1, "{cov:?}");
         let mut n = 0;
-        let cov = scan(d.path(), &budget, |_, _| {
+        let cov = scan(d.path(), &all, &budget, |_, _| {
             n += 1;
             ControlFlow::Continue(())
         });
@@ -2310,7 +2310,7 @@ mod tests {
             max_records: 1,
             ..ColdBudget::default()
         };
-        let (_, cov) = find_instance(d.path(), 7, &budget);
+        let (_, cov) = find_instance(d.path(), &all, 7, &budget);
         assert_eq!(cov.truncated, Some(Truncation::Records), "{cov:?}");
     }
 
@@ -2323,10 +2323,10 @@ mod tests {
             max_records: 1,
             ..ColdBudget::default()
         };
-        let cov = scan(d.path(), &budget, |_, _| ControlFlow::Continue(()));
+        let cov = scan(d.path(), &all, &budget, |_, _| ControlFlow::Continue(()));
         assert_eq!(cov.truncated, Some(Truncation::Records), "{cov:?}");
         assert!(cov.corrupt_records <= 1, "{cov:?}");
-        let (_, cov) = find_instance(d.path(), 3, &budget);
+        let (_, cov) = find_instance(d.path(), &all, 3, &budget);
         assert_eq!(cov.truncated, Some(Truncation::Records), "{cov:?}");
     }
 
@@ -2337,11 +2337,11 @@ mod tests {
         let (d, seg) = sealed_dir(&[&[1, 2], &[3]]);
         sidecar_exec(&seg, "DROP TABLE records;");
         assert!(crate::history_seal::open_sealed(&seg).is_none());
-        let (found, cov) = find_instance(d.path(), 2, &ColdBudget::default());
+        let (found, cov) = find_instance(d.path(), &all, 2, &ColdBudget::default());
         assert!(cov.complete(), "{cov:?}");
         assert_eq!(found.unwrap().0.instance_key, 2);
         let mut keys = Vec::new();
-        let cov = scan(d.path(), &ColdBudget::default(), |r, _| {
+        let cov = scan(d.path(), &all, &ColdBudget::default(), |r, _| {
             keys.push(r.instance_key);
             ControlFlow::Continue(())
         });
@@ -2380,11 +2380,11 @@ mod tests {
             let (d, seg) = sealed_dir(&[&[1, 2], &[3]]);
             sidecar_exec(&seg, sql);
             assert!(crate::history_seal::open_sealed(&seg).is_none(), "{sql}");
-            let (found, cov) = find_instance(d.path(), 2, &ColdBudget::default());
+            let (found, cov) = find_instance(d.path(), &all, 2, &ColdBudget::default());
             assert!(cov.complete(), "{cov:?}");
             assert_eq!(found.unwrap().0.instance_key, 2);
             let mut keys = Vec::new();
-            let cov = scan(d.path(), &ColdBudget::default(), |r, _| {
+            let cov = scan(d.path(), &all, &ColdBudget::default(), |r, _| {
                 keys.push(r.instance_key);
                 ControlFlow::Continue(())
             });
@@ -2432,7 +2432,7 @@ mod tests {
         .unwrap();
         drop(c);
         assert!(crate::history_seal::open_sealed(&seg).is_none());
-        let (found, cov) = find_instance(d.path(), 2, &ColdBudget::default());
+        let (found, cov) = find_instance(d.path(), &all, 2, &ColdBudget::default());
         assert!(cov.complete(), "{cov:?}");
         assert_eq!(found.unwrap().0.instance_key, 2);
     }
@@ -2450,14 +2450,14 @@ mod tests {
 
     fn observe(dir: &Path, keys: &[u64], budget: &ColdBudget) -> Observed {
         let mut out = Vec::new();
-        let cov = scan(dir, budget, |r, at| {
+        let cov = scan(dir, &all, budget, |r, at| {
             out.push((r.instance_key, at.archived_at_ms));
             ControlFlow::Continue(())
         });
         let hits = keys
             .iter()
             .map(|k| {
-                let (f, c) = find_instance(dir, *k, budget);
+                let (f, c) = find_instance(dir, &all, *k, budget);
                 // A point lookup's corrupt count is not compared: the index
                 // reads only the key's rows, the gzip path the whole segment.
                 (
