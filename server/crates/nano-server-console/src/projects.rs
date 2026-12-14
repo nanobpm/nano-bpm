@@ -17391,9 +17391,16 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
 
         // The production reap task: SIGKILL the group on stop, then settle phase.
         let reap_inner = inner.clone();
+        // Registration handshake (not a sleep): enable the `Notified` before
+        // signalling `parked`, so the test never signals an unregistered waiter.
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
+            let notified = reap_inner.stop.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _ = parked_tx.send(());
             let status = tokio::select! {
-                _ = reap_inner.stop.notified() => {
+                _ = &mut notified => {
                     kill_process_group(&mut child);
                     child.wait().await.ok()
                 }
@@ -17409,8 +17416,9 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             .await
             .insert("proj".to_string(), inner.clone());
 
-        // Let the reap task park on `stop.notified()` before we signal.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        parked_rx
+            .await
+            .expect("reap task registered its stop waiter");
 
         sup.stop_all().await;
 
@@ -17544,8 +17552,16 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             .pid
             .store(child.id().expect("child pid"), Ordering::Relaxed);
         let reap_inner = inner.clone();
+        // Registration handshake (not a sleep): `notify_waiters` only wakes
+        // waiters already registered, so the task enables its `Notified`
+        // before signalling `parked`, and the test waits on that signal.
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
-            reap_inner.stop.notified().await;
+            let notified = reap_inner.stop.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _ = parked_tx.send(());
+            notified.await;
             kill_process_group(&mut child);
             let _ = child.wait().await;
             // A slow teardown, but well inside the stop bound.
@@ -17557,7 +17573,9 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             .lock()
             .await
             .insert("stop-waits".to_string(), inner.clone());
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        parked_rx
+            .await
+            .expect("reap task registered its stop waiter");
 
         sup.stop("stop-waits").await.expect("stop");
         assert!(
