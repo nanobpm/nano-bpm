@@ -473,7 +473,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        # macOS runners are the CI bottleneck (#3149): the macos-15 cells run
+        # only on Mergify batch drafts (`mergify/merge-queue/*` pull_request
+        # runs), push to main, merge_group, workflow_dispatch, or a PR labelled
+        # `ci:macos`. Elsewhere the leg is ABSENT from the matrix (never
+        # skipped/cancelled), so the aggregate compares the Linux digests only.
+        os: ${{ fromJSON((github.event_name != 'pull_request' || startsWith(github.head_ref, 'mergify/merge-queue/') || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
         profile: [debug, release]
     runs-on: ${{ matrix.os }}
     steps:
