@@ -150,6 +150,50 @@ export function dropSupersededRuns(checks) {
   return checks.filter((c) => !dropped.has(c));
 }
 
+// A queue marker records only that we ONCE asked to queue this head; whether
+// the PR is in the queue NOW is Mergify's latest status payload (#3156). After
+// a dequeue (failed batch, checks timeout, queue deadlock) the marker remains,
+// so reading the marker alone orphans the PR until Dependabot pushes again.
+// Re-queues are bounded per head SHA so a PR that genuinely fails cannot loop.
+export const MAX_QUEUES_PER_SHA = 3;
+export const MERGIFY_LOGINS = new Set(["mergify[bot]", "app/mergify"]);
+
+// The `state` of a Mergify payload comment (`queued`, `checking`, `dequeued`,
+// `merged`, ...), or null if the body carries no payload.
+export function mergifyPayloadState(body) {
+  const m = /-\*- Mergify Payload -\*-\s*([\s\S]*?)\s*-\*- Mergify Payload End -\*-/.exec(String(body ?? ""));
+  if (!m) return null;
+  try {
+    const state = JSON.parse(m[1])?.state;
+    return typeof state === "string" ? state : null;
+  } catch {
+    return null;
+  }
+}
+
+// `comments` are chronological (REST issue comments order). Returns how many
+// queue markers our bot posted for this head and the state of the latest
+// Mergify payload comment posted after the last such marker (null if Mergify
+// has not reported yet, which is treated as still queued: fail closed).
+export function queueState(comments, marker, byBot) {
+  let markers = 0;
+  let last = -1;
+  comments.forEach((c, i) => {
+    if (byBot(c.author?.login) && String(c.body ?? "").includes(marker)) {
+      markers += 1;
+      last = i;
+    }
+  });
+  let state = null;
+  if (last >= 0)
+    for (let i = last + 1; i < comments.length; i++) {
+      if (!MERGIFY_LOGINS.has(comments[i].author?.login)) continue;
+      const s = mergifyPayloadState(comments[i].body);
+      if (s) state = s;
+    }
+  return { markers, state };
+}
+
 /** Pure decision: returns { queue: boolean, reason: string }. */
 // `queueBot` is the login of the App that posts the queue comment; only its
 // markers count, so nobody else can suppress the auto-queue by posting one.
@@ -166,8 +210,11 @@ export function decide(pr, requiredChecks, queueBot) {
   // Only bot spellings count: a user login equal to the slug is a different
   // account (App slugs and user logins are separate namespaces).
   const byBot = (login) => login === `app/${bot}` || login === `${bot}[bot]`;
-  if ((pr.comments ?? []).some((c) => byBot(c.author?.login) && String(c.body ?? "").includes(marker)))
-    return skip(`already queued for ${pr.headRefOid}`);
+  const queued = queueState(pr.comments ?? [], marker, byBot);
+  if (queued.markers >= MAX_QUEUES_PER_SHA)
+    return skip(`queued ${queued.markers} times for ${pr.headRefOid}; not re-queueing (limit ${MAX_QUEUES_PER_SHA})`);
+  if (queued.markers > 0 && queued.state !== "dequeued")
+    return skip(`already queued for ${pr.headRefOid} (merge queue state: ${queued.state ?? "unknown"})`);
 
   // Per workflow + name, keep every execution that no other execution is
   // unambiguously newer than (#3089). A not-yet-finished run is always newest

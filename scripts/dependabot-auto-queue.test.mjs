@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { QUEUE_APP_LOGIN, decide, markerFor, queueComment, readRequiredChecks, sameJob } from "./dependabot-auto-queue.mjs";
+import { MAX_QUEUES_PER_SHA, QUEUE_APP_LOGIN, decide, markerFor, queueComment, readRequiredChecks, sameJob } from "./dependabot-auto-queue.mjs";
 
 const BOT = "nano-release";
 
@@ -442,4 +442,58 @@ test("a same-id partial rerun keeps an unreplaced cancellation of the earlier at
   const d = decide(pr, required, BOT);
   assert.equal(d.queue, false);
   assert.match(d.reason, /failing: Build linux/);
+});
+
+// #3156: the "already queued" marker must be read against the CURRENT merge
+// queue state (Mergify's latest payload), not merely its existence.
+const mergifyStatus = (state) => ({
+  author: { login: "mergify[bot]" },
+  body: `<!---\nDO NOT EDIT\n-*- Mergify Payload -*-\n${JSON.stringify({ version: 1, state })}\n-*- Mergify Payload End -*-\n-->\n`,
+});
+const queuedOnce = (state) => {
+  const pr = green();
+  pr.comments.push({ author: { login: `app/${BOT}` }, body: queueComment(SHA) });
+  if (state) pr.comments.push(mergifyStatus(state));
+  return pr;
+};
+
+test("re-queues a head that Mergify dequeued (#3156)", () => {
+  assert.equal(decide(queuedOnce("dequeued"), required, BOT).queue, true);
+});
+
+for (const state of ["queued", "checking", "merged", null]) {
+  test(`does not re-queue while the merge queue state is ${state ?? "unreported"} (#3156)`, () => {
+    const d = decide(queuedOnce(state), required, BOT);
+    assert.equal(d.queue, false);
+    assert.match(d.reason, /already queued/);
+  });
+}
+
+test("a dequeue reported BEFORE our latest queue comment does not re-queue (#3156)", () => {
+  const pr = queuedOnce("dequeued");
+  pr.comments.push({ author: { login: `app/${BOT}` }, body: queueComment(SHA) });
+  assert.equal(decide(pr, required, BOT).queue, false);
+});
+
+test("a non-Mergify author cannot fake a dequeue (#3156)", () => {
+  const pr = queuedOnce(null);
+  pr.comments.push({ ...mergifyStatus("dequeued"), author: { login: "mallory" } });
+  assert.equal(decide(pr, required, BOT).queue, false);
+});
+
+test("re-queues of one head are bounded so a genuinely failing PR cannot loop (#3156)", () => {
+  const pr = green();
+  for (let i = 0; i < MAX_QUEUES_PER_SHA; i++)
+    pr.comments.push({ author: { login: `app/${BOT}` }, body: queueComment(SHA) }, mergifyStatus("dequeued"));
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.match(d.reason, /limit/);
+});
+
+// Defect-class guard (#3156): every "already did X" marker must be read
+// against the current state of X. For each marker state, the decision is
+// queue iff the latest Mergify state after it says the PR has left the queue.
+test("guard: the queue marker never decides alone — current state decides (#3156)", () => {
+  for (const state of [null, "queued", "checking", "dequeued", "merged"])
+    assert.equal(decide(queuedOnce(state), required, BOT).queue, state === "dequeued", `state=${state}`);
 });
