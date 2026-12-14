@@ -94,6 +94,7 @@ jobs:
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           owner: nanobpm
           repositories: nano-coder
+          permission-contents: read
       - name: Build site (the one build, shared with ci.yml's PR gate)
         # .github/actions/site-build is the single definition of the site
         # build; ci.yml's `site (pages build)` job runs the same action on PRs

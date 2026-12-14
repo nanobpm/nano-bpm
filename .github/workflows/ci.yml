@@ -1147,6 +1147,7 @@ jobs:
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           owner: nanobpm
           repositories: nano-coder
+          permission-contents: read
       - name: Build publish site with live nano-coder docs
         # The tests above build offline (NANO_CODER_DOCS_OFFLINE=1, fixture
         # docs). This is the same live fetch pages.yml deploys with: CI=true
@@ -1186,6 +1187,7 @@ jobs:
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           owner: nanobpm
           repositories: nano-coder
+          permission-contents: read
       - uses: ./.github/actions/site-build
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}

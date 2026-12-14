@@ -707,7 +707,15 @@ export function scheduledPrTriggerViolations(name, text) {
   if (!on) return [];
   const block = on[1];
   if (!/^  schedule:/m.test(block)) return [];
-  const pr = block.match(/^  pull_request:[ \t]*\n((?:    .*\n|[ \t]*#.*\n|\n)*)/m);
+  // Fail closed: any `pull_request` key that is not a plain block mapping
+  // (inline `{}` / `{types: [...]}` flow form, a scalar) is rejected rather
+  // than read as absent. A trailing comment on the key line is allowed.
+  const decl = block.match(/^  pull_request:(.*)\n/m);
+  if (!decl) return [];
+  if (!/^[ \t]*(#.*)?$/.test(decl[1])) {
+    return [`${name}: scheduled suite pull_request must be a block mapping with types: (inline form unsupported)`];
+  }
+  const pr = block.match(/^  pull_request:[ \t]*(?:#.*)?\n((?:    .*\n|[ \t]*#.*\n|\n)*)/m);
   if (!pr) return [];
   const types = pr[1].match(/^    types:\s*\[([^\]]*)\]/m);
   if (!types) return [`${name}: scheduled suite runs on every PR push (pull_request has no types:)`];
@@ -728,6 +736,14 @@ test('scheduledPrTriggerViolations flags untyped and synchronize triggers', () =
   assert.equal(scheduledPrTriggerViolations('a', `${head}    paths:\n      - 'x/**'\npermissions: {}\n`).length, 1);
   assert.equal(scheduledPrTriggerViolations('b', `${head}    types: [opened, synchronize]\npermissions: {}\n`).length, 1);
   assert.deepEqual(scheduledPrTriggerViolations('c', `${head}    # why\n    types: [opened, reopened, ready_for_review]\n    paths:\n      - 'x'\n`), []);
+  // Trailing comment on the key line must not hide an untyped trigger.
+  const sched = "on:\n  schedule:\n    - cron: '1 2 * * *'\n";
+  assert.equal(scheduledPrTriggerViolations('e', `${sched}  pull_request: # PR validation\npermissions: {}\n`).length, 1);
+  assert.deepEqual(scheduledPrTriggerViolations('e2', `${sched}  pull_request: # why\n    types: [opened]\n`), []);
+  // Inline flow forms are rejected, not treated as absent.
+  assert.equal(scheduledPrTriggerViolations('f', `${sched}  pull_request: {}\npermissions: {}\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('g', `${sched}  pull_request: {types: [opened, synchronize]}\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('h', `${sched}  pull_request: {types: [opened]}\n`).length, 1);
   // Not scheduled: CI-style per-PR workflows are out of scope for this rule.
   assert.deepEqual(scheduledPrTriggerViolations('d', 'on:\n  pull_request:\n  push:\n'), []);
 });
