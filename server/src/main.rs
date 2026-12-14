@@ -21956,7 +21956,7 @@ impl ServerImpl {
             // #2803: decided under the pipeline lock, so no proposal queued
             // behind a stamped one carries a stale decision.
             let stamp_revisions = owner
-                .identity_stamp_decision()
+                .identity_stamp_decision(identity_command_removes(&command))
                 .await
                 .map_err(|(status, message)| (status, message, None))?;
             let events = Arc::new(
@@ -22024,8 +22024,11 @@ impl ServerImpl {
     /// requiring the feature), an unreachable or legacy peer refuses the
     /// command 503 rather than falling back to revision 0, which an earlier
     /// sync at the same revision could undo. Unknown latch state also fails
-    /// closed. Call under `deploy_pipeline`.
-    async fn identity_stamp_decision(&self) -> Result<bool, (u16, String)> {
+    /// closed. An unstamped REMOVAL (`removes`) is refused outright while
+    /// any peer lacks the feature (#2805, fail closed): a legacy receiver has
+    /// no revision guard, so a delayed sync could resurrect what it removes.
+    /// Call under `deploy_pipeline`.
+    async fn identity_stamp_decision(&self, removes: bool) -> Result<bool, (u16, String)> {
         let feature = nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION;
         let supported = self.peers.all_peers_support(feature).await;
         if supported {
@@ -22059,7 +22062,30 @@ impl ServerImpl {
                 None => None,
             }
         };
-        identity_stamp_kernel(supported, latched, barrier_ok)
+        match identity_stamp_kernel(supported, latched, barrier_ok, removes) {
+            Ok(stamp) => Ok(stamp),
+            Err((status, msg)) => {
+                let lacking = self.peers_lacking_identity_revision().await;
+                Err((
+                    status,
+                    format!("{msg} (peers still needing upgrade: {lacking})"),
+                ))
+            }
+        }
+    }
+
+    /// Comma-separated ids of the peers whose cached link does not advertise
+    /// `identity-revision-v1` (no link counts as lacking). Never dials.
+    async fn peers_lacking_identity_revision(&self) -> String {
+        let feature = nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION;
+        let topology = self.engine.topology();
+        let mut lacking = Vec::new();
+        for node in 0..topology.num_nodes() {
+            if node != topology.node_id && !self.peers.peer_advertises(node, feature).await {
+                lacking.push(format!("node {node}"));
+            }
+        }
+        lacking.join(", ")
     }
 
     /// Rolling-upgrade gate of identity (#2701, ADR 0071): an identity
@@ -24536,6 +24562,17 @@ impl ServerImpl {
             }
             let link = self.peers.link(node).await.map_err(|e| e.to_string())?;
             used = Some(link.clone());
+            // #2805 (fail closed): a legacy peer has no revision guard, so a
+            // delayed unstamped sync could resurrect a deleted identity or
+            // permission there; it is not synced until it is upgraded.
+            if !identity_sync_peer_allowed(
+                link.supports(nano_falcon_protocol::cluster_join::FEATURE_IDENTITY_REVISION),
+            ) {
+                return Err(format!(
+                    "identity sync to node {node} refused: it lacks identity-revision-v1; \
+                     upgrade it to receive identity state"
+                ));
+            }
             let reply = match link.install_deployment(events, None).await {
                 Ok(reply) => reply,
                 Err(e) => {
@@ -41934,20 +41971,66 @@ mod audit_log_tests;
 /// `barrier_ok` is whether partition 0's read barrier proved the latch read
 /// reflects every committed entry (always `true` off the Raft path). An
 /// unset latch read before the barrier is unknown, so it fails closed.
+/// `removes` marks a command that deletes or revokes identity state: an
+/// unstamped one is refused while any peer lacks revisions (#2805).
 fn identity_stamp_kernel(
     supported: bool,
     latched: Option<bool>,
     barrier_ok: bool,
+    removes: bool,
 ) -> Result<bool, (u16, String)> {
-    match (supported, latched, barrier_ok) {
-        (true, _, _) => Ok(true),
-        (false, Some(false), true) => Ok(false),
-        (false, _, _) => Err((
+    match (supported, latched, barrier_ok, removes) {
+        (true, _, _, _) => Ok(true),
+        (false, Some(false), true, false) => Ok(false),
+        (false, Some(false), true, true) => Err((
+            503,
+            "identity deletes are refused while a peer lacks identity-revision-v1: a legacy \
+             peer could resurrect the deleted state; upgrade every peer, then retry"
+                .to_string(),
+        )),
+        (false, _, _, _) => Err((
             503,
             "identity revisions are active on partition 0, but a peer is unreachable or \
              lacks identity-revision-v1; retry once every peer is reachable"
                 .to_string(),
         )),
+    }
+}
+
+/// Whether a non-Raft identity sync may be sent to a peer (#2805, fail
+/// closed): only one that guards installs by revision.
+fn identity_sync_peer_allowed(peer_supports_revisions: bool) -> bool {
+    peer_supports_revisions
+}
+
+/// Whether `command` removes identity state (a delete, or a membership
+/// removal), which an unguarded legacy peer could resurrect (#2805).
+/// Exhaustive so a new command variant must be classified.
+fn identity_command_removes(command: &nanobpmn_engine_core::identity::IdentityCommand) -> bool {
+    use nanobpmn_engine_core::identity::IdentityCommand as C;
+    match command {
+        C::DeleteUser { .. }
+        | C::DeleteGroup { .. }
+        | C::DeleteRole { .. }
+        | C::DeleteTenant { .. }
+        | C::DeleteMappingRule { .. }
+        | C::DeleteAuthorization { .. }
+        | C::RemoveMember(_) => true,
+        C::CreateUser { .. }
+        | C::UpdateUser { .. }
+        | C::CreateGroup { .. }
+        | C::UpdateGroup { .. }
+        | C::CreateRole { .. }
+        | C::UpdateRole { .. }
+        | C::CreateTenant { .. }
+        | C::UpdateTenant { .. }
+        | C::CreateMappingRule { .. }
+        | C::UpdateMappingRule { .. }
+        | C::CreateAuthorization(_)
+        | C::UpdateAuthorization { .. }
+        | C::AddMember(_)
+        | C::Initialize(_)
+        | C::SetEnforcementPolicy(_) => false,
     }
 }
 
@@ -41957,16 +42040,22 @@ mod identity_stamp_kernel_tests {
 
     #[test]
     fn stamping_is_one_way_once_latched() {
-        assert_eq!(identity_stamp_kernel(true, Some(false), true), Ok(true));
-        assert_eq!(identity_stamp_kernel(true, None, false), Ok(true));
-        assert_eq!(identity_stamp_kernel(false, Some(false), true), Ok(false));
+        assert_eq!(
+            identity_stamp_kernel(true, Some(false), true, false),
+            Ok(true)
+        );
+        assert_eq!(identity_stamp_kernel(true, None, false, false), Ok(true));
+        assert_eq!(
+            identity_stamp_kernel(false, Some(false), true, false),
+            Ok(false)
+        );
         // Latched (or unknown) and a peer unreachable: refuse, never revision 0.
         assert_eq!(
-            identity_stamp_kernel(false, Some(true), true).map_err(|e| e.0),
+            identity_stamp_kernel(false, Some(true), true, false).map_err(|e| e.0),
             Err(503)
         );
         assert_eq!(
-            identity_stamp_kernel(false, None, true).map_err(|e| e.0),
+            identity_stamp_kernel(false, None, true, false).map_err(|e| e.0),
             Err(503)
         );
     }
@@ -41974,10 +42063,47 @@ mod identity_stamp_kernel_tests {
     /// #2803 review: an unset latch read by a new partition-0 leader before
     /// its read barrier (a committed stamped entry possibly unapplied) is
     /// unknown, so it refuses rather than permitting an unstamped change.
+    /// #2805 mixed-version: a delete is refused 503 while any peer lacks
+    /// identity-revision-v1, and the sync is never sent to a legacy peer,
+    /// so a delayed unguarded sync cannot resurrect it. Non-removals still
+    /// proceed unstamped; once every peer supports revisions, deletes stamp.
+    #[test]
+    fn mixed_version_delete_and_sync_fail_closed() {
+        assert_eq!(
+            identity_stamp_kernel(false, Some(false), true, true).map_err(|e| e.0),
+            Err(503)
+        );
+        assert_eq!(
+            identity_stamp_kernel(false, Some(false), true, false),
+            Ok(false)
+        );
+        assert_eq!(
+            identity_stamp_kernel(true, Some(false), true, true),
+            Ok(true)
+        );
+        assert!(!super::identity_sync_peer_allowed(false));
+        assert!(super::identity_sync_peer_allowed(true));
+    }
+
+    #[test]
+    fn removals_are_classified() {
+        use nanobpmn_engine_core::identity::IdentityCommand as C;
+        let user = || "u".to_string();
+        assert!(super::identity_command_removes(&C::DeleteUser {
+            username: user()
+        }));
+        assert!(!super::identity_command_removes(&C::UpdateUser {
+            username: user(),
+            name: None,
+            email: None,
+            password_hash: None,
+        }));
+    }
+
     #[test]
     fn unset_latch_without_read_barrier_fails_closed() {
         assert_eq!(
-            identity_stamp_kernel(false, Some(false), false).map_err(|e| e.0),
+            identity_stamp_kernel(false, Some(false), false, false).map_err(|e| e.0),
             Err(503)
         );
     }
