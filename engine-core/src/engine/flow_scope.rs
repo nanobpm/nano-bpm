@@ -74,20 +74,7 @@ impl Engine {
             .get(&instance_key)
             .and_then(|i| i.multi_instances.get(&flow_scope))
             .is_some_and(|mi| mi.child_indices.contains_key(&element_instance_key));
-        // An ad-hoc tool child likewise owns the variable scope that stands in
-        // for its `AD_HOC_SUB_PROCESS_INNER_INSTANCE` (the agent's
-        // activate-element seed, e.g. `toolCallResult`): Zeebe merges a tool's
-        // completion variables from the inner instance upward, so a name the
-        // seed declares lands there and reaches `outputElement` (#2906).
-        // Gated on `adhoc_script_tools`: an entry written before every member
-        // supports #2906 keeps the previous routing (the container's flow
-        // scope) on every replica.
-        if is_mi_child
-            || (self.adhoc_script_tools
-                && self
-                    .adhoc_tool_container_of(instance_key, element_instance_key)
-                    .is_some())
-        {
+        if is_mi_child {
             element_instance_key
         } else {
             flow_scope
@@ -191,6 +178,44 @@ impl Engine {
             return Vec::new();
         }
         if !self.element_has_output_mappings(instance_key, element_instance_key, element_id) {
+            // An ad-hoc tool child owns the variable scope that stands in for
+            // its `AD_HOC_SUB_PROCESS_INNER_INSTANCE` (the agent's / hand-off's
+            // path seed, e.g. `toolCallResult`): Zeebe merges a tool's
+            // completion variables from the inner instance upward, so a SEEDED
+            // name lands there and reaches `outputElement` / the hand-off
+            // (#2906). Every other name — notably a task-local input mapping's
+            // target — is not part of the inner instance: it propagates from
+            // the flow scope exactly as before #2906, so an input-only binding
+            // never swallows the result. Gated on `adhoc_script_tools`.
+            if let Some(seeded) = self.adhoc_tool_seeded_names(instance_key, element_instance_key) {
+                let (captured, rest): (BTreeMap<_, _>, BTreeMap<_, _>) = variables
+                    .into_iter()
+                    .partition(|(name, _)| seeded.contains(name));
+                let mut events = if captured.is_empty() {
+                    Vec::new()
+                } else {
+                    self.propagated_updates(
+                        instance_key,
+                        element_instance_key,
+                        captured,
+                        false,
+                        pending,
+                    )
+                };
+                if !rest.is_empty() {
+                    let flow_scope = self.scope_of(instance_key, element_instance_key);
+                    let mut batch = pending.to_vec();
+                    batch.extend(events.iter().cloned());
+                    events.extend(self.propagated_updates(
+                        instance_key,
+                        flow_scope,
+                        rest,
+                        false,
+                        &batch,
+                    ));
+                }
+                return events;
+            }
             let flow_scope = self.completion_scope(instance_key, element_instance_key);
             self.propagated_updates(instance_key, flow_scope, variables, false, pending)
         } else {
