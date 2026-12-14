@@ -79,12 +79,18 @@ export function dropSupersededRuns(checks) {
     runs.get(key).jobs.push(c);
   }
   const all = [...runs.values()];
+  const lastStart = (r) => r.jobs.reduce((m, j) => (j.startedAt > m ? j.startedAt : m), "");
   const finished = (r) => r.jobs.every((j) => j.done);
   const superseded = new Set();
   for (const r of all) {
     const cancelled = finished(r) && r.jobs.some((j) => j.conclusion === "cancelled");
     if (!cancelled) continue;
-    if (all.some((s) => s.workflow === r.workflow && s.run > r.run && finished(s)))
+    // Only an unambiguously later run supersedes: a larger run id AND a latest
+    // job start no earlier than r's. A rerun keeps its original id but its
+    // rerun jobs carry later startedAts, so a (full or partial) rerun of r that
+    // started after s is not superseded and is judged on its own jobs.
+    const later = (s) => s.run > r.run && lastStart(s) >= lastStart(r);
+    if (all.some((s) => s.workflow === r.workflow && finished(s) && later(s)))
       superseded.add(`${r.workflow}\u0000${r.run}`);
   }
   return checks.filter((c) => c.run == null || !superseded.has(`${c.workflow}\u0000${c.run}`));
@@ -109,36 +115,32 @@ export function decide(pr, requiredChecks, queueBot) {
   if ((pr.comments ?? []).some((c) => byBot(c.author?.login) && String(c.body ?? "").includes(marker)))
     return skip(`already queued for ${pr.headRefOid}`);
 
-  // Keep only the latest run of each check name: a superseded (e.g. cancelled
-  // by `cancel-in-progress`) run must not block once its replacement reports.
-  // Keyed per workflow + name, so a same-named job in another workflow cannot
-  // hide a failure. A not-yet-finished run is always newest (a queued re-run
-  // has no real startedAt: null or "0001-01-01T00:00:00Z").
-  const latest = new Map();
-  // Between two finished Actions checks of different runs, recency is
-  // ambiguous: run ids are monotonic per *run*, but a rerun keeps its original
-  // id (so a later rerun of an older run can carry the smaller id), while an
-  // older run's late-starting job can carry the later startedAt. When the id
-  // order and the startedAt order agree, that order wins; when they disagree,
-  // fail closed: the non-passing check wins, so neither a rerun's failure nor
-  // the newest run's failure can be hidden (#3089).
-  const newer = (a, b) => {
-    if (a.done !== b.done) return !a.done;
-    if (a.run != null && b.run != null && a.run !== b.run) {
-      const byId = a.run > b.run;
-      if (a.startedAt === b.startedAt || a.startedAt > b.startedAt === byId) return byId;
-      const aOk = PASSING.has(a.conclusion), bOk = PASSING.has(b.conclusion);
-      if (aOk !== bOk) return !aOk;
-      return byId;
-    }
-    return a.startedAt >= b.startedAt;
+  // Per workflow + name, keep every execution that no other execution is
+  // unambiguously newer than (#3089). A not-yet-finished run is always newest
+  // (a queued re-run has no real startedAt). Between two finished executions,
+  // b dominates a only when both its run id and its startedAt are at least a's
+  // (and not both equal): run ids are monotonic per *run*, but a rerun keeps its
+  // original id while carrying a later startedAt. When the two orders disagree
+  // neither dominates, so both are kept and any non-passing one blocks (fail
+  // closed). Dominance is a strict partial order, so the kept set — and the
+  // decision — does not depend on rollup entry order.
+  const dominates = (b, a) => {
+    if (a.done !== b.done) return !b.done;
+    if (!b.done) return false;
+    const idGe = a.run == null || b.run == null ? true : b.run >= a.run;
+    const idGt = a.run != null && b.run != null && b.run > a.run;
+    return idGe && b.startedAt >= a.startedAt && (idGt || b.startedAt > a.startedAt);
   };
+  const groups = new Map();
   for (const c of dropSupersededRuns((pr.statusCheckRollup ?? []).map(checkState))) {
     const key = `${c.workflow ?? ""}\u0000${c.name}`;
-    const prev = latest.get(key);
-    if (!prev || newer(c, prev)) latest.set(key, c);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(c);
   }
-  const checks = [...latest.values()];
+  const latest = [];
+  for (const g of groups.values())
+    for (const c of g) if (!g.some((o) => o !== c && dominates(o, c))) latest.push(c);
+  const checks = latest;
   // Any finished check that failed (required or not) blocks: a red PR is triaged.
   const failed = checks.filter((c) => c.done && !PASSING.has(c.conclusion));
   if (failed.length) return skip(`failing: ${failed.map((c) => c.name).join(", ")}`);

@@ -314,3 +314,56 @@ test("a later rerun of an older run id that passes supersedes a newer id's failu
     at(job(2, "build", "SUCCESS"), "2026-01-01T00:10:00Z"));
   assert.equal(decide(pr, required, BOT).queue, true);
 });
+
+// #3089 review: a rerun keeps its original run id, so a later rerun of an
+// older run must not be dropped as "superseded" before recency is judged.
+test("a later rerun of an older run that fails one job and cancels another blocks", () => {
+  const pr = green();
+  const at = (c, t) => ({ ...c, startedAt: t });
+  pr.statusCheckRollup.push(
+    at(job(200, "build", "SUCCESS"), "2026-01-01T00:05:00Z"),
+    at(job(200, "upload", "SUCCESS"), "2026-01-01T00:05:00Z"),
+    at(job(100, "build", "FAILURE"), "2026-01-01T00:10:00Z"),
+    at(job(100, "upload", "CANCELLED"), "2026-01-01T00:10:00Z"));
+  assert.equal(decide(pr, required, BOT).queue, false);
+});
+
+test("a later cancelled-only rerun of an older run is not discarded", () => {
+  const pr = green();
+  const at = (c, t) => ({ ...c, startedAt: t });
+  pr.statusCheckRollup.push(
+    at(job(200, "build", "SUCCESS"), "2026-01-01T00:05:00Z"),
+    at(job(100, "build", "CANCELLED"), "2026-01-01T00:10:00Z"));
+  assert.equal(decide(pr, required, BOT).queue, false);
+});
+
+test("the decision does not depend on rollup entry order (every permutation)", () => {
+  const at = (c, t) => ({ ...c, startedAt: t });
+  const entries = [
+    at(job(1, "build", "FAILURE"), "2026-01-01T00:10:00Z"),
+    at(job(2, "build", "SUCCESS"), "2026-01-01T00:20:00Z"),
+    at(job(3, "build", "SUCCESS"), "2026-01-01T00:05:00Z"),
+  ];
+  const perms = (xs) => xs.length <= 1 ? [xs]
+    : xs.flatMap((x, i) => perms([...xs.slice(0, i), ...xs.slice(i + 1)]).map((p) => [x, ...p]));
+  const results = new Set(perms(entries).map((p) => {
+    const pr = green();
+    pr.statusCheckRollup.push(...p);
+    return JSON.stringify(decide(pr, required, BOT));
+  }));
+  assert.equal(results.size, 1);
+  // Run 2 dominates run 1 (larger id, later start); run 3 is ambiguous with
+  // both but passes, so the kept set is all green.
+  assert.equal(JSON.parse([...results][0]).queue, true);
+});
+
+test("an ambiguous failure is kept regardless of entry order", () => {
+  const at = (c, t) => ({ ...c, startedAt: t });
+  for (const order of [[0, 1], [1, 0]]) {
+    const e = [at(job(1, "build", "FAILURE"), "2026-01-01T00:10:00Z"),
+      at(job(3, "build", "SUCCESS"), "2026-01-01T00:05:00Z")];
+    const pr = green();
+    pr.statusCheckRollup.push(...order.map((i) => e[i]));
+    assert.equal(decide(pr, required, BOT).queue, false);
+  }
+});
