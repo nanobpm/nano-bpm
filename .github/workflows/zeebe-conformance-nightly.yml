@@ -35,6 +35,9 @@ on:
         default: 'nightly'
   # Non-required (not in branch protection / .mergify.yml).
   pull_request:
+    # Not `synchronize` (#3068): each push would rerun this suite and spend the
+    # shared GITHUB_TOKEN API quota. Open, reopen and mark-ready cover it.
+    types: [opened, reopened, ready_for_review]
     paths:
       - '.github/workflows/zeebe-conformance-nightly.yml'
       - 'formal/parity/zeebe-pin.json'
