@@ -7633,6 +7633,36 @@ mod inbox_memo_invalidation_tests {
         assert!(!String::from_utf8_lossy(&entries[0].1).contains("plain"));
     }
 
+    /// #3085: template-update checkpoint copies of the config are denied to
+    /// the file API and redacted (from their own bytes) in the export.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn checkpoint_config_copies_are_protected() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        seed_secret_env("fckpt");
+        let dir = projects::project_dir("fckpt").unwrap();
+        let ck = dir.join(".nano/checkpoints/1/nanobpm.project.json");
+        std::fs::create_dir_all(ck.parent().unwrap()).unwrap();
+        std::fs::copy(dir.join("nanobpm.project.json"), &ck).unwrap();
+        let resp = project_file_get(
+            Path("fckpt".to_string()),
+            Query(FilePathQuery {
+                path: ".nano/checkpoints/1/nanobpm.project.json".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let mut entries = vec![(
+            "fckpt/.nano/checkpoints/1/nanobpm.project.json".to_string(),
+            std::fs::read(&ck).unwrap(),
+        )];
+        projects::redact_exported_config_for_test("fckpt", &mut entries);
+        let out = String::from_utf8_lossy(&entries[0].1);
+        assert!(!out.contains("s3cr3t-agentic"), "{out}");
+        assert!(out.contains("NANO_AGENTIC_SECRET"), "{out}");
+    }
+
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn file_api_read_of_project_config_is_forbidden() {

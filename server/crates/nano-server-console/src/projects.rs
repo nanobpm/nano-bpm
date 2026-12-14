@@ -1073,6 +1073,9 @@ pub fn is_project_config_path(name: &str, path: &std::path::Path) -> bool {
     if path.parent() == Some(dir.as_path()) && is_config_name(path) {
         return true;
     }
+    if is_checkpoint_config(&dir, path) {
+        return true;
+    }
     // Aliases: an in-project file or directory symlink (`alias.json ->
     // nanobpm.project.json`, `d -> .`) passes the lexical check above, so
     // compare the resolved identity too. A path that does not exist yet is
@@ -1084,12 +1087,34 @@ pub fn is_project_config_path(name: &str, path: &std::path::Path) -> bool {
         if resolved.parent() == Some(dir_c.as_path()) && is_config_name(&resolved) {
             return true;
         }
+        if is_checkpoint_config(&dir_c, &resolved) {
+            return true;
+        }
         return same_file(&resolved, &dir_c.join(CONFIG_FILE));
     }
     match path.parent().map(std::path::Path::canonicalize) {
         Some(Ok(parent)) => parent == dir_c && is_config_name(path),
         _ => false,
     }
+}
+
+/// Whether `path` is a template-update checkpoint copy of the config,
+/// `<dir>/.nano/checkpoints/<id>/nanobpm.project.json` (#3085). Those copies
+/// carry the same plaintext secret env as the live config, so the file API
+/// and project export must treat them like it. Case-insensitive, like the
+/// live-config check.
+fn is_checkpoint_config(dir: &std::path::Path, path: &std::path::Path) -> bool {
+    let Ok(rel) = path.strip_prefix(dir) else {
+        return false;
+    };
+    let parts: Vec<&std::ffi::OsStr> = rel.iter().collect();
+    let eq = |i: usize, want: &str| {
+        parts
+            .get(i)
+            .and_then(|c| c.to_str())
+            .is_some_and(|c| c.eq_ignore_ascii_case(want))
+    };
+    parts.len() == 4 && eq(0, ".nano") && eq(1, "checkpoints") && eq(3, CONFIG_FILE)
 }
 
 /// Whether two existing paths are the same file, by file identity
@@ -1176,14 +1201,18 @@ fn merge_env_write_only(
     stored: Option<&std::collections::BTreeMap<String, String>>,
     prefix: &str,
 ) -> Result<(), String> {
-    use nano_server_runtime::secret_env::REDACTED;
+    use nano_server_runtime::secret_env::{REDACTED, env_name_is_secret};
     let mut drop = Vec::new();
     for (k, v) in incoming.iter_mut() {
         match stored.and_then(|s| s.get(k)) {
             Some(old) if *v == redact_env_value(k, old, prefix) => v.clone_from(old),
             // A placeholder for a key with no stored value is not a value.
             None if v == REDACTED => drop.push(k.clone()),
-            _ if v.contains(REDACTED) => {
+            // A secret-named key only ever redacts to exactly `***` (handled
+            // above), so embedded asterisks in its new value are a genuine
+            // replacement, not a partial-redaction echo. Only keys that can
+            // echo a partial redaction (URL userinfo) are checked.
+            _ if !env_name_is_secret(k, prefix) && v.contains(REDACTED) => {
                 return Err(format!(
                     "env `{k}` carries a redacted placeholder that no longer matches the \
                      stored value (changed since it was read); reload the config and retry"
@@ -7251,6 +7280,24 @@ fn redact_exported_config(name: &str, entries: &mut [(String, Vec<u8>)]) {
                 .and_then(|rel| project_dir(name).map(|d| d.join(rel)))
                 .is_some_and(|fs| is_project_config_path(name, &fs))
         };
+        let fs_path = path
+            .strip_prefix(&format!("{name}/"))
+            .and_then(|rel| project_dir(name).map(|d| (d.join(rel), d)));
+        // A checkpoint copy (#3085) is redacted from its OWN bytes, so the
+        // export stays a faithful (but secret-free) restore point.
+        if fs_path
+            .as_ref()
+            .is_some_and(|(fs, d)| is_checkpoint_config(d, fs))
+        {
+            *bytes = match serde_json::from_slice::<ProjectConfig>(bytes)
+                .ok()
+                .and_then(|cfg| serde_json::to_string_pretty(&redacted_config(&cfg)).ok())
+            {
+                Some(json) => format!("{json}\n").into_bytes(),
+                None => b"{}\n".to_vec(),
+            };
+            continue;
+        }
         if !path.eq_ignore_ascii_case(&config_entry) && !is_alias() {
             continue;
         }
@@ -9647,6 +9694,47 @@ impl ProjectSupervisor {
 
 #[cfg(test)]
 mod tests {
+    /// #3085: a secret-named key only ever redacts to exactly `***`, so a new
+    /// value with embedded asterisks is a real replacement, not a stale echo.
+    #[test]
+    fn secret_key_replacement_with_embedded_asterisks_is_accepted() {
+        use std::collections::BTreeMap;
+        let prefix = "NANO_SECRET_";
+        let stored = BTreeMap::from([("API_TOKEN".to_string(), "old".to_string())]);
+        let mut incoming =
+            BTreeMap::from([("API_TOKEN".to_string(), "new***credential".to_string())]);
+        merge_env_write_only(&mut incoming, Some(&stored), prefix).unwrap();
+        assert_eq!(incoming["API_TOKEN"], "new***credential");
+        // Also for a newly added secret key.
+        let mut incoming = BTreeMap::from([("API_TOKEN".to_string(), "a***b".to_string())]);
+        merge_env_write_only(&mut incoming, None, prefix).unwrap();
+        assert_eq!(incoming["API_TOKEN"], "a***b");
+    }
+
+    /// #3085: template-update checkpoint copies of the config are recognised
+    /// (case-insensitively) so the file API and export protect them too.
+    #[test]
+    fn checkpoint_config_copies_are_recognised() {
+        let d = std::path::Path::new("/p");
+        assert!(is_checkpoint_config(
+            d,
+            &d.join(".nano/checkpoints/123/nanobpm.project.json")
+        ));
+        assert!(is_checkpoint_config(
+            d,
+            &d.join(".NANO/Checkpoints/1/NANOBPM.project.JSON")
+        ));
+        assert!(!is_checkpoint_config(
+            d,
+            &d.join(".nano/checkpoints/1/sub/nanobpm.project.json")
+        ));
+        assert!(!is_checkpoint_config(
+            d,
+            &d.join(".nano/checkpoints/1/other.json")
+        ));
+        assert!(!is_checkpoint_config(d, &d.join("nanobpm.project.json")));
+    }
+
     #[test]
     fn stale_redacted_env_value_is_refused_not_persisted() {
         use std::collections::BTreeMap;

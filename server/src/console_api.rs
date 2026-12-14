@@ -1569,6 +1569,10 @@ serde-derived struct that always serializes to Value"
                     v,
                 )),
             ),
+            // A stale redacted placeholder (#3085) is a conflict, not a bad request.
+            Err((code, msg)) if code == http::StatusCode::CONFLICT => {
+                Ok(apis::projects::SaveProjectConfigResponse::Status409_AlreadyExists(msg))
+            }
             Err((_, msg)) => {
                 Ok(apis::projects::SaveProjectConfigResponse::Status400_InvalidRequest(msg))
             }
@@ -2202,6 +2206,54 @@ mod tests {
             "delete"
         );
         assert!(root.join("p").join("nanobpm.project.json").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #3085: a stale redacted env placeholder on the config PUT is a 409 on
+    /// the wire, not a 400, and nothing is persisted.
+    #[tokio::test]
+    async fn stale_redacted_config_edit_is_409_through_the_adapter() {
+        let root = std::env::temp_dir().join(format!("nano-3085-409-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("p")).unwrap();
+        let stored = "{\"name\":\"p\",\"env\":{\"DB_URL\":\"postgres://u:pw@h/db\"}}";
+        std::fs::write(root.join("p").join("nanobpm.project.json"), stored).unwrap();
+        // SAFETY: nextest runs each test in its own process; no other thread
+        // reads the environment concurrently in this test.
+        unsafe { std::env::set_var("NANOBPMN_PROJECTS_DIR", &root) };
+        let srv = crate::build_server_in_memory(
+            vec![crate::Journal::in_memory()],
+            crate::cluster::Topology::single(1),
+        );
+        let host = Host::from(http::uri::Authority::from_static("localhost"));
+        let jar = CookieJar::new();
+        let cfg: nano_server_console::projects::ProjectConfig =
+            serde_json::from_value(serde_json::json!({
+                "name": "p",
+                "env": { "DB_URL": "postgres://u:***@other/db" }
+            }))
+            .unwrap();
+        let body: models::ProjectConfig =
+            serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        let resp = apis::projects::Projects::save_project_config(
+            &srv,
+            &Method::PUT,
+            &host,
+            &jar,
+            &models::SaveProjectConfigPathParams { name: "p".into() },
+            &body,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                resp,
+                apis::projects::SaveProjectConfigResponse::Status409_AlreadyExists(_)
+            ),
+            "stale edit must be 409"
+        );
+        let on_disk = std::fs::read_to_string(root.join("p").join("nanobpm.project.json")).unwrap();
+        assert_eq!(on_disk, stored, "nothing persisted");
         let _ = std::fs::remove_dir_all(&root);
     }
 
