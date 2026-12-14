@@ -17204,7 +17204,9 @@ mod tests {
             CLUSTER_VERSION_CALLER_ATTRIBUTION + 1
         );
         assert_eq!(
-            cluster_version_for(false, false, false, false, true, false, false, false, false),
+            cluster_version_for(
+                false, false, false, false, true, false, false, false, false, false
+            ),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
         let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
