@@ -320,6 +320,12 @@ pub struct Engine {
     /// recipient at quiescence while the command's measured output is below
     /// the budget. Per-command scratch: cleared by every `plan_command_at`.
     pending_signal_delivery: Option<Box<fanout::PendingSignalDelivery>>,
+    /// Open conditional subscriptions grouped by instance, built lazily while a
+    /// byte-bounded signal chunk drains (r4908279999), so each recipient's
+    /// conditional re-evaluation visits only its own instance's subscriptions
+    /// plus any minted after the index (keys are monotonic), never all of them.
+    /// Per-command scratch: cleared by every `plan_command_at`.
+    conditional_index: Option<Box<timers_catch::ConditionalIndex>>,
     /// Instances whose due timers the NEXT `TriggerTimers` skips (they stay
     /// armed for a later tick). Set by a host that cannot safely fire them
     /// yet — e.g. part of the instance's call-activity tree is unreadable in

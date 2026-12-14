@@ -274,6 +274,7 @@ impl Engine {
         self.gateway_trigger_payloads.clear();
         self.pending_timer_fires.clear();
         self.pending_signal_delivery = None;
+        self.conditional_index = None;
         self.buffer_scan_from = 0;
         self.pending_lock_releases.clear();
         self.buffer_requeue.clear();
