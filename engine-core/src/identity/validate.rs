@@ -1089,7 +1089,7 @@ mod authorization_index_tests {
             };
             if let Ok(records) = &r {
                 for rec in records {
-                    state.apply(rec);
+                    state.fold(rec);
                     index.apply(rec);
                 }
             }
@@ -1145,7 +1145,7 @@ mod authorization_index_tests {
             .expect("distinct grants initialize");
         let mut state = IdentityState::default();
         for r in &records {
-            state.apply(r);
+            state.fold(r);
         }
         let configured = state
             .authorizations

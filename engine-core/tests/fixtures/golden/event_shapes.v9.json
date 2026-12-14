@@ -698,6 +698,7 @@
   "UserTaskAssigned.instance_key",
   "UserTaskAssigned.user_task_key",
   "UserTaskCompleted",
+  "UserTaskCompleted.completed_at",
   "UserTaskCompleted.instance_key",
   "UserTaskCompleted.user_task_key",
   "UserTaskCreated",

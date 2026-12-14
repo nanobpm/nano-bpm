@@ -1149,6 +1149,7 @@ fn identity_revisions_latch_revision_required_across_snapshot() {
         bytes: "{\"Ident".into(),
         identity: true,
         revision,
+        model_capabilities: Vec::new(),
     };
     for quiet in [unstamped.clone(), staged(vec![unstamped]), fragment(false)] {
         let mut engine = Engine::new();
@@ -1178,6 +1179,7 @@ fn fragmented_stamped_records_carry_identity_revision() {
             last: false,
             identity: true,
             revision,
+            model_capabilities: Vec::new(),
         }),
     };
     assert!(install(true).carries_identity_revision());
@@ -1188,6 +1190,7 @@ fn fragmented_stamped_records_carry_identity_revision() {
         bytes: "{".into(),
         identity: true,
         revision,
+        model_capabilities: Vec::new(),
     };
     assert!(staged(true).carries_identity_revision());
     assert!(!staged(false).carries_identity_revision());

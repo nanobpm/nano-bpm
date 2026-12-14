@@ -1414,6 +1414,7 @@ mod codec_tests {
                 last: false,
                 identity: false,
                 model_capabilities: caps,
+                revision: false,
             }),
         };
         let unknown = nanobpmn_engine_core::model_capability::MODEL_CAPABILITY_UNKNOWN;
@@ -2039,6 +2040,7 @@ mod codec_tests {
                         last: false,
                         identity: true,
                         revision: true,
+                        model_capabilities: Vec::new(),
                     }),
                 );
                 let nested_fragment = install(
@@ -2048,6 +2050,7 @@ mod codec_tests {
                             seq: 1,
                             bytes: "{".to_string(),
                             identity: true,
+                            model_capabilities: Vec::new(),
                             revision: true,
                         }],
                         unit: 1,
