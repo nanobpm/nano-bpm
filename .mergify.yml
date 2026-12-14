@@ -61,8 +61,12 @@ queue_rules:
     # even though every required check ultimately passes (evicted #1273
     # repeatedly this way). Pin a generous fixed ceiling well above the slowest
     # realistic batch so the adaptive value can never undercut real CI duration;
-    # set to `null` to disable entirely.
-    checks_timeout: 30 min
+    # set to `null` to disable entirely. 90 min, not 30: the macOS determinism
+    # cells can wait well over 30 min for a runner when the macOS concurrency
+    # limit is saturated, and a 30 min ceiling then evicts batches that would
+    # pass (#3028, #2925 and #3090 on 2026-12-14). 90 min matches the nwf merge
+    # loop's pending-checks timeout.
+    checks_timeout: 90 min
 
 # The gate mirrors the canonical requiredChecks in AGENTS.md. The console
 # merge-gate tests enforce parity with that protocol and CI job names.
