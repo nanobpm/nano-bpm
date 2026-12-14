@@ -89,6 +89,11 @@ deletion coverage is incomplete**, so it is off by default. Set
 `NANOBPMN_HISTORY_COLD_READS=1` to turn it on. With it off, reads are
 hot-only and deleted history can never reappear from the archive.
 
+At most `NANOBPMN_HISTORY_COLD_READS_MAX` archive reads run at once (default
+4, capped at 64; `0` or an invalid value means the default). A read over the
+limit is answered without archive rows and marked `busy` in its archive
+completeness, so concurrent archive reads cannot saturate the blocking pool.
+
 ## Archive format (local or mounted directory)
 
 Set `NANOBPMN_HISTORY_ARCHIVE_DIR` to a local or mounted (for example NAS)
