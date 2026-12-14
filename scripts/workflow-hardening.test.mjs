@@ -703,7 +703,15 @@ export const SCHEDULED_PR_TYPES = ['opened', 'reopened', 'ready_for_review'];
 
 /** Violations of the scheduled-suite PR trigger rule in one workflow text. */
 export function scheduledPrTriggerViolations(name, text) {
-  const on = text.match(/^on:\n((?:[ \t]+.*\n|\n)*)/m);
+  // Strip YAML comments first (whole-line and ` #` trailing) so no comment
+  // placement — `on: # x`, an unindented comment inside the block — can
+  // truncate or hide the trigger block. Fail closed on comment layout.
+  const clean = text
+    .split('\n')
+    .filter((l) => !/^[ \t]*#/.test(l))
+    .map((l) => l.replace(/[ \t]+#.*$/, ''))
+    .join('\n');
+  const on = clean.match(/^["']?on["']?:[ \t]*\n((?:[ \t]+.*\n|[ \t]*\n)*)/m);
   if (!on) return [];
   const block = on[1];
   if (!/^  schedule:/m.test(block)) return [];
@@ -744,6 +752,10 @@ test('scheduledPrTriggerViolations flags untyped and synchronize triggers', () =
   assert.equal(scheduledPrTriggerViolations('f', `${sched}  pull_request: {}\npermissions: {}\n`).length, 1);
   assert.equal(scheduledPrTriggerViolations('g', `${sched}  pull_request: {types: [opened, synchronize]}\n`).length, 1);
   assert.equal(scheduledPrTriggerViolations('h', `${sched}  pull_request: {types: [opened]}\n`).length, 1);
+  // Comments on the `on:` line or unindented between keys must not bypass (#3068).
+  assert.equal(scheduledPrTriggerViolations('i', `on: # nightly\n  schedule:\n    - cron: '1 2 * * *'\n  pull_request:\n    types: [opened, synchronize]\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('j', `on:\n  schedule:\n    - cron: '1 2 * * *'\n# note\n  pull_request:\n    types: [opened, synchronize]\n`).length, 1);
+  assert.equal(scheduledPrTriggerViolations('k', `on:\n  schedule:\n    - cron: '1 2 * * *'\n  pull_request:\n# note\n    types: [opened, synchronize]\n`).length, 1);
   // Not scheduled: CI-style per-PR workflows are out of scope for this rule.
   assert.deepEqual(scheduledPrTriggerViolations('d', 'on:\n  pull_request:\n  push:\n'), []);
 });
