@@ -7332,6 +7332,15 @@ fn redact_exported_config(name: &str, entries: &mut [(String, Vec<u8>)]) {
             };
             continue;
         }
+        // Every other checkpoint file is exported verbatim: the file API's
+        // whole-tree deny must not turn ordinary restore-point files into
+        // the live config (#3085).
+        if fs_path
+            .as_ref()
+            .is_some_and(|(fs, d)| is_checkpoint_entry(d, fs))
+        {
+            continue;
+        }
         if !path.eq_ignore_ascii_case(&config_entry) && !is_alias() {
             continue;
         }
@@ -12931,7 +12940,7 @@ mod tests {
         let old = dir.join(".nano/checkpoints/1/sub");
         std::fs::create_dir_all(&old).unwrap();
         std::fs::write(old.join("config-alias.json"), &json).unwrap();
-        std::fs::write(old.join("plain.txt"), "kept").unwrap();
+        std::fs::write(old.join("plain.txt"), "PLAIN-CKPT-KEPT").unwrap();
         for p in [
             ".nano/checkpoints/1/sub/config-alias.json",
             ".nano/checkpoints/1/sub/plain.txt",
@@ -12958,6 +12967,10 @@ mod tests {
         assert!(
             !blob.contains("CKPT-ALIAS-PLAINTEXT"),
             "checkpoint alias copy leaked"
+        );
+        assert!(
+            blob.contains("PLAIN-CKPT-KEPT"),
+            "ordinary checkpoint file was replaced on export"
         );
     }
 
