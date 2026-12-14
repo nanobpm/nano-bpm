@@ -16599,6 +16599,16 @@ impl ServerImpl {
                     operation_reference,
                 )
                 .await;
+            // An unknown-outcome reply is never re-driven, with or without a
+            // business id (#1582, #3077 review): see
+            // [`bounded_create_unknown_outcome`].
+            if let Some(detail) = bounded_create_unknown_outcome(&res) {
+                return Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                    "Peer error",
+                    500,
+                    detail,
+                ));
+            }
 
             match res {
                 Ok(r) if is_ok_status(r.status) => {
@@ -16627,43 +16637,11 @@ impl ServerImpl {
                         rejection(ProblemKind::InvalidState, peer_detail(&r)),
                     );
                 }
-                // The link closed (or was retired after an unrelated routing
-                // timeout) AFTER the create was sent: the peer may already have
-                // committed it. Without a business id a retry is not
-                // idempotent and could mint a duplicate instance, so surface
-                // the ambiguous outcome instead of re-driving (#1582).
-                Ok(r)
-                    if business_id.is_none()
-                        && nano_server_raft::peer::is_link_closed_result(&r) =>
-                {
-                    return Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Peer error",
-                        500,
-                        "the peer link closed before the forwarded create was acknowledged; its outcome is unknown, so it was not retried".into(),
-                    ));
-                }
                 // Transient peer 5xx (not link-closed, handled above): re-resolve
                 // the leader & retry.
                 Ok(r) => last_detail = peer_detail(&r),
-                // A transport error (timeout / closed) AFTER the create may have
-                // been sent is ambiguous — the peer may already have committed it.
-                // Without a business id a retry is not idempotent and could mint a
-                // duplicate instance, so surface the ambiguous outcome instead of
-                // re-driving (#1582). This mirrors the link-closed guard above and
-                // the REST path ([`forward_create_once`]), which already refuses to
-                // reroute a transport-errored create. A create WITH a business id
-                // dedups on retry, so it stays retryable.
-                Err(e) if business_id.is_none() => {
-                    return Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        problem(
-                            "Peer error",
-                            500,
-                            format!(
-                                "the forwarded create's outcome is unknown ({e}); it was not retried, so no duplicate instance is minted"
-                            ),
-                        ),
-                    );
-                }
+                // A known-not-applied transport error (`NotSent` / `Connect`;
+                // unknown outcomes returned above): re-resolve & retry.
                 Err(e) => last_detail = e.to_string(),
             }
 
@@ -36588,6 +36566,32 @@ fn raft_enabled() -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+/// Decide whether a forwarded create's reply has an UNKNOWN outcome — the
+/// peer may already have committed it — so the bounded forward loop must
+/// surface a non-retried 500 instead of re-driving (#1582). A link closed
+/// after the send, or a transport error whose `outcome_unknown()` holds
+/// (`Closed` / `Timeout`), is ambiguous.
+///
+/// Deliberately takes NO business id (#3077 review): a `businessId` is not a
+/// dedup key — uniqueness enforcement is optional and covers only ACTIVE root
+/// instances — so a keyed retry after a lost reply can mint a duplicate too.
+fn bounded_create_unknown_outcome(
+    res: &Result<crate::peer::PeerResult, crate::peer::PeerError>,
+) -> Option<String> {
+    match res {
+        Ok(r) if nano_server_raft::peer::is_link_closed_result(r) => Some(
+            "the peer link closed before the forwarded create was acknowledged; its outcome is unknown, so it was not retried".into(),
+        ),
+        Ok(_) => None,
+        // `NotSent` / `Connect` never reached the owner: known not applied, so
+        // the loop may re-resolve the leader and retry.
+        Err(e) if !e.outcome_unknown() => None,
+        Err(e) => Some(format!(
+            "the forwarded create's outcome is unknown ({e}); it was not retried, so no duplicate instance is minted"
+        )),
+    }
 }
 
 /// Per-attempt deadline for forwarding a (non-`await_completion`) create to a
