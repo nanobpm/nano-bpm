@@ -46,13 +46,109 @@ function checkState(entry) {
   return {
     name: entry.name,
     workflow: entry.workflowName ?? "",
+    run: runIdOf(entry.detailsUrl),
     done,
     conclusion: done ? String(entry.conclusion ?? "").toLowerCase() : undefined,
     startedAt,
+    completedAt: done ? entry.completedAt ?? "" : "",
   };
 }
 
 const PASSING = new Set(["success", "skipped", "neutral"]);
+
+// The Actions workflow run a CheckRun belongs to, from its detailsUrl
+// (`.../actions/runs/<run>/job/<job>`); null when it is not an Actions job.
+export function runIdOf(detailsUrl) {
+  const m = /\/actions\/runs\/(\d+)(?:\/|$)/.exec(String(detailsUrl ?? ""));
+  return m ? BigInt(m[1]) : null;
+}
+
+// Judge each workflow run as a whole (#3089). A run that finished with a
+// cancelled job is superseded once a later run of the same workflow (on this
+// same head: the rollup is per head SHA) has finished; its jobs are dropped and
+// the later run is judged on its own jobs (so a later failure or cancellation
+// still blocks). Without this, a job that exists only in the cancelled run
+// (an unexpanded matrix placeholder such as `Build ${{ matrix.asset }}`, or a
+// job the later run names differently) is never replaced by a newer
+// same-named success and blocks the PR forever.
+// Whether two job names denote the same job across attempts. An unexpanded
+// matrix placeholder (`Build ${{ matrix.asset }}`, from an attempt cancelled
+// before expansion) matches any expansion of it (`Build linux`).
+export function sameJob(a, b) {
+  if (a === b) return true;
+  const pattern = (n) => {
+    const parts = String(n).split(/\$\{\{[^}]*\}\}/);
+    if (parts.length < 2) return null;
+    return new RegExp(`^${parts.map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".+")}$`);
+  };
+  const pa = pattern(a);
+  const pb = pattern(b);
+  return Boolean((pa && pa.test(b)) || (pb && pb.test(a)));
+}
+
+export function dropSupersededRuns(checks) {
+  const runs = new Map(); // `${workflow}\0${run}` -> jobs
+  for (const c of checks) {
+    if (c.run == null) continue;
+    const key = `${c.workflow}\u0000${c.run}`;
+    if (!runs.has(key)) runs.set(key, []);
+    runs.get(key).push(c);
+  }
+  // Split each run into its attempts. The rollup carries no attempt number, but
+  // a rerun can only start once the previous attempt has wholly finished, so a
+  // job that starts after every earlier-starting job has completed opens a new
+  // attempt — but only if it repeats a job name of the current attempt (a rerun
+  // re-executes the same jobs; a dependent `needs:` job with `if: always()` that
+  // starts after its predecessors finished is still the same attempt). Without
+  // completedAt or a repeated name no boundary is found (one attempt: fail safe).
+  const units = []; // { workflow, run, attempt, jobs }
+  for (const jobs of runs.values()) {
+    const sorted = [...jobs].sort((a, b) => (a.startedAt < b.startedAt ? -1 : a.startedAt > b.startedAt ? 1 : 0));
+    let unit = null;
+    let lastEnd = "";
+    for (const j of sorted) {
+      const boundary = unit && j.startedAt && lastEnd && unit.jobs.every((x) => x.done && x.completedAt) && j.startedAt > lastEnd && unit.jobs.some((x) => sameJob(x.name, j.name));
+      if (!unit || boundary) {
+        unit = { workflow: j.workflow, run: j.run, attempt: units.filter((u) => u.workflow === j.workflow && u.run === j.run).length, jobs: [] };
+        units.push(unit);
+      }
+      unit.jobs.push(j);
+      if (j.completedAt > lastEnd) lastEnd = j.completedAt;
+    }
+  }
+  // A skipped job never ran: GitHub stamps it with placeholder times (often
+  // completedAt < startedAt), so only jobs that ran define a unit's time span.
+  const ran = (u) => {
+    const r = u.jobs.filter((j) => j.conclusion !== "skipped");
+    return r.length ? r : u.jobs;
+  };
+  const firstStart = (u) => ran(u).reduce((m, j) => (m === null || j.startedAt < m ? j.startedAt : m), null) ?? "";
+  const lastStart = (u) => ran(u).reduce((m, j) => (j.startedAt > m ? j.startedAt : m), "");
+  const finished = (u) => u.jobs.every((j) => j.done);
+  const dropped = new Set();
+  for (const r of units) {
+    const cancelled = finished(r) && r.jobs.some((j) => j.conclusion === "cancelled");
+    if (!cancelled) continue;
+    // Only an unambiguously later attempt supersedes: a later (run id, attempt)
+    // whose every job started no earlier than r's last job. Comparing whole
+    // job-start ranges, not just each unit's latest start, means a staggered
+    // later run (one job before r's rerun, one after) does not hide r's rerun.
+    const later = (s) =>
+      (s.run > r.run || (s.run === r.run && s.attempt > r.attempt)) && firstStart(s) >= lastStart(r);
+    const supersedors = units.filter((s) => s.workflow === r.workflow && finished(s) && later(s));
+    if (!supersedors.length) continue;
+    // A later run id is a fresh run of the whole workflow, so it replaces all of
+    // r. A later attempt of the SAME run id may be a partial rerun (only some
+    // jobs re-executed), so it replaces only the jobs it repeats: an unreplaced
+    // failure or cancellation of r still blocks.
+    const wholeRun = supersedors.some((s) => s.run > r.run);
+    const replaced = (j) => wholeRun || supersedors.some((s) => s.jobs.some((x) => sameJob(x.name, j.name)));
+    // Drop only r's non-passing jobs: its passing ones can only report green
+    // and are still out-ranked per name by any newer execution.
+    for (const j of r.jobs) if (!PASSING.has(j.conclusion) && replaced(j)) dropped.add(j);
+  }
+  return checks.filter((c) => !dropped.has(c));
+}
 
 /** Pure decision: returns { queue: boolean, reason: string }. */
 // `queueBot` is the login of the App that posts the queue comment; only its
@@ -73,19 +169,32 @@ export function decide(pr, requiredChecks, queueBot) {
   if ((pr.comments ?? []).some((c) => byBot(c.author?.login) && String(c.body ?? "").includes(marker)))
     return skip(`already queued for ${pr.headRefOid}`);
 
-  // Keep only the latest run of each check name: a superseded (e.g. cancelled
-  // by `cancel-in-progress`) run must not block once its replacement reports.
-  // Keyed per workflow + name, so a same-named job in another workflow cannot
-  // hide a failure. A not-yet-finished run is always newest (a queued re-run
-  // has no real startedAt: null or "0001-01-01T00:00:00Z").
-  const latest = new Map();
-  const newer = (a, b) => (a.done !== b.done ? !a.done : a.startedAt >= b.startedAt);
-  for (const c of (pr.statusCheckRollup ?? []).map(checkState)) {
+  // Per workflow + name, keep every execution that no other execution is
+  // unambiguously newer than (#3089). A not-yet-finished run is always newest
+  // (a queued re-run has no real startedAt). Between two finished executions,
+  // b dominates a only when both its run id and its startedAt are at least a's
+  // (and not both equal): run ids are monotonic per *run*, but a rerun keeps its
+  // original id while carrying a later startedAt. When the two orders disagree
+  // neither dominates, so both are kept and any non-passing one blocks (fail
+  // closed). Dominance is a strict partial order, so the kept set — and the
+  // decision — does not depend on rollup entry order.
+  const dominates = (b, a) => {
+    if (a.done !== b.done) return !b.done;
+    if (!b.done) return false;
+    const idGe = a.run == null || b.run == null ? true : b.run >= a.run;
+    const idGt = a.run != null && b.run != null && b.run > a.run;
+    return idGe && b.startedAt >= a.startedAt && (idGt || b.startedAt > a.startedAt);
+  };
+  const groups = new Map();
+  for (const c of dropSupersededRuns((pr.statusCheckRollup ?? []).map(checkState))) {
     const key = `${c.workflow ?? ""}\u0000${c.name}`;
-    const prev = latest.get(key);
-    if (!prev || newer(c, prev)) latest.set(key, c);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(c);
   }
-  const checks = [...latest.values()];
+  const latest = [];
+  for (const g of groups.values())
+    for (const c of g) if (!g.some((o) => o !== c && dominates(o, c))) latest.push(c);
+  const checks = latest;
   // Any finished check that failed (required or not) blocks: a red PR is triaged.
   const failed = checks.filter((c) => c.done && !PASSING.has(c.conclusion));
   if (failed.length) return skip(`failing: ${failed.map((c) => c.name).join(", ")}`);
