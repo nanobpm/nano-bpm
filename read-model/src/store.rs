@@ -1757,6 +1757,49 @@ fn decision_deletions<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<(K
         .collect()
 }
 
+/// Per index of a [`Event::DecisionInstanceDeleted`] in `events`, the
+/// evaluation keys and activation identities of its instance evaluated LATER
+/// in `events` (#2478 review): one backward pass, so the export resolves each
+/// deletion in journal order exactly like [`chronological_decision_deletions`].
+type DecisionFutures = std::collections::HashMap<
+    usize,
+    (
+        std::collections::HashSet<Key>,
+        std::collections::HashSet<Key>,
+    ),
+>;
+
+fn batch_decision_futures(events: &[&Event]) -> DecisionFutures {
+    let mut later: std::collections::HashMap<
+        Key,
+        (
+            std::collections::HashSet<Key>,
+            std::collections::HashSet<Key>,
+        ),
+    > = std::collections::HashMap::new();
+    let mut out = DecisionFutures::new();
+    for (i, event) in events.iter().enumerate().rev() {
+        if let Event::DecisionEvaluated {
+            instance_key,
+            element_instance_key,
+            ..
+        } = event
+            && let Some(k) = event.decision_evaluation_key()
+        {
+            let entry = later.entry(*instance_key).or_default();
+            entry.0.insert(k);
+            if *element_instance_key != 0 {
+                entry.1.insert(*element_instance_key);
+            }
+        } else if let Event::DecisionInstanceDeleted { instance_key, .. } = event
+            && let Some(f) = later.get(instance_key)
+        {
+            out.insert(i, f.clone());
+        }
+    }
+    out
+}
+
 /// The `(instance_key, decision_evaluation_key)` retractions of the
 /// [`Event::DecisionInstanceDeleted`]s in a surviving journal tail `events`,
 /// resolved as chronological replay would (#2478 review). A deletion with no
@@ -1978,7 +2021,14 @@ fn resolve_decision_deletion(
         if seen.insert(k) {
             keys.push(k);
         }
-        if identity && !seen.contains(&e) && legacy_copy_exists(conn, archived, instance_key, e)? {
+        // The later-activation filter applies to the alias too: a legacy
+        // copy of an activation evaluated LATER is protected, so queuing its
+        // identity here would retract it anyway (#2478 review).
+        if identity
+            && !seen.contains(&e)
+            && !future_activations.contains(&e)
+            && legacy_copy_exists(conn, archived, instance_key, e)?
+        {
             seen.insert(e);
             keys.push(e);
         }
@@ -4929,6 +4979,16 @@ impl ReadStore {
             )
             .optional()?
             .unwrap_or(0);
+        // #2478 review: a deletion is resolved chronologically — keys and
+        // activations evaluated LATER in this batch are never retracted by it
+        // (a re-export would otherwise resolve an archived later evaluation
+        // at the earlier deletion and lose it from the archive).
+        let futures = if enqueue {
+            batch_decision_futures(events)
+        } else {
+            std::collections::HashMap::new()
+        };
+        let empty = std::collections::HashSet::new();
         for (i, &event) in events.iter().enumerate() {
             let position = base.max(0) as u64 + i as u64 + 1;
             if (archived || enqueue)
@@ -4962,8 +5022,8 @@ impl ReadStore {
                     archived,
                     *instance_key,
                     *decision_evaluation_key,
-                    &std::collections::HashSet::new(),
-                    &std::collections::HashSet::new(),
+                    futures.get(&i).map_or(&empty, |f| &f.0),
+                    futures.get(&i).map_or(&empty, |f| &f.1),
                 )?;
                 if keys.is_empty() && !live_process_instance(&tx, *instance_key)? {
                     keys.push(*decision_evaluation_key);
@@ -19172,6 +19232,94 @@ mod decision_deletion_tests {
                 1,
                 "a re-evaluated sibling activation was erased by the shared definition key"
             );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: a modern copy (100) and a legacy copy (root definition
+    /// key) of activation 80 coexist; a recovery tail deleting the root key
+    /// then re-evaluating activation 80 retracts the modern copy but must not
+    /// retract the protected legacy alias through the modern row's identity.
+    #[test]
+    fn retract_deleted_history_keeps_a_protected_legacy_alias_beside_a_modern_copy() {
+        let dir = temp_dir("legacy-alias-coexisting");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            store
+                .export(&[
+                    &created,
+                    &evaluated_in(5, 100, 80),
+                    &evaluated_in(5, 101, 80),
+                    &completed,
+                ])
+                .unwrap();
+            // Coexisting copies of activation 80: modern (100) and legacy
+            // (keyed by the root definition key).
+            let n = mutate_archive(
+                &store,
+                "UPDATE terminal_archive.decision_instances \
+                 SET decision_evaluation_key = ?1 \
+                 WHERE instance_key = 5 AND decision_evaluation_key = 101",
+            );
+            assert_eq!(n, 1);
+            let tail = [
+                Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: ROOT_DECISION_KEY,
+                },
+                evaluated_in(5, 102, 80),
+            ];
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            store.retract_deleted_history(tail.iter()).unwrap();
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            let keys: Vec<u64> = store
+                .decision_instances()
+                .iter()
+                .filter(|r| r.instance_key == 5)
+                .map(|r| r.decision_evaluation_key)
+                .collect();
+            assert_eq!(
+                keys,
+                vec![ROOT_DECISION_KEY],
+                "the protected legacy alias was retracted through the modern copy"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2478 review: re-exporting a batch whose deletion precedes a later
+    /// evaluation must not resolve the archived later evaluation at the
+    /// earlier deletion (it would leave the archive for good: the repeated
+    /// completion is no terminal transition).
+    #[test]
+    fn re_export_keeps_an_archived_evaluation_created_after_a_deletion() {
+        let dir = temp_dir("re-export-chronological");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            let deleted = Event::DecisionInstanceDeleted {
+                instance_key: 5,
+                decision_evaluation_key: ROOT_DECISION_KEY,
+            };
+            let e100 = evaluated_in(5, 100, 60);
+            let e101 = evaluated_in(5, 101, 80);
+            let batch = [&created, &e100, &deleted, &e101, &completed];
+            store.export(&batch).unwrap();
+            store.export(&batch).unwrap();
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            let keys: Vec<u64> = store
+                .decision_instances()
+                .iter()
+                .filter(|r| r.instance_key == 5)
+                .map(|r| r.decision_evaluation_key)
+                .collect();
+            assert_eq!(keys, vec![101], "re-export lost the later evaluation");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
