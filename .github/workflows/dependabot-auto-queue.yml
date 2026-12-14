@@ -14,6 +14,9 @@
 #    per-head-SHA marker in the comment prevents double-queueing. The queue
 #    still rebases the PR on `main` and the `merge_protections` gate applies.
 #
+#    The same job also runs hourly (schedule / workflow_dispatch) over every
+#    open Dependabot PR, so a PR whose evaluation skipped is retried (#3089).
+#
 # 2. `rerun-ci` (after the secret-free "Dependabot push" workflow): CI runs on
 #    pull_request only for
 #    opened/reopened/ready_for_review (see ci.yml), so a Dependabot rebase or
@@ -64,6 +67,14 @@ on:
       # Also the secret-free signal for `rerun-ci`.
       - Dependabot push
     types: [completed]
+  # Sweep (#3089): a workflow_run completion is the only other trigger, so a
+  # PR whose last evaluation skipped (mergeable=UNKNOWN after the bounded
+  # poll, a missed trigger, a superseded cancelled run) was never looked at
+  # again. Hourly, the same `queue` job and the same decide() run over every
+  # open Dependabot PR into main.
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -72,16 +83,19 @@ jobs:
   queue:
     name: queue green Dependabot PR
     if: >-
-      github.event_name == 'workflow_run' &&
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.head_branch != '' &&
-      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/'))
     runs-on: ubuntu-24.04
     concurrency:
-      # Per PR branch, not per triggering SHA: a late completion for an older
-      # commit reads the same current head as a newer one, and both must not
-      # race past the marker check and post duplicate queue comments.
-      group: dependabot-auto-queue-${{ github.event.workflow_run.head_branch }}
+      # One shared group for every trigger (#2686): a per-branch run and the
+      # sweep evaluate the same PRs, so separate groups would let both pass
+      # the per-SHA marker check and post duplicate queue comments. A pending
+      # run GitHub replaces in this group is re-evaluated by the hourly sweep.
+      group: dependabot-auto-queue
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,15 +115,23 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           QUEUE_BOT: ${{ steps.app-token.outputs.app-slug }}
         run: |
           set -euo pipefail
-          prs=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" --jq '.[] | select(.state == "open") | .number')
+          if [ "$EVENT" = "workflow_run" ]; then
+            prs=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" --jq '.[] | select(.state == "open") | .number')
+          else
+            # Sweep: every open Dependabot PR into main; decide() still
+            # re-checks author, base and draft for each.
+            prs=$(gh pr list -R "$REPO" --author "app/dependabot" --base main --state open \
+              --limit 200 --json number --jq '.[].number')
+          fi
           for pr in $prs; do
             # GitHub computes `mergeable` lazily and reports UNKNOWN until it has.
-            # Nothing re-triggers this job after the last check completes, so a
-            # skip on UNKNOWN would leave a green PR unqueued: poll (bounded).
+            # Poll (bounded) so the common case queues now; the hourly sweep
+            # retries a PR that is still UNKNOWN after the polls (#3089).
             for attempt in 1 2 3 4 5 6; do
               gh pr view "$pr" -R "$REPO" \
                 --json author,baseRefName,isDraft,mergeable,headRefOid,statusCheckRollup > view.json
