@@ -1333,6 +1333,7 @@ async fn create_via_rest_path(
     process_definition_key: Option<String>,
     variables: Option<Map<String, Value>>,
     rest: CreateInstanceRestFields,
+    placement: crate::CreatePlacement,
 ) -> Result<(nanobpmn_engine_core::Key, bool), (u16, String)> {
     use crate::apis::process_instance::CreateProcessInstanceResponse as Resp;
     let instruction = rest_create_instruction(
@@ -1343,7 +1344,7 @@ async fn create_via_rest_path(
     )
     .map_err(|e| (400, e))?;
     let resp = server
-        .create_process_instance_impl(&instruction)
+        .create_process_instance_impl_placed(&instruction, placement)
         .await
         .map_err(|()| (500, "process instance creation failed".to_string()))?;
     let problem =
@@ -1365,6 +1366,60 @@ async fn create_via_rest_path(
             Err(problem(504, p))
         }
     }
+}
+
+/// Placement for a `CreateInstance` carrying REST-only fields (#2619): an
+/// awaited create must stay local because the completion wait reads this
+/// node's read store; a fire-and-forget create is placed cluster-wide.
+fn rest_create_placement(awaiting: bool) -> crate::CreatePlacement {
+    if awaiting {
+        crate::CreatePlacement::Local
+    } else {
+        crate::CreatePlacement::Cluster
+    }
+}
+
+/// Answer a REST-path create (#2619) and start its completion wait if awaited.
+fn finish_rest_create(
+    server: &ServerImpl,
+    conn: &Arc<Connection>,
+    corr: u64,
+    outcome: Result<(nanobpmn_engine_core::Key, bool), (u16, String)>,
+    await_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    fetch_variables: Option<Vec<String>>,
+    request_timeout: Option<i64>,
+) {
+    match outcome {
+        Ok((instance_key, sync_completed)) => {
+            conn.send(ServerFrame::CommandResult {
+                corr,
+                status: 200,
+                body: Some(serde_json::json!({
+                    "processInstanceKey": instance_key.to_string(),
+                    "processCompleted": sync_completed,
+                })),
+            });
+            if let Some(permit) = await_permit {
+                spawn_await_completion(
+                    permit,
+                    server.clone(),
+                    conn.clone(),
+                    corr,
+                    instance_key,
+                    fetch_variables,
+                    request_timeout,
+                );
+            }
+        }
+        Err((status, message)) => {
+            conn.send(ServerFrame::CommandResult {
+                corr,
+                status,
+                body: Some(Value::String(message)),
+            });
+        }
+    }
+    grant_submission_credit_if_clear(server, conn, 1);
 }
 
 /// Decide whether a `CreateInstance` takes the fire-and-forget **spawn** path
@@ -1635,46 +1690,57 @@ async fn handle_client_frame(
             // through the REST create path, so businessId, tags,
             // operationReference, version pinning and the rest behave exactly
             // as over REST. The completion wait stays FALCON's own.
+            //
+            // Placement mirrors the fast path: an awaited create stays on THIS
+            // node (the completion wait reads this node's read store and cannot
+            // see a peer's instance), while a fire-and-forget create is placed
+            // cluster-wide. Likewise a fire-and-forget create under Raft holds an
+            // in-flight-create slot and is spawned so the reader loop is not
+            // serialized behind the commit; awaited (or slot-starved, or
+            // non-Raft) creates run inline exactly as on the fast path.
             if !rest.is_empty() {
-                let outcome = create_via_rest_path(
-                    server,
-                    process_definition_id,
-                    process_definition_key,
-                    variables,
-                    rest,
-                )
-                .await;
-                match outcome {
-                    Ok((instance_key, sync_completed)) => {
-                        conn.send(ServerFrame::CommandResult {
+                let placement = rest_create_placement(awaiting);
+                let raft_active = server.raft_replicated();
+                let create_permit = if !awaiting && raft_active {
+                    conn.create_slots.clone().try_acquire_owned().ok()
+                } else {
+                    None
+                };
+                let spawn_permit = create_permit
+                    .filter(|_| should_spawn_fire_and_forget(awaiting, raft_active, true));
+                let task = {
+                    let server = server.clone();
+                    let conn = conn.clone();
+                    async move {
+                        let outcome = create_via_rest_path(
+                            &server,
+                            process_definition_id,
+                            process_definition_key,
+                            variables,
+                            rest,
+                            placement,
+                        )
+                        .await;
+                        finish_rest_create(
+                            &server,
+                            &conn,
                             corr,
-                            status: 200,
-                            body: Some(serde_json::json!({
-                                "processInstanceKey": instance_key.to_string(),
-                                "processCompleted": sync_completed,
-                            })),
-                        });
-                        if let Some(permit) = await_permit {
-                            spawn_await_completion(
-                                permit,
-                                server.clone(),
-                                conn.clone(),
-                                corr,
-                                instance_key,
-                                fetch_variables,
-                                request_timeout,
-                            );
-                        }
+                            outcome,
+                            await_permit,
+                            fetch_variables,
+                            request_timeout,
+                        );
                     }
-                    Err((status, message)) => {
-                        conn.send(ServerFrame::CommandResult {
-                            corr,
-                            status,
-                            body: Some(Value::String(message)),
-                        });
-                    }
+                };
+                if let Some(permit) = spawn_permit {
+                    nano_server_raft::caller::spawn(async move {
+                        // Held until the create resolves (frees the slot on drop).
+                        let _create_permit = permit;
+                        task.await;
+                    });
+                } else {
+                    task.await;
                 }
-                grant_submission_credit_if_clear(server, conn, 1);
                 return;
             }
             let raft_active = server.raft_replicated();
@@ -4300,6 +4366,19 @@ mod fair_plan_tests {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    /// #2619: an awaited REST-field create stays local (the completion wait
+    /// reads this node's read store); fire-and-forget is placed cluster-wide.
+    #[test]
+    fn rest_field_create_placement_keeps_awaited_creates_local() {
+        assert_eq!(rest_create_placement(true), crate::CreatePlacement::Local);
+        assert!(!rest_create_placement(true).may_forward());
+        assert_eq!(
+            rest_create_placement(false),
+            crate::CreatePlacement::Cluster
+        );
+        assert!(rest_create_placement(false).may_forward());
+    }
 
     #[test]
     fn fire_and_forget_spawns_only_with_an_in_flight_slot() {

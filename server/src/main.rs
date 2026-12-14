@@ -8765,6 +8765,19 @@ impl ServerImpl {
         &self,
         body: &models::ProcessInstanceCreationInstruction,
     ) -> Result<apis::process_instance::CreateProcessInstanceResponse, ()> {
+        self.create_process_instance_impl_placed(body, CreatePlacement::Cluster)
+            .await
+    }
+
+    /// [`Self::create_process_instance_impl`] with an explicit placement policy.
+    /// [`CreatePlacement::Local`] never forwards the create to a peer: a caller
+    /// that then waits on THIS node's read store (FALCON `awaitCompletion`,
+    /// #2619) needs the instance to live here.
+    pub(crate) async fn create_process_instance_impl_placed(
+        &self,
+        body: &models::ProcessInstanceCreationInstruction,
+        placement: CreatePlacement,
+    ) -> Result<apis::process_instance::CreateProcessInstanceResponse, ()> {
         use apis::process_instance::CreateProcessInstanceResponse as Resp;
 
         // Backpressure (latency-preservation gate): reject new work once the
@@ -8970,7 +8983,7 @@ impl ServerImpl {
             // through the reroute loop: a saturated owner sheds the create back
             // and it is re-placed onto an owner with headroom; `None` means fall
             // through to a local Raft create.
-            if self.placement_mode.protects() {
+            if placement.may_forward() && self.placement_mode.protects() {
                 let first = if self.placement_mode.balances() {
                     self.next_create_placement_weighted(&[])
                 } else {
@@ -8993,7 +9006,9 @@ impl ServerImpl {
                 {
                     return Ok(resp);
                 }
-            } else if let Some(node) = self.next_create_placement_leader_aware() {
+            } else if placement.may_forward()
+                && let Some(node) = self.next_create_placement_leader_aware()
+            {
                 return Ok(self
                     .forward_create(
                         node,
@@ -9047,7 +9062,7 @@ impl ServerImpl {
         // the reroute loop: a saturated owner sheds the create back and it is
         // re-placed onto an owner with headroom (weighted by gossiped load in
         // `balanced`); `None` falls through to the local in-process create.
-        if self.placement_mode.protects() {
+        if placement.may_forward() && self.placement_mode.protects() {
             let wire_vars = match body {
                 models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(b) => {
                     b.variables.as_ref()
@@ -9082,7 +9097,9 @@ impl ServerImpl {
             {
                 return Ok(resp);
             }
-        } else if let Some(node) = self.engine.next_create_placement() {
+        } else if placement.may_forward()
+            && let Some(node) = self.engine.next_create_placement()
+        {
             let wire_vars = match body {
                 models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(b) => {
                     b.variables.as_ref()
@@ -41610,4 +41627,19 @@ fn message_subscription_statistics(
             },
         )
         .collect()
+}
+/// Where a REST-shaped create may be placed (#2619).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CreatePlacement {
+    /// Round-robin across the whole cluster, forwarding to peers.
+    Cluster,
+    /// Stay on this node (never forwarded to a peer).
+    Local,
+}
+
+impl CreatePlacement {
+    /// Whether a create under this policy may be forwarded to a peer.
+    pub(crate) fn may_forward(self) -> bool {
+        matches!(self, Self::Cluster)
+    }
 }
