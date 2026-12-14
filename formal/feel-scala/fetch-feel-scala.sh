@@ -33,14 +33,25 @@ if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 1
 fi
 
-base="https://repo1.maven.org/maven2/org/camunda/feel/feel-engine/$version/feel-engine-$version-complete.jar"
+# Maven Central's repo1 CDN intermittently 404s from GitHub runners (#3147 CI):
+# try each mirror of the same artifact in turn; the SHA-1 check below pins content.
+path="org/camunda/feel/feel-engine/$version/feel-engine-$version-complete.jar"
+mirrors=(https://repo1.maven.org/maven2 https://maven-central.storage-download.googleapis.com/maven2)
 jar="$cache/feel-engine-$version-complete.jar"
-if [ ! -s "$jar.sha1" ]; then
-  curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 "$base.sha1" -o "$jar.sha1.tmp" && mv "$jar.sha1.tmp" "$jar.sha1"
-fi
-if [ ! -s "$jar" ]; then
-  curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 "$base" -o "$jar.tmp" && mv "$jar.tmp" "$jar"
-fi
+fetch() { # fetch <suffix> <dest>
+  local m
+  for m in "${mirrors[@]}"; do
+    if curl -fsSL --retry 3 --retry-all-errors --retry-delay 5 "$m/$path$1" -o "$2.tmp"; then
+      mv "$2.tmp" "$2"
+      return 0
+    fi
+  done
+  rm -f "$2.tmp"
+  echo "FAIL: could not download $path$1 from any mirror" >&2
+  exit 1
+}
+[ -s "$jar.sha1" ] || fetch .sha1 "$jar.sha1"
+[ -s "$jar" ] || fetch "" "$jar"
 want="$(cut -c1-40 "$jar.sha1")"
 got="$( (command -v sha1sum >/dev/null && sha1sum "$jar" || shasum -a 1 "$jar") | cut -c1-40)"
 if [ "$want" != "$got" ]; then
