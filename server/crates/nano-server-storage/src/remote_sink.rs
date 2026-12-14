@@ -942,7 +942,10 @@ impl ProjectionSink for TeeSink {
         self.local.disable_correlation_gc()
     }
 
-    fn reseed_from_adopted_state(&self, state: &nanobpmn_engine_core::State) -> anyhow::Result<()> {
+    fn reseed_from_adopted_state(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> anyhow::Result<i64> {
         self.local.reseed_from_adopted_state(state)
     }
 }

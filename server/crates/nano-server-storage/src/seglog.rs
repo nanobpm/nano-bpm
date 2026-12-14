@@ -4123,23 +4123,104 @@ fn log_definition_versions_backfill() {
     );
 }
 
-/// Reseeds a live shard from an engine `state` adopted from a leader's Raft
+/// Reconciles a live shard with an engine `state` adopted from a leader's Raft
 /// snapshot at runtime (#2589). The exporter runs it in channel order, so every
 /// event journaled before the adoption is already projected and the cursor
-/// already counts it: the reseed replaces the rows (including the #2423
-/// staged deployment-install buffer, which `project_engine_state` rewrites)
-/// and re-plants the cursor at its pre-reseed position, since the reset
-/// rebuilds `meta` from scratch.
+/// already counts it. Non-destructive and atomic
+/// ([`crate::readstore::ReadStore::reconcile_from_engine_state`]): no reset, so
+/// the event-derived history the snapshot cannot rebuild (completed element
+/// instances, job update timestamps, terminal history) survives, and the cursor
+/// is never touched — a failed attempt leaves the shard exactly as it was, so a
+/// retry is safe. Returns the net change in Active instance rows.
 pub fn reseed_from_adopted_state(
     shard: &crate::readstore::ReadStore,
     state: &nanobpmn_engine_core::State,
-) -> rusqlite::Result<()> {
-    let cursor = shard.exported_position() as u64;
-    reseed_from_engine_state(shard, cursor, state, &[])?;
+) -> rusqlite::Result<i64> {
     // The adopted state's instances never flowed through this shard, so the
-    // correlation GC can no longer prove absence (#2291 review). Disabled
-    // after the reset, which rebuilds the flag's table.
-    shard.disable_correlation_gc()
+    // correlation GC can no longer prove absence (#2291 review).
+    shard.disable_correlation_gc()?;
+    let delta = shard.reconcile_from_engine_state(state)?;
+    // #2278: deletions the adopted state already applied.
+    shard.reconcile_engine_deletions(state)?;
+    Ok(delta)
+}
+
+/// The prefix of a durable "read-model reconciliation pending" marker file
+/// (#2589): written in the journal directory before a runtime snapshot
+/// adoption is published, removed once the exporter has reconciled the shard.
+/// A marker that survives a restart makes boot catch-up reconcile the shard
+/// from the recovered engine state, so a crash between adoption and the
+/// exporter's reconcile never leaves the snapshot-only state unprojected.
+const RESEED_PENDING_PREFIX: &str = "read-model-reseed-pending-p";
+
+/// Durably records that `partition`'s read model must be reconciled with an
+/// adopted snapshot (#2589). Each adoption gets its own file, so the exporter
+/// clearing one adoption's marker never clears a later one's. Returns the path
+/// to hand to [`clear_reseed_pending`] once reconciled.
+pub fn mark_reseed_pending(dir: &Path, partition: u64) -> io::Result<PathBuf> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = dir.join(format!("{RESEED_PENDING_PREFIX}{partition}-{nonce}-{seq}"));
+    let file = fs::File::create(&path)?;
+    file.sync_all()?;
+    fs::File::open(dir)?.sync_all()?;
+    Ok(path)
+}
+
+/// Every pending reconciliation marker of `partition` in `dir` (#2589).
+pub fn pending_reseeds(dir: &Path, partition: u64) -> Vec<PathBuf> {
+    let prefix = format!("{RESEED_PENDING_PREFIX}{partition}-");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// Removes a reconciliation marker once its reconcile committed (#2589). A
+/// marker already gone is fine.
+pub fn clear_reseed_pending(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Boot half of the #2589 adoption reconcile: after [`catch_up_shard`] has
+/// projected the surviving tail, reconcile the shard with the recovered boot
+/// engine `state` if a runtime snapshot adoption's reconcile never committed
+/// before the restart (its marker survived), then clear the markers. With
+/// [`TailRoute::Redeliver`] the local shard is not the projection (the tail is
+/// re-shipped to the remote sink, whose reconcile is a no-op), so the markers
+/// are only cleared. Returns whether a reconcile ran.
+pub fn finish_pending_reseeds(
+    shard: &crate::readstore::ReadStore,
+    dir: &Path,
+    partition: u64,
+    state: Option<&nanobpmn_engine_core::State>,
+    route: TailRoute,
+) -> io::Result<bool> {
+    let pending = pending_reseeds(dir, partition);
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    let mut ran = false;
+    if let (TailRoute::Local, Some(state)) = (route, state) {
+        reseed_from_adopted_state(shard, state).map_err(io::Error::other)?;
+        ran = true;
+    }
+    for path in &pending {
+        clear_reseed_pending(path)?;
+    }
+    Ok(ran)
 }
 
 /// Resets a shard and reprojects it from the authoritative boot engine `state`,
@@ -7149,12 +7230,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// #2589: a runtime Raft snapshot adoption must reseed the live read model
-    /// from the adopted state (snapshot-only deployments and instances were
-    /// never projected), keep the cursor at the already-projected position, and
-    /// replace the stale projection of the superseded state.
+    /// #2589: a runtime Raft snapshot adoption must reconcile the live read
+    /// model with the adopted state (snapshot-only deployments and instances
+    /// were never projected), keep the cursor at the already-projected
+    /// position, report the Active-row change for the in-flight gauge, and
+    /// close the rows of the superseded state the snapshot proves settled.
     #[test]
-    fn adopted_snapshot_reseeds_the_live_read_model_and_keeps_the_cursor() {
+    fn adopted_snapshot_reconciles_the_live_read_model_and_keeps_the_cursor() {
         use nanobpmn_engine_core::Command;
 
         use crate::readstore::{ProjectionSink, ReadStore};
@@ -7170,7 +7252,7 @@ mod tests {
             .apply_synced(Command::create_instance("demo"))
             .unwrap();
 
-        // The follower's read model: an unrelated, superseded projection.
+        // The follower's read model: an unrelated projection.
         let mut stale = crate::journal::Journal::in_memory_partition(0);
         let events = stale.apply_synced(Command::DeployProcess(demo())).unwrap();
         let mut all: Vec<Event> = events.to_vec();
@@ -7186,20 +7268,247 @@ mod tests {
             .export(&all.iter().collect::<Vec<_>>())
             .expect("export");
         let cursor = store.exported_position();
-        assert_eq!(store.process_instances().len(), 1);
+        assert_eq!(store.active_instance_count(), 1);
 
-        ProjectionSink::reseed_from_adopted_state(&store, leader.engine_state()).expect("reseed");
+        let delta = ProjectionSink::reseed_from_adopted_state(&store, leader.engine_state())
+            .expect("reconcile");
 
-        let mut keys: Vec<_> = store.process_instances().iter().map(|i| i.key).collect();
-        keys.sort_unstable();
-        let mut want: Vec<_> = leader.engine_state().instances.keys().copied().collect();
-        want.sort_unstable();
-        assert_eq!(keys, want, "the read model must reflect the adopted state");
+        let leader_keys: Vec<_> = leader.engine_state().instances.keys().copied().collect();
+        for key in &leader_keys {
+            assert!(
+                store.process_instance(*key).is_some(),
+                "the read model must hold the adopted instance {key}"
+            );
+        }
+        assert_eq!(
+            delta,
+            store.active_instance_count() as i64 - 1,
+            "the reconcile reports the net Active-row change for the gauge"
+        );
         assert_eq!(
             store.exported_position(),
             cursor,
-            "the reseed must keep the cursor at the already-projected position"
+            "the reconcile must keep the cursor at the already-projected position"
         );
+    }
+
+    fn two_task_demo() -> nanobpmn_engine_core::ProcessDefinition {
+        ProcessBuilder::new("demo")
+            .start_event("start")
+            .service_task("first", "first-work")
+            .service_task("second", "second-work")
+            .end_event("end")
+            .connect("start", "first")
+            .connect("first", "second")
+            .connect("second", "end")
+            .build()
+            .expect("valid two-task process")
+    }
+
+    /// #2589 review (data loss): adopting a snapshot must not delete the
+    /// event-derived history the snapshot cannot rebuild. A completed task
+    /// followed by a waiting task keeps its completed element-instance and job
+    /// rows, and a job whose lock expired keeps its `last_update_ms` (the
+    /// snapshot only knows its creation instant), even when the adopted state
+    /// is the very state the read model already reflects.
+    #[test]
+    fn adoption_reconcile_keeps_event_derived_history() {
+        use nanobpmn_engine_core::{Command, JobState};
+        use nanobpmn_read_model::ElementInstanceState;
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let mut j = crate::journal::Journal::in_memory_partition(0);
+        let mut all: Vec<Event> = Vec::new();
+        let run = |j: &mut crate::journal::Journal, c: Command, all: &mut Vec<Event>| {
+            all.extend(j.apply_synced(c).unwrap().iter().cloned());
+        };
+        run(&mut j, Command::DeployProcess(two_task_demo()), &mut all);
+        run(&mut j, Command::create_instance("demo"), &mut all);
+        let first = j.activate_jobs("first-work", "w", 1, 1_000, 0);
+        run(&mut j, Command::complete_job(first[0].key), &mut all);
+        // The waiting task's job: activated, then its lock expires.
+        let second = j.activate_jobs("second-work", "w", 1, 1_000, 10);
+        run(&mut j, Command::ExpireJobs { now: 50_000 }, &mut all);
+
+        let store = ReadStore::open(None).expect("read store");
+        store
+            .export(&all.iter().collect::<Vec<_>>())
+            .expect("export");
+        let elements_before = store.element_instances();
+        let completed_before: Vec<_> = elements_before
+            .iter()
+            .filter(|e| e.state == ElementInstanceState::Completed)
+            .map(|e| (e.element_instance_key, e.end_date_ms))
+            .collect();
+        assert!(
+            !completed_before.is_empty(),
+            "the completed first task is projected"
+        );
+        let jobs_before = store.jobs();
+        let expired_before = jobs_before
+            .iter()
+            .find(|r| r.key == second[0].key)
+            .expect("the expired job's row");
+        assert_eq!(expired_before.state, JobState::Created);
+
+        let delta =
+            ProjectionSink::reseed_from_adopted_state(&store, j.engine_state()).expect("reconcile");
+        assert_eq!(delta, 0, "an unchanged snapshot moves no Active row");
+
+        let completed_after: Vec<_> = store
+            .element_instances()
+            .iter()
+            .filter(|e| e.state == ElementInstanceState::Completed)
+            .map(|e| (e.element_instance_key, e.end_date_ms))
+            .collect();
+        assert_eq!(
+            completed_after, completed_before,
+            "completed element-instance history must survive the adoption"
+        );
+        let jobs_after = store.jobs();
+        let first_after = jobs_after
+            .iter()
+            .find(|r| r.key == first[0].key)
+            .expect("the completed job's row survives");
+        assert_eq!(first_after.state, JobState::Completed);
+        let expired_after = jobs_after
+            .iter()
+            .find(|r| r.key == second[0].key)
+            .expect("the expired job's row");
+        assert_eq!(
+            expired_after.last_update_ms, expired_before.last_update_ms,
+            "a job's last_update_ms must never move backwards on adoption"
+        );
+        assert_eq!(expired_after.state, JobState::Created);
+    }
+
+    /// #2589 review: rows of an instance the adopted snapshot retains, which
+    /// the snapshot proves settled (an element no longer open, a job no longer
+    /// held), are closed; the instance state follows the snapshot.
+    #[test]
+    fn adoption_reconcile_closes_rows_the_snapshot_settled() {
+        use nanobpmn_engine_core::{Command, JobState};
+        use nanobpmn_read_model::ElementInstanceState;
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let mut j = crate::journal::Journal::in_memory_partition(0);
+        let mut projected: Vec<Event> = Vec::new();
+        projected.extend(
+            j.apply_synced(Command::DeployProcess(two_task_demo()))
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
+        projected.extend(
+            j.apply_synced(Command::create_instance("demo"))
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
+        let store = ReadStore::open(None).expect("read store");
+        store
+            .export(&projected.iter().collect::<Vec<_>>())
+            .expect("export");
+        // The leader moves on: the first task completes (never projected here).
+        let first = j.activate_jobs("first-work", "w", 1, 1_000, 0);
+        let _ = j.apply_synced(Command::complete_job(first[0].key)).unwrap();
+        // Keep the snapshot's view that the first job is gone.
+        let mut adopted = j.engine_state().clone();
+        adopted.jobs.remove(&first[0].key);
+
+        ProjectionSink::reseed_from_adopted_state(&store, &adopted).expect("reconcile");
+
+        let first_row = store
+            .element_instances()
+            .into_iter()
+            .find(|e| e.element_id == "first")
+            .expect("the first task row");
+        assert_eq!(first_row.state, ElementInstanceState::Terminated);
+        assert!(first_row.end_date_ms.is_some());
+        assert!(
+            store
+                .element_instances()
+                .iter()
+                .any(|e| e.element_id == "second" && e.state == ElementInstanceState::Active),
+            "the snapshot's open element is projected"
+        );
+        let job = store
+            .jobs()
+            .into_iter()
+            .find(|r| r.key == first[0].key)
+            .expect("the first job row");
+        assert_eq!(job.state, JobState::Canceled);
+        assert!(job.end_ms.is_some());
+    }
+
+    /// #2589 review: an adoption whose exporter reconcile never committed
+    /// before a restart left its durable marker; boot catch-up reconciles the
+    /// shard with the recovered engine state and clears the marker. With the
+    /// remote tail route the marker is only cleared.
+    #[test]
+    fn boot_finishes_a_pending_adoption_reconcile() {
+        use nanobpmn_engine_core::Command;
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let _ = leader.apply_synced(Command::DeployProcess(demo())).unwrap();
+        let _ = leader
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        let store = ReadStore::open(None).expect("read store");
+
+        // No marker: nothing to do.
+        assert!(
+            !finish_pending_reseeds(
+                &store,
+                &dir,
+                0,
+                Some(leader.engine_state()),
+                TailRoute::Local
+            )
+            .unwrap()
+        );
+        assert!(store.process_instances().is_empty());
+
+        let other = mark_reseed_pending(&dir, 1).unwrap();
+        let first = mark_reseed_pending(&dir, 0).unwrap();
+        let second = mark_reseed_pending(&dir, 0).unwrap();
+        assert_ne!(first, second, "each adoption gets its own marker");
+        assert!(
+            finish_pending_reseeds(
+                &store,
+                &dir,
+                0,
+                Some(leader.engine_state()),
+                TailRoute::Local
+            )
+            .unwrap()
+        );
+        assert_eq!(store.process_instances().len(), 1);
+        assert!(pending_reseeds(&dir, 0).is_empty());
+        assert!(other.exists(), "another partition's marker is untouched");
+
+        let _ = mark_reseed_pending(&dir, 0).unwrap();
+        let fresh = ReadStore::open(None).expect("read store");
+        assert!(
+            !finish_pending_reseeds(
+                &fresh,
+                &dir,
+                0,
+                Some(leader.engine_state()),
+                TailRoute::Redeliver
+            )
+            .unwrap()
+        );
+        assert!(pending_reseeds(&dir, 0).is_empty());
+        clear_reseed_pending(&other).unwrap();
+        clear_reseed_pending(&other).expect("clearing a gone marker is fine");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #2291 review: a read model AHEAD of a compacted journal (truncated

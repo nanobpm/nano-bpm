@@ -104,6 +104,11 @@ pub struct ExportBatch {
     /// staged deployment-install buffer — reaches the read model without a
     /// restart. The cursor is kept at its pre-reseed position.
     pub adopted_state: Option<Arc<nanobpmn_engine_core::State>>,
+    /// #2589: the durable "reconcile pending" marker of this adoption
+    /// ([`crate::seglog::mark_reseed_pending`]), removed by the exporter once
+    /// its reconcile committed. `None` for an in-memory journal (nothing to
+    /// recover across a restart) and on every other batch.
+    pub reseed_pending: Option<std::path::PathBuf>,
 }
 
 impl ExportBatch {
@@ -115,6 +120,7 @@ impl ExportBatch {
             fence: None,
             disable_correlation_gc: false,
             adopted_state: None,
+            reseed_pending: None,
         }
     }
 
@@ -126,19 +132,24 @@ impl ExportBatch {
             fence: Some(fence),
             disable_correlation_gc: false,
             adopted_state: None,
+            reseed_pending: None,
         }
     }
 
     /// The empty marker batch a runtime snapshot adoption enqueues: it reseeds
     /// the shard's read model from the adopted `state` (#2589) and disables the
     /// shard's archived-correlation GC (#2291 review).
-    pub fn snapshot_adopted(state: Arc<nanobpmn_engine_core::State>) -> Self {
+    pub fn snapshot_adopted(
+        state: Arc<nanobpmn_engine_core::State>,
+        reseed_pending: Option<std::path::PathBuf>,
+    ) -> Self {
         Self {
             events: Arc::new(Vec::new()),
             bytes: 0,
             fence: None,
             disable_correlation_gc: true,
             adopted_state: Some(state),
+            reseed_pending,
         }
     }
 }
@@ -156,10 +167,12 @@ struct WriteRequest {
     /// `exported_position` stays a true global prefix. `None` everywhere else
     /// (those paths forward from `persist()` directly).
     events_arc: Option<Arc<Vec<Event>>>,
-    /// A projection fence (#2395) the shared writer forwards to this
+    /// An ordered exporter marker — a projection fence (#2395) or a snapshot
+    /// adoption reconcile (#2589) — the shared writer forwards to this
     /// partition's exporter AFTER every write ahead of it in the queue has been
-    /// forwarded (see [`Journal::projection_fence`]). `None` on every real write.
-    fence: Option<oneshot::Sender<()>>,
+    /// forwarded (see [`Journal::enqueue_export_marker`]). `None` on every
+    /// real write.
+    marker: Option<ExportBatch>,
     ack: oneshot::Sender<()>,
 }
 
@@ -1047,16 +1060,18 @@ fn forward_shared_export(
     }
 }
 
-/// Forwards a projection fence (#2395) to `partition`'s exporter, behind every
-/// event batch the writer already forwarded for it. With no exporter wired for
-/// the partition the fence is dropped, which the waiter observes as a closed
-/// channel (fail closed, never a false "projected").
-fn forward_shared_fence(
+/// Forwards an ordered exporter marker (a projection fence #2395, a snapshot
+/// adoption reconcile #2589) to `partition`'s exporter, behind every event
+/// batch the writer already forwarded for it. With no exporter wired for the
+/// partition the marker is dropped: a fence's waiter observes a closed channel
+/// (fail closed, never a false "projected"), and an adoption's durable
+/// reconcile marker stays on disk for the next boot.
+fn forward_shared_marker(
     exporter: &Option<ExporterCell>,
     partition: u64,
-    fence: Option<oneshot::Sender<()>>,
+    marker: Option<ExportBatch>,
 ) {
-    let (Some(fence), Some(cell)) = (fence, exporter) else {
+    let (Some(marker), Some(cell)) = (marker, exporter) else {
         return;
     };
     if let Some((tx, _)) = cell
@@ -1064,7 +1079,7 @@ fn forward_shared_fence(
         .unwrap_or_else(|e| e.into_inner())
         .get(&partition)
     {
-        let _ = tx.send(ExportBatch::fence(fence));
+        let _ = tx.send(marker);
     }
 }
 
@@ -1187,7 +1202,7 @@ fn writer_loop(
                 // the exporter-queue byte estimate for backpressure accounting.
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
                 forward_shared_export(&exporter, req.partition, req.events_arc, export_bytes);
-                forward_shared_fence(&exporter, req.partition, req.fence);
+                forward_shared_marker(&exporter, req.partition, req.marker);
             }
 
             // Size-based segment seal (no-op in the legacy single-file path,
@@ -1366,7 +1381,7 @@ fn writer_loop_async(
                 let _ = req.ack.send(());
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
                 forward_shared_export(&exporter, req.partition, req.events_arc, export_bytes);
-                forward_shared_fence(&exporter, req.partition, req.fence);
+                forward_shared_marker(&exporter, req.partition, req.marker);
             }
 
             if unsynced_bytes >= flush.max_bytes || last_fsync.elapsed() >= flush.interval {
@@ -1899,13 +1914,32 @@ impl Journal {
         // #2291 review: the same marker disables the shard's correlation GC
         // (a newer projected creation could otherwise make it treat a
         // snapshot-only, still live instance as provably absent).
-        let exporter = self.exporter_sender();
-        let adopted = exporter
-            .as_ref()
+        //
+        // The marker rides `enqueue_export_marker`, the ordered path every
+        // exporter marker shares: on the shared writer a direct send could
+        // overtake pre-adoption events the writer acked but had not forwarded
+        // yet, and the exporter would then project them over the adopted state.
+        // A durable "reconcile pending" file (written first) covers a restart
+        // before the exporter reconciles: boot catch-up then reconciles from
+        // the recovered engine state (`seglog::finish_pending_reseeds`).
+        let adopted = self
+            .exporter_sender()
             .map(|_| Arc::new(self.engine.state().clone()));
         self.evict_completed_retaining_cold_parents();
-        if let (Some((tx, _)), Some(state)) = (exporter, adopted) {
-            let _ = tx.send(ExportBatch::snapshot_adopted(state));
+        if let Some(state) = adopted {
+            let pending = self.seg.as_ref().and_then(|seg| {
+                crate::seglog::mark_reseed_pending(&seg.dir, self.partition_id)
+                    .inspect_err(|e| {
+                        tracing::warn!(
+                            error = %e,
+                            "could not persist the read-model reconcile marker of a \
+                             snapshot adoption (#2589); a restart before the exporter \
+                             reconciles would skip it"
+                        )
+                    })
+                    .ok()
+            });
+            let _ = self.enqueue_export_marker(ExportBatch::snapshot_adopted(state, pending));
         }
         // #1608: a report whose supersede is DURABLE survives the adoption —
         // the snapshot the leader sent covers only settled state, so a
@@ -4332,6 +4366,20 @@ impl Journal {
     /// must treat that as "not projected", never as settled.
     pub fn projection_fence(&self) -> Option<oneshot::Receiver<()>> {
         let (fence, rx) = oneshot::channel();
+        self.enqueue_export_marker(ExportBatch::fence(fence))
+            .then_some(rx)
+    }
+
+    /// Enqueues an ordered, eventless exporter `marker` (a projection fence
+    /// #2395, a snapshot adoption reconcile #2589) on this partition's
+    /// exporter channel, behind every event this journal already handed to
+    /// the writer. The single ordered path for every marker: on the shared
+    /// multi-partition writer the marker rides the writer queue (the writer
+    /// acks a write BEFORE forwarding its events, so a direct send could
+    /// overtake them); elsewhere events reach the channel from `persist()`
+    /// synchronously, so a direct send is ordered. Returns whether an
+    /// exporter is wired (`false`: the marker is dropped).
+    fn enqueue_export_marker(&self, marker: ExportBatch) -> bool {
         if let Some(cell) = self.shared_exporter.as_ref() {
             match self.writer.as_ref() {
                 Some(writer) => {
@@ -4342,25 +4390,27 @@ impl Journal {
                             events: 0,
                             partition: self.partition_id,
                             events_arc: None,
-                            fence: Some(fence),
+                            marker: Some(marker),
                             ack,
                         }))
                         .is_ok()
                     {
                         // The writer decrements `inflight` once per processed
-                        // request, fences included.
+                        // request, markers included.
                         crate::metrics::inflight_inc();
                     }
                 }
                 None => {
-                    forward_shared_fence(&Some(Arc::clone(cell)), self.partition_id, Some(fence))
+                    forward_shared_marker(&Some(Arc::clone(cell)), self.partition_id, Some(marker))
                 }
             }
-            return Some(rx);
+            return true;
         }
-        let exporter = self.exporter.as_ref()?;
-        let _ = exporter.send(ExportBatch::fence(fence));
-        Some(rx)
+        let Some(exporter) = self.exporter.as_ref() else {
+            return false;
+        };
+        let _ = exporter.send(marker);
+        true
     }
 
     /// The read-model exporter sender currently wired to this journal's
@@ -4415,7 +4465,7 @@ impl Journal {
             events: 0,
             partition: self.partition_id,
             events_arc: None,
-            fence: None,
+            marker: None,
             ack,
         })) {
             Ok(()) => {
@@ -4614,7 +4664,7 @@ impl Journal {
             events: events_count,
             partition: self.partition_id,
             events_arc,
-            fence: None,
+            marker: None,
             ack,
         })) {
             Ok(()) => {
@@ -12960,6 +13010,73 @@ mod tests {
             assert!(
                 fence_outcome(fence).is_err(),
                 "a dropped fence is never 'projected'"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2589 review: on the shared multi-partition writer the snapshot
+    /// adoption's reconcile marker rides the writer queue like a projection
+    /// fence. The writer acks a write BEFORE forwarding its events, so a marker
+    /// sent straight to the exporter channel could overtake a pre-adoption
+    /// write, and the exporter would then project those older events over the
+    /// adopted state. The adoption also leaves a durable "reconcile pending"
+    /// marker for a restart before the exporter reconciles.
+    #[test]
+    fn adoption_marker_trails_pending_writes_on_the_shared_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpmn-journal-2589-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let captured = {
+                let mut src = Journal::in_memory_partition(0);
+                let _ = src.apply_synced(Command::DeployProcess(demo())).unwrap();
+                let _ = src.apply_synced(Command::create_instance("demo")).unwrap();
+                src.engine_snapshot()
+            };
+            let (writer, recovery) = SharedWriter::open_segmented(&dir, &[0], 1, None).unwrap();
+            let mut engines: BTreeMap<u64, nanobpmn_engine_core::Engine> =
+                recovery.engines.into_iter().collect();
+            let mut j0 = Journal::from_engine_shared(0, engines.remove(&0).unwrap(), true, &writer);
+            let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+            j0.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+            // Several pre-adoption writes still in the writer's queue.
+            let mut commits = Vec::new();
+            for _ in 0..8 {
+                let (_, commit) = j0
+                    .apply_command(Command::DeployProcess(demo()))
+                    .expect("deploy");
+                commits.push(commit);
+            }
+            j0.restore_engine_from_snapshot(captured);
+            for commit in commits {
+                commit.blocking_wait();
+            }
+            let mut events_before_marker = 0usize;
+            let marker = loop {
+                let batch = rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the adoption marker reaches the exporter");
+                if batch.adopted_state.is_some() {
+                    break batch;
+                }
+                events_before_marker += 1;
+            };
+            assert_eq!(
+                events_before_marker, 8,
+                "every pre-adoption write must reach the exporter before the marker"
+            );
+            let pending = marker
+                .reseed_pending
+                .as_ref()
+                .expect("a durable journal persists the reconcile-pending marker");
+            assert!(pending.exists());
+            assert_eq!(
+                crate::seglog::pending_reseeds(&dir, 0),
+                vec![pending.clone()]
             );
         }
         let _ = std::fs::remove_dir_all(&dir);

@@ -4644,6 +4644,48 @@ impl ReadStore {
         Ok(())
     }
 
+    /// Reconciles this LIVE shard with an engine [`State`] adopted from a
+    /// leader's Raft snapshot at runtime (#2589), WITHOUT resetting it and
+    /// without moving `exported_position`. Unlike the destructive boot reseed
+    /// ([`ReadStore::reset_for_reseed`] + [`ReadStore::seed_from_engine_state`]),
+    /// it keeps every event-derived row and field the snapshot cannot rebuild:
+    /// completed element instances, job `last_update_ms`/`end_ms`, the terminal
+    /// history. The snapshot's rows are upserted on top (the same
+    /// non-clobbering upserts the boot reseed uses), then every instance the
+    /// snapshot retains is aligned with it: its instance state, and its
+    /// element-instance and job rows the snapshot no longer holds open are
+    /// closed. Instances the snapshot does not hold are left to the orphan
+    /// reconciliation sweep, which alone knows the cold-spilled live set.
+    ///
+    /// One transaction: a failure leaves the shard (and its cursor) untouched,
+    /// so a retry starts from the same state. Returns the net change in Active
+    /// process-instance rows, for the in-flight backpressure gauge.
+    pub fn reconcile_from_engine_state(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> rusqlite::Result<i64> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let active = instance_state_code(ProcessInstanceState::Active);
+        let count_active = |c: &Connection| {
+            c.query_row(
+                "SELECT COUNT(*) FROM process_instances WHERE state = ?1",
+                params![active],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        let before = count_active(&conn)?;
+        let now = now_ms();
+        let tx = conn.transaction()?;
+        project_engine_state(&tx, state, now)?;
+        reconcile_retained_instances(&tx, state, now)?;
+        tx.commit()?;
+        let after = count_active(&conn)?;
+        // #2836: republish the scrape snapshot after the Active rows moved.
+        self.count_active_on(&conn);
+        Ok(after.saturating_sub(before))
+    }
+
     /// Raises every job row's durable replay floor (#1347) to the current
     /// `exported_position`. Call after materialising rows wholesale from a source
     /// that already reflects every event below the cursor — the engine-state
@@ -7274,6 +7316,84 @@ fn publish_staged_install(
         params![unit as i64],
     )?;
     Ok(delta)
+}
+
+/// Aligns the rows of every instance `state` retains with it (#2589, the live
+/// reconciliation half of [`ReadStore::reconcile_from_engine_state`]). Only
+/// rows the snapshot proves stale are touched: the instance's state when it
+/// differs, its Active element instances the snapshot no longer holds open, and
+/// its unfinished jobs the snapshot no longer holds. Rows already closed keep
+/// their event-derived history.
+fn reconcile_retained_instances(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    now_ms: u64,
+) -> rusqlite::Result<()> {
+    let active_el = element_instance_state_code(ElementInstanceState::Active);
+    let canceled = job_state_code(JobState::Canceled);
+    let completed_job = job_state_code(JobState::Completed);
+    for inst in state.instances.values() {
+        let code = instance_state_code(inst.state);
+        tx.cexecute(
+            "UPDATE process_instances SET state = ?2 WHERE key = ?1 AND state != ?2",
+            params![inst.key as i64, code],
+        )?;
+        // An element the snapshot no longer holds open ended on the leader:
+        // a completed instance's elements completed, otherwise they were
+        // interrupted (the snapshot cannot tell which, so Terminated).
+        let closed = if inst.state == ProcessInstanceState::Completed {
+            ElementInstanceState::Completed
+        } else {
+            ElementInstanceState::Terminated
+        };
+        let open: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT element_instance_key FROM element_instances \
+                 WHERE instance_key = ?1 AND state = ?2",
+            )?;
+            let rows =
+                stmt.query_map(params![inst.key as i64, active_el], |r| r.get::<_, i64>(0))?;
+            rows.collect::<rusqlite::Result<Vec<i64>>>()?
+        };
+        for eik in open {
+            let key = eik as Key;
+            if inst.active.contains_key(&key) && !inst.parked_joins.contains(&key) {
+                continue;
+            }
+            tx.cexecute(
+                "UPDATE element_instances SET state = ?2, \
+                 end_date_ms = COALESCE(end_date_ms, ?3) \
+                 WHERE element_instance_key = ?1 AND state = ?4",
+                params![
+                    eik,
+                    element_instance_state_code(closed),
+                    now_ms as i64,
+                    active_el
+                ],
+            )?;
+        }
+        let live_jobs: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT key FROM jobs WHERE instance_key = ?1 AND end_ms IS NULL \
+                 AND state NOT IN (?2, ?3)",
+            )?;
+            let rows = stmt.query_map(params![inst.key as i64, canceled, completed_job], |r| {
+                r.get::<_, i64>(0)
+            })?;
+            rows.collect::<rusqlite::Result<Vec<i64>>>()?
+        };
+        for job in live_jobs {
+            if state.jobs.contains_key(&(job as Key)) {
+                continue;
+            }
+            tx.cexecute(
+                "UPDATE jobs SET state = ?2, end_ms = ?3, \
+                 last_update_ms = MAX(COALESCE(last_update_ms, 0), ?3) WHERE key = ?1",
+                params![job, canceled, now_ms as i64],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn project_engine_state(
