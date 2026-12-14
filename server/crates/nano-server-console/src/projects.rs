@@ -17491,12 +17491,6 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// When the run task is stuck or was dropped without reaping (so the stop
-    /// notify never drives the project to a terminal phase), `stop_all` must
-    /// fall back to hard-killing the stored process group *and* uphold its
-    /// contract: on return the project is in a terminal phase with a cleared
-    /// pid, so post-shutdown introspection can't lie about a process we killed.
-    /// This guards the backstop path (no reap task wired at all).
     /// #3092: `stop` must not return while the child is still being reaped,
     /// otherwise an immediate config save / delete sees a `Running` project.
     /// The reap task here takes a moment after the kill before settling.
@@ -17589,6 +17583,12 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         );
     }
 
+    /// When the run task is stuck or was dropped without reaping (so the stop
+    /// notify never drives the project to a terminal phase), `stop_all` must
+    /// fall back to hard-killing the stored process group *and* uphold its
+    /// contract: on return the project is in a terminal phase with a cleared
+    /// pid, so post-shutdown introspection can't lie about a process we killed.
+    /// This guards the backstop path (no reap task wired at all).
     #[cfg(unix)]
     #[tokio::test]
     async fn stop_all_backstop_hard_kills_and_marks_terminal() {
