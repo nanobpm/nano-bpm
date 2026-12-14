@@ -4259,11 +4259,30 @@ fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecove
         // Boot-fatal: a read model that cannot catch up (typed error from the
         // store) means the projection is not durable/consistent — abort boot
         // loudly rather than serve a stale read model.
+        // #2589: a pending adoption's full snapshot state is restored, and the
+        // cursor raised to its fence, before the tail replays.
+        if let Err(e) = seglog::restore_pending_reseeds_before_tail(
+            shard,
+            &recovery.shared.dir,
+            *pid,
+            base_p,
+            &p_events,
+            route,
+        ) {
+            panic!("failed to restore an adopted snapshot on read-model shard {pid}: {e}")
+        }
         match seglog::catch_up_shard(shard, base_p, &p_events, reseed_state, route) {
             Ok(tail) => read_model.stage_boot_redelivery(*pid, tail),
             Err(e) => {
                 panic!("failed to catch up read-model shard {pid} from the segmented journal: {e}")
             }
+        }
+        // #2589: a snapshot adoption whose reconcile never committed before
+        // the restart.
+        if let Err(e) =
+            seglog::finish_pending_reseeds(shard, &recovery.shared.dir, *pid, reseed_state, route)
+        {
+            panic!("failed to reconcile read-model shard {pid} with an adopted snapshot: {e}")
         }
     }
 }
@@ -5302,16 +5321,72 @@ fn spawn_exporter(
             let mut p_events: u64 = 0;
             let mut p_batches: u64 = 0;
             let mut p_window = std::time::Instant::now();
+            // #2589: a snapshot-adoption reseed marker drained mid-batch is
+            // carried into the NEXT batch, so the events queued ahead of it are
+            // projected before the reseed and the ones after it on top of it.
+            let mut carried: Option<ExportBatch> = None;
             loop {
                 let before_recv = std::time::Instant::now();
-                let Ok(first) = rx.recv() else { break };
+                let first = match carried.take() {
+                    Some(marker) => marker,
+                    None => match rx.recv() {
+                        Ok(first) => first,
+                        Err(_) => break,
+                    },
+                };
                 if profile {
                     p_idle += before_recv.elapsed();
                 }
                 let before_batch = std::time::Instant::now();
                 let mut batch = vec![first];
                 while let Ok(next) = rx.try_recv() {
+                    if next.adopted_state.is_some() {
+                        carried = Some(next);
+                        break;
+                    }
                     batch.push(next);
+                }
+                // #2589: only `batch[0]` can be a reseed marker (see above), so
+                // the reseed runs after every earlier batch was projected and
+                // before this batch's events. Retried like an export: dropping it
+                // would leave the snapshot-only state missing from the read model.
+                if let Some(state) = batch.first().and_then(|b| b.adopted_state.clone()) {
+                    // Atomic and non-destructive (no reset, cursor untouched),
+                    // so a failed attempt leaves the shard as it was.
+                    let reseed_delta = retry_until_ok(
+                        || store.reseed_from_adopted_state(&state),
+                        |attempt, e| {
+                            if attempt == 1 || attempt.is_multiple_of(64) {
+                                tracing::warn!(
+                                    attempt,
+                                    "reseeding the read model from the adopted snapshot \
+                                     failed ({e}); retrying"
+                                );
+                            }
+                        },
+                        std::thread::sleep,
+                    );
+                    // The reconcile moved Active rows (snapshot-only instances
+                    // appear, settled ones close): publish that net change to
+                    // the in-flight gauge through the same atomic updater the
+                    // export delta and the orphan sweep use, before any later
+                    // event's delta.
+                    if reseed_delta != 0 {
+                        inflight_saturating_add_signed(&inflight, reseed_delta);
+                    }
+                    // The reconcile committed: its durable restart marker is
+                    // no longer needed. A failed removal only costs one
+                    // redundant (idempotent) reconcile at the next boot.
+                    if let Some(path) = batch.first().and_then(|b| b.reseed_pending.as_deref())
+                        && let Err(e) = seglog::clear_reseed_pending(path)
+                    {
+                        tracing::warn!(
+                            error = %e,
+                            "could not remove the read-model reconcile marker {}",
+                            path.display()
+                        );
+                    }
+                    instances_changed.notify_waiters();
                 }
                 // Total resident bytes this batch accounts for in the exporter
                 // queue gauge (0 on the non-shared path). Released once projected.
@@ -37083,6 +37158,19 @@ async fn main() {
                     // boot loudly rather than serve a stale read model. Written as
                     // `if let Err .. panic!` (not `.expect`) to satisfy the
                     // workspace `expect_used = "deny"` lint.
+                    // #2589: a pending adoption's full snapshot state is
+                    // restored, and the cursor raised to its fence, before
+                    // the tail replays.
+                    if let Err(e) = seglog::restore_pending_reseeds_before_tail(
+                        &shard,
+                        &dir,
+                        journal.partition_id(),
+                        recovery.first_index,
+                        &surviving,
+                        ReadExporterCfg::from_env().tail_route(),
+                    ) {
+                        panic!("failed to restore an adopted snapshot on the read model: {e}");
+                    }
                     match seglog::catch_up_shard(
                         &shard,
                         recovery.first_index,
@@ -37094,6 +37182,17 @@ async fn main() {
                         Err(e) => panic!(
                             "failed to catch up the read model from the segmented journal: {e}"
                         ),
+                    }
+                    // #2589: a snapshot adoption whose reconcile never
+                    // committed before the restart.
+                    if let Err(e) = seglog::finish_pending_reseeds(
+                        &shard,
+                        &dir,
+                        journal.partition_id(),
+                        Some(journal.engine_state()),
+                        ReadExporterCfg::from_env().tail_route(),
+                    ) {
+                        panic!("failed to reconcile the read model with an adopted snapshot: {e}");
                     }
                     let recovered = !journal.is_fresh();
                     (vec![journal], recovered, read_model)
