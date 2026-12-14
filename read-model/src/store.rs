@@ -1759,6 +1759,21 @@ fn chronological_decision_deletions(
     result.map(|()| out)
 }
 
+/// The lookup behind [`concrete_decision_keys`]: two index-backed branches
+/// joined by UNION, never an `OR` that falls back to the instance-only index
+/// (standalone evaluations all share `instance_key = 0`, so that would make
+/// deleting N of them quadratic — #2478 review). The unary `+` keeps the
+/// planner off the instance-only index in the first branch.
+fn concrete_decision_keys_sql(schema: &str) -> String {
+    format!(
+        "SELECT decision_evaluation_key FROM {schema}.decision_instances \
+         WHERE decision_evaluation_key = ?2 AND +instance_key = ?1 \
+         UNION \
+         SELECT decision_evaluation_key FROM {schema}.decision_instances \
+         WHERE instance_key = ?1 AND root_decision_key = ?2"
+    )
+}
+
 /// The concrete evaluation keys in `schema` that a deletion of
 /// `decision_evaluation_key` (a concrete evaluation key, or a legacy
 /// definition key) matches for `instance_key` (#2478 review).
@@ -1768,11 +1783,7 @@ fn concrete_decision_keys(
     instance_key: Key,
     decision_evaluation_key: Key,
 ) -> rusqlite::Result<Vec<Key>> {
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT DISTINCT decision_evaluation_key FROM {schema}.decision_instances \
-         WHERE instance_key = ?1 \
-         AND (decision_evaluation_key = ?2 OR root_decision_key = ?2)"
-    ))?;
+    let mut stmt = conn.prepare_cached(&concrete_decision_keys_sql(schema))?;
     let keys = stmt
         .query_map(
             params![instance_key as i64, decision_evaluation_key as i64],
@@ -1780,6 +1791,16 @@ fn concrete_decision_keys(
         )?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
     Ok(keys.into_iter().map(|k| k as Key).collect())
+}
+
+/// Whether the live store holds process instance `instance_key` (standalone
+/// evaluations, `instance_key = 0`, have none).
+fn live_process_instance(conn: &Connection, instance_key: Key) -> rusqlite::Result<bool> {
+    if instance_key == 0 {
+        return Ok(false);
+    }
+    conn.prepare_cached("SELECT 1 FROM main.process_instances WHERE key = ?1")?
+        .exists(params![instance_key as i64])
 }
 
 /// Drains the archive-retraction outbox: deletes every queued key's rows from
@@ -4591,11 +4612,14 @@ impl ReadStore {
                 // matches now, never a raw (possibly legacy definition) key: a
                 // failed drain must not later retract a re-evaluation that
                 // chronologically followed this deletion. A deletion matching
-                // nothing live (evicted terminal instance, which cannot be
-                // re-evaluated) is queued as-is.
+                // nothing live is queued as-is ONLY when its instance is gone
+                // from the live store (evicted terminal instance, which cannot
+                // be re-evaluated); for a live instance it is a true no-op and
+                // queues nothing, so a failed drain can never later retract a
+                // re-evaluation archived after it.
                 let mut keys =
                     concrete_decision_keys(&tx, "main", *instance_key, *decision_evaluation_key)?;
-                if keys.is_empty() {
+                if keys.is_empty() && !live_process_instance(&tx, *instance_key)? {
                     keys.push(*decision_evaluation_key);
                 }
                 let pairs: Vec<(Key, Key)> = keys.into_iter().map(|k| (*instance_key, k)).collect();
@@ -17810,6 +17834,15 @@ mod decision_deletion_tests {
                 }])
                 .unwrap();
             assert_eq!(pending(&store), vec![(5, 100)], "raw legacy key queued");
+            // A repeated legacy deletion now matches nothing live on the
+            // still-active instance: it must queue nothing.
+            store
+                .export(&[&Event::DecisionInstanceDeleted {
+                    instance_key: 5,
+                    decision_evaluation_key: ROOT_DECISION_KEY,
+                }])
+                .unwrap();
+            assert_eq!(pending(&store), vec![(5, 100)], "no-op deletion queued");
             super::FAIL_ARCHIVE_DRAIN.with(|f| f.set(false));
             store
                 .export(&[&evaluated_event(5, 101, 1), &completed])
@@ -18031,7 +18064,10 @@ mod decision_deletion_tests {
             "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
              WHERE decision_requirements_key = 1",
         ];
-        for sql in plans {
+        let lookup = super::concrete_decision_keys_sql("main")
+            .replace("?1", "0")
+            .replace("?2", "1");
+        for sql in plans.iter().copied().chain([lookup.as_str()]) {
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
             let detail: Vec<String> = stmt
                 .query_map([], |r| r.get::<_, String>(3))
