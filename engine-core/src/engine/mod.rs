@@ -60,6 +60,7 @@ mod publication_decision;
 mod resolve;
 pub mod resource_deletion;
 mod setup;
+pub(crate) mod spill_index;
 pub(crate) mod start_admission;
 pub(crate) mod start_dispatch;
 mod start_message_guard;
@@ -149,6 +150,9 @@ impl StepDriver for RunToCompletion {
 #[derive(Debug, Default)]
 pub struct Engine {
     state: State,
+    /// Maintained variable-spill candidate set (#3214). Host-side
+    /// bookkeeping derived from `state`; never snapshotted.
+    spill_index: spill_index::SpillIndex,
     /// Id of the partition this engine instance owns. Mints keys in its own
     /// namespace (see [`crate::partition_of`]); `0` for a single-partition host,
     /// which yields the historical `1, 2, 3, …` key sequence.

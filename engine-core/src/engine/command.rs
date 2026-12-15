@@ -7319,7 +7319,12 @@ impl Engine {
             }
         }
         let ended = event.terminal_instance_key();
+        let verify_spill_index = self.spill_index_test_baseline();
         state::apply(&mut self.state, &event);
+        self.spill_index.note_event(&event);
+        if verify_spill_index {
+            self.refresh_spill_index();
+        }
         log.push(event);
         if let Some(instance_key) = ended {
             self.release_message_start_lock_of(log, instance_key);

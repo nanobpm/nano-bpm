@@ -1,0 +1,157 @@
+//! The maintained variable-spill candidate index (#3214): it must agree with
+//! the reference scan after every host-side mutation path, and its per-command
+//! cost must not grow with the resident backlog.
+use super::*;
+
+fn create(engine: &mut Engine, k: i64) -> Key {
+    let mut vars = BTreeMap::new();
+    vars.insert("k".to_string(), Value::Int(k));
+    engine
+        .apply_command(Command::create_instance_with("order", vars))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap()
+}
+
+/// The index and the reference `&self` scan agree on count and order.
+fn assert_index_matches(engine: &mut Engine, step: &str) {
+    let expected = engine.spillable_instances(usize::MAX);
+    assert_eq!(
+        engine.spill_candidate_count(),
+        engine.resident_spillable_count(),
+        "count after {step}"
+    );
+    assert_eq!(
+        engine.spill_candidates_from(Key::MIN, usize::MAX),
+        expected,
+        "candidates after {step}"
+    );
+    if let Some(&second) = expected.get(1) {
+        assert_eq!(
+            engine.spill_candidates_from(second, 1),
+            engine.spillable_instances_from(second, 1),
+            "resumed walk after {step}"
+        );
+    }
+}
+
+#[test]
+fn spill_index_tracks_every_host_mutation_path() {
+    let mut engine = Engine::new();
+    assert_index_matches(&mut engine, "an empty engine");
+    engine
+        .apply_command(Command::DeployProcess(linear_with_task()))
+        .unwrap();
+    let a = create(&mut engine, 1);
+    let b = create(&mut engine, 2);
+    let c = create(&mut engine, 3);
+    assert_index_matches(&mut engine, "three creates");
+    assert_eq!(engine.spill_candidate_count(), 3);
+
+    let payload = engine.spill_variables(a).expect("spillable");
+    assert_index_matches(&mut engine, "spill_variables");
+    assert_eq!(engine.spill_candidates_from(Key::MIN, 10), vec![b, c]);
+    engine.rehydrate_variables(a, payload);
+    assert_index_matches(&mut engine, "rehydrate_variables");
+
+    let mut restored = BTreeMap::new();
+    restored.insert("k".to_string(), Value::Int(9));
+    let _ = engine.spill_variables(b);
+    assert_index_matches(&mut engine, "second spill");
+    engine.install_variables(b, restored);
+    assert_index_matches(&mut engine, "install_variables");
+
+    let lifted = engine.snapshot_instance(c).expect("cold-spillable");
+    assert_index_matches(&mut engine, "snapshot_instance (cold lift)");
+    assert_eq!(engine.spill_candidate_count(), 2);
+    engine.rehydrate_instance(lifted);
+    assert_index_matches(&mut engine, "rehydrate_instance");
+
+    // Completing `a`'s job ends the instance: it leaves the candidate set
+    // through the event path, then eviction removes the terminal shell.
+    let activated = engine.activate_jobs("payment", "w", 10, 1_000, 0);
+    assert_index_matches(&mut engine, "job activation");
+    let job = activated
+        .into_iter()
+        .find(|j| j.instance_key == a)
+        .expect("a's job");
+    engine
+        .apply_command(Command::complete_job(job.key))
+        .unwrap();
+    assert_index_matches(&mut engine, "job completion");
+    assert!(!engine.spill_candidates_from(Key::MIN, 10).contains(&a));
+    engine.evict_instances(&[a]);
+    assert_index_matches(&mut engine, "evict_instances");
+
+    // Replayed events go through the same attribution as runtime events.
+    let mut replica = Engine::new();
+    replica
+        .apply_command(Command::DeployProcess(linear_with_task()))
+        .unwrap();
+    assert_index_matches(&mut replica, "a fresh replica");
+    let mut source = Engine::new();
+    let mut events = source
+        .apply_command(Command::DeployProcess(linear_with_task()))
+        .unwrap();
+    events.clear();
+    for k in 0..3 {
+        let mut vars = BTreeMap::new();
+        vars.insert("k".to_string(), Value::Int(k));
+        events.extend(
+            source
+                .apply_command(Command::create_instance_with("order", vars))
+                .unwrap(),
+        );
+    }
+    replica.apply_replayed_events(events);
+    assert_index_matches(&mut replica, "apply_replayed_events");
+    assert_eq!(replica.spill_candidate_count(), 3);
+}
+
+/// Spill-index work for one create + one job completion + one count, on an
+/// engine already holding a `backlog` of job-parked instances.
+fn steady_state_visits(backlog: usize) -> u64 {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(linear_with_task()))
+        .unwrap();
+    for k in 0..backlog {
+        create(&mut engine, i64::try_from(k).unwrap());
+    }
+    let first = create(&mut engine, -1);
+    let activated = engine.activate_jobs("payment", "w", backlog + 1, 1_000, 0);
+    let job = activated
+        .iter()
+        .find(|j| j.instance_key == first)
+        .expect("first's job activated")
+        .key;
+    let initial = engine.spill_candidate_count();
+    assert_eq!(
+        initial,
+        engine.resident_spillable_count(),
+        "initial rebuild"
+    );
+    let before = engine.spill_index_visits();
+    create(&mut engine, -2);
+    engine.apply_command(Command::complete_job(job)).unwrap();
+    assert_eq!(
+        engine.spill_candidate_count(),
+        engine.resident_spillable_count()
+    );
+    engine.spill_index_visits() - before
+}
+
+#[test]
+fn spill_candidate_count_cost_does_not_grow_with_the_backlog() {
+    // Before #3214 every count re-scanned the whole resident set, so this
+    // work was `backlog + 1`. The maintained index re-checks only the two
+    // instances the commands touched, whatever the backlog.
+    let small = steady_state_visits(64);
+    let large = steady_state_visits(1_024);
+    assert_eq!(
+        small, large,
+        "per-command spill-index work is backlog-independent"
+    );
+    assert!(small <= 2, "re-checks only touched instances, got {small}");
+}
