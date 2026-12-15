@@ -1809,8 +1809,14 @@ export function parseBuildFailures(log) {
       // code (`error[E…]`) and test-run summaries ("test failed", "N targets
       // failed", "test run failed") never match these phrasings.
       const pre = line.match(/^error: ((?:failed to (?!run custom build command)|no matching package |rustc \S+ is not supported by the following packages?|the lock file .* needs to be updated|package `[^`]+` cannot be built because it requires rustc ).*?)\s*$/);
-      if (!pre) return;
-      name = `cargo: ${pre[1]}`;
+      // Fatal toolchain errors that may arrive without a `could not compile`
+      // summary (truncated log, OOM-killed cargo): linker failures, a rustc
+      // process that crashed or was killed, a linker that cannot be run
+      // (#3065). A crashed *test binary* also prints "process didn't exit
+      // successfully", so only a `rustc` invocation counts.
+      const fatal = !pre && line.match(/^error: ((?:linking with `[^`]+` failed|could not exec the linker `[^`]+`|could not find `Cargo\.toml`|process didn't exit successfully: `\S*\brustc(?:\.exe)?\b[^`]*` \(([^)]+)\)).*?)\s*$/);
+      if (!pre && !fatal) return;
+      name = pre ? `cargo: ${pre[1]}` : fatal[2] ? `cargo: rustc did not exit successfully (${fatal[2]})` : `cargo: ${fatal[1]}`;
     }
     if (!out.some((b) => b.name === name)) out.push({ name, framework: "build", crate });
   });
