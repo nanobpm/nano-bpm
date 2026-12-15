@@ -1147,3 +1147,34 @@ fn steady_state_sweep_cost_is_independent_of_backlog() {
     assert_eq!(small, large, "sweep cost must not scale with the backlog");
     assert!(small < 1_000, "sweep classified {small} instances");
 }
+
+/// #3216: instance removal (eviction, cold spill) bypasses the dirty marks,
+/// so a suspect that leaves residency must still leave the suspect set —
+/// otherwise every completed call-activity child ever seen leaks into it and
+/// each sweep costs O(history).
+#[test]
+fn removed_instances_leave_the_suspect_set() {
+    for (cut, propagate) in CUTS {
+        let h = history(cut, propagate);
+        let mut engine = replica(&h);
+        engine.stranded_completion_command_indexed();
+        recover(&mut engine);
+        let suspects = engine.stranded_suspects();
+        assert!(
+            suspects.contains(&h.child),
+            "{cut:?}: completed child is a suspect"
+        );
+        // Evict, then spill (remove) everything the host may lift to cold.
+        let cold = force_eviction(&mut engine);
+        let cold_keys: Vec<Key> = cold.iter().map(|s| s.instance.key).collect();
+        engine.evict_instances(&cold_keys);
+        assert!(engine.instance(h.child).is_none(), "{cut:?}: child evicted");
+        let suspects = engine.stranded_suspects();
+        assert!(
+            suspects.iter().all(|k| engine.instance(*k).is_some()),
+            "{cut:?}: non-resident suspects leaked: {suspects:?}"
+        );
+        assert_eq!(engine.stranded_suspect_count(), suspects.len(), "{cut:?}");
+        assert!(!suspects.contains(&h.child), "{cut:?}");
+    }
+}

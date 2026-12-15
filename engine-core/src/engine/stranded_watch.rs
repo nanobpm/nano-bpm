@@ -94,6 +94,13 @@ impl Engine {
             for key in dirty {
                 self.classify_stranded(key);
             }
+            // Removal paths (eviction, cold spill, any future one) bypass the
+            // dirty marks, so prune non-resident suspects here: the suspect
+            // set is bounded by residency whatever path removed an instance.
+            let instances = &self.state.instances;
+            self.stranded_watch
+                .suspects
+                .retain(|key| instances.contains_key(key));
             let start = self.stranded_watch.audit_cursor;
             let window: Vec<Key> = match start {
                 Some(after) => self
@@ -145,5 +152,11 @@ impl Engine {
     #[doc(hidden)]
     pub fn stranded_last_classified(&self) -> usize {
         self.stranded_watch.last_classified
+    }
+
+    /// Size of the current suspect set — a probe for the leak tests.
+    #[doc(hidden)]
+    pub fn stranded_suspect_count(&self) -> usize {
+        self.stranded_watch.suspects.len()
     }
 }
