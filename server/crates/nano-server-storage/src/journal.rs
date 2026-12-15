@@ -6112,14 +6112,10 @@ impl Journal {
 
     fn has_due_timers_except_start_timers(&self, now: u64) -> bool {
         // Mirror the engine's own due filter (`TriggerTimers` fires only
-        // `Created` timers — fired ones are retained so they never re-fire).
-        let hot_due = self
-            .engine
-            .state()
-            .timers
-            .values()
-            .any(|t| t.state == nanobpmn_engine_core::TimerState::Created && t.due_at <= now);
-        hot_due
+        // `Created` timers — fired ones are retained so they never re-fire),
+        // in O(log n) via the armed-timer due index (#3215), never a scan of
+        // every retained timer.
+        self.engine.state().has_due_armed_timer(now)
             // Deferred message starts past their TTL (#2137) are swept by
             // `TriggerTimers` too; without this the Raft tick never issues it
             // while a holder parks on a service task with no BPMN timers.

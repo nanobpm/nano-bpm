@@ -3372,6 +3372,15 @@ pub struct State {
     /// (transitioned to [`TimerState::Triggered`]) so a clock tick never fires
     /// it twice.
     pub timers: BTreeMap<Key, Timer>,
+    /// `(due_at, timer key)` of every armed ([`TimerState::Created`]) timer in
+    /// [`State::timers`] (#3215): lets the host's per-tick "is any timer due?"
+    /// precheck read the earliest deadline in `O(log n)` instead of scanning
+    /// every timer ever created (fired and cancelled ones are retained).
+    /// Maintained by the timer appliers and every bulk add/remove of timers;
+    /// in-memory only, rebuilt by [`State::rebuild_armed_timer_index`] on
+    /// snapshot restore.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub armed_timers_by_due: BTreeSet<(u64, Key)>,
     /// Open and settled message subscriptions, keyed by subscription key. A
     /// correlated subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) so a later message never
@@ -4550,6 +4559,53 @@ impl State {
             .collect()
     }
 
+    /// Whether any armed ([`TimerState::Created`]) element timer is due at
+    /// `now` — the filter `TriggerTimers` fires. `O(log n)` via
+    /// [`State::armed_timers_by_due`] (#3215).
+    pub fn has_due_armed_timer(&self, now: u64) -> bool {
+        self.armed_timers_by_due
+            .first()
+            .is_some_and(|&(due_at, _)| due_at <= now)
+    }
+
+    /// Adds `timer` to [`State::armed_timers_by_due`] if it is armed.
+    pub(crate) fn index_timer(&mut self, timer: &Timer) {
+        if timer.state == TimerState::Created {
+            self.armed_timers_by_due.insert((timer.due_at, timer.key));
+        }
+    }
+
+    /// Removes `timer` from [`State::armed_timers_by_due`].
+    pub(crate) fn deindex_timer(&mut self, timer: &Timer) {
+        self.armed_timers_by_due.remove(&(timer.due_at, timer.key));
+    }
+
+    /// The armed-timer index derived from [`State::timers`]: the single
+    /// derivation shared by the restore rebuild and the drift assertion.
+    fn derive_armed_timer_index(&self) -> BTreeSet<(u64, Key)> {
+        self.timers
+            .values()
+            .filter(|t| t.state == TimerState::Created)
+            .map(|t| (t.due_at, t.key))
+            .collect()
+    }
+
+    /// Re-derives the serde-skipped [`State::armed_timers_by_due`] (#3215).
+    pub fn rebuild_armed_timer_index(&mut self) {
+        self.armed_timers_by_due = self.derive_armed_timer_index();
+    }
+
+    /// Test-only drift guard: the armed-timer index equals its derivation, so
+    /// a timer write that bypassed it fails every engine test.
+    #[cfg(test)]
+    pub(crate) fn assert_armed_timer_index_consistent(&self) {
+        assert_eq!(
+            self.armed_timers_by_due,
+            self.derive_armed_timer_index(),
+            "armed-timer due index (#3215) drifted from the timers"
+        );
+    }
+
     /// Whether any process-level start timer is due at `now`.
     pub fn has_due_start_timer(&self, now: u64) -> bool {
         self.start_timers
@@ -4837,6 +4893,7 @@ impl State {
             .retain(|_, i| !victims.contains(&i.instance_key));
         self.timers
             .retain(|_, t| !victims.contains(&t.instance_key));
+        self.rebuild_armed_timer_index();
         self.message_subscriptions
             .retain(|_, s| !victims.contains(&s.instance_key));
         self.signal_subscriptions
@@ -5684,6 +5741,7 @@ pub fn restore_instance_snapshot(state: &mut State, snapshot: InstanceSnapshot) 
         resync_job_index(state, job_key);
     }
     for timer in timers {
+        state.index_timer(&timer);
         state.timers.insert(timer.key, timer);
     }
     for sub in message_subscriptions {

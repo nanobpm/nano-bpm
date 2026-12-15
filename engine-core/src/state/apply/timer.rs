@@ -14,7 +14,8 @@ pub(super) fn apply_timer(state: &mut State, event: &Event) {
             kind,
             repetitions,
         } => {
-            state.timers.insert(
+            state.armed_timers_by_due.insert((*due_at, *timer_key));
+            if let Some(previous) = state.timers.insert(
                 *timer_key,
                 Timer {
                     key: *timer_key,
@@ -26,18 +27,30 @@ pub(super) fn apply_timer(state: &mut State, event: &Event) {
                     kind: kind.clone(),
                     repetitions: *repetitions,
                 },
-            );
+            ) {
+                // A re-created key with a different deadline must not leave
+                // its old slot behind.
+                if previous.due_at != *due_at {
+                    state
+                        .armed_timers_by_due
+                        .remove(&(previous.due_at, *timer_key));
+                }
+            }
         }
 
         Event::TimerTriggered { timer_key, .. } => {
             if let Some(timer) = state.timers.get_mut(timer_key) {
                 timer.state = TimerState::Triggered;
+                let slot = (timer.due_at, *timer_key);
+                state.armed_timers_by_due.remove(&slot);
             }
         }
 
         Event::TimerCanceled { timer_key, .. } => {
             if let Some(timer) = state.timers.get_mut(timer_key) {
                 timer.state = TimerState::Canceled;
+                let slot = (timer.due_at, *timer_key);
+                state.armed_timers_by_due.remove(&slot);
             }
         }
 

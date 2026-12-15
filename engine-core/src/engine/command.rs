@@ -184,6 +184,8 @@ impl Engine {
         self.state.assert_children_index_covers_instances();
         #[cfg(test)]
         self.state.assert_buffered_message_id_index_consistent();
+        #[cfg(test)]
+        self.state.assert_armed_timer_index_consistent();
     }
 
     /// Drops every per-command scratch field on every exit (success, rejection

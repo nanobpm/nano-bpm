@@ -96,10 +96,14 @@ fn golden_journal_replays_into_expected_state() {
 
     let engine = Engine::replay_partition(golden.partition_id, journal);
 
-    // Materialized state must be identical (State: PartialEq/Eq).
+    // Materialized state must be identical (State: PartialEq/Eq). Compare
+    // against the golden snapshot as a restore materializes it: the
+    // serde-skipped derived indexes (e.g. the armed-timer due index, #3215)
+    // are absent from the JSON and rebuilt on restore.
+    let restored = Engine::from_snapshot(golden.clone());
     assert_eq!(
         engine.state(),
-        &golden.state,
+        restored.state(),
         "replaying the golden journal must reconstruct the golden snapshot's State \
          (a drift here is exactly the #1065 replay-divergence class)"
     );
