@@ -680,6 +680,10 @@ jobs:
         # pull_request_target is restricted on public repos and ends in a
         # silent startup_failure; the scheduled guard's logic is tested here.
         run: node --test scripts/workflow-startup-guard.test.mjs
+      - name: Every scheduled workflow keeps firing (#3179)
+        # A cron GitHub never fires leaves no failed run; the daily guard's
+        # logic and the no-workflow_run-on-schedule rule are tested here.
+        run: node --test scripts/schedule-liveness.test.mjs
       - name: No uncached GitHub Releases downloads in gates (#1461)
         # binaryen/wasm-bindgen (wasm-pack) and libduckdb must come through the
         # cached composites (.github/actions/wasm-pack-cache, libduckdb), so a
