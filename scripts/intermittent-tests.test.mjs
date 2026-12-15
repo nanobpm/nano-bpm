@@ -349,6 +349,24 @@ test("watcher: an explicit run-id input runs the job whatever the caller's event
   assert.deepEqual(parseArgs(["run", "--repo", "o/r", "--run-id", "5", "--drain-days", "2"]).drainDays, "2");
 });
 
+test("drainRuns: a MissingScriptsDepsError is rethrown, not downgraded to a warning (#3248)", () => {
+  const logs = [];
+  assert.throws(
+    () =>
+      drainRuns({
+        runs: [{ databaseId: 2, workflowName: "CI" }],
+        triggerId: 1,
+        workflows: ["CI"],
+        process: () => {
+          throw new MissingScriptsDepsError("missing");
+        },
+        log: (m) => logs.push(m),
+      }),
+    MissingScriptsDepsError,
+  );
+  assert.deepEqual(logs, []);
+});
+
 test("drainRuns: oldest first, skips trigger/unwatched workflows, reprocesses recorded runs, isolates errors", () => {
   const runs = [5, 4, 3, 2, 1].map((databaseId) => ({ databaseId, workflowName: databaseId === 2 ? "Other" : databaseId === 4 ? "RF=3" : "CI" }));
   const seen = [];

@@ -2017,6 +2017,9 @@ export function drainRuns({ runs, triggerId, workflows, process, log = console.e
     try {
       process(id);
     } catch (e) {
+      // A missing scripts/ install is an environment fault, not a per-run one:
+      // swallowing it here would degrade the watcher to a warning (#3248).
+      if (e instanceof MissingScriptsDepsError) throw e;
       log(`drain: run ${id} failed: ${String(e?.stderr || e?.message || e)}`);
       failed.push(id);
     }
