@@ -274,6 +274,10 @@ test("the queue job also sweeps open Dependabot PRs on a schedule", () => {
   // #3179: the cron lives in a schedule-only caller; this workflow is called.
   const sweep = readFileSync(new URL("../.github/workflows/dependabot-auto-queue-sweep.yml", import.meta.url), "utf8");
   assert.match(sweep, /^ {2}schedule:\s*\n\s*- cron: "[^"]+"/m);
+  // #3179: GitHub lags this repo's crons by 15h+ and dropped every hourly
+  // slot, so the sweep must not depend on cron alone: every push to main
+  // (each merge) also fires it.
+  assert.match(sweep, /^ {2}push:\s*\n\s*branches: \[main\]/m);
   assert.match(sweep, /uses: \.\/\.github\/workflows\/dependabot-auto-queue\.yml/);
   assert.match(sweep, /secrets: inherit/);
   assert.match(wf, /^ {2}workflow_call:/m);
@@ -281,6 +285,7 @@ test("the queue job also sweeps open Dependabot PRs on a schedule", () => {
   const job = wf.slice(wf.indexOf("\n  queue:"), wf.indexOf("\n  rerun-ci:"));
   const guard = job.slice(job.indexOf("if:"), job.indexOf("runs-on:"));
   assert.match(guard, /github\.event_name == 'schedule'/);
+  assert.match(guard, /github\.event_name == 'push'/);
   assert.match(job, /gh pr list -R "\$REPO" --author "app\/dependabot" --base main --state open/);
   assert.equal(wf.match(/node scripts\/dependabot-auto-queue\.mjs/g).length, 1);
   // Sweep and per-PR runs must serialize in ONE group, or they race past the
