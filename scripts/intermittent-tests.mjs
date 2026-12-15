@@ -1814,7 +1814,7 @@ export function parseBuildFailures(log) {
       // process that crashed or was killed, a linker that cannot be run
       // (#3065). A crashed *test binary* also prints "process didn't exit
       // successfully", so only a `rustc` invocation counts.
-      const fatal = !pre && line.match(/^error: ((?:linking with `[^`]+` failed|could not exec the linker `[^`]+`|could not find `Cargo\.toml`|process didn't exit successfully: `\S*\brustc(?:\.exe)?\b[^`]*` \(([^)]+)\)).*?)\s*$/);
+      const fatal = !pre && line.match(/^error: ((?:linking with `[^`]+` failed|could not exec the linker `[^`]+`|could not find `Cargo\.toml`|process didn't exit successfully: `(?:\S*\bsccache(?:\.exe)?\s+)?\S*\brustc(?:\.exe)?\b[^`]*` \(([^)]+)\)).*?)\s*$/);
       if (!pre && !fatal) return;
       name = pre ? `cargo: ${pre[1]}` : fatal[2] ? `cargo: rustc did not exit successfully (${fatal[2]})` : `cargo: ${fatal[1]}`;
     }

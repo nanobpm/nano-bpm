@@ -1991,6 +1991,7 @@ test("fatal Cargo errors without a `could not compile` summary are real reds (#3
     "error: linking with `cc` failed: exit status: 1",
     "error: could not exec the linker `cc`",
     "error: process didn't exit successfully: `/home/r/.rustup/toolchains/stable/bin/rustc --crate-name big --edition=2021 src/lib.rs` (signal: 9, SIGKILL: kill)",
+    "error: process didn't exit successfully: `/home/r/.cargo/bin/sccache /home/r/.rustup/toolchains/stable/bin/rustc --crate-name big src/lib.rs` (signal: 6, SIGABRT: process abort signal)",
     "error: process didn't exit successfully: `/w/target/debug/deps/crate_a-0123abcd` (signal: 11, SIGSEGV: invalid memory reference)",
     "error: could not find `Cargo.toml` in `/w` or any parent directory",
   ].join("\n");
@@ -1998,8 +1999,9 @@ test("fatal Cargo errors without a `could not compile` summary are real reds (#3
     "cargo: linking with `cc` failed: exit status: 1",
     "cargo: could not exec the linker `cc`",
     "cargo: rustc did not exit successfully (signal: 9, SIGKILL: kill)",
+    "cargo: rustc did not exit successfully (signal: 6, SIGABRT: process abort signal)",
     "cargo: could not find `Cargo.toml` in `/w` or any parent directory",
   ]);
   const v = runVerdicts(log, [{ name: "tests::t", framework: "nextest" }], () => ({ intermittent: true, reason: "suspect" }));
-  assert.ok(v.filter((x) => !x.c.intermittent).length >= 4);
+  assert.ok(v.filter((x) => !x.c.intermittent).length >= 5);
 });
