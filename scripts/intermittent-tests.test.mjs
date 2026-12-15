@@ -1993,6 +1993,8 @@ test("fatal Cargo errors without a `could not compile` summary are real reds (#3
     "error: process didn't exit successfully: `/home/r/.rustup/toolchains/stable/bin/rustc --crate-name big --edition=2021 src/lib.rs` (signal: 9, SIGKILL: kill)",
     "error: process didn't exit successfully: `/home/r/.cargo/bin/sccache /home/r/.rustup/toolchains/stable/bin/rustc --crate-name big src/lib.rs` (signal: 6, SIGABRT: process abort signal)",
     "error: process didn't exit successfully: `/w/target/debug/deps/crate_a-0123abcd` (signal: 11, SIGSEGV: invalid memory reference)",
+    "error: process didn't exit successfully: `/w/rustc/target/debug/deps/crate_a-0123abcd` (signal: 11, SIGSEGV: invalid memory reference)",
+    "error: process didn't exit successfully: `/w/target/debug/deps/rustc-0123abcd --nocapture` (signal: 11, SIGSEGV: invalid memory reference)",
     "error: could not find `Cargo.toml` in `/w` or any parent directory",
   ].join("\n");
   assert.deepEqual(parseBuildFailures(log).map((b) => b.name), [
