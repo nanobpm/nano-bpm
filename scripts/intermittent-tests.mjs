@@ -688,13 +688,29 @@ function resolveRel(d, rel) {
 }
 const inDir = (d, name) => (d === "" ? name : `${d}/${name}`);
 let tsModule;
-/** The TypeScript 6 compiler API (`@typescript/typescript6`, pinned in scripts/package.json; TypeScript 7 ships no JS API), or null when not installed. */
+/** The error raised when scripts/ dependencies are not installed (#3248). */
+export const MISSING_SCRIPTS_DEPS = "scripts/ dependencies are missing: run `cd scripts && npm ci`";
+/** An environment fault (scripts/ deps not installed): never folded into a verdict by `failSafe`. */
+export class MissingScriptsDepsError extends Error {}
+let tsSpecifier = "@typescript/typescript6";
+/** Test seam: override the parser module specifier (pass null to restore). */
+export function __setTypescriptModuleForTest(specifier) {
+  tsSpecifier = specifier ?? "@typescript/typescript6";
+  tsModule = undefined;
+}
+/**
+ * The TypeScript 6 compiler API (`@typescript/typescript6`, pinned in
+ * scripts/package.json; TypeScript 7 ships no JS API). A missing install is an
+ * environment fault, not an uncertain classification: it throws one clear
+ * error instead of falling back to "uncertain" (#3248).
+ */
 function typescript() {
   if (tsModule === undefined) {
     try {
-      tsModule = createRequire(import.meta.url)("@typescript/typescript6");
-    } catch {
-      tsModule = null;
+      tsModule = createRequire(import.meta.url)(tsSpecifier);
+    } catch (e) {
+      if (e?.code === "MODULE_NOT_FOUND") throw new MissingScriptsDepsError(`${MISSING_SCRIPTS_DEPS} (cannot load ${tsSpecifier})`, { cause: e });
+      throw e;
     }
   }
   return tsModule;
@@ -724,7 +740,6 @@ const PLAYWRIGHT_MODULES = new Set(["@playwright/test", "playwright/test"]);
 export function playwrightTestDirs(text) {
   if (typeof text !== "string") return null;
   const ts = typescript();
-  if (!ts) return null;
   const sf = ts.createSourceFile("playwright.config.ts", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   if ((sf.parseDiagnostics ?? []).length > 0) return null;
   class Unknown extends Error {}
@@ -1835,6 +1850,8 @@ export function failSafe(classifyOne) {
       if (!c || typeof c.intermittent !== "boolean") return { intermittent: false, reason: "unattributed: the classifier returned no verdict" };
       return c;
     } catch (e) {
+      // A missing install is not an uncertain classification: fail loudly (#3248).
+      if (e instanceof MissingScriptsDepsError) throw e;
       return { intermittent: false, reason: `unattributed: ${e?.message ?? e}` };
     }
   };
@@ -2000,6 +2017,9 @@ export function drainRuns({ runs, triggerId, workflows, process, log = console.e
     try {
       process(id);
     } catch (e) {
+      // A missing scripts/ install is an environment fault, not a per-run one:
+      // swallowing it here would degrade the watcher to a warning (#3248).
+      if (e instanceof MissingScriptsDepsError) throw e;
       log(`drain: run ${id} failed: ${String(e?.stderr || e?.message || e)}`);
       failed.push(id);
     }

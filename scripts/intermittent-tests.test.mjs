@@ -10,6 +10,9 @@ import {
   e2eSubjectDirs,
   rustPathDepDirs,
   playwrightTestDirs,
+  __setTypescriptModuleForTest,
+  MISSING_SCRIPTS_DEPS,
+  MissingScriptsDepsError,
   parseCargoDeps,
   harnessSource,
   changeSource,
@@ -344,6 +347,24 @@ test("watcher: an explicit run-id input runs the job whatever the caller's event
   assert.match(wf, /inputs\.run-id != ''/);
   assert.match(wf, /--drain-days/);
   assert.deepEqual(parseArgs(["run", "--repo", "o/r", "--run-id", "5", "--drain-days", "2"]).drainDays, "2");
+});
+
+test("drainRuns: a MissingScriptsDepsError is rethrown, not downgraded to a warning (#3248)", () => {
+  const logs = [];
+  assert.throws(
+    () =>
+      drainRuns({
+        runs: [{ databaseId: 2, workflowName: "CI" }],
+        triggerId: 1,
+        workflows: ["CI"],
+        process: () => {
+          throw new MissingScriptsDepsError("missing");
+        },
+        log: (m) => logs.push(m),
+      }),
+    MissingScriptsDepsError,
+  );
+  assert.deepEqual(logs, []);
 });
 
 test("drainRuns: oldest first, skips trigger/unwatched workflows, reprocesses recorded runs, isolates errors", () => {
@@ -2003,4 +2024,19 @@ test("fatal Cargo errors without a `could not compile` summary are real reds (#3
   ]);
   const v = runVerdicts(log, [{ name: "tests::t", framework: "nextest" }], () => ({ intermittent: true, reason: "suspect" }));
   assert.ok(v.filter((x) => !x.c.intermittent).length >= 5);
+});
+
+test("a missing parser module fails loudly with the npm ci hint, not an uncertain classification (#3248)", () => {
+  __setTypescriptModuleForTest("@typescript/definitely-not-installed-3248");
+  try {
+    const cfg = `import { defineConfig } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e" });`;
+    assert.throws(() => playwrightTestDirs(cfg), (e) => e instanceof MissingScriptsDepsError && e.message.includes(MISSING_SCRIPTS_DEPS));
+    assert.throws(
+      () => failSafe(() => playwrightTestDirs(cfg))({}),
+      (e) => e instanceof MissingScriptsDepsError && e.message.includes("cd scripts && npm ci"),
+    );
+  } finally {
+    __setTypescriptModuleForTest(null);
+  }
+  assert.deepEqual(playwrightTestDirs(`import { defineConfig } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e" });`), ["./e2e"]);
 });
