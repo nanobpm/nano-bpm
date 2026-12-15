@@ -3395,7 +3395,7 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
                 write_path
                     .parent()
                     .unwrap_or_else(|| std::path::Path::new(".")),
-                capture.control.state.snapshot_format_version(),
+                capture.state().snapshot_format_version(),
             )?;
             nano_server_storage::snapstream::write_streaming_snapshot_from_stores(
                 &write_path,
@@ -9970,7 +9970,7 @@ mod tests {
         {
             let header = nano_server_storage::seglog::snapshot_envelope_header_line(
                 &journal_dir,
-                capture.control.state.snapshot_format_version(),
+                capture.state().snapshot_format_version(),
             )
             .expect("snapshot header");
             nano_server_storage::snapstream::write_streaming_snapshot_from_stores(
