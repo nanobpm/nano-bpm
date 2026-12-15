@@ -1727,3 +1727,199 @@ async fn rest_parity_auth_fixtures_reject_with_problem_json() {
         );
     }
 }
+
+/// Every `(operationId, declared statuses)` of the vendored c8run
+/// `spec/documents.yaml`, keyed by `(METHOD, /v2 path template)`.
+fn document_spec_operations() -> BTreeMap<(String, String), (String, BTreeSet<u16>)> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../spec/documents.yaml");
+    let src = std::fs::read_to_string(path).expect("read spec/documents.yaml");
+    let doc: serde_yaml::Value = serde_yaml::from_str(&src).expect("parse spec/documents.yaml");
+    let mut ops = BTreeMap::new();
+    for (p, item) in doc["paths"].as_mapping().expect("documents paths") {
+        let p = format!("/v2{}", p.as_str().expect("path key"));
+        for (m, op) in item.as_mapping().expect("path item") {
+            let statuses = op["responses"]
+                .as_mapping()
+                .expect("responses")
+                .keys()
+                .filter_map(|k| match k {
+                    serde_yaml::Value::String(s) => s.parse::<u16>().ok(),
+                    serde_yaml::Value::Number(n) => n.as_u64().and_then(|n| u16::try_from(n).ok()),
+                    _ => None,
+                })
+                .collect();
+            let id = op["operationId"].as_str().expect("operationId").to_string();
+            ops.insert(
+                (m.as_str().expect("method").to_ascii_uppercase(), p.clone()),
+                (id, statuses),
+            );
+        }
+    }
+    ops
+}
+
+/// The spec operation a concrete `/v2/documents…` request resolves to: the
+/// template whose literal segments match, preferring the most literal one
+/// (`/documents/batch` over `/documents/{documentId}`).
+fn document_operation<'a>(
+    ops: &'a BTreeMap<(String, String), (String, BTreeSet<u16>)>,
+    method: &str,
+    path: &str,
+) -> Option<&'a (String, BTreeSet<u16>)> {
+    let path = path.split('?').next().unwrap_or_default();
+    let segs: Vec<&str> = path.split('/').collect();
+    ops.iter()
+        .filter(|((m, t), _)| {
+            let ts: Vec<&str> = t.split('/').collect();
+            m == method
+                && ts.len() == segs.len()
+                && ts
+                    .iter()
+                    .zip(&segs)
+                    .all(|(t, s)| t.starts_with('{') || t == s)
+        })
+        .max_by_key(|((_, t), _)| t.split('/').filter(|s| !s.starts_with('{')).count())
+        .map(|(_, v)| v)
+}
+
+/// #2905 / #2940: the native-only `documentFixtures` of
+/// `conformance/rest-parity.json`, a differential test of the `/v2/documents`
+/// API against the vendored c8run spec (`spec/documents.yaml`). Each fixture
+/// runs through the production error-parity router plus the document-link
+/// route, behind the STRICT response-contract guard, so every answer must
+/// match the spec schema declared for its status. On top of that: the
+/// fixture's status must be one the spec declares for the operation, every
+/// rejection is an RFC 9457 problem, and every documents operation must be
+/// covered at its spec success status. The wasm driver does not serve the
+/// documents API yet (#3200); engine-wasm pins that no documents operation is
+/// routed there and that each of these is still rejected.
+#[tokio::test]
+async fn rest_parity_document_fixtures_match_the_spec() {
+    let raw: J = serde_json::from_str(&resource("rest-parity.json")).expect("fixtures");
+    let ops = document_spec_operations();
+    assert!(
+        !ops.is_empty(),
+        "spec/documents.yaml declares no operations"
+    );
+    let mut covered: BTreeSet<(String, u16)> = BTreeSet::new();
+
+    async fn send(app: &axum::Router, f: &J) -> (u16, Option<String>, Vec<u8>) {
+        let mut req = Request::builder()
+            .method(Method::from_bytes(s(&f["method"]).as_bytes()).expect("method"))
+            .uri(s(&f["path"]))
+            .header("host", "localhost");
+        if let Some(ct) = f["contentType"].as_str() {
+            req = req.header("content-type", ct);
+        }
+        let res = app
+            .clone()
+            .oneshot(req.body(Body::from(s(&f["body"]))).expect("request"))
+            .await
+            .expect("response");
+        let status = res.status().as_u16();
+        let ct = res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("body")
+            .to_vec();
+        (status, ct, bytes)
+    }
+
+    let fixtures = raw["documentFixtures"]
+        .as_array()
+        .expect("documentFixtures");
+    assert!(!fixtures.is_empty(), "no documentFixtures");
+    for f in fixtures {
+        let name = s(&f["name"]);
+        let app = served_router(&ServerImpl::default())
+            .route(
+                &format!("{}{{token}}", crate::documents::LINK_PREFIX),
+                axum::routing::get(crate::documents::link_handler),
+            )
+            .layer(axum::middleware::from_fn(crate::response_contract::guard))
+            .layer(axum::middleware::from_fn(
+                crate::documents::body_limit_layer,
+            ));
+        for (i, st) in f["setup"].as_array().into_iter().flatten().enumerate() {
+            let (status, _, body) = send(&app, st).await;
+            assert_eq!(
+                Some(u64::from(status)),
+                st["status"].as_u64(),
+                "{name}: setup step {i}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        let method = s(&f["method"]);
+        let path = s(&f["path"]);
+        let (op_id, declared) = document_operation(&ops, &method, &path).unwrap_or_else(|| {
+            panic!("{name}: {method} {path} is not a spec/documents.yaml operation")
+        });
+        let want = u16::try_from(f["status"].as_u64().expect("status")).expect("u16");
+        assert!(
+            declared.contains(&want),
+            "{name}: status {want} is not declared by spec operation {op_id} ({declared:?})"
+        );
+        let (status, ct, body) = send(&app, f).await;
+        let text = String::from_utf8_lossy(&body).into_owned();
+        assert_eq!(status, want, "{name}: native status, body {text}");
+        assert_eq!(
+            ct.as_deref(),
+            f["responseContentType"].as_str(),
+            "{name}: response content type, body {text}"
+        );
+        if status >= 400 {
+            let p: J = serde_json::from_slice(&body)
+                .unwrap_or_else(|e| panic!("{name}: problem body: {e}: {text}"));
+            assert_eq!(p["status"].as_u64(), Some(u64::from(status)), "{name}");
+            assert!(
+                p["title"].as_str().is_some_and(|t| !t.is_empty()),
+                "{name}: problem must carry a title: {text}"
+            );
+        }
+        // Validate the body against the spec schema directly, independently of
+        // the guard's `NANOBPM_RESPONSE_VALIDATION` mode (which may be off or
+        // lenient), so a pass always proves schema conformance.
+        if ct.as_deref().is_some_and(|c| c.contains("json")) {
+            assert!(
+                crate::response_contract::is_implemented(op_id),
+                "{name}: operation {op_id} has no response contract to validate against"
+            );
+            let v: J = serde_json::from_slice(&body)
+                .unwrap_or_else(|e| panic!("{name}: json body: {e}: {text}"));
+            let violations = crate::response_contract::validate_operation(op_id, status, &v);
+            assert!(
+                violations.is_empty(),
+                "{name}: response violates spec schema for {op_id} {status}: {violations:?}"
+            );
+        }
+        let expect = f["expect"].as_object().expect("expect");
+        if !expect.is_empty() {
+            let v: J = serde_json::from_slice(&body).expect("success json");
+            for (pointer, value) in expect {
+                assert_eq!(
+                    v.pointer(pointer),
+                    Some(value),
+                    "{name}: {pointer} in {text}"
+                );
+            }
+        }
+        if (200..300).contains(&status) {
+            covered.insert((op_id.clone(), status));
+        }
+    }
+    for (id, declared) in ops.values() {
+        let success = declared
+            .iter()
+            .copied()
+            .find(|c| (200..300).contains(c))
+            .expect("operation has a 2xx response");
+        assert!(
+            covered.contains(&(id.clone(), success)),
+            "spec operation {id} has no documentFixture answering its success status {success}"
+        );
+    }
+}
