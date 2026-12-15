@@ -205,7 +205,7 @@ impl Engine {
     ///   non-exclusive element with several outgoing flows): `SequenceFlowTaken`
     ///   retains no pending activation, so a cut after the end token's
     ///   activation can lose a sibling branch that completing would skip.
-    fn is_plain_end_event(&self, instance_key: Key, element_id: &str) -> bool {
+    pub(super) fn is_plain_end_event(&self, instance_key: Key, element_id: &str) -> bool {
         let Some(process) = self.process_of_instance(instance_key) else {
             return false;
         };
@@ -319,10 +319,24 @@ impl Engine {
     /// or `None` when nothing is stranded. A lost release is named by its
     /// PARENT's call activity, so a follower whose cache no longer holds the
     /// completed child still applies the same release.
+    ///
+    /// This is the full-scan reference form (`O(resident instances)`); the
+    /// periodic sweep uses [`Engine::stranded_completion_command_indexed`],
+    /// which decides the same over the incremental suspect set (#3216).
     pub fn stranded_completion_command(&self) -> Option<crate::Command> {
+        let keys: Vec<Key> = self.state.instances.keys().copied().collect();
+        self.stranded_completion_command_over(&keys)
+    }
+
+    /// [`Engine::stranded_completion_command`] restricted to `keys` (in key
+    /// order); keys no longer resident are skipped.
+    pub(super) fn stranded_completion_command_over(&self, keys: &[Key]) -> Option<crate::Command> {
         let mut instance_keys = Vec::new();
         let mut call_releases = Vec::new();
-        for (key, instance) in &self.state.instances {
+        for key in keys {
+            let Some(instance) = self.state.instances.get(key) else {
+                continue;
+            };
             match self.stranded_completion_repair(*key) {
                 Repair::None => {}
                 Repair::CompleteEndEvents | Repair::CompleteInstance => instance_keys.push(*key),

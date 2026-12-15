@@ -129,6 +129,7 @@ impl Engine {
             start_dispatch_rr: snapshot.start_dispatch_rr,
             legacy_lenient_completion: false,
             terminal_deadline_stamps: std::collections::BTreeMap::new(),
+            stranded_watch: Default::default(),
             operation_reference: None,
             #[cfg(test)]
             user_task_scan_count: std::cell::Cell::new(0),
@@ -314,6 +315,9 @@ impl Engine {
             state::apply(&mut self.state, &event);
             self.spill_index
                 .note_event(&event, self.state.instances.len());
+            if let Some(instance_key) = event.instance_key() {
+                self.stranded_watch.touch(instance_key);
+            }
         }
     }
 
@@ -1354,7 +1358,9 @@ impl Engine {
         for sub in &snapshot.conditional_subscriptions {
             self.spill_index.touch_token(sub.key);
         }
+        let key = snapshot.instance.key;
         state::restore_instance_snapshot(&mut self.state, snapshot);
+        self.stranded_watch.touch(key);
     }
 
     /// Streaming/sidecar snapshot support (#1337): lifts **every** instance —

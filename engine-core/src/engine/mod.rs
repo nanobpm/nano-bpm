@@ -68,6 +68,7 @@ mod step_budget;
 mod step_guard;
 pub(crate) mod stranded_completion;
 mod stranded_repair;
+mod stranded_watch;
 pub(crate) mod timer_cycle;
 mod timers_catch;
 #[cfg(any(test, kani))]
@@ -205,6 +206,9 @@ pub struct Engine {
     /// planning and cleared on every exit so a rejected command's stamps can
     /// never leak into a later one. Never snapshotted.
     terminal_deadline_stamps: BTreeMap<Key, u64>,
+    /// Leader-local candidate index of the stranded-completion sweep (#3216):
+    /// dirty marks from every applied instance event. Never snapshotted.
+    stranded_watch: stranded_watch::StrandedWatch,
     /// The current command's caller `operationReference` (#1556), set ONLY by
     /// [`Engine::apply_command_records_at`] — the single seam that stamps it on
     /// every [`Record`](crate::Record) the command produces — and read at the

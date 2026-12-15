@@ -1055,3 +1055,95 @@ fn a_migration_to_an_output_consuming_call_repairs_with_the_child_output() {
         assert_eq!(result, Some(Value::Int(42)), "evict={evict}");
     }
 }
+
+// ---- #3216: the indexed sweep ----------------------------------------------
+
+/// The indexed sweep (#3216) decides exactly what the full scan decides, at
+/// every journal prefix — including when the engine was primed BEFORE the
+/// stranded shape appeared, so only its dirty marks can surface it.
+#[test]
+fn indexed_sweep_agrees_with_full_scan_at_every_prefix() {
+    for (cut, propagate) in CUTS.into_iter().chain([(Cut::None, true)]) {
+        let h = history(cut, propagate);
+        let mut engine = Engine::new();
+        assert_eq!(engine.stranded_completion_command_indexed(), None);
+        for event in h.events.clone() {
+            engine.apply_replayed_events([event]);
+            assert_eq!(
+                engine.stranded_completion_command_indexed(),
+                engine.stranded_completion_command(),
+                "{cut:?}"
+            );
+        }
+        if cut != Cut::None {
+            let command = engine.stranded_completion_command_indexed().unwrap();
+            engine.apply_command(command).unwrap();
+            assert!(parent_released(&engine, h.parent), "{cut:?}");
+        }
+        assert_eq!(
+            engine.stranded_completion_command_indexed(),
+            None,
+            "{cut:?}"
+        );
+        assert_eq!(engine.stranded_completion_command(), None, "{cut:?}");
+    }
+}
+
+/// A stranded instance paged back in from the cold tier after the index was
+/// primed is still found: rehydration marks it dirty.
+#[test]
+fn indexed_sweep_sees_rehydrated_instances() {
+    for (cut, propagate) in CUTS {
+        let h = history(cut, propagate);
+        let mut engine = replica(&h);
+        let expected = engine.stranded_completion_command();
+        let spillable = engine.cold_spillable_instances(usize::MAX);
+        let cold: Vec<InstanceSnapshot> = spillable
+            .into_iter()
+            .filter_map(|k| engine.snapshot_instance(k))
+            .collect();
+        engine.stranded_completion_command_indexed();
+        for snapshot in cold {
+            engine.rehydrate_instance(snapshot);
+        }
+        assert_eq!(
+            engine.stranded_completion_command_indexed(),
+            expected,
+            "{cut:?}"
+        );
+    }
+}
+
+/// Classified instances of one steady-state sweep over a stranded history
+/// plus `backlog` healthy instances parked on a service task.
+fn steady_sweep_cost(backlog: usize) -> usize {
+    let h = history(Cut::ChildOnEndEvent, true);
+    let mut engine = replica(&h);
+    for _ in 0..backlog {
+        engine
+            .apply_command(Command::create_instance("ic"))
+            .unwrap();
+    }
+    // Startup sweep: classifies everything once.
+    let first = engine.stranded_completion_command_indexed();
+    assert_eq!(first, engine.stranded_completion_command());
+    assert!(first.is_some());
+    // Steady state: a handful of commands touch a few instances.
+    engine
+        .apply_command(Command::create_instance("ic"))
+        .unwrap();
+    let steady = engine.stranded_completion_command_indexed();
+    assert_eq!(steady, engine.stranded_completion_command());
+    assert!(steady.is_some(), "the stranded child is still found");
+    engine.stranded_last_classified()
+}
+
+/// #3216: after the startup sweep, a sweep's cost is bounded by the touched
+/// instances plus a fixed audit window — it does not grow with the backlog.
+#[test]
+fn steady_state_sweep_cost_is_independent_of_backlog() {
+    let small = steady_sweep_cost(1_000);
+    let large = steady_sweep_cost(4_000);
+    assert_eq!(small, large, "sweep cost must not scale with the backlog");
+    assert!(small < 1_000, "sweep classified {small} instances");
+}

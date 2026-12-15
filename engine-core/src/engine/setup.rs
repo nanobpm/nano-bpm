@@ -69,6 +69,7 @@ impl Engine {
             start_dispatch_rr: 0,
             legacy_lenient_completion: false,
             terminal_deadline_stamps: BTreeMap::new(),
+            stranded_watch: Default::default(),
             operation_reference: None,
             #[cfg(test)]
             user_task_scan_count: std::cell::Cell::new(0),
@@ -760,6 +761,7 @@ impl Engine {
             start_dispatch_rr,
             legacy_lenient_completion: false,
             terminal_deadline_stamps: BTreeMap::new(),
+            stranded_watch: Default::default(),
             operation_reference: None,
             #[cfg(test)]
             user_task_scan_count: std::cell::Cell::new(0),
