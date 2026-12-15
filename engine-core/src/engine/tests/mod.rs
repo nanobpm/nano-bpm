@@ -67,6 +67,7 @@ mod step_budget;
 mod terminal_timing;
 mod timer_cycle_bounds;
 mod timer_cycle_parity;
+mod timer_due_index;
 mod timers_catch;
 mod user_task;
 
