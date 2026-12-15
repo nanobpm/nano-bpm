@@ -668,6 +668,19 @@ Camunda 8.8/8.9:
 - **Identity changes are eventually visible across partitions**, as in Camunda;
   a command racing a revocation on another partition may pass once. The owner
   has accepted this window.
+- **Default roles are seeded only with `[security.initialization]`.** Camunda
+  8.10 always seeds its default roles and their authorizations (admin,
+  readonly-admin, connectors, app-integrations, rpa, task-worker) on a fresh
+  cluster, so `POST /v2/authorizations/search` returns items with an empty
+  filter. Nano creates the same roles and grants
+  (`engine-core/src/identity/permissions.rs::default_roles`) only through the
+  one-shot `Initialize` command, which the server submits only when
+  `[security.initialization]` is enabled (ADR 0071 §5, "Default roles at
+  bootstrap"). The default configuration is single-user with unlimited
+  access, so on it `searchAuthorizations` returns no items. This is a
+  deliberate divergence
+  ([#3227](https://github.com/nanobpm/nano-bpm/issues/3227)); enable
+  `[security.initialization]` to get Camunda's seeded roles.
 
 ## 6. What is deliberately absent
 
