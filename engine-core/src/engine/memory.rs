@@ -116,6 +116,8 @@ impl Engine {
         snapshot.state.rebuild_buffered_message_id_index();
         // And the deferred-start expiry index (#2204).
         snapshot.state.rebuild_message_expiry_indexes();
+        // And the armed-timer due index (#3215).
+        snapshot.state.rebuild_armed_timer_index();
         Self {
             state: snapshot.state,
             partition_id: snapshot.partition_id,
@@ -1116,6 +1118,9 @@ impl Engine {
         }
 
         let timers = drain_owned(&mut self.state.timers, key);
+        for timer in &timers {
+            self.state.deindex_timer(timer);
+        }
         let message_subscriptions = drain_owned(&mut self.state.message_subscriptions, key);
         let signal_subscriptions = drain_owned(&mut self.state.signal_subscriptions, key);
         let conditional_subscriptions = drain_owned(&mut self.state.conditional_subscriptions, key);
@@ -1176,6 +1181,9 @@ impl Engine {
         // `drain_owned` rescan would be quadratic with a backlog (#1476).
         let owners: BTreeSet<Key> = keys.iter().copied().collect();
         let mut timers_by = group_owned(&mut state.timers, &owners);
+        for timer in timers_by.values().flatten() {
+            state.armed_timers_by_due.remove(&(timer.due_at, timer.key));
+        }
         let mut msg_by = group_owned(&mut state.message_subscriptions, &owners);
         let mut sig_by = group_owned(&mut state.signal_subscriptions, &owners);
         let mut cond_by = group_owned(&mut state.conditional_subscriptions, &owners);
