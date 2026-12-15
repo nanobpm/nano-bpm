@@ -1880,6 +1880,22 @@ async fn rest_parity_document_fixtures_match_the_spec() {
                 "{name}: problem must carry a title: {text}"
             );
         }
+        // Validate the body against the spec schema directly, independently of
+        // the guard's `NANOBPM_RESPONSE_VALIDATION` mode (which may be off or
+        // lenient), so a pass always proves schema conformance.
+        if ct.as_deref().is_some_and(|c| c.contains("json")) {
+            assert!(
+                crate::response_contract::is_implemented(op_id),
+                "{name}: operation {op_id} has no response contract to validate against"
+            );
+            let v: J = serde_json::from_slice(&body)
+                .unwrap_or_else(|e| panic!("{name}: json body: {e}: {text}"));
+            let violations = crate::response_contract::validate_operation(op_id, status, &v);
+            assert!(
+                violations.is_empty(),
+                "{name}: response violates spec schema for {op_id} {status}: {violations:?}"
+            );
+        }
         let expect = f["expect"].as_object().expect("expect");
         if !expect.is_empty() {
             let v: J = serde_json::from_slice(&body).expect("success json");
