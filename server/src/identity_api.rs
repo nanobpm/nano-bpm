@@ -504,6 +504,29 @@ impl ServerImpl {
     }
 }
 
+impl ServerImpl {
+    /// The shared tenant gate (#3207): `Some(detail)` when `tenant_id` names
+    /// a non-default tenant and multi-tenancy is disabled. The rule and the
+    /// wording are engine-core's
+    /// [`multi_tenancy_disabled_rejection`](nanobpmn_engine_core::identity::multi_tenancy_disabled_rejection),
+    /// shared with engine-wasm.
+    pub(crate) async fn reject_tenant_when_multi_tenancy_disabled(
+        &self,
+        tenant_id: Option<&str>,
+        operation: &'static str,
+    ) -> Option<String> {
+        let tenant_id = tenant_id.map(str::to_string);
+        self.identity_read(move |state| {
+            nanobpmn_engine_core::identity::multi_tenancy_disabled_rejection(
+                state,
+                tenant_id.as_deref(),
+                operation,
+            )
+        })
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use nanobpm_gateway_rest::apis::{authorization, group, mapping_rule, role, tenant, user};

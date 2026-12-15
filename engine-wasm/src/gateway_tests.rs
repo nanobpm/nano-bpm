@@ -983,7 +983,7 @@ fn optional_and_absent_bodies_follow_the_native_media_type_rule() {
 /// as the native gateway does (a blank one falls back to `<default>`).
 #[test]
 fn deployment_echoes_the_multipart_tenant_id() {
-    for (part, want) in [("acme", "acme"), ("  ", "<default>")] {
+    for (part, want) in [("<default>", "<default>"), ("  ", "<default>")] {
         let mut eng = TestEngine::new();
         let body = format!(
             "--b\r\nContent-Disposition: form-data; name=\"tenantId\"\r\n\r\n{part}\r\n--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"order.bpmn\"\r\n\r\n{BPMN}\r\n--b--\r\n"
@@ -1303,4 +1303,35 @@ fn path_captures_are_percent_decoded() {
         assert_eq!(res.status, 200, "{path}: {}", res.body);
         assert_eq!(json_body(&res)["username"], json!(username), "{path}");
     }
+}
+
+/// #3207: with multi-tenancy disabled, a non-default tenant is rejected with
+/// the shared wording — on a deployment and on a signal broadcast.
+#[test]
+fn non_default_tenant_is_rejected_when_multi_tenancy_is_disabled() {
+    let mut eng = TestEngine::new();
+    let body = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"tenantId\"\r\n\r\nacme\r\n--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"order.bpmn\"\r\n\r\n{BPMN}\r\n--b--\r\n"
+    );
+    let headers = json!({ "Content-Type": "multipart/form-data; boundary=b" });
+    let res = eng.handle_request("POST", "/v2/deployments", &headers.to_string(), &body);
+    assert_eq!(res.status, 400, "{}", res.body);
+    assert!(
+        res.body.contains("multi-tenancy is disabled"),
+        "{}",
+        res.body
+    );
+    let headers = json!({ "Content-Type": "application/json" });
+    let res = eng.handle_request(
+        "POST",
+        "/v2/signals/broadcast",
+        &headers.to_string(),
+        r#"{"signalName":"go","tenantId":"acme"}"#,
+    );
+    assert_eq!(res.status, 400, "{}", res.body);
+    assert!(
+        res.body.contains("multi-tenancy is disabled"),
+        "{}",
+        res.body
+    );
 }

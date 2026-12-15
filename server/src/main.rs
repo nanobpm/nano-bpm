@@ -16933,6 +16933,15 @@ impl ServerImpl {
         body: &models::MessagePublicationRequest,
     ) -> Result<apis::message::PublishMessageResponse, ()> {
         use apis::message::PublishMessageResponse as Resp;
+        if let Some(detail) = self
+            .reject_tenant_when_multi_tenancy_disabled(body.tenant_id.as_deref(), "Publish Message")
+            .await
+        {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                detail,
+            )));
+        }
 
         let correlation_key = body.correlation_key.clone().unwrap_or_default();
         let variables = wire_variables(body.variables.as_ref());
@@ -17038,6 +17047,18 @@ impl ServerImpl {
         body: &models::SignalBroadcastRequest,
     ) -> Result<apis::signal::BroadcastSignalResponse, ()> {
         use apis::signal::BroadcastSignalResponse as Resp;
+        if let Some(detail) = self
+            .reject_tenant_when_multi_tenancy_disabled(
+                body.tenant_id.as_deref(),
+                "Broadcast Signal",
+            )
+            .await
+        {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                detail,
+            )));
+        }
         // Nano is single-tenant: a broadcast scoped to any other tenant cannot
         // be honoured, and signal start events CREATE instances, so reject it
         // rather than broadcast unscoped across `<default>` (#932 class).
@@ -24058,6 +24079,16 @@ impl ServerImpl {
                     )));
                 }
             }
+        }
+
+        if let Some(detail) = self
+            .reject_tenant_when_multi_tenancy_disabled(Some(&tenant_id), "Deploy Resources")
+            .await
+        {
+            self.audit_gateway_deploy_rejection();
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(deploy_problem(
+                400, detail,
+            )));
         }
 
         if resources.is_empty() {
@@ -34049,6 +34080,18 @@ impl ServerImpl {
         body: &models::ExpressionEvaluationRequest,
     ) -> Result<apis::expression::EvaluateExpressionResponse, ()> {
         use apis::expression::EvaluateExpressionResponse as Resp;
+        if let Some(detail) = self
+            .reject_tenant_when_multi_tenancy_disabled(
+                body.tenant_id.as_deref(),
+                "Evaluate Expression",
+            )
+            .await
+        {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                detail,
+            )));
+        }
 
         // Capture ONE immutable snapshot of the cluster variables (values and
         // kinds together, under a single lock) so the evaluated values and the
@@ -34178,6 +34221,18 @@ impl ServerImpl {
         body: &models::ConditionalEvaluationInstruction,
     ) -> Result<apis::conditional::EvaluateConditionalsResponse, ()> {
         use apis::conditional::EvaluateConditionalsResponse as Resp;
+        if let Some(detail) = self
+            .reject_tenant_when_multi_tenancy_disabled(
+                body.tenant_id.as_deref(),
+                "Evaluate Conditionals",
+            )
+            .await
+        {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                detail,
+            )));
+        }
 
         // Nano is single-tenant: every definition and instance belongs to
         // `<default>`. A request scoped to any other tenant cannot be honoured,

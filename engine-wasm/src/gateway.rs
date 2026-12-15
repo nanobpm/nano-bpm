@@ -1305,6 +1305,11 @@ impl TestEngine {
             }
             Op::BroadcastSignal => {
                 let req = required_body::<models::SignalBroadcastRequest>(raw)?;
+                reject_foreign_tenant(
+                    &self.engine.state().identity,
+                    req.tenant_id.as_deref(),
+                    "Broadcast Signal",
+                )?;
                 let events = self.exec(Command::BroadcastSignal {
                     signal_key: None,
                     signal_name: req.signal_name.clone(),
@@ -1971,12 +1976,33 @@ pub(crate) fn is_generic_resource(filename: &str, content: &str) -> bool {
     matches!(classify_part(filename, content), PartKind::Generic)
 }
 
+/// The shared multi-tenancy gate (#3207): a `400` when `tenant_id` names a
+/// non-default tenant while multi-tenancy is disabled — engine-core's rule and
+/// wording, shared with the native gateway.
+fn reject_foreign_tenant(
+    identity: &nanobpmn_engine_core::identity::IdentityState,
+    tenant_id: Option<&str>,
+    operation: &str,
+) -> Result<(), Problem> {
+    match nanobpmn_engine_core::identity::multi_tenancy_disabled_rejection(
+        identity, tenant_id, operation,
+    ) {
+        Some(detail) => Err(Problem::invalid(detail)),
+        None => Ok(()),
+    }
+}
+
 impl TestEngine {
     /// `POST /deployments` (multipart) → `DeploymentResult`. Every resource is
     /// registered by ONE `DeployBundle` command, so co-deployed resources share
     /// one deployment key (#1193), as on the gateway.
     fn create_deployment(&mut self, headers: &BTreeMap<String, String>, raw: &str) -> Handled {
         let Upload { parts, tenant_id } = multipart(headers, raw)?;
+        reject_foreign_tenant(
+            &self.engine.state().identity,
+            Some(&tenant_id),
+            "Deploy Resources",
+        )?;
         let mut bundle = DeploymentBundle::default();
         // (resource name, deployed id) for the response.
         let mut processes: Vec<(String, String)> = Vec::new();

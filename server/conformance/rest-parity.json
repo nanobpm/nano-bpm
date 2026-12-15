@@ -202,13 +202,33 @@
       "method": "POST",
       "path": "/v2/deployments",
       "contentType": "multipart/form-data; boundary=b",
-      "body": "--b\r\nContent-Disposition: form-data; name=\"tenantId\"\r\n\r\nacme\r\n--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"svc.bpmn\"\r\n\r\n{{BPMN}}\r\n--b--\r\n",
+      "body": "--b\r\nContent-Disposition: form-data; name=\"tenantId\"\r\n\r\n<default>\r\n--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"svc.bpmn\"\r\n\r\n{{BPMN}}\r\n--b--\r\n",
       "status": 200,
       "instancesAfter": 0,
       "compare": [
         "/tenantId",
         "/deployments/0/processDefinition/tenantId"
       ]
+    },
+    {
+      "name": "deploy-foreign-tenant-id",
+      "method": "POST",
+      "path": "/v2/deployments",
+      "contentType": "multipart/form-data; boundary=b",
+      "body": "--b\r\nContent-Disposition: form-data; name=\"tenantId\"\r\n\r\nacme\r\n--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"svc.bpmn\"\r\n\r\n{{BPMN}}\r\n--b--\r\n",
+      "status": 400,
+      "instancesAfter": 0,
+      "compare": []
+    },
+    {
+      "name": "broadcast-signal-foreign-tenant",
+      "method": "POST",
+      "path": "/v2/signals/broadcast",
+      "contentType": "application/json",
+      "body": "{\"signalName\":\"go\",\"tenantId\":\"acme\"}",
+      "status": 400,
+      "instancesAfter": 0,
+      "compare": []
     },
     {
       "name": "deploy-json-content-type",
