@@ -4,6 +4,10 @@
 # posts no check, so it fails silently (dependabot-push.yml did on every run).
 # Daily, list the last ~26h of runs across all workflows and fail when any
 # ended in startup_failure. Logic: scripts/workflow-startup-guard.mjs.
+#
+# Also fails when a workflow declaring `schedule:` has no schedule run within
+# 2x its cron period (#3179): a cron GitHub never fires leaves no failed run.
+# Logic: scripts/schedule-liveness.mjs.
 
 name: Workflow startup-failure guard
 
@@ -33,3 +37,8 @@ jobs:
           since=$(date -u -d '26 hours ago' +%Y-%m-%dT%H:%M:%SZ)
           # Unfiltered newest-first paging (a `created` filter caps at 1,000).
           node scripts/workflow-startup-guard.mjs "$since"
+      - name: Fail on scheduled workflows that stopped firing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: node scripts/schedule-liveness.mjs
