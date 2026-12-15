@@ -75,9 +75,10 @@ impl StrandedWatch {
         }
     }
 
-    /// Drops every mark for `key` (called by the removal paths: eviction,
-    /// cold spill), so a removed instance holds no index memory.
-    pub(super) fn forget(&mut self, key: Key) {
+    /// Drops every mark for `key`, so a removed instance holds no index
+    /// memory. Removal paths call [`Engine::forget_stranded`] instead, which
+    /// first carries `key`'s release-parent mark over to its parent.
+    fn forget(&mut self, key: Key) {
         self.dirty.remove(&key);
         self.suspects.remove(&key);
         self.release_parents.remove(&key);
@@ -90,6 +91,17 @@ impl StrandedWatch {
 }
 
 impl Engine {
+    /// Removal-path hook (eviction, cold spill): called while `key` is still
+    /// in state. A pending dirty mark on `key` may be the only signal that
+    /// re-queues the parent of a retained call release it holds, so that
+    /// parent is queued before the mark is dropped (#3216 review).
+    pub(super) fn forget_stranded(&mut self, key: Key) {
+        if self.stranded_watch.primed {
+            self.mark_release_parent_of(key);
+        }
+        self.stranded_watch.forget(key);
+    }
+
     /// Whether `key`'s instance-local shape admits a stranded-completion
     /// repair: a superset of the instances
     /// [`Engine::stranded_completion_repair`] repairs, decided from the

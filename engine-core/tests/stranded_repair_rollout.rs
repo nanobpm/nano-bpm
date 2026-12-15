@@ -1420,3 +1420,27 @@ fn a_suspended_parents_completed_child_stays_a_suspect_across_sweeps() {
         .expect("resumed parent's completed child must be repaired at once");
     assert_eq!(Some(cmd), engine.stranded_completion_command());
 }
+
+/// #3216 review: a sweep runs after `CallReleaseOutputsRetained`, then the
+/// child's completion is replayed and the child is evicted before the next
+/// sweep. The eviction must not drop the only mark that re-queues the
+/// retained-release parent, which sits outside the audit window.
+#[test]
+fn evicting_a_completed_child_keeps_its_retained_release_parent_queued() {
+    let h = history_with_backlog(Cut::ChildCompletedParentParked, true, ISOLATING_BACKLOG);
+    let split = 1 + h
+        .events
+        .iter()
+        .position(|e| matches!(e, Event::CallReleaseOutputsRetained { .. }))
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_replayed_events(h.events[..split].to_vec());
+    engine.stranded_suspects();
+    engine.stranded_suspects();
+    engine.apply_replayed_events(h.events[split..].to_vec());
+    engine.evict_completed();
+    assert!(engine.instance(h.child).is_none(), "child must be evicted");
+    let full = engine.stranded_completion_command();
+    assert!(full.is_some(), "full scan finds the retained release");
+    assert_eq!(engine.stranded_completion_command_indexed(), full);
+}

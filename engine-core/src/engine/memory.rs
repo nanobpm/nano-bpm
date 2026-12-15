@@ -611,7 +611,7 @@ impl Engine {
             }
         }
         for key in &closed {
-            self.stranded_watch.forget(*key);
+            self.forget_stranded(*key);
         }
         self.state.purge_instance_tree(&closed);
         for key in &closed {
@@ -1331,8 +1331,10 @@ impl Engine {
         let user_tasks = drain_owned(&mut self.state.user_tasks, key);
         let incidents = drain_owned(&mut self.state.incidents, key);
 
+        if self.state.instances.contains_key(&key) {
+            self.forget_stranded(key);
+        }
         let instance = self.state.remove_instance(key)?;
-        self.stranded_watch.forget(key);
         Some(state::InstanceSnapshot {
             instance,
             jobs,
