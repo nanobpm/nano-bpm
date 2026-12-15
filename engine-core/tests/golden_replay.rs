@@ -92,7 +92,9 @@ fn load_golden_snapshot() -> EngineSnapshot {
 #[test]
 fn golden_journal_replays_into_expected_state() {
     let journal = load_golden_journal();
-    let golden = load_golden_snapshot();
+    let mut golden = load_golden_snapshot();
+    // Serde-skipped derived indexes are rebuilt on restore; do the same here.
+    golden.state.rebuild_armed_timer_index();
 
     let engine = Engine::replay_partition(golden.partition_id, journal);
 

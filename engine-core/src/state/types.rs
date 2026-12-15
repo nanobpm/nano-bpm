@@ -3485,6 +3485,14 @@ pub struct State {
     /// [`State::rebuild_buffered_message_id_index`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub buffered_by_deadline: BTreeSet<(u64, Key)>,
+    /// Due index of armed timers (#3215): `(due_at, timer key)` for every
+    /// [`State::timers`] entry in [`TimerState::Created`], so the tick
+    /// precheck ([`State::has_due_timer`]) is `O(log n)` instead of a scan
+    /// of every timer ever created (fired/cancelled ones are retained).
+    /// Maintained by [`State::index_timer`] / [`State::deindex_timer`];
+    /// in-memory only: rebuilt by [`State::rebuild_armed_timer_index`].
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub armed_timers_by_due: BTreeSet<(u64, Key)>,
     /// Next [`BufferedMessage::seq`] to assign (#1874): bumped by every
     /// applied `MessageBuffered`, never reused (an expired or removed message
     /// leaves its slot behind), so enqueue order is total and replayable.
@@ -4557,6 +4565,55 @@ impl State {
             .any(|t| t.due_at.is_some_and(|d| d <= now))
     }
 
+    /// Whether any armed (`Created`) timer is due at `now` — the same filter
+    /// `TriggerTimers` fires on — read from [`State::armed_timers_by_due`]
+    /// in `O(log n)` (#3215).
+    pub fn has_due_timer(&self, now: u64) -> bool {
+        self.armed_timers_by_due
+            .first()
+            .is_some_and(|&(due_at, _)| due_at <= now)
+    }
+
+    /// Adds `timer` to the armed-timer due index when it is armed. Callers
+    /// overwriting an existing key deindex the old value first.
+    pub fn index_timer(&mut self, timer: &Timer) {
+        if timer.state == TimerState::Created {
+            self.armed_timers_by_due.insert((timer.due_at, timer.key));
+        }
+    }
+
+    /// Removes `timer` from the armed-timer due index (it was removed from
+    /// [`State::timers`] or left `Created`).
+    pub fn deindex_timer(&mut self, timer: &Timer) {
+        self.armed_timers_by_due.remove(&(timer.due_at, timer.key));
+    }
+
+    /// The armed-timer due index derived from [`State::timers`]: the single
+    /// derivation shared by the rebuild and the drift assertion.
+    fn derive_armed_timer_index(&self) -> BTreeSet<(u64, Key)> {
+        self.timers
+            .values()
+            .filter(|t| t.state == TimerState::Created)
+            .map(|t| (t.due_at, t.key))
+            .collect()
+    }
+
+    /// Re-derives the serde-skipped armed-timer due index (#3215).
+    pub fn rebuild_armed_timer_index(&mut self) {
+        self.armed_timers_by_due = self.derive_armed_timer_index();
+    }
+
+    /// Test-build drift assertion (#3215): the armed-timer due index equals
+    /// its derivation from [`State::timers`].
+    #[cfg(test)]
+    pub(crate) fn assert_armed_timer_index_consistent(&self) {
+        assert_eq!(
+            self.armed_timers_by_due,
+            self.derive_armed_timer_index(),
+            "armed-timer due index (#3215) drifted from the timers"
+        );
+    }
+
     /// Whether any deferred message start (#2137) has passed its TTL at
     /// `now` — the same `deadline <= now` boundary the `TriggerTimers` sweep
     /// expires on. Hosts that gate `TriggerTimers` on due work must include
@@ -4837,6 +4894,9 @@ impl State {
             .retain(|_, i| !victims.contains(&i.instance_key));
         self.timers
             .retain(|_, t| !victims.contains(&t.instance_key));
+        let timers = &self.timers;
+        self.armed_timers_by_due
+            .retain(|(_, key)| timers.contains_key(key));
         self.message_subscriptions
             .retain(|_, s| !victims.contains(&s.instance_key));
         self.signal_subscriptions
@@ -5684,6 +5744,10 @@ pub fn restore_instance_snapshot(state: &mut State, snapshot: InstanceSnapshot) 
         resync_job_index(state, job_key);
     }
     for timer in timers {
+        if let Some(old) = state.timers.get(&timer.key).cloned() {
+            state.deindex_timer(&old);
+        }
+        state.index_timer(&timer);
         state.timers.insert(timer.key, timer);
     }
     for sub in message_subscriptions {
