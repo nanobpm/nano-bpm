@@ -6164,12 +6164,20 @@ mod await_job_command_durable_tests {
     #[test]
     fn rest_job_command_handlers_never_use_fail_open_wait() {
         let src = include_str!("main.rs");
+        // The needles are assembled with `concat!` so this test's own source
+        // never contains them verbatim: `find` must hit the real declaration
+        // (indented inside the impl block), not a literal in this array.
         let names = [
-            "async fn complete_job_impl(",
-            "async fn fail_job_impl(",
-            "async fn throw_job_error_impl(",
+            concat!("\n    async fn complete_", "job_impl("),
+            concat!("\n    async fn fail_", "job_impl("),
+            concat!("\n    async fn throw_", "job_error_impl("),
         ];
         for name in names {
+            assert_eq!(
+                src.matches(name).count(),
+                1,
+                "{name} must be declared exactly once"
+            );
             let start = src.find(name).unwrap();
             let rest = &src[start + name.len()..];
             let end = rest.find("\n    async fn ").unwrap();
