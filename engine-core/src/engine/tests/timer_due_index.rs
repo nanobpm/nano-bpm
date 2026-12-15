@@ -107,7 +107,13 @@ fn armed_timer_index_survives_every_write_path() {
     engine.state().assert_armed_timer_index_consistent();
     assert_eq!(engine.state().armed_timers_by_due.len(), 5);
     // Full snapshot restore re-derives the serde-skipped index.
-    let restored = Engine::from_snapshot(engine.snapshot());
+    // Round-trip through serde so the restored snapshot carries an EMPTY
+    // index (the field is serde-skipped): a clone would keep it populated
+    // and hide a missing rebuild in `from_snapshot`.
+    let json = serde_json::to_string(&engine.snapshot()).unwrap();
+    let decoded: crate::EngineSnapshot = serde_json::from_str(&json).unwrap();
+    assert!(decoded.state.armed_timers_by_due.is_empty());
+    let restored = Engine::from_snapshot(decoded);
     restored.state().assert_armed_timer_index_consistent();
     assert_eq!(restored.state(), engine.state());
     // Streaming decompose + per-instance restore.
