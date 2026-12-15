@@ -2,17 +2,24 @@
 #
 # Calls dependabot-auto-queue.yml, whose `queue` job (one implementation,
 # one decide()) then evaluates every open Dependabot PR into main. Inside a
-# called workflow `github.event_name` is the caller's (`schedule`), which
-# selects the sweep branch of that job and skips `rerun-ci`.
+# called workflow `github.event_name` is the caller's (`schedule`, `push` or
+# `workflow_dispatch`); any of them selects the sweep branch of that job and
+# skips `rerun-ci`.
 #
-# The cron lives in this workflow (schedule + workflow_dispatch only) because, declared on
+# The cron lives in this workflow (which has no `workflow_run` trigger) because, declared on
 # dependabot-auto-queue.yml next to its busy `workflow_run` trigger, GitHub
-# never fired it (#3179). scripts/schedule-liveness.mjs (run daily by
+# never fired it (#3179). The move alone did not help: GitHub lags this repo's
+# crons by 15h+ (02:17Z nightlies start ~17:40Z) and dropped every hourly slot,
+# so the sweep also runs on every push to main (each merge lands one). The
+# shared concurrency group in the called job collapses bursts of pushes.
+# scripts/schedule-liveness.mjs (run daily by
 # workflow-startup-guard.yml) fails when any scheduled workflow stops firing.
 
 name: Dependabot auto-queue sweep
 
 on:
+  push:
+    branches: [main]
   schedule:
     - cron: "17 * * * *"
   workflow_dispatch:
