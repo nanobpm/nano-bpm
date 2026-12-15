@@ -493,6 +493,11 @@ clone fresh do not, and hit these traps:
   stub). `read-model` tests need `--all-features`
   (`cd read-model && cargo test --all-features`).
 
+- **`scripts/*.test.mjs` needs `cd scripts && npm ci` first.** The scripts
+  tests (`node --test scripts/*.test.mjs`) and `scripts/intermittent-tests.mjs`
+  parse Playwright configs with `@typescript/typescript6` from
+  `scripts/node_modules`. Without the install they fail with
+  `scripts/ dependencies are missing: run \`cd scripts && npm ci\`` (#3248).
 - **There is no workspace root.** `engine-core`, `read-model`, `processos` and
   `engine-wasm` are each their own workspace (own `Cargo.lock`), and `server/` is
   a separate workspace (ADR 0064). Run cargo from the crate directory
