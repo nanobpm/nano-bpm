@@ -18718,7 +18718,11 @@ impl ServerImpl {
                     message_name: row.message_name,
                     correlation_key: Some(row.correlation_key),
                     process_definition_version: Some(process_definition_version),
-                    business_id: row.business_id,
+                    // The subscription's opening-time business ID (the
+                    // subscription contract), not the instance's value when the
+                    // message correlated; a pre-upgrade row that never captured
+                    // it falls back to the correlation-time value.
+                    business_id: row.subscription_business_id.unwrap_or(row.business_id),
                     tool_name: None,
                     tool_properties: std::collections::HashMap::new(),
                     is_start_event: false,
