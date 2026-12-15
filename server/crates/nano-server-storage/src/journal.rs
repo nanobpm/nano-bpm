@@ -6143,6 +6143,14 @@ impl Journal {
         }
         let events = self.engine.expire_jobs_by_durability(now, false);
         self.record_job_lock_expirations(&events);
+        // #3189: a soft expiry is never journaled, so a journal tap cannot see
+        // why a job was delivered again. Log each key so a per-key trace can
+        // attribute the redelivery to this sweep (`RUST_LOG=nanobpm::job_lock=debug`).
+        for event in &events {
+            if let Event::JobLockExpired { job_key, .. } = event {
+                tracing::debug!(target: "nanobpm::job_lock", job_key, "soft job lock expired (not journaled)");
+            }
+        }
         events
     }
 
