@@ -1911,3 +1911,22 @@ fn abort_ordered_after_a_committed_decision_releases_nothing() {
     assert!(fence(&mut engine, v1, true).unwrap().is_empty());
     assert!(engine.state().deleted_resources.contains_key(&v1));
 }
+
+/// #3209 (Camunda 8.10 parity, RED): deleting a process definition with
+/// running instances is accepted; the definition refuses new instances at
+/// once and is removed when its last instance ends.
+#[test]
+fn deletion_with_live_instances_is_accepted_and_finishes_when_they_end() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let pi = instance_key(&create(&mut engine, Some(v1)).unwrap());
+    delete(&mut engine, v1).expect("8.10 accepts deletion while instances run");
+    assert!(create(&mut engine, Some(v1)).is_err());
+    engine
+        .apply_command(Command::CancelInstance {
+            instance_key: pi,
+            terminate_suspended: false,
+        })
+        .unwrap();
+    assert!(engine.state().process_by_key(v1).is_none());
+}
