@@ -12166,6 +12166,17 @@ impl ServerImpl {
     /// forward timeout however many partitions are hosted, and the call returns
     /// 204 at the first confirmed probe (Camunda `StatusController`: UP once any
     /// partition has a healthy leader) instead of waiting for the slow ones.
+    /// Cluster-wide status (`GET /cluster/v2/status`, #3210): the default
+    /// tenant's [`Self::get_status_impl`] decision, folded by
+    /// [`cluster_status_from_tenant_up`].
+    pub(crate) async fn get_cluster_status_impl(&self) -> apis::cluster::GetClusterStatusResponse {
+        let up = matches!(
+            self.get_status_impl().await,
+            Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader)
+        );
+        cluster_status_from_tenant_up(up)
+    }
+
     pub(crate) async fn get_status_impl(&self) -> Result<apis::cluster::GetStatusResponse, ()> {
         use apis::cluster::GetStatusResponse as Resp;
         let n = self.engine.topology().num_partitions;
@@ -43055,6 +43066,8 @@ fn msg_sub_type_str(e: &MsgSubEntry) -> String {
 /// (`spec/cluster.yaml` getStatus). The generated router only mounts the `/v2`
 /// prefix, so without these the security gate's alias exemption would guard a
 /// 404 (#2925 review). Both delegate to the same `*_impl` as the `/v2` route.
+/// It also mounts the cluster-wide public `/cluster/v2/status{,/upgrade}`
+/// (#3210), which Camunda serves on the bare root, not under `/v2`.
 fn default_tenant_public_alias_router(server: ServerImpl) -> axum::Router {
     use axum::response::IntoResponse;
     let status_server = server.clone();
@@ -43075,6 +43088,36 @@ fn default_tenant_public_alias_router(server: ServerImpl) -> axum::Router {
             }),
         )
         .route(
+            "/cluster/v2/status",
+            axum::routing::get({
+                let srv = server.clone();
+                move || {
+                    let srv = srv.clone();
+                    async move {
+                        use apis::cluster::GetClusterStatusResponse as C;
+                        match srv.get_cluster_status_impl().await {
+                            C::Status200_TheClusterCanProcessWork(body) => {
+                                (axum::http::StatusCode::OK, axum::Json(body)).into_response()
+                            }
+                            C::Status503_TheClusterIsDOWNBecauseNoPhysicalTenantCanProcessWork(body) => {
+                                (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(body))
+                                    .into_response()
+                            }
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/cluster/v2/status/upgrade",
+            axum::routing::get(|| async {
+                use apis::cluster::GetClusterUpgradeStatusResponse as U;
+                match cluster_upgrade_status() {
+                    U::Status200_TheCluster(body) => axum::Json(body).into_response(),
+                }
+            }),
+        )
+        .route(
             "/physical-tenants/default/v2/license",
             axum::routing::get(move || {
                 let srv = server.clone();
@@ -43088,6 +43131,33 @@ fn default_tenant_public_alias_router(server: ServerImpl) -> axum::Router {
                 }
             }),
         )
+}
+
+/// Folds the (single, default) physical tenant's status into the cluster-wide
+/// `getClusterStatus` vocabulary (#3210): Nano runs exactly one physical
+/// tenant, so the cluster is `HEALTHY` (200) when it is UP and `DOWN` (503)
+/// otherwise; `DEGRADED` (some but not all tenants up) cannot occur.
+fn cluster_status_from_tenant_up(up: bool) -> apis::cluster::GetClusterStatusResponse {
+    use apis::cluster::GetClusterStatusResponse as C;
+    if up {
+        C::Status200_TheClusterCanProcessWork(models::ClusterStatusResponse::new(
+            "HEALTHY".to_string(),
+        ))
+    } else {
+        C::Status503_TheClusterIsDOWNBecauseNoPhysicalTenantCanProcessWork(
+            models::ClusterStatusResponse::new("DOWN".to_string()),
+        )
+    }
+}
+
+/// `getClusterUpgradeStatus` (#3210): Nano tracks no upgrade-readiness
+/// conditions (a rolling upgrade is gated by model capabilities instead), so
+/// the set of not-yet-migrated conditions is always empty and the cluster
+/// reports `MIGRATED`, as Camunda 8.10 does once every condition has migrated.
+fn cluster_upgrade_status() -> apis::cluster::GetClusterUpgradeStatusResponse {
+    apis::cluster::GetClusterUpgradeStatusResponse::Status200_TheCluster(
+        models::ClusterUpgradeStatusResponse::new("MIGRATED".to_string()),
+    )
 }
 
 /// The license Nano reports: a Camunda cluster without a license key.

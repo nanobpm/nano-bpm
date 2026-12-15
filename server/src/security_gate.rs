@@ -212,7 +212,8 @@ impl RequestGate for SecurityGate {
 }
 
 /// Requests the remote-peer bearer layer exempts (issue #2299): the liveness
-/// probe, the public `/v2/status` and `/v2/license` endpoints (#2925), a signed
+/// probe, the public `/v2/status` and `/v2/license` endpoints (#2925) and
+/// cluster-wide `/cluster/v2/status{,/upgrade}` (#3210), a signed
 /// document link, which carries its own credential (#2905), and the
 /// self-authenticating console routes (the webhook ingresses, which carry their
 /// own per-trigger secret, and an app's agentic WebSocket upgrade, which the
@@ -238,8 +239,13 @@ fn is_public_api_path(path: &str) -> bool {
         .strip_prefix("/physical-tenants/default")
         .unwrap_or(path)
         .strip_prefix("/v2");
-    rest.is_some_and(|r| PUBLIC_API_ROUTES.contains(&r))
+    rest.is_some_and(|r| PUBLIC_API_ROUTES.contains(&r)) || PUBLIC_CLUSTER_ROUTES.contains(&path)
 }
+
+/// The cluster-wide routes Camunda 8.10 serves unauthenticated on the bare
+/// root (`spec/cluster-admin.yaml` `getClusterStatus` /
+/// `getClusterUpgradeStatus`, both `security: []`; #3210). Absolute paths.
+const PUBLIC_CLUSTER_ROUTES: &[&str] = &["/cluster/v2/status", "/cluster/v2/status/upgrade"];
 
 /// Those routes exist only with the `console` feature. Gating a helper
 /// (rather than a statement inside `remote_auth_exempt`) keeps both feature
@@ -502,6 +508,8 @@ mod tests {
                 "/physical-tenants/default/v2/status",
                 "/v2/license",
                 "/physical-tenants/default/v2/license",
+                "/cluster/v2/status",
+                "/cluster/v2/status/upgrade",
             ] {
                 let req = RequestParts::new(&headers, Some(remote), path, None);
                 assert!(
@@ -518,6 +526,10 @@ mod tests {
                 "/v2/license/x",
                 "/license",
                 "/physical-tenants/default/license",
+                "/cluster/v2/status/x",
+                "/cluster/v2/topology",
+                "/physical-tenants/default/cluster/v2/status",
+                "/v2/cluster/v2/status",
             ] {
                 let req = RequestParts::new(&headers, Some(remote), path, None);
                 assert!(

@@ -25260,6 +25260,49 @@ async fn default_tenant_public_aliases_are_mounted() {
     assert_eq!(other.status(), axum::http::StatusCode::NOT_FOUND);
 }
 
+/// #3210: the cluster-wide status endpoints are served on the bare root
+/// (`spec/cluster-admin.yaml`, not under `/v2`), answering like Camunda 8.10:
+/// a healthy single-tenant node reports `HEALTHY` and a `MIGRATED` upgrade
+/// status (Nano has no pending upgrade-readiness conditions).
+#[tokio::test]
+async fn cluster_wide_status_endpoints_are_mounted() {
+    use tower::ServiceExt;
+    let app = crate::default_tenant_public_alias_router(ServerImpl::default());
+    let get = |path: &str| {
+        axum::http::Request::builder()
+            .uri(path)
+            .body(axum::body::Body::empty())
+            .expect("request")
+    };
+    for (path, want) in [
+        ("/cluster/v2/status", "HEALTHY"),
+        ("/cluster/v2/status/upgrade", "MIGRATED"),
+    ] {
+        let resp = app.clone().oneshot(get(path)).await.expect(path);
+        assert_eq!(resp.status(), axum::http::StatusCode::OK, "{path}");
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .expect("body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(json, serde_json::json!({ "status": want }), "{path}");
+    }
+}
+
+/// #3210: the cluster status is the single physical tenant's status, folded
+/// to the cluster-wide vocabulary (`HEALTHY` 200 / `DOWN` 503).
+#[test]
+fn cluster_status_folds_the_default_tenant_status() {
+    use crate::apis::cluster::GetClusterStatusResponse as C;
+    assert!(matches!(
+        crate::cluster_status_from_tenant_up(true),
+        C::Status200_TheClusterCanProcessWork(ref b) if b.status == "HEALTHY"
+    ));
+    assert!(matches!(
+        crate::cluster_status_from_tenant_up(false),
+        C::Status503_TheClusterIsDOWNBecauseNoPhysicalTenantCanProcessWork(ref b) if b.status == "DOWN"
+    ));
+}
+
 /// #2925 review: tenant status is "any partition has a healthy leader",
 /// whichever gateway is asked. Two nodes, two partitions, RF=1: once node 0's
 /// own partition stops, node 0 must still report UP because node 1's
