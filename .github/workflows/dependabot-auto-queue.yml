@@ -171,21 +171,25 @@ jobs:
               jobs=${decision#rerun }
               # decide() names at most one job per workflow run (GitHub refuses
               # a second job rerun while the run's new attempt is queued); the
-              # run's other cancelled jobs follow on a later sweep. A refused
-              # rerun is warned and skipped; every ACCEPTED rerun is recorded,
-              # so it consumes that check's one-rerun allowance for the head.
-              accepted=""
+              # run's other cancelled jobs follow on a later sweep.
+              # Reserve BEFORE requesting: the marker comment is posted first,
+              # so an accepted rerun can never go unrecorded (a failed post
+              # after GitHub accepted it would let a later cancellation bypass
+              # the one-rerun bound). No reservation, no rerun. A refused rerun
+              # (e.g. a sibling job id from a stale attempt — "only jobs from
+              # the current attempt can be re-run") keeps its reservation, so
+              # the next sweep holds the check with hand-rerun guidance instead
+              # of retrying an ineligible job forever (fail closed).
+              # shellcheck disable=SC2086 # jobs is a space-separated id list
+              node scripts/dependabot-auto-queue.mjs pr.json --rerun-comment $jobs > body.md
+              if ! gh pr comment "$pr" -R "$REPO" --body-file body.md; then
+                echo "::warning::PR #$pr: could not record the rerun reservation; not re-running (the next sweep retries)"
+                continue
+              fi
               for job in $jobs; do
-                if gh run rerun --job "$job" -R "$REPO"; then
-                  accepted="$accepted $job"
-                else
-                  echo "::warning::PR #$pr: gh run rerun --job $job failed; the next sweep retries"
-                fi
+                gh run rerun --job "$job" -R "$REPO" ||
+                  echo "::warning::PR #$pr: gh run rerun --job $job was refused; its one rerun is spent, the next sweep holds it for a hand rerun"
               done
-              [ -n "$accepted" ] || continue
-              # shellcheck disable=SC2086 # accepted is a space-separated id list
-              node scripts/dependabot-auto-queue.mjs pr.json --rerun-comment $accepted > body.md
-              gh pr comment "$pr" -R "$REPO" --body-file body.md
             fi
           done
 

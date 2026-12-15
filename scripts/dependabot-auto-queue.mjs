@@ -227,8 +227,10 @@ export function queueState(comments, marker, byBot) {
  * recorded with rerunMarkerFor). GitHub refuses a second job re-run while the
  * run's new attempt is queued or running, so at most one job per run is re-run
  * per sweep; the run's other cancelled jobs follow once that attempt finishes.
- * Cancelled again after its re-run, a check is held with a reason a human can
- * act on.
+ * The marker is posted before the re-run is requested (a reservation), so a
+ * re-run GitHub refuses (e.g. a sibling job from a stale attempt) also spends
+ * the allowance: cancelled again, or refused, a check is held with a reason a
+ * human can act on rather than retried forever.
  */
 // `queueBot` is the login of the App that posts the queue comment; only its
 // markers count, so nobody else can suppress the auto-queue by posting one.
@@ -292,7 +294,7 @@ export function decide(pr, requiredChecks, queueBot, { gate } = {}) {
     const rerunBefore = cancelled.filter((c) => comments.some((b) => b.includes(rerunMarkerFor(pr.headRefOid, c.name))));
     if (rerunBefore.length || cancelled.some((c) => c.run == null || c.job == null))
       return skip(
-        `cancelled: ${names}; ${rerunBefore.length ? `already re-run once for ${pr.headRefOid}: ${rerunBefore.map((c) => c.name).join(", ")}` : "not an Actions run"}` +
+        `cancelled: ${names}; ${rerunBefore.length ? `re-run already requested once for ${pr.headRefOid}: ${rerunBefore.map((c) => c.name).join(", ")}` : "not an Actions run"}` +
           ` — re-run it by hand (gh run rerun --job <id>) or investigate why it was cancelled`,
       );
     // One job per run per sweep: a second `gh run rerun --job` on a run whose
@@ -316,7 +318,7 @@ export function decide(pr, requiredChecks, queueBot, { gate } = {}) {
 // `checks`: the accepted [{ job, name }] entries of decide()'s rerunChecks.
 export function rerunComment(sha, checks) {
   const list = checks.map((c) => `${c.name} (job ${c.job})`).join(", ");
-  return `Re-running cancelled required check(s) ${list} once for this head; nothing else re-runs a cancelled check.\n\n${checks.map((c) => rerunMarkerFor(sha, c.name)).join("\n")}\n`;
+  return `Requesting a re-run of cancelled required check(s) ${list} once for this head; nothing else re-runs a cancelled check.\n\n${checks.map((c) => rerunMarkerFor(sha, c.name)).join("\n")}\n`;
 }
 
 export function queueComment(sha) {
@@ -328,13 +330,13 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const agents = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
   const { queue, reason, rerun, rerunChecks } = decide(pr, readRequiredChecks(agents), process.env.QUEUE_BOT);
   if (process.argv[3] === "--rerun-comment") {
-    // `<pr.json> --rerun-comment <accepted job id>...` prints the marker
-    // comment for the jobs whose re-run GitHub accepted.
+    // `<pr.json> --rerun-comment <job id>...` prints the reservation marker
+    // comment, posted BEFORE those jobs' re-run is requested.
     const accepted = new Set(process.argv.slice(4));
     process.stdout.write(rerunComment(pr.headRefOid, (rerunChecks ?? []).filter((c) => accepted.has(String(c.job)))));
   } else {
     // `rerun <job-id>...` asks the caller to re-run exactly those cancelled
-    // jobs and record them with `--rerun-comment` (#3193).
+    // jobs, reserving them first with `--rerun-comment` (#3193).
     console.log(queue ? "queue" : rerun ? `rerun ${rerun.join(" ")}` : `skip: ${reason}`);
   }
 }

@@ -576,14 +576,18 @@ test("#3193: the queue job re-runs the cancelled runs and records the re-run mar
   // Never `--failed`: it would also retry genuinely failed jobs (no CI
   // re-run-on-fail, AGENTS.md).
   assert.doesNotMatch(wf, /gh run rerun[^\n]*--failed/);
-  assert.match(wf, /dependabot-auto-queue\.mjs pr\.json --rerun-comment \$accepted > body\.md/);
+  // Reserve before requesting: the marker comment is posted (and must
+  // succeed) before any `gh run rerun`, so an accepted rerun is never
+  // unrecorded when the comment post fails.
+  const reserve = wf.indexOf("--rerun-comment $jobs > body.md");
+  const rerun = wf.indexOf('gh run rerun --job "$job"');
+  assert.ok(reserve > 0 && rerun > reserve, "reservation precedes the rerun request");
+  assert.match(wf.slice(reserve, rerun), /if ! gh pr comment[^\n]*; then\n[^\n]*\n\s*continue/);
   // workflow_call from the sweep grants only contents: read; a job-level
   // actions: write would fail the called workflow at startup.
   assert.doesNotMatch(wf, /actions: write/);
-  // A refused rerun does not abort the loop, and accepted reruns are still
-  // recorded (partial success consumes the head's allowance).
-  assert.match(wf, /if gh run rerun --job "\$job"[^\n]*; then\n\s*accepted="\$accepted \$job"/);
-  assert.match(wf, /\[ -n "\$accepted" \] \|\| continue/);
+  // A refused rerun does not abort the loop (warned, reservation kept).
+  assert.match(wf, /gh run rerun --job "\$job" -R "\$REPO" \|\|\n\s*echo "::warning::/);
 });
 
 test("#3193: several required checks cancelled in the same run re-run one job per sweep", () => {
@@ -598,7 +602,15 @@ test("#3193: several required checks cancelled in the same run re-run one job pe
   // that attempt has finished, the sibling is re-run next.
   pr.comments.push({ author: { login: `${BOT}[bot]` }, body: rerunComment(SHA, d.rerunChecks) });
   pr.statusCheckRollup[0] = ci(required[0].name, "SUCCESS", 7);
-  assert.deepEqual(decide(pr, required, BOT).rerun, [jobOf(7, required[1].name)]);
+  const d2 = decide(pr, required, BOT);
+  assert.deepEqual(d2.rerun, [jobOf(7, required[1].name)]);
+  // GitHub may refuse the sibling (its job id is from a stale attempt). The
+  // reservation was posted first, so the next sweep holds it with hand-rerun
+  // guidance instead of resubmitting the ineligible job forever.
+  pr.comments.push({ author: { login: `${BOT}[bot]` }, body: rerunComment(SHA, d2.rerunChecks) });
+  const d3 = decide(pr, required, BOT);
+  assert.equal(d3.rerun, undefined);
+  assert.match(d3.reason, /re-run already requested once .*re-run it by hand/);
 });
 
 test("#3193: cancelled checks in different runs are re-run in the same sweep", () => {
