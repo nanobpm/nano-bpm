@@ -155,6 +155,24 @@ impl SecretStore for EnvSecretStore {
     }
 }
 
+/// Longest `camunda.secrets.<name>` reference `/v2/secrets/resolve` accepts
+/// (`spec/secrets.yaml`, `maxLength: 256`).
+pub(crate) const MAX_SECRET_REFERENCE_LEN: usize = 256;
+
+/// The `camunda.secrets.<name>` reference for a stored secret name, or `None`
+/// when the reference would violate `spec/secrets.yaml`'s constraints (a
+/// non-empty name of ASCII letters, digits, `_` and `-`, at most
+/// [`MAX_SECRET_REFERENCE_LEN`] long), so `listSecrets` (#3206) never lists a
+/// reference `/v2/secrets/resolve` must reject.
+pub(crate) fn listable_secret_reference(name: &str) -> Option<String> {
+    let valid = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    let reference = format!("camunda.secrets.{name}");
+    (valid && reference.len() <= MAX_SECRET_REFERENCE_LEN).then_some(reference)
+}
+
 /// An unresolvable secret: the incident message mirrors upstream Zeebe's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MissingSecret {

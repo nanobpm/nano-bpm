@@ -33,7 +33,9 @@ fn sequence_flow_ids_resolve_taken_pairs_in_document_order() {
 
 #[test]
 fn wait_state_statistics_counts_per_element_sorted() {
-    let items = wait_state_statistics(["b", "a", "b"].into_iter());
+    // Instance 4 has two wait sources (job + boundary timer): counts once.
+    // Instances 1 and 2 are two multi-instance executions of `b`: both count.
+    let items = wait_state_statistics([(1, "b"), (4, "a"), (2, "b"), (4, "a")].into_iter());
     assert_eq!(
         items,
         vec![
@@ -41,6 +43,20 @@ fn wait_state_statistics_counts_per_element_sorted() {
             models::ProcessInstanceWaitStateStatisticsResult::new("b".to_string(), 2),
         ]
     );
+}
+
+#[test]
+fn listable_secret_reference_enforces_the_reference_constraints() {
+    assert_eq!(
+        secrets::listable_secret_reference("API_key-1").as_deref(),
+        Some("camunda.secrets.API_key-1")
+    );
+    for bad in ["", "db.password", "a b", "naïve", "x/y"] {
+        assert_eq!(secrets::listable_secret_reference(bad), None, "{bad:?}");
+    }
+    let max = "a".repeat(secrets::MAX_SECRET_REFERENCE_LEN - "camunda.secrets.".len());
+    assert!(secrets::listable_secret_reference(&max).is_some());
+    assert_eq!(secrets::listable_secret_reference(&format!("{max}a")), None);
 }
 
 #[tokio::test]

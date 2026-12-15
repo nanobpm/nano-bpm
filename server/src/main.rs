@@ -17414,16 +17414,17 @@ impl ServerImpl {
     }
 
     /// `listSecrets` (#3206): every secret name the configured store holds,
-    /// as `camunda.secrets.<name>` references. No configured store has no
-    /// secrets, so it lists none.
+    /// as `camunda.secrets.<name>` references. Names a reference cannot carry
+    /// (see [`secrets::listable_secret_reference`]) are omitted. No configured
+    /// store has no secrets, so it lists none.
     pub(crate) async fn list_secrets_impl(&self) -> Result<apis::secret::ListSecretsResponse, ()> {
         let references = self
             .secret_store
             .as_ref()
             .map(|store| store.names())
             .unwrap_or_default()
-            .into_iter()
-            .map(|name| format!("camunda.secrets.{name}"))
+            .iter()
+            .filter_map(|name| secrets::listable_secret_reference(name))
             .collect();
         Ok(
             apis::secret::ListSecretsResponse::Status200_TheReferencesTheCallerIsAuthorizedToSee(
@@ -17657,7 +17658,7 @@ impl ServerImpl {
             states
                 .iter()
                 .filter(|w| w.process_instance_key == key)
-                .map(|w| w.element_id.as_str()),
+                .map(|w| (w.element_instance_key, w.element_id.as_str())),
         );
         Ok(Resp::Status200_TheProcessInstanceWaitStateStatisticsResult(
             models::ProcessInstanceWaitStateStatisticsQueryResult { items },
@@ -42928,13 +42929,17 @@ mod rest_parity_3206_tests;
 type DecisionHistoryHolders =
     std::collections::BTreeMap<u64, std::collections::BTreeSet<Option<u32>>>;
 
-/// Counts wait states per element id, sorted by element id
-/// (`getProcessInstanceWaitStateStatistics`, #3206).
+/// Counts waiting element instances per element id, sorted by element id
+/// (`getProcessInstanceWaitStateStatistics`, #3206). Takes one
+/// `(element_instance_key, element_id)` per wait source; an element instance
+/// with several waits (a job plus its boundary timer) counts once, while
+/// distinct instances of one element (multi-instance executions) each count.
 fn wait_state_statistics<'a>(
-    element_ids: impl Iterator<Item = &'a str>,
+    waits: impl Iterator<Item = (u64, &'a str)>,
 ) -> Vec<models::ProcessInstanceWaitStateStatisticsResult> {
+    let distinct: std::collections::BTreeSet<(u64, &str)> = waits.collect();
     let mut counts: std::collections::BTreeMap<&str, i64> = std::collections::BTreeMap::new();
-    for id in element_ids {
+    for (_, id) in distinct {
         *counts.entry(id).or_insert(0) += 1;
     }
     counts

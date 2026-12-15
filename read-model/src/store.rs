@@ -1158,12 +1158,17 @@ fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
 /// cross-shard consumption's row lives on the MESSAGE shard, which never sees
 /// the instance turn terminal, so every history row is ALSO written through
 /// to the archive as it is projected (see [`archive_pending_correlations`]).
-const TERMINAL_ARCHIVE_DEP_TABLES: [&str; 5] = [
+///
+/// `sequence_flows_taken` (#3206): taken-flow history is an immutable fact
+/// the engine state does not carry, so a below-floor reseed must restore it
+/// from the archive like the other history tables.
+const TERMINAL_ARCHIVE_DEP_TABLES: [&str; 6] = [
     "user_tasks",
     "variables",
     "decision_instances",
     "message_correlation_definitions",
     "correlated_message_subscriptions",
+    "sequence_flows_taken",
 ];
 
 /// Opaque resume point of the archived-correlation orphan GC scan (#2291),
@@ -1473,8 +1478,8 @@ fn archive_correlation_upsert(cols: &str, select: &str, source: &str) -> String 
 /// instances. v1: #831 (`process_instances` + 3 deps); v2: #2144
 /// (`message_correlation_definitions`); v3: #2147
 /// (`correlated_message_subscriptions`, every row — see
-/// [`TERMINAL_ARCHIVE_DEP_TABLES`]).
-const TERMINAL_ARCHIVE_BACKFILL_VERSION: i64 = 3;
+/// [`TERMINAL_ARCHIVE_DEP_TABLES`]); v4: #3206 (`sequence_flows_taken`).
+const TERMINAL_ARCHIVE_BACKFILL_VERSION: i64 = 4;
 
 /// Ends a `BEGIN IMMEDIATE` transaction: COMMIT on `Ok`, ROLLBACK on any
 /// error — including a failed COMMIT (e.g. `SQLITE_BUSY`/IO on an attached
@@ -28684,6 +28689,57 @@ mod history_deletion_tests {
             vec![("start".to_string(), "other".to_string())]
         );
         assert!(store.sequence_flows_taken(3).is_empty());
+    }
+
+    /// #3206 review: taken-flow history of a completed instance survives a
+    /// below-floor reseed (reset + terminal-archive replay), including for an
+    /// instance completed before the table joined the archive (backfill v4).
+    #[test]
+    fn completed_instance_sequence_flows_survive_archive_replay() {
+        let path =
+            std::env::temp_dir().join(format!("nanobpm-3206-flows-{}.sqlite", std::process::id()));
+        let cleanup = |p: &std::path::Path| {
+            let _ = std::fs::remove_file(p);
+            let _ = std::fs::remove_file(p.with_extension("sqlite-wal"));
+            let _ = std::fs::remove_file(p.with_extension("sqlite-shm"));
+        };
+        cleanup(&path);
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO process_instances \
+                 (key, process_id, process_definition_id, process_definition_key, \
+                  version, state, start_date_ms, has_incident, tags, business_id) \
+                 VALUES (78, 'legacy', 'legacy', '1', 1, 1, 0, 0, '[]', NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sequence_flows_taken VALUES (78, 'start', 'end')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = 3 WHERE k = 'terminal_archive_backfilled'",
+                [],
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let archive = store.archive_path.clone();
+        store.reset().unwrap();
+        assert!(store.sequence_flows_taken(78).is_empty());
+        store.replay_terminal_archive().unwrap();
+        assert_eq!(
+            store.sequence_flows_taken(78),
+            vec![("start".to_string(), "end".to_string())]
+        );
+        drop(store);
+        cleanup(&path);
+        if let Some(a) = archive {
+            cleanup(&a);
+        }
     }
 
     /// Defect-class guard (#1948): every instance-scoped table in [`SCHEMA`]
