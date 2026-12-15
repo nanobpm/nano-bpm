@@ -62,6 +62,7 @@ mod resource_deletion;
 mod retry_phases;
 mod scoped_conditions;
 mod secret_provenance;
+mod spill_index;
 mod start_admission;
 mod start_dispatch_redelivery;
 mod step_budget;

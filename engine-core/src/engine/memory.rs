@@ -120,6 +120,7 @@ impl Engine {
         snapshot.state.rebuild_armed_timer_index();
         Self {
             state: snapshot.state,
+            spill_index: Default::default(),
             partition_id: snapshot.partition_id,
             next_local: snapshot.next_local,
             num_partitions: snapshot.num_partitions.max(1),
@@ -268,6 +269,7 @@ impl Engine {
     /// tail). Clears the spilled flag: after recovery the payload is resident.
     /// A no-op if the instance is not present (already terminal/evicted).
     pub fn install_variables(&mut self, key: Key, variables: BTreeMap<String, Value>) {
+        self.spill_index.touch(key);
         if let Some(instance) = self.state.instances.get_mut(&key) {
             instance.variables = Arc::new(variables);
             instance.variables_spilled = false;
@@ -310,6 +312,8 @@ impl Engine {
             }
             event.advance_allocator(self.partition_id, &mut self.next_local);
             state::apply(&mut self.state, &event);
+            self.spill_index
+                .note_event(&event, self.state.instances.len());
         }
     }
 
@@ -602,6 +606,9 @@ impl Engine {
             }
         }
         self.state.purge_instance_tree(&closed);
+        for key in &closed {
+            self.spill_index.forget(*key);
+        }
         closed
     }
 
@@ -679,6 +686,7 @@ impl Engine {
     /// them in place means a rehydrate need only restore the root before the host
     /// recomputes the merged view via [`Engine::element_variables`].
     pub fn spill_variables(&mut self, key: Key) -> Option<Arc<BTreeMap<String, Value>>> {
+        self.spill_index.touch(key);
         let instance = self.state.instances.get_mut(&key)?;
         if instance.variables_spilled || instance.variables.is_empty() {
             return None;
@@ -691,6 +699,7 @@ impl Engine {
     /// state. A no-op if the instance is gone. Idempotent with respect to the
     /// spilled flag (clears it regardless).
     pub fn rehydrate_variables(&mut self, key: Key, variables: Arc<BTreeMap<String, Value>>) {
+        self.spill_index.touch(key);
         if let Some(instance) = self.state.instances.get_mut(&key) {
             instance.variables = variables;
             instance.variables_spilled = false;
@@ -767,6 +776,171 @@ impl Engine {
             .iter()
             .filter(|(key, i)| self.is_spillable(key, i, &guarded))
             .count()
+    }
+
+    /// [`resident_spillable_count`](Engine::resident_spillable_count) served
+    /// from the maintained candidate index (#3214): costs O(instances mutated
+    /// since the last call), not O(resident instances). The per-command spill
+    /// backstop calls this; the `&self` scan remains the reference definition.
+    pub fn spill_candidate_count(&mut self) -> usize {
+        self.refresh_spill_index();
+        self.spill_index.candidates.len()
+    }
+
+    /// [`spillable_instances_from`](Engine::spillable_instances_from) served
+    /// from the maintained candidate index (#3214): walks only candidates, so
+    /// an oldest-first shed no longer steps over the already-spilled prefix.
+    pub fn spill_candidates_from(&mut self, from: Key, limit: usize) -> Vec<Key> {
+        self.refresh_spill_index();
+        self.spill_index
+            .candidates
+            .range(from..)
+            .take(limit)
+            .copied()
+            .collect()
+    }
+
+    /// Test/bench probe (#3214): instances the spill index has evaluated so
+    /// far (incremental re-checks plus full-rebuild visits), so a scaling test
+    /// can assert the backstop's per-command cost does not grow with the
+    /// resident backlog.
+    #[doc(hidden)]
+    pub fn spill_index_visits(&self) -> u64 {
+        self.spill_index.visits
+    }
+
+    /// Test probe (#3214): mutations pending in the spill index (dirty
+    /// instances plus unattributed new tokens, plus instances with recorded
+    /// tokens), so a test can assert the index stays bounded by resident
+    /// state while no host refreshes it.
+    #[doc(hidden)]
+    pub fn spill_index_pending(&self) -> usize {
+        self.spill_index.dirty.len()
+            + self.spill_index.new_tokens.len()
+            + self.spill_index.tokens.len()
+            + self.spill_index.candidates.len()
+    }
+
+    /// #3214 drift guard for the engine's own tests: rebuilds the index from
+    /// scratch before an event is applied (tests may poke `state` directly
+    /// between commands) and returns `true` when the caller must refresh it
+    /// incrementally after the event — which, in debug builds, verifies the
+    /// event's effect on spillability was attributed. Bounded to small engines
+    /// so the backlog-scaling tests stay fast; always `false` outside tests.
+    pub(super) fn spill_index_test_baseline(&mut self) -> bool {
+        const VERIFY_MAX_INSTANCES: usize = 32;
+        if !cfg!(test) || self.state.instances.len() > VERIFY_MAX_INSTANCES {
+            return false;
+        }
+        self.spill_index.invalidate();
+        self.refresh_spill_index();
+        true
+    }
+
+    /// Brings the spill index up to date: a full rebuild when stale, otherwise
+    /// a re-evaluation of just the instances touched since the last refresh,
+    /// each against its own async tokens (O(changed), never O(retained
+    /// timers + subscriptions)).
+    pub(super) fn refresh_spill_index(&mut self) {
+        let mut index = std::mem::take(&mut self.spill_index);
+        if index.stale {
+            let guarded = self.instances_with_async_token();
+            index.candidates.clear();
+            index.tokens.clear();
+            for timer in self.state.timers.values() {
+                index
+                    .tokens
+                    .entry(timer.instance_key)
+                    .or_default()
+                    .insert(timer.key);
+            }
+            for sub in self.state.message_subscriptions.values() {
+                index
+                    .tokens
+                    .entry(sub.instance_key)
+                    .or_default()
+                    .insert(sub.key);
+            }
+            for sub in self.state.signal_subscriptions.values() {
+                index
+                    .tokens
+                    .entry(sub.instance_key)
+                    .or_default()
+                    .insert(sub.key);
+            }
+            for sub in self.state.conditional_subscriptions.values() {
+                index
+                    .tokens
+                    .entry(sub.instance_key)
+                    .or_default()
+                    .insert(sub.key);
+            }
+            for (key, instance) in &self.state.instances {
+                index.visits = index.visits.saturating_add(1);
+                if self.is_spillable(key, instance, &guarded) {
+                    index.candidates.insert(*key);
+                }
+            }
+            index.stale = false;
+            index.dirty.clear();
+            index.new_tokens.clear();
+        } else {
+            for token in std::mem::take(&mut index.new_tokens) {
+                index.visits = index.visits.saturating_add(1);
+                if let Some((owner, _)) = self.async_token_status(token) {
+                    index.tokens.entry(owner).or_default().insert(token);
+                    index.dirty.insert(owner);
+                }
+            }
+            let empty = std::collections::BTreeSet::new();
+            for key in std::mem::take(&mut index.dirty) {
+                index.visits = index.visits.saturating_add(1);
+                let Some(instance) = self.state.instances.get(&key) else {
+                    index.candidates.remove(&key);
+                    index.tokens.remove(&key);
+                    continue;
+                };
+                let mut guarded_here = false;
+                if let Some(tokens) = index.tokens.get_mut(&key) {
+                    index.visits = index
+                        .visits
+                        .saturating_add(u64::try_from(tokens.len()).unwrap_or(u64::MAX));
+                    tokens.retain(|token| match self.async_token_status(*token) {
+                        Some((owner, guarding)) if owner == key => {
+                            guarded_here |= guarding;
+                            true
+                        }
+                        _ => false,
+                    });
+                    if tokens.is_empty() {
+                        index.tokens.remove(&key);
+                    }
+                }
+                if !guarded_here && self.is_spillable(&key, instance, &empty) {
+                    index.candidates.insert(key);
+                } else {
+                    index.candidates.remove(&key);
+                }
+            }
+        }
+        // Drift guard: every debug-build test re-derives the set from the
+        // reference scan, so an unattributed mutation cannot go unnoticed.
+        #[cfg(debug_assertions)]
+        {
+            let guarded = self.instances_with_async_token();
+            let expected: BTreeSet<Key> = self
+                .state
+                .instances
+                .iter()
+                .filter(|(key, i)| self.is_spillable(key, i, &guarded))
+                .map(|(key, _)| *key)
+                .collect();
+            debug_assert_eq!(
+                index.candidates, expected,
+                "spill index drifted from the reference spillable scan (#3214)"
+            );
+        }
+        self.spill_index = index;
     }
 
     /// Total resident instances, regardless of spillability. O(1). Spill
@@ -855,6 +1029,27 @@ impl Engine {
                 .jobs_by_instance
                 .get(key)
                 .is_some_and(|jobs| !jobs.is_empty())
+    }
+
+    /// `(owner instance, guards it)` for an async token key: whether the timer
+    /// or subscription is in a state that can resume the flow without job
+    /// activation (the per-token half of
+    /// [`instances_with_async_token`](Engine::instances_with_async_token)).
+    pub(crate) fn async_token_status(&self, token: Key) -> Option<(Key, bool)> {
+        use state::MessageSubscriptionState as S;
+        if let Some(t) = self.state.timers.get(&token) {
+            return Some((t.instance_key, t.state == state::TimerState::Created));
+        }
+        if let Some(s) = self.state.message_subscriptions.get(&token) {
+            return Some((s.instance_key, matches!(s.state, S::Open | S::Opening)));
+        }
+        if let Some(s) = self.state.conditional_subscriptions.get(&token) {
+            return Some((s.instance_key, s.state == S::Open));
+        }
+        if let Some(s) = self.state.signal_subscriptions.get(&token) {
+            return Some((s.instance_key, matches!(s.state, S::Open | S::Opening)));
+        }
+        None
     }
 
     /// The set of instance keys holding a token that can resume the flow without
@@ -1107,6 +1302,7 @@ impl Engine {
     }
 
     fn lift_instance(&mut self, key: Key) -> Option<state::InstanceSnapshot> {
+        self.spill_index.forget(key);
         let mut jobs = Vec::new();
         if let Some(job_keys) = self.state.jobs_by_instance.remove(&key) {
             for job_key in job_keys {
@@ -1145,6 +1341,19 @@ impl Engine {
     /// job indices, so command processing sees exactly the state that was lifted
     /// out. Idempotent-ish: re-inserting keys that already exist overwrites them.
     pub fn rehydrate_instance(&mut self, snapshot: state::InstanceSnapshot) {
+        self.spill_index.touch(snapshot.instance.key);
+        for timer in &snapshot.timers {
+            self.spill_index.touch_token(timer.key);
+        }
+        for sub in &snapshot.message_subscriptions {
+            self.spill_index.touch_token(sub.key);
+        }
+        for sub in &snapshot.signal_subscriptions {
+            self.spill_index.touch_token(sub.key);
+        }
+        for sub in &snapshot.conditional_subscriptions {
+            self.spill_index.touch_token(sub.key);
+        }
         state::restore_instance_snapshot(&mut self.state, snapshot);
     }
 
