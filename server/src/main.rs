@@ -6109,6 +6109,92 @@ fn problem(title: &str, status: u16, detail: String) -> models::ProblemDetail {
 /// A ProblemDetail for an engine rejection of class `kind`: status and title
 /// are derived from the shared engine-core mapping (#1937, #2026), never a
 /// per-endpoint literal, so native and wasm titles cannot drift.
+/// Awaits a REST job command's (complete / fail / throwError, Raft or direct)
+/// write and reports whether it became durable (#3189). `Err` carries the
+/// retryable `503` body to answer with: a write the journal writer never
+/// acknowledged must never be answered as a success. Every REST job-command
+/// arm goes through this one helper — the stream path holds the same rule via
+/// `falcon::job_command_reply` — so the arms cannot drift back to the
+/// fail-open `Commit::wait` (which resolves when the writer vanishes unacked).
+async fn await_job_command_durable(commit: Commit) -> Result<(), models::ProblemDetail> {
+    if commit.wait_durable().await {
+        Ok(())
+    } else {
+        Err(rejection(
+            ProblemKind::Unavailable,
+            crate::falcon::JOB_COMMAND_NOT_DURABLE.to_string(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod await_job_command_durable_tests {
+    use tokio::sync::oneshot;
+
+    use super::{Commit, await_job_command_durable};
+
+    #[tokio::test]
+    async fn acked_or_ready_write_is_durable() {
+        let (tx, rx) = oneshot::channel();
+        tx.send(()).unwrap();
+        assert!(
+            await_job_command_durable(Commit::from_ack(rx))
+                .await
+                .is_ok()
+        );
+        assert!(await_job_command_durable(Commit::ready()).await.is_ok());
+    }
+
+    /// #3189 defect class: a vanished writer or a write that never reached it
+    /// must yield the retryable 503 body, never a success.
+    #[tokio::test]
+    async fn unacknowledged_write_is_a_503() {
+        let (tx, rx) = oneshot::channel::<()>();
+        drop(tx);
+        for commit in [Commit::from_ack(rx), Commit::failed()] {
+            let problem = await_job_command_durable(commit).await.unwrap_err();
+            assert_eq!(problem.status, 503);
+            assert_eq!(problem.detail, crate::falcon::JOB_COMMAND_NOT_DURABLE);
+        }
+    }
+
+    /// Structural guard: no REST job-command handler (complete / fail /
+    /// throwError, on either the Raft or the direct path) may gate its success
+    /// reply on the fail-open `Commit::wait`.
+    #[test]
+    fn rest_job_command_handlers_never_use_fail_open_wait() {
+        let src = include_str!("main.rs");
+        // The needles are assembled with `concat!` so this test's own source
+        // never contains them verbatim: `find` must hit the real declaration
+        // (indented inside the impl block), not a literal in this array.
+        let names = [
+            concat!("\n    async fn complete_", "job_impl("),
+            concat!("\n    async fn fail_", "job_impl("),
+            concat!("\n    async fn throw_", "job_error_impl("),
+        ];
+        for name in names {
+            assert_eq!(
+                src.matches(name).count(),
+                1,
+                "{name} must be declared exactly once"
+            );
+            let start = src.find(name).unwrap();
+            let rest = &src[start + name.len()..];
+            let end = rest.find("\n    async fn ").unwrap();
+            let body = &rest[..end];
+            let wait = concat!("commit", ".wait()");
+            assert!(
+                !body.contains(wait),
+                "{name} uses the fail-open Commit::wait"
+            );
+            assert!(
+                body.contains("await_job_command_durable(commit)"),
+                "{name} must gate its reply on await_job_command_durable"
+            );
+        }
+    }
+}
+
 fn rejection(kind: ProblemKind, detail: String) -> models::ProblemDetail {
     problem(kind.title(), kind.status(), detail)
 }
@@ -10116,7 +10202,10 @@ impl ServerImpl {
                     .await
                 {
                     Ok((events, commit)) => {
-                        commit.wait().await;
+                        // A success reply must imply a journaled event (#3189).
+                        if let Err(problem) = await_job_command_durable(commit).await {
+                            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem));
+                        }
                         let metadata = metadata.filter(|_| settles_a_job(&events));
                         if settles_a_job(&events) {
                             self.note_job_completion("rest");
@@ -10188,10 +10277,13 @@ impl ServerImpl {
                         now_millis(),
                     );
                 }
-                // REST API: await fsync before replying (synchronous durability).
-                // Contrast with falcon::pipeline_job_command, which replies
-                // immediately and awaits fsync in a detached task for throughput.
-                commit.wait().await;
+                // REST API: await durability before replying. A `204` must imply
+                // a journaled event (#3189): a write whose writer vanished
+                // unacknowledged is a retryable 503, never a success. (The
+                // stream path, `falcon::job_command_reply`, holds the same rule.)
+                if let Err(problem) = await_job_command_durable(commit).await {
+                    return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem));
+                }
                 // Completing a job may advance the token into an off-partition
                 // message catch: route the resulting subscription open/correlate.
                 // The completion request carries no `operationReference` in the
@@ -10365,7 +10457,10 @@ impl ServerImpl {
                     .await
                 {
                     Ok((events, commit)) => {
-                        commit.wait().await;
+                        // A success reply must imply a journaled event (#3189).
+                        if let Err(problem) = await_job_command_durable(commit).await {
+                            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem));
+                        }
                         let metadata = metadata.filter(|_| settles_a_job(&events));
                         if settles_a_job(&events) {
                             self.note_job_completion("rest");
@@ -10442,7 +10537,10 @@ impl ServerImpl {
                         now_millis(),
                     );
                 }
-                commit.wait().await;
+                // A success reply must imply a journaled event (#3189).
+                if let Err(problem) = await_job_command_durable(commit).await {
+                    return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem));
+                }
                 // Failing with retries left returns the job to the activatable
                 // pool, so wake any long-pollers — again once a `retryBackOff`
                 // has elapsed (#933).
@@ -10558,7 +10656,10 @@ impl ServerImpl {
                     .await
                 {
                     Ok((events, commit)) => {
-                        commit.wait().await;
+                        // A success reply must imply a journaled event (#3189).
+                        if let Err(problem) = await_job_command_durable(commit).await {
+                            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem));
+                        }
                         let metadata = metadata.filter(|_| settles_a_job(&events));
                         if settles_a_job(&events) {
                             self.note_job_completion("rest");
@@ -10627,7 +10728,10 @@ impl ServerImpl {
         let error_meta = engine_meta.unwrap_or((None, None));
         match result {
             Ok((events, commit)) => {
-                commit.wait().await;
+                // A success reply must imply a journaled event (#3189).
+                if let Err(problem) = await_job_command_durable(commit).await {
+                    return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem));
+                }
                 // Job-statistics (epic #903 / #907): a thrown BPMN business error,
                 // feeding `/v2/jobs/statistics/errors`, attributed to the worker
                 // that held the job (captured before the command dropped it). An
@@ -14962,7 +15066,7 @@ impl ServerImpl {
     }
 
     /// Like [`Self::spawn_routing_if_needed`] but for a source write that is NOT
-    /// yet durable (the pipelined non-Raft stream path acks before fsync):
+    /// yet durable (the pipelined non-Raft stream path returns before fsync):
     /// routing is gated on the source commit becoming durable (#1582). Routed
     /// deliveries carry source-minted keys the peer durably dedups on, so
     /// forwarding before the source persisted could let a peer record a close
@@ -31731,16 +31835,17 @@ impl ServerImpl {
     /// The caller (`falcon::pipeline_job_command`) awaits the commit in a
     /// detached task off the connection's read path, so multiple completions from
     /// many connections can be in flight at once, letting the journal's group-commit
-    /// coalesce their fsyncs into larger batches. This **ack-before-fsync pipelining**
+    /// coalesce their fsyncs into larger batches. This **pipelined group commit**
     /// delivers ~4× higher throughput (measured: 2280 vs 572 writes/s) on fsync-bound
     /// disks.
     ///
     /// Journal arrival order is still correct (frame order) because the engine actor
     /// round-trip below is awaited inline by the reader loop before returning the
-    /// commit handle. If the server crashes after replying `200` but before the fsync
-    /// (~5ms window), the job re-activates on restart (lock expires), preserving
-    /// at-least-once semantics. See README.md "Stream durability: ack-before-fsync
-    /// pipelining" and `falcon::pipeline_job_command` for full rationale.
+    /// commit handle. The `200` is sent only after the write is durable
+    /// (`falcon::job_command_reply`, #3189); a crash before that leaves the worker
+    /// without a reply and the job re-activates on restart (lock expires),
+    /// preserving at-least-once semantics. See README.md "Stream durability:
+    /// pipelined group commit" and `falcon::pipeline_job_command`.
     #[cfg(test)]
     pub(crate) async fn complete_job_for_stream(
         &self,
@@ -31798,7 +31903,7 @@ impl ServerImpl {
         Self::map_job_events(result)
     }
 
-    /// Routes the cross-partition follow-ups of a pipelined (ack-before-fsync)
+    /// Routes the cross-partition follow-ups of a pipelined (group-commit)
     /// non-Raft stream job command only once its source write is durable
     /// (#1582), handing back the commit the pipelined caller still awaits. See
     /// [`Self::route_after_durable`].
@@ -35395,7 +35500,7 @@ fn wire_variables(
 }
 
 /// Whether a forwarded by-key command's peer status counts as success. The
-/// job-lifecycle handlers reply `200` (ack-before-fsync pipeline) and the other
+/// job-lifecycle handlers reply `200` (pipelined group commit) and the other
 /// by-key handlers reply `204`; both mean the command applied.
 fn is_ok_status(status: u16) -> bool {
     status == 200 || status == 204

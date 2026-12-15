@@ -832,17 +832,17 @@ scales with concurrent sockets:
 | `NANOBPMN_FALCON_MAX_SUBSCRIPTIONS=<n>` | Per-connection cap on distinct job-type subscriptions (default `256`); a further `subscribe` gets `429`. |
 | `NANOBPMN_FALCON_MAX_AWAITS=<n>` | Per-connection cap on in-flight `awaitInstance` / `awaitCompletion` waits (default `1024`); a further wait gets `429`. |
 
-**Stream durability: ack-before-fsync pipelining.** To maximize throughput, job
+**Stream durability: pipelined group commit.** To maximize throughput, job
 lifecycle commands (`completeJob` / `failJob` / `throwError`) use **pipelined
-commits**: the server applies the command to the engine (establishing order),
-then **replies `200` immediately** while fsync completes asynchronously (~5 ms
-later). This batches many connections' completions into one group-commit fsync,
+commits**: the server applies the command to the engine (establishing order) and
+frees the connection's read loop at once, while a detached task awaits the
+command's durability point and only then replies `200`. Many connections'
+completions are therefore in flight together and share one group-commit fsync,
 measured at **4× higher throughput** (2280 vs 572 writes/s) than awaiting fsync
-inline. The trade-off: a crash in the ~5 ms window re-activates the job after
-restart (its lock expires) — preserving **at-least-once** semantics (handlers must
-be idempotent, the standard BPMN worker contract). The REST API
-`/jobs/{key}/completion` endpoint still awaits fsync before replying; only the
-Falcon pipelines.
+inline on the read loop. A success reply always implies a journaled event: a
+write the journal writer never acknowledged is answered with a retryable `503`
+(#3189). The REST job commands (`/jobs/{key}/completion`, `/failure` and
+`/error`, on both the direct and the Raft path) hold the same rule.
 
 See [`docs/falcon-design.md`](docs/falcon-design.md) for the full
 design rationale,
