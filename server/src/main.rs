@@ -17413,8 +17413,6 @@ impl ServerImpl {
         ))
     }
 
-    /// Every open wait state in the read model whose type `wants` accepts —
-    /// the single collector behind `searchElementInstanceWaitStates` and
     /// `listSecrets` (#3206): every secret name the configured store holds,
     /// as `camunda.secrets.<name>` references. No configured store has no
     /// secrets, so it lists none.
@@ -17434,7 +17432,11 @@ impl ServerImpl {
         )
     }
 
-    /// `getProcessInstanceWaitStateStatistics` (#3206).
+    /// Every open wait state in the read model whose type `wants` accepts —
+    /// the single collector behind `searchElementInstanceWaitStates` and
+    /// `getProcessInstanceWaitStateStatistics` (#3206). It scans every job,
+    /// subscription, user task and timer across all instances; callers that
+    /// need one instance filter the result (see that endpoint's note).
     fn collect_wait_states(
         &self,
         wants: &dyn Fn(models::WaitStateTypeEnum) -> bool,
@@ -17646,6 +17648,10 @@ impl ServerImpl {
                 ),
             )));
         };
+        // Cost note: `collect_wait_states` scans all open waits (O(all
+        // waits)) and this filters to one instance. The read model has no
+        // per-instance wait index yet; per-instance polling of this endpoint
+        // pays that full scan each request.
         let states = self.collect_wait_states(&|_| true);
         let items = wait_state_statistics(
             states
@@ -18114,58 +18120,59 @@ impl ServerImpl {
 
         let mut matched: Vec<&readstore::DecisionInstanceRow> = rows
             .iter()
-            .filter(|row| {
-                filter.is_none_or(|f| {
+            .filter(|row| match filter {
+                None => true,
+                Some(f) => {
                     query::match_decision_evaluation_instance_key(
-            &f.decision_evaluation_instance_key,
-            &row.eval_instance_key,
-        ) && query::match_decision_instance_state(&f.state, &row.state)
-            && f.evaluation_failure.as_ref().is_none_or(|want| {
-                row.evaluation_failure.as_deref() == Some(want.as_str())
-            })
-            && f.decision_definition_id
-                .as_ref()
-                .is_none_or(|want| want == &row.decision_id)
-            && f.decision_definition_name
-                .as_ref()
-                .is_none_or(|want| want == &row.decision_name)
-            && f.decision_definition_version
-                .is_none_or(|want| want == row.version)
-            && f.decision_definition_type
-                .as_ref()
-                .is_none_or(|want| want.to_string() == row.decision_type)
-            && f.tenant_id
-                .as_ref()
-                .is_none_or(|want| want == &row.tenant_id)
-            && f.decision_evaluation_key
-                .as_ref()
-                .is_none_or(|want| want.0 == row.decision_evaluation_key.to_string())
-            && f.process_definition_key
-                .as_ref()
-                .is_none_or(|want| want.0 == row.process_definition_key)
-            && f.process_instance_key
-                .as_ref()
-                .is_none_or(|want| want.0 == row.instance_key.to_string())
-            && query::match_decision_definition_key(
-                &f.decision_definition_key,
-                &row.decision_key.to_string(),
-            )
-            && query::match_element_instance_key(
-                &f.element_instance_key,
-                &row.element_instance_key.to_string(),
-            )
-            && query::match_decision_definition_key(
-                &f.root_decision_definition_key,
-                &row.root_decision_key.to_string(),
-            )
-            && query::match_decision_requirements_key(
-                &f.decision_requirements_key,
-                &row.decision_requirements_key.to_string(),
-            )
-            // The business id snapshotted at evaluation (a standalone
-            // evaluation has none, so it matches as an absent value).
-            && query::match_string_opt(&f.business_id, row.business_id.as_deref())
-                })
+                        &f.decision_evaluation_instance_key,
+                        &row.eval_instance_key,
+                    ) && query::match_decision_instance_state(&f.state, &row.state)
+                        && f.evaluation_failure.as_ref().is_none_or(|want| {
+                            row.evaluation_failure.as_deref() == Some(want.as_str())
+                        })
+                        && f.decision_definition_id
+                            .as_ref()
+                            .is_none_or(|want| want == &row.decision_id)
+                        && f.decision_definition_name
+                            .as_ref()
+                            .is_none_or(|want| want == &row.decision_name)
+                        && f.decision_definition_version
+                            .is_none_or(|want| want == row.version)
+                        && f.decision_definition_type
+                            .as_ref()
+                            .is_none_or(|want| want.to_string() == row.decision_type)
+                        && f.tenant_id
+                            .as_ref()
+                            .is_none_or(|want| want == &row.tenant_id)
+                        && f.decision_evaluation_key
+                            .as_ref()
+                            .is_none_or(|want| want.0 == row.decision_evaluation_key.to_string())
+                        && f.process_definition_key
+                            .as_ref()
+                            .is_none_or(|want| want.0 == row.process_definition_key)
+                        && f.process_instance_key
+                            .as_ref()
+                            .is_none_or(|want| want.0 == row.instance_key.to_string())
+                        && query::match_decision_definition_key(
+                            &f.decision_definition_key,
+                            &row.decision_key.to_string(),
+                        )
+                        && query::match_element_instance_key(
+                            &f.element_instance_key,
+                            &row.element_instance_key.to_string(),
+                        )
+                        && query::match_decision_definition_key(
+                            &f.root_decision_definition_key,
+                            &row.root_decision_key.to_string(),
+                        )
+                        && query::match_decision_requirements_key(
+                            &f.decision_requirements_key,
+                            &row.decision_requirements_key.to_string(),
+                        )
+                        // The business id snapshotted at evaluation (a standalone
+                        // evaluation has none, so it matches as an absent value).
+                        && query::match_string_opt(&f.business_id, row.business_id.as_deref())
+                }
             })
             .collect();
 
