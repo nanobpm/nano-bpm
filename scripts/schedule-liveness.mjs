@@ -51,13 +51,18 @@ export function parseCron(expr) {
   // POSIX: when both day fields are restricted, either may match.
   const domStar = parts[2] === "*";
   const dowStar = parts[4] === "*";
-  return (d) => {
-    if (!min.has(d.getUTCMinutes()) || !hour.has(d.getUTCHours()) || !mon.has(d.getUTCMonth() + 1)) return false;
+  const dayMatch = (d) => {
+    if (!mon.has(d.getUTCMonth() + 1)) return false;
     const a = dom.has(d.getUTCDate());
     const b = dow.has(d.getUTCDay());
     if (domStar || dowStar) return a && b;
     return a || b;
   };
+  const matcher = (d) => min.has(d.getUTCMinutes()) && hour.has(d.getUTCHours()) && dayMatch(d);
+  // Day-granular view for cronPeriodMs: the sorted minutes-of-day it fires at.
+  matcher.dayMatch = dayMatch;
+  matcher.minutesOfDay = [...hour].flatMap((h) => [...min].map((m) => h * 60 + m)).sort((x, y) => x - y);
+  return matcher;
 }
 
 /**
@@ -71,15 +76,25 @@ export function cronPeriodMs(exprs) {
   const matchers = exprs.map(parseCron);
   const start = Date.UTC(2027, 0, 1);
   const minute = 60_000;
-  const span = Math.round((Date.UTC(2036, 0, 1) - start) / minute);
-  const fires = [];
-  for (let i = 0; i < span; i++) {
-    const d = new Date(start + i * minute);
-    if (matchers.some((m) => m(d))) fires.push(i);
-  }
-  if (fires.length < 2) return Infinity;
+  const days = Math.round((Date.UTC(2036, 0, 1) - start) / 86_400_000);
+  // Iterate days, not minutes (~3.3k steps instead of ~4.7M): the minute and
+  // hour fields are day-independent, so each matching day contributes the
+  // union of its matchers' minutes-of-day.
+  let prev = null;
   let gap = 0;
-  for (let i = 1; i < fires.length; i++) gap = Math.max(gap, fires[i] - fires[i - 1]);
+  let count = 0;
+  for (let day = 0; day < days; day++) {
+    const d = new Date(start + day * 86_400_000);
+    const mins = new Set();
+    for (const m of matchers) if (m.dayMatch(d)) for (const x of m.minutesOfDay) mins.add(x);
+    for (const x of [...mins].sort((a, b) => a - b)) {
+      const t = day * 1440 + x;
+      if (prev !== null) gap = Math.max(gap, t - prev);
+      prev = t;
+      count++;
+    }
+  }
+  if (count < 2) return Infinity;
   return gap * minute;
 }
 
