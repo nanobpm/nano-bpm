@@ -10,6 +10,9 @@ import {
   e2eSubjectDirs,
   rustPathDepDirs,
   playwrightTestDirs,
+  __setTypescriptModuleForTest,
+  MISSING_SCRIPTS_DEPS,
+  MissingScriptsDepsError,
   parseCargoDeps,
   harnessSource,
   changeSource,
@@ -2003,4 +2006,19 @@ test("fatal Cargo errors without a `could not compile` summary are real reds (#3
   ]);
   const v = runVerdicts(log, [{ name: "tests::t", framework: "nextest" }], () => ({ intermittent: true, reason: "suspect" }));
   assert.ok(v.filter((x) => !x.c.intermittent).length >= 5);
+});
+
+test("a missing parser module fails loudly with the npm ci hint, not an uncertain classification (#3248)", () => {
+  __setTypescriptModuleForTest("@typescript/definitely-not-installed-3248");
+  try {
+    const cfg = `import { defineConfig } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e" });`;
+    assert.throws(() => playwrightTestDirs(cfg), (e) => e instanceof MissingScriptsDepsError && e.message.includes(MISSING_SCRIPTS_DEPS));
+    assert.throws(
+      () => failSafe(() => playwrightTestDirs(cfg))({}),
+      (e) => e instanceof MissingScriptsDepsError && e.message.includes("cd scripts && npm ci"),
+    );
+  } finally {
+    __setTypescriptModuleForTest(null);
+  }
+  assert.deepEqual(playwrightTestDirs(`import { defineConfig } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e" });`), ["./e2e"]);
 });
