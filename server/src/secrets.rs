@@ -109,6 +109,8 @@ pub(crate) trait SecretStore: Send + Sync {
     fn store_id(&self) -> &str;
     /// The secret's plaintext, or `None` when it does not exist.
     fn get(&self, name: &str) -> Option<String>;
+    /// Every secret name the store holds, sorted (`GET /v2/secrets`, #3206).
+    fn names(&self) -> Vec<String>;
 }
 
 /// The ADR 0027 §5 env-pointer secret store.
@@ -139,6 +141,17 @@ impl SecretStore for EnvSecretStore {
 
     fn get(&self, name: &str) -> Option<String> {
         std::env::var(format!("{}{name}", self.prefix)).ok()
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::env::vars_os()
+            .filter_map(|(k, _)| k.into_string().ok())
+            .filter_map(|k| k.strip_prefix(self.prefix.as_str()).map(str::to_string))
+            .filter(|n| !n.is_empty())
+            .collect();
+        names.sort();
+        names.dedup();
+        names
     }
 }
 
@@ -266,6 +279,10 @@ impl SecretStore for MapSecretStore {
 
     fn get(&self, name: &str) -> Option<String> {
         self.0.get(name).cloned()
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.0.keys().cloned().collect()
     }
 }
 

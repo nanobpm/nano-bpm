@@ -498,6 +498,14 @@ impl ReadModel {
             .unwrap_or_default()
     }
 
+    /// The distinct `(source, target)` element-id pairs of the sequence flows
+    /// one process instance took (#3206), routed to its owning shard.
+    pub fn sequence_flows_taken(&self, instance_key: Key) -> Vec<(String, String)> {
+        self.shard_for(instance_key)
+            .map(|s| s.sequence_flows_taken(instance_key))
+            .unwrap_or_default()
+    }
+
     /// The `Active` element instances for one process instance, routed to the
     /// instance's owning shard and selected by the `instance_key` index.
     pub fn active_element_instances(&self, instance_key: Key) -> Vec<ElementInstanceRow> {

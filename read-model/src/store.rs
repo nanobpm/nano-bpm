@@ -41,7 +41,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 38;
+const SCHEMA_VERSION: i64 = 39;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -166,7 +166,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -8719370218222052071;
+const SCHEMA_FINGERPRINT: i64 = -6975751825007997705;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -224,6 +224,7 @@ const PROCESS_INSTANCE_HISTORY_TABLES: &[(&str, &str)] = &[
     ("correlated_message_subscriptions", "instance_key"),
     ("paced_message_correlations", "instance_key"),
     ("message_correlation_definitions", "instance_key"),
+    ("sequence_flows_taken", "instance_key"),
     ("agent_history", "process_instance_key"),
     ("agent_instances", "process_instance_key"),
     ("audit_logs", "process_instance_key"),
@@ -622,6 +623,16 @@ CREATE TABLE message_correlation_definitions (
     PRIMARY KEY (message_key, subscription_key)
 );
 CREATE INDEX idx_message_correlation_definitions_instance ON message_correlation_definitions(instance_key);
+-- Sequence flows an instance took (#3206), projected from `SequenceFlowTaken`
+-- as `(source, target)` element ids; `getProcessInstanceSequenceFlows`
+-- resolves the flow ids from the definition XML. One row per distinct flow
+-- (a loop taking a flow twice keeps one), so replay is idempotent.
+CREATE TABLE sequence_flows_taken (
+    instance_key      INTEGER NOT NULL,
+    source_element_id TEXT NOT NULL,
+    target_element_id TEXT NOT NULL,
+    PRIMARY KEY (instance_key, source_element_id, target_element_id)
+);
 CREATE TABLE forms (
     form_key      INTEGER PRIMARY KEY,
     form_id       TEXT NOT NULL,
@@ -6915,6 +6926,24 @@ impl ReadStore {
         rows.filter_map(Result::ok).collect()
     }
 
+    /// The distinct `(source, target)` element-id pairs of the sequence flows
+    /// instance `instance_key` took (#3206), in `(source, target)` order.
+    pub fn sequence_flows_taken(&self, instance_key: Key) -> Vec<(String, String)> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT source_element_id, target_element_id FROM sequence_flows_taken \
+                 WHERE instance_key = ?1 ORDER BY source_element_id, target_element_id",
+            )
+            .or_corrupt("prepare sequence_flows_taken");
+        let rows = stmt
+            .query_map(params![instance_key as i64], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .or_corrupt("query sequence_flows_taken");
+        rows.filter_map(Result::ok).collect()
+    }
+
     /// All decision-instance rows in this shard.
     pub fn decision_instances(&self) -> Vec<DecisionInstanceRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -12295,6 +12324,18 @@ fn project_event(
             )?;
         }
 
+        Event::SequenceFlowTaken {
+            instance_key,
+            from,
+            to,
+        } => {
+            // `getProcessInstanceSequenceFlows` (#3206): the distinct flows taken.
+            tx.cexecute(
+                "INSERT OR IGNORE INTO sequence_flows_taken \
+                 (instance_key, source_element_id, target_element_id) VALUES (?1, ?2, ?3)",
+                params![*instance_key as i64, from, to],
+            )?;
+        }
         Event::IncidentResolved {
             incident_key,
             instance_key,
@@ -13052,7 +13093,6 @@ fn project_event(
         // cluster variables; it is never projected (and carries secrets).
         | Event::IdentityChanged { .. }
         | Event::ScopedCompensationCleared { .. }
-        | Event::SequenceFlowTaken { .. }
         | Event::SignalBroadcast { .. }
         | Event::StartInstanceDispatched { .. }
         // Engine-internal chunked fan-out bookkeeping (#2578); each chunk's
@@ -28611,6 +28651,39 @@ mod history_deletion_tests {
             .iter()
             .map(|(t, c)| rows(store, t, c, key))
             .sum()
+    }
+
+    /// #3206: `SequenceFlowTaken` projects the distinct `(source, target)`
+    /// flows an instance took; a loop or a replay of the same flow keeps one
+    /// row, and other instances' flows stay separate.
+    #[test]
+    fn sequence_flow_taken_projects_distinct_flows_per_instance() {
+        let store = ReadStore::open(None).unwrap();
+        let flow = |instance_key, from: &str, to: &str| Event::SequenceFlowTaken {
+            instance_key,
+            from: from.to_string(),
+            to: to.to_string(),
+        };
+        store
+            .export(&[
+                &flow(1, "start", "task"),
+                &flow(1, "task", "end"),
+                &flow(1, "start", "task"),
+                &flow(2, "start", "other"),
+            ])
+            .unwrap();
+        assert_eq!(
+            store.sequence_flows_taken(1),
+            vec![
+                ("start".to_string(), "task".to_string()),
+                ("task".to_string(), "end".to_string()),
+            ]
+        );
+        assert_eq!(
+            store.sequence_flows_taken(2),
+            vec![("start".to_string(), "other".to_string())]
+        );
+        assert!(store.sequence_flows_taken(3).is_empty());
     }
 
     /// Defect-class guard (#1948): every instance-scoped table in [`SCHEMA`]
