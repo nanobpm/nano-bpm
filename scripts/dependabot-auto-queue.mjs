@@ -10,7 +10,7 @@
 // Usage: node scripts/dependabot-auto-queue.mjs <pr.json>
 //   <pr.json> is `gh pr view N --json author,baseRefName,isDraft,mergeable,
 //   headRefOid,statusCheckRollup,comments`; env QUEUE_BOT is the App slug
-//   that posts queue comments. Prints `queue`, `rerun <run-id>...`
+//   that posts queue comments. Prints `queue`, `rerun <job-id>...`
 //   or `skip: <reason>`
 //   on stdout and always exits 0 on a well-formed input.
 import { readFileSync } from "node:fs";
@@ -53,6 +53,7 @@ function checkState(entry) {
     name: entry.name,
     workflow: entry.workflowName ?? "",
     run: runIdOf(entry.detailsUrl),
+    job: jobIdOf(entry.detailsUrl),
     done,
     conclusion: done ? String(entry.conclusion ?? "").toLowerCase() : undefined,
     startedAt,
@@ -66,6 +67,15 @@ const PASSING = new Set(["success", "skipped", "neutral"]);
 // (`.../actions/runs/<run>/job/<job>`); null when it is not an Actions job.
 export function runIdOf(detailsUrl) {
   const m = /\/actions\/runs\/(\d+)(?:\/|$)/.exec(String(detailsUrl ?? ""));
+  return m ? BigInt(m[1]) : null;
+}
+
+// The Actions job id of a CheckRun, from its detailsUrl; null when absent.
+// Reruns target these job ids (#3193), never a whole run's `--failed` set:
+// that would also re-run genuinely failed (non-required) jobs, which is the
+// CI re-run-on-fail AGENTS.md forbids.
+export function jobIdOf(detailsUrl) {
+  const m = /\/actions\/runs\/\d+\/job\/(\d+)(?:[/?#]|$)/.exec(String(detailsUrl ?? ""));
   return m ? BigInt(m[1]) : null;
 }
 
@@ -274,16 +284,16 @@ export function decide(pr, requiredChecks, queueBot, { gate } = {}) {
   const cancelled = checks.filter((c) => c.done && c.conclusion === "cancelled");
   if (cancelled.length) {
     const names = cancelled.map((c) => c.name).join(", ");
-    const runs = [...new Set(cancelled.map((c) => c.run).filter((r) => r != null))];
+    const jobs = [...new Set(cancelled.map((c) => c.job).filter((j) => j != null))];
     const reruns = (pr.comments ?? []).filter(
       (c) => byBot(c.author?.login) && String(c.body ?? "").includes(rerunMarkerFor(pr.headRefOid)),
     ).length;
-    if (reruns >= MAX_RERUNS_PER_SHA || cancelled.some((c) => c.run == null))
+    if (reruns >= MAX_RERUNS_PER_SHA || cancelled.some((c) => c.run == null || c.job == null))
       return skip(
         `cancelled: ${names}; ${reruns ? `already re-run ${reruns} time(s) for ${pr.headRefOid}` : "not an Actions run"}` +
           ` — re-run it by hand (gh run rerun --failed) or investigate why it was cancelled`,
       );
-    return { queue: false, rerun: runs, reason: `cancelled: ${names}; re-running run(s) ${runs.join(", ")} once` };
+    return { queue: false, rerun: jobs, reason: `cancelled: ${names}; re-running job(s) ${jobs.join(", ")} once` };
   }
 
   for (const { name, acceptedConclusions } of requiredChecks) {
@@ -295,8 +305,8 @@ export function decide(pr, requiredChecks, queueBot, { gate } = {}) {
   return { queue: true, reason: "all required checks green" };
 }
 
-export function rerunComment(sha, runs) {
-  return `Re-running cancelled required checks (workflow run(s) ${runs.join(", ")}) once for this head; nothing else re-runs a cancelled check.\n\n${rerunMarkerFor(sha)}\n`;
+export function rerunComment(sha, jobs) {
+  return `Re-running cancelled required checks (job(s) ${jobs.join(", ")}) once for this head; nothing else re-runs a cancelled check.\n\n${rerunMarkerFor(sha)}\n`;
 }
 
 export function queueComment(sha) {
@@ -307,7 +317,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const pr = JSON.parse(readFileSync(process.argv[2], "utf8"));
   const agents = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
   const { queue, reason, rerun } = decide(pr, readRequiredChecks(agents), process.env.QUEUE_BOT);
-  // `rerun <id> <id>...` asks the caller to re-run those runs' failed/cancelled
+  // `rerun <job-id>...` asks the caller to re-run exactly those cancelled
   // jobs and record rerunComment() (#3193).
   console.log(queue ? "queue" : rerun ? `rerun ${rerun.join(" ")}` : `skip: ${reason}`);
 }

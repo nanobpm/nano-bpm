@@ -510,10 +510,11 @@ test("guard: the queue marker never decides alone — current state decides (#31
 
 // #3193: only the required checks (AGENTS.md merge-protocol, shared with branch
 // protection and Mergify) gate, and a cancelled required check is re-run once.
+const jobOf = (run, name) => BigInt(`${run}0${name.length}`);
 const ci = (name, conclusion, run = 7, status = "COMPLETED") => ({
   __typename: "CheckRun", workflowName: "CI", name, status, conclusion,
   startedAt: "2026-01-01T00:00:00Z",
-  detailsUrl: `https://github.com/o/r/actions/runs/${run}/job/1`,
+  detailsUrl: `https://github.com/o/r/actions/runs/${run}/job/${run}0${name.length}`,
 });
 
 test("#3193: a failed non-required check (cache warming) does not hold the queue", () => {
@@ -548,7 +549,7 @@ test("#3193: a cancelled-not-superseded required check is re-run once, not skipp
   pr.statusCheckRollup[0] = ci(required[0].name, "CANCELLED", 42);
   const d = decide(pr, required, BOT);
   assert.equal(d.queue, false);
-  assert.deepEqual(d.rerun, [42n]);
+  assert.deepEqual(d.rerun, [jobOf(42, required[0].name)]);
 });
 
 test("#3193: a required check cancelled again after the re-run is held with an actionable reason", () => {
@@ -566,19 +567,24 @@ test("#3193: a re-run marker for an older head or by another author does not use
   pr.statusCheckRollup[0] = ci(required[0].name, "CANCELLED", 42);
   pr.comments.push({ author: { login: `${BOT}[bot]` }, body: rerunComment("old", [1n]) },
     { author: { login: "mallory" }, body: rerunComment(SHA, [42n]) });
-  assert.deepEqual(decide(pr, required, BOT).rerun, [42n]);
+  assert.deepEqual(decide(pr, required, BOT).rerun, [jobOf(42, required[0].name)]);
 });
 
 test("#3193: the queue job re-runs the cancelled runs and records the re-run marker", () => {
   const wf = readFileSync(new URL("../.github/workflows/dependabot-auto-queue.yml", import.meta.url), "utf8");
-  assert.match(wf, /gh run rerun "\$run" -R "\$REPO" --failed/);
+  assert.match(wf, /gh run rerun --job "\$job" -R "\$REPO"/);
+  // Never `--failed`: it would also retry genuinely failed jobs (no CI
+  // re-run-on-fail, AGENTS.md).
+  assert.doesNotMatch(wf, /gh run rerun[^\n]*--failed/);
   assert.match(wf, /m\.rerunComment\(/);
   // workflow_call from the sweep grants only contents: read; a job-level
   // actions: write would fail the called workflow at startup.
   assert.doesNotMatch(wf, /actions: write/);
-  // A refused rerun skips that PR (no marker), it does not abort the loop.
-  assert.match(wf, /if ! gh run rerun "\$run"/);
-  assert.match(wf, /\[ "\$rerun_ok" = 1 \] \|\| continue/);
+  // A refused rerun does not abort the loop, and accepted reruns are still
+  // recorded (partial success consumes the head's allowance).
+  assert.match(wf, /if gh run rerun --job "\$job"[^\n]*; then\n\s*accepted="\$accepted \$job"/);
+  assert.match(wf, /\[ -n "\$accepted" \] \|\| continue/);
+  assert.match(wf, /m\.rerunComment\([^\n]*\n[^\n]*\$accepted > body\.md/);
 });
 
 test("#3193: several required checks cancelled in the same run are re-run together", () => {
@@ -587,5 +593,21 @@ test("#3193: several required checks cancelled in the same run are re-run togeth
   pr.statusCheckRollup[1] = ci(required[1].name, "CANCELLED", 7);
   const d = decide(pr, required, BOT);
   assert.equal(d.queue, false);
-  assert.deepEqual(d.rerun, [7n]);
+  assert.deepEqual(d.rerun, [jobOf(7, required[0].name), jobOf(7, required[1].name)]);
+});
+
+test("#3193: a cancelled required check beside a failed non-required job re-runs only the cancelled job", () => {
+  const pr = green();
+  pr.statusCheckRollup[0] = ci(required[0].name, "CANCELLED", 7);
+  pr.statusCheckRollup.push(ci("dap-adapter", "FAILURE", 7));
+  const d = decide(pr, required, BOT);
+  assert.deepEqual(d.rerun, [jobOf(7, required[0].name)]);
+});
+
+test("#3193: a cancelled check without a job id is held, not re-run", () => {
+  const pr = green();
+  pr.statusCheckRollup[0] = { ...ci(required[0].name, "CANCELLED", 7), detailsUrl: "https://github.com/o/r/actions/runs/7" };
+  const d = decide(pr, required, BOT);
+  assert.equal(d.rerun, undefined);
+  assert.equal(d.queue, false);
 });
