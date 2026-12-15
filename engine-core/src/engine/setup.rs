@@ -687,6 +687,18 @@ impl Engine {
         self.state.resource_deletion_fence_used
     }
 
+    /// The refusal of a new instance of `key` held back by its deletion: a
+    /// definition still draining (#3209) is refused for good (409, its
+    /// deletion is decided), one fenced by an undecided attempt (#2279)
+    /// retryably.
+    pub(crate) fn creation_refusal(&self, key: Key) -> super::EngineError {
+        if self.state.draining_resource_deletions.contains_key(&key) {
+            super::EngineError::ResourceDeletionDraining { resource_key: key }
+        } else {
+            super::EngineError::ResourceDeletionInProgress { resource_key: key }
+        }
+    }
+
     /// Whether this partition has EVER drained a resource deletion (#3209).
     /// One-way (latched by `ResourceDeletionDraining`) and survives snapshot
     /// recovery, so the server re-derives the `resource-deletion-drain-v1`

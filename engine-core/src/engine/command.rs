@@ -717,9 +717,7 @@ impl Engine {
                 // A definition fenced by an in-flight deletion admits no new
                 // instance on this partition (#2279): retryable.
                 if self.state.creation_blocked_by_deletion(&resolved_key) {
-                    return Err(EngineError::ResourceDeletionInProgress {
-                        resource_key: resolved_key,
-                    });
+                    return Err(self.creation_refusal(resolved_key));
                 }
                 // A by-key request may carry an empty `process_id`; use the
                 // resolved definition's id so the event and indices are coherent.
@@ -3190,9 +3188,7 @@ impl Engine {
                             });
                         }
                         if self.state.creation_blocked_by_deletion(&p.key) {
-                            return Err(EngineError::ResourceDeletionInProgress {
-                                resource_key: p.key,
-                            });
+                            return Err(self.creation_refusal(p.key));
                         }
                         vec![(p.key, p.definition.clone())]
                     }
@@ -3221,9 +3217,7 @@ impl Engine {
                             && matches!(&e.kind, ElementKind::ConditionalStartEvent { condition }
                                 if conditional_start_holds(condition, &variables))
                     }) {
-                        return Err(EngineError::ResourceDeletionInProgress {
-                            resource_key: *definition_key,
-                        });
+                        return Err(self.creation_refusal(*definition_key));
                     }
                 }
                 // Every fenced candidate passed the pre-check, so none of its
@@ -3940,7 +3934,7 @@ impl Engine {
                         .draining_resource_deletions
                         .contains_key(&resource_key)
                 {
-                    return Err(EngineError::ResourceDeletionInProgress { resource_key });
+                    return Err(EngineError::ResourceDeletionDraining { resource_key });
                 }
                 let held = self.state.deletion_fence_held_attempt(resource_key);
                 let released = self.state.deletion_fence_released_attempt(resource_key);
@@ -4032,7 +4026,7 @@ impl Engine {
                     .draining_resource_deletions
                     .contains_key(&resource_key)
                 {
-                    return Err(EngineError::ResourceDeletionInProgress { resource_key });
+                    return Err(EngineError::ResourceDeletionDraining { resource_key });
                 }
                 // Gather: classify the key and count the definition's live
                 // instances resident on this partition.
@@ -4359,9 +4353,7 @@ impl Engine {
                     .state
                     .creation_blocked_by_deletion(&target_process_definition_key)
                 {
-                    return Err(EngineError::ResourceDeletionInProgress {
-                        resource_key: target_process_definition_key,
-                    });
+                    return Err(self.creation_refusal(target_process_definition_key));
                 }
 
                 // The instance's current definition is the source of truth for its

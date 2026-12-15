@@ -7097,7 +7097,7 @@ enum InstallRoute {
 /// (503) or any server-side failure moves on, but a definitive client
 /// rejection is the leader's answer and must not be masked by a later
 /// candidate's 503. Shared by every candidate loop — the per-partition
-/// resource-deletion copy (#2279 review: the 409 fence on live instances)
+/// resource-deletion copy (#3209: the 409 of a copy still draining)
 /// and the deployment install (#2471: a staged unit over the byte cap is a
 /// 400, a superseded `Commit` a 409; masked as a 503, the reconciler retried
 /// the refused batch forever).
@@ -21421,9 +21421,11 @@ impl ServerImpl {
 
     /// `POST /v2/resources/{resourceKey}/deletion` (`deleteResource`, #1954):
     /// deletes a deployed process definition, decision requirements
-    /// definition, form or generic resource with Camunda 8.8 semantics — a
-    /// process definition with live (`ACTIVE` or `SUSPENDED`) instances
-    /// anywhere in the cluster is rejected 409, never drained. With
+    /// definition, form or generic resource with Camunda 8.10 semantics — a
+    /// process definition with live (`ACTIVE` or `SUSPENDED`) instances is
+    /// accepted (200) and drained (#3209): each partition refuses new
+    /// instances at once and removes the definition when its last instance
+    /// ends. With
     /// `deleteHistory: true` on a process definition, a
     /// `DELETE_PROCESS_INSTANCE` batch then deletes the history of its ENDED
     /// instances through the shared batch seam and
@@ -21479,34 +21481,10 @@ impl ServerImpl {
         if let Err(e) = self.resource_deletion_cluster_ready(delete_history).await {
             return Ok(fail(e));
         }
-        // Fast-path preflight over the read model: a definition with live
-        // instances anywhere is rejected 409 before any partition is fenced.
-        // The live set is the engine's own (`LIVE_FOR_DELETION`), so the
-        // checks cannot drift. The read model is not synchronized with creates
-        // on other partitions, so this is NOT the guard: the authoritative
-        // check is the cross-partition start fence the owner installs on every
-        // other partition before deciding (#2279, see
-        // `Self::fence_resource_deletion`), plus the deciding command's own
-        // check on the deploy partition.
-        let mut live = 0usize;
-        for from in ProcessInstanceState::LIVE_FOR_DELETION {
-            match self
-                .cluster_definition_instance_keys(&[resource_key], from)
-                .await
-            {
-                Ok(keys) => live = live.saturating_add(keys.len()),
-                Err(e) => return Ok(fail(e)),
-            }
-        }
-        if live > 0 {
-            return Ok(fail((
-                409,
-                format!(
-                    "Expected to delete resource with key '{resource_key}', but there are \
-                     {live} running instances of it"
-                ),
-            )));
-        }
+        // #3209 (Camunda 8.10): live instances no longer reject (no 409
+        // preflight). The owner fences every partition and the deciding
+        // command drains each partition that still runs instances: it
+        // refuses new ones and finalizes once its last one ends.
         // Read-model barrier (#2395): the history batch below enumerates the
         // ended instances from the read model, so an instance whose end is
         // committed but not yet projected (a paused or lagging exporter) would

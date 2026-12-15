@@ -2367,14 +2367,18 @@ async fn delete_history_intent_is_gated_on_peer_support_and_recovered() {
         replication_factor: 2,
     };
     use nano_falcon_protocol::cluster_join::{
-        FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_FENCE as FF,
+        FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_DRAIN as FD,
+        FEATURE_RESOURCE_DELETION_FENCE as FF,
     };
-    // Peers on the #2279 binary: they decode `ResourceDeleted` and the
-    // fence, but drop the `deleteHistory` intent. Only the new gate can
-    // refuse here — the pre-existing deletion/fence check passes.
+    // Peers that decode `ResourceDeleted`, the fence and the drain, but
+    // drop the `deleteHistory` intent. Only the new gate can refuse here —
+    // the pre-existing deletion/fence/drain check passes.
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
-        server.peers.seed_link_with_features(node, &[F, FF]).await;
+        server
+            .peers
+            .seed_link_with_features(node, &[F, FF, FD])
+            .await;
     }
     assert!(
         server.resource_deletion_cluster_ready(false).await.is_ok(),
@@ -2397,7 +2401,7 @@ async fn delete_history_intent_is_gated_on_peer_support_and_recovered() {
     for node in [1, 2] {
         server
             .peers
-            .seed_link_with_features(node, &[F, FF, H])
+            .seed_link_with_features(node, &[F, FF, FD, H])
             .await;
     }
     assert!(server.resource_deletion_cluster_ready(true).await.is_ok());
@@ -2420,6 +2424,62 @@ async fn delete_history_intent_is_gated_on_peer_support_and_recovered() {
     assert!(!server.peers.requires_feature(H), "precondition");
     let _transport = server.raft_transport_for_start().await;
     assert!(server.peers.requires_feature(H));
+}
+
+/// #3209: a peer that cannot drain rejects a deletion with live instances
+/// (409) and never decodes the drain record, so the owner refuses every
+/// deletion (503) unless each peer advertises the drain; a recovered drain
+/// re-derives the sticky requirement before Raft start.
+#[tokio::test]
+async fn resource_deletion_drain_is_gated_on_peer_support_and_recovered() {
+    use nano_falcon_protocol::cluster_join::{
+        FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_DRAIN as FD,
+        FEATURE_RESOURCE_DELETION_FENCE as FF,
+    };
+    let topology = || cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+    };
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    for node in [1, 2] {
+        server.peers.seed_link_with_features(node, &[F, FF]).await;
+    }
+    let err = server
+        .resource_deletion_cluster_ready(false)
+        .await
+        .expect_err("a deletion against non-draining peers must be refused");
+    assert_eq!(err.0, 503, "{err:?}");
+    assert!(!server.peers.requires_feature(FD));
+    for node in [1, 2] {
+        server
+            .peers
+            .seed_link_with_features(node, &[F, FF, FD])
+            .await;
+    }
+    assert!(server.resource_deletion_cluster_ready(false).await.is_ok());
+
+    let journal = Journal::in_memory_from_events(
+        0,
+        vec![Event::ResourceDeletionDraining {
+            partition: 0,
+            resource_key: 7,
+            kind: nanobpmn_engine_core::DeletedResourceKind::Process,
+            delete_history: false,
+        }],
+    );
+    assert!(
+        journal.engine().resource_deletion_drain_ever_used(),
+        "precondition"
+    );
+    let server = build_server_in_memory(vec![journal], topology());
+    assert!(!server.peers.requires_feature(FD), "precondition");
+    let _transport = server.raft_transport_for_start().await;
+    assert!(server.peers.requires_feature(FD));
 }
 
 /// #1954 review: a node recovering persisted resource-deletion tombstones

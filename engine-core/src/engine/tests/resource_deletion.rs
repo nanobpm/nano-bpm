@@ -135,12 +135,12 @@ fn live_instances_drain_the_deletion_until_they_end() {
     assert!(engine.state().process_by_key(v1).is_some());
     assert_eq!(
         create(&mut engine, Some(v1)).unwrap_err(),
-        EngineError::ResourceDeletionInProgress { resource_key: v1 }
+        EngineError::ResourceDeletionDraining { resource_key: v1 }
     );
     // A second deletion is not decided twice.
     assert_eq!(
         delete(&mut engine, v1).unwrap_err(),
-        EngineError::ResourceDeletionInProgress { resource_key: v1 }
+        EngineError::ResourceDeletionDraining { resource_key: v1 }
     );
     engine
         .apply_command(Command::ResumeInstance { instance_key: pi })
@@ -1120,7 +1120,7 @@ fn aborted_attempt_refuses_its_deciding_entry_and_a_new_attempt_proceeds() {
     // Draining: a further begin opens no new attempt.
     assert_eq!(
         engine.apply_command(begin.clone()).unwrap_err(),
-        EngineError::ResourceDeletionInProgress { resource_key: v1 }
+        EngineError::ResourceDeletionDraining { resource_key: v1 }
     );
     engine
         .apply_command(Command::CancelInstance {
