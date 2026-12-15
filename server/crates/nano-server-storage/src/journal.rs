@@ -5318,7 +5318,7 @@ impl Journal {
             ),
             None => {
                 self.spill_scans = self.spill_scans.saturating_add(1);
-                let resident = self.engine.resident_spillable_count();
+                let resident = self.engine.spill_candidate_count();
                 let (target, skip) = spill_backstop_plan(cap, resident);
                 // #3188: lets a perf rerun see the backstop's scan cadence
                 // (`RUST_LOG=nano_server_storage::journal=debug`).
@@ -5424,7 +5424,7 @@ impl Journal {
     /// instances were shed. Shared by the per-command cap check and the adaptive
     /// RAM-pressure sweep so the two triggers never diverge on *how* they shed.
     fn shed_variables(&mut self, target: usize) -> usize {
-        let resident = self.engine.resident_spillable_count();
+        let resident = self.engine.spill_candidate_count();
         self.shed_variables_from(resident, target, Key::MIN).0
     }
 
@@ -5448,7 +5448,7 @@ impl Journal {
         let over = resident - target;
         let mut shed = 0;
         let mut next_from = from;
-        for key in self.engine.spillable_instances_from(from, over) {
+        for key in self.engine.spill_candidates_from(from, over) {
             next_from = key.saturating_add(1);
             if let Some(vars) = self.engine.spill_variables(key) {
                 let ok = if let Some(vstore) = varstore.as_ref() {
@@ -5560,7 +5560,7 @@ impl Journal {
         let deadline = std::time::Instant::now() + SPILL_TICK_BUDGET;
         let mut total = 0usize;
         loop {
-            let resident_candidates = self.engine.resident_spillable_count();
+            let resident_candidates = self.engine.spill_candidate_count();
             if resident_candidates == 0 {
                 break;
             }

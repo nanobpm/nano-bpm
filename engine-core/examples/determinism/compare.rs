@@ -1457,6 +1457,9 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/agent.rs"),
     include_str!("../../src/dmn/model.rs"),
     include_str!("../../src/engine/resource_deletion.rs"),
+    // `SpillIndex::tokens` (#3214); not serialized, listed so the map-field
+    // coverage guard stays a superset.
+    include_str!("../../src/engine/spill_index.rs"),
 ];
 
 /// The map field names (`name: BTreeMap<K, _>`, also `HashMap`/`IndexMap`,

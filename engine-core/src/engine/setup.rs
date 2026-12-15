@@ -60,6 +60,7 @@ impl Engine {
         );
         Self {
             state: State::new(),
+            spill_index: Default::default(),
             partition_id,
             next_local: 0,
             num_partitions: 1,
@@ -191,6 +192,8 @@ impl Engine {
     /// bounded-ledger entry out from under a live job).
     #[cfg(test)]
     pub(crate) fn state_mut(&mut self) -> &mut State {
+        // Arbitrary direct mutation: the spill index cannot attribute it.
+        self.spill_index.invalidate();
         &mut self.state
     }
 
@@ -748,6 +751,7 @@ impl Engine {
         }
         Self {
             state,
+            spill_index: Default::default(),
             partition_id,
             next_local,
             num_partitions: 1,
