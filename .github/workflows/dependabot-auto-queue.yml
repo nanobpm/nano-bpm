@@ -77,7 +77,8 @@ on:
   # workflow_run workflow, GitHub never fired it (#3179), while every
   # scheduled workflow without workflow_run ran.
   # scripts/schedule-liveness.test.mjs keeps workflow_run off every
-  # scheduled workflow.
+  # scheduled workflow. The cron proved unreliable too (15h+ lag), so the
+  # caller also fires on every push to main; `push` takes the sweep path.
   workflow_call:
   workflow_dispatch:
 
@@ -89,6 +90,7 @@ jobs:
     name: queue green Dependabot PR
     if: >-
       github.event_name == 'schedule' ||
+      github.event_name == 'push' ||
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'workflow_run' &&
       github.event.workflow_run.event == 'pull_request' &&
