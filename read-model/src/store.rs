@@ -6404,7 +6404,7 @@ impl ReadStore {
         let conn =
             Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mut stmt = conn.prepare(&format!(
-            "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM correlated_message_subscriptions"
+            "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM correlated_message_subscriptions ORDER BY rowid"
         ))?;
         let rows = stmt.query_map([], map_correlated_message_subscription)?;
         rows.collect()
@@ -6692,7 +6692,7 @@ impl ReadStore {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM correlated_message_subscriptions"
+                "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM correlated_message_subscriptions ORDER BY rowid"
             ))
             .or_corrupt("prepare correlated_message_subscriptions");
         let rows = stmt
@@ -16601,6 +16601,28 @@ mod definition_xml_tests {
         assert_eq!(corr[0].correlation_time_ms, 1234);
         drop(store);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// #3229: correlations of one subscription come back in durable journal
+    /// (insert) order, not key order, so the latest one is the last row even
+    /// when a later message has a smaller key and the same batch timestamp.
+    #[test]
+    fn correlated_message_subscriptions_preserve_insert_order() {
+        let store = ReadStore::open(None).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+                 instance_key, element_instance_key, element_id, message_name, correlation_key, \
+                 correlation_time_ms, partition_id, business_id) VALUES \
+                 (90, 7, 1, 2, 'old', 'm', 'c', 5, 1, NULL), \
+                 (10, 7, 1, 2, 'new', 'm', 'c', 5, 1, NULL);",
+            )
+            .unwrap();
+        }
+        let corr = store.correlated_message_subscriptions();
+        let order: Vec<_> = corr.iter().map(|r| r.element_id.as_str()).collect();
+        assert_eq!(order, ["old", "new"]);
     }
 
     #[test]

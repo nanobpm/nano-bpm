@@ -18596,7 +18596,7 @@ impl ServerImpl {
 
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
         let rows: Vec<(u64, String, Option<u64>)> = self
-            .matched_message_subscriptions(filter)
+            .matched_message_subscriptions(filter, SubscriptionHistory::Exclude)
             .into_iter()
             // Only open subscriptions are active; a settled `CORRELATED` row
             // (#3211) is history.
@@ -18683,13 +18683,14 @@ impl ServerImpl {
             if row.element_instance_key == 0 || open_keys.contains(&row.subscription_key) {
                 continue;
             }
-            let newer = latest.get(&row.subscription_key).is_none_or(|kept| {
-                (row.correlation_time_ms, row.message_key)
-                    > (kept.correlation_time_ms, kept.message_key)
-            });
-            if newer {
-                latest.insert(row.subscription_key, row);
-            }
+            // Rows arrive in durable journal (projection) order: every
+            // correlation of one subscription is projected on that
+            // subscription's shard, and each shard returns its rows in insert
+            // order (`ORDER BY rowid`). So the last row seen is the latest
+            // correlation. Timestamps cannot order them (a projected batch
+            // shares one), nor can message keys (they encode the minting
+            // partition, not correlation order).
+            latest.insert(row.subscription_key, row);
         }
         latest
             .into_values()
@@ -18736,6 +18737,7 @@ impl ServerImpl {
     fn matched_message_subscriptions(
         &self,
         filter: Option<&models::MessageSubscriptionFilter>,
+        history: SubscriptionHistory,
     ) -> Vec<MsgSubEntry> {
         let subs = self.store.message_subscriptions();
         let start_subs = self.store.message_start_subscriptions();
@@ -18782,11 +18784,24 @@ impl ServerImpl {
                 })
             })
             .collect();
-        entries.extend(self.correlated_message_subscription_entries(
-            &entries,
-            &by_instance,
-            &definitions,
-        ));
+        // Derive the settled history only when it can reach the result: the
+        // caller wants it and the state filter admits `CORRELATED` (the same
+        // predicate the row filter below applies, so skipping is exact). The
+        // history scan reads every correlation and definition snapshot.
+        let wants_history = history == SubscriptionHistory::Include
+            && filter.is_none_or(|f| {
+                query::match_message_subscription_state(
+                    &f.message_subscription_state,
+                    &models::MessageSubscriptionStateEnum::Correlated.to_string(),
+                )
+            });
+        if wants_history {
+            entries.extend(self.correlated_message_subscription_entries(
+                &entries,
+                &by_instance,
+                &definitions,
+            ));
+        }
 
         // Definition-scoped message start event subscriptions (#1499). The
         // subscription key is the read model's canonical derived key
@@ -18898,7 +18913,7 @@ impl ServerImpl {
 
         let type_str = msg_sub_type_str;
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let mut matched = self.matched_message_subscriptions(filter);
+        let mut matched = self.matched_message_subscriptions(filter, SubscriptionHistory::Include);
 
         let sort = query::sort_keys(
             body.as_ref().and_then(|q| q.sort.as_ref()),
@@ -42957,6 +42972,15 @@ mod identity_stamp_kernel_tests {
             Err(503)
         );
     }
+}
+
+/// Whether [`ServerImpl::matched_message_subscriptions`] derives the settled
+/// (`CORRELATED`) subscriptions from the correlation history (#3211).
+/// Active-only callers (statistics) exclude it to skip the history scan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubscriptionHistory {
+    Include,
+    Exclude,
 }
 
 /// One message subscription row as seen by the message-subscription reads.
