@@ -1882,14 +1882,11 @@ test("classify: PR 2887's app change ties the agent-session-scrubber spec, not i
   // spec was never intermittent. Replays that PR's changed files, with the
   // real console Playwright config read through the parser.
   const repoFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/agent-session-scrubber.spec.ts", "process-explorer/package.json"];
-  const read = (p) =>
-    p === "console/package.json"
-      ? JSON.stringify({ dependencies: { "@nanobpm/process-explorer": "file:../process-explorer" } })
-      : p === "console/playwright.config.ts"
-        ? readFileSync(new URL("../console/playwright.config.ts", import.meta.url), "utf8")
-        : null;
+  // The checked-in config AND manifest (not stubs), so an edit to either
+  // that drops the process-explorer tie fails here (#2892).
+  const read = (p) => (p === "console/package.json" || p === "console/playwright.config.ts" ? readFileSync(join(root, p), "utf8") : null);
   const subjectDirs = e2eSubjectDirs("console/e2e/agent-session-scrubber.spec.ts", repoFiles, read);
-  assert.deepEqual(subjectDirs, ["console", "process-explorer"]);
+  assert.ok(subjectDirs.includes("console") && subjectDirs.includes("process-explorer"), String(subjectDirs));
   const changed = ["console/e2e/fixtures.ts", "console/src/lib/explorerSource.ts", "process-explorer/src/Explorer.tsx", "process-explorer/src/dataSource.tsx", "server/src/resource_deletion_tests.rs"];
   for (const name of [
     "badge opens the session; the playhead steps through the turn log",
@@ -1951,4 +1948,31 @@ test("fail-safe: an unresolved Playwright config keeps an e2e failure a real red
     assert.equal(c.intermittent, false, cfg);
     assert.match(c.reason, /cannot determine/, cfg);
   }
+});
+
+test("classify: the real console e2e setup ties agent-session-scrubber.spec.ts to PR 2887's change (#2891)", () => {
+  // The misfiling behind #2891: PR 2887 (feat/issue-2875) added Explorer
+  // process/version selectors whose `/console/api/process-definitions(-versions)`
+  // reads hit the `{}` e2e catch-all, so the Explorer view crashed and every
+  // agent-session-scrubber spec failed at setup, deterministically, until commit
+  // 2d81cf8e stubbed them. The watcher filed it as intermittent because the
+  // change touched neither the spec nor a same-named subject. Resolved against
+  // the REAL repository manifest and Playwright config (not fixtures), so a
+  // drift in either that unties console specs from their app fails here.
+  const spec = "console/e2e/agent-session-scrubber.spec.ts";
+  const t = {
+    name: "agent-session-scrubber.spec.ts > agent session scrubber › live at turn: a parked playhead stays put while turns arrive",
+    framework: "junit",
+    file: "agent-session-scrubber.spec.ts",
+  };
+  const repoFiles = [spec, "console/package.json", "console/playwright.config.ts", "process-explorer/package.json"];
+  const read = (p) => readFileSync(join(root, p), "utf8");
+  const subjectDirs = e2eSubjectDirs(spec, repoFiles, read);
+  assert.ok(subjectDirs.includes("console"), `subjectDirs: ${JSON.stringify(subjectDirs)}`);
+  assert.ok(subjectDirs.includes("process-explorer"), `subjectDirs: ${JSON.stringify(subjectDirs)}`);
+  const ctx = { repoFiles, subjectDirs };
+  for (const changed of [["console/src/lib/explorerSource.ts"], ["process-explorer/src/Explorer.tsx"], ["console/e2e/fixtures.ts"]]) {
+    assert.equal(classify(t, changed, ctx).intermittent, false, changed[0]);
+  }
+  assert.equal(classify(t, ["website/src/index.ts"], ctx).intermittent, true);
 });

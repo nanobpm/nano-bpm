@@ -9,9 +9,11 @@
 # 1. `queue` (on CI / Dependency audit completion): queues a Dependabot PR by posting
 #    `@mergifyio queue` once it is green. The decision is
 #    scripts/dependabot-auto-queue.mjs: author dependabot[bot], base main, not
-#    draft, mergeable, no failing or pending check, and every required check
+#    draft, mergeable, no failing or pending required check, and every required check
 #    from the AGENTS.md merge-protocol in an accepted conclusion. A hidden
-#    per-head-SHA marker in the comment prevents double-queueing. The queue
+#    per-head-SHA marker in the comment prevents double-queueing. Only the
+#    required checks gate (#3193); a required check whose latest run was
+#    cancelled (not superseded) has its run re-run once per head SHA. The queue
 #    still rebases the PR on `main` and the `merge_protections` gate applies.
 #
 #    The same job also runs hourly (dependabot-auto-queue-sweep.yml calls this
@@ -159,6 +161,35 @@ jobs:
               node -e 'import("./scripts/dependabot-auto-queue.mjs").then(m => process.stdout.write(m.queueComment(process.argv[1])))' \
                 "$(jq -r .headRefOid pr.json)" > body.md
               gh pr comment "$pr" -R "$REPO" --body-file body.md
+            elif [ "${decision%% *}" = "rerun" ]; then
+              # A required check whose latest run was cancelled and nothing
+              # superseded it (#3193): re-run exactly those cancelled JOBS
+              # (never `--failed`, which would also retry genuinely failed
+              # jobs) ONCE per head, recorded by a marker comment that
+              # decide() counts. Uses the App token (no job-level grant:
+              # workflow_call callers grant only contents: read).
+              jobs=${decision#rerun }
+              # decide() names at most one job per workflow run (GitHub refuses
+              # a second job rerun while the run's new attempt is queued); the
+              # run's other cancelled jobs follow on a later sweep.
+              # Reserve BEFORE requesting: the marker comment is posted first,
+              # so an accepted rerun can never go unrecorded (a failed post
+              # after GitHub accepted it would let a later cancellation bypass
+              # the one-rerun bound). No reservation, no rerun. A refused rerun
+              # (e.g. a sibling job id from a stale attempt — "only jobs from
+              # the current attempt can be re-run") keeps its reservation, so
+              # the next sweep holds the check with hand-rerun guidance instead
+              # of retrying an ineligible job forever (fail closed).
+              # shellcheck disable=SC2086 # jobs is a space-separated id list
+              node scripts/dependabot-auto-queue.mjs pr.json --rerun-comment $jobs > body.md
+              if ! gh pr comment "$pr" -R "$REPO" --body-file body.md; then
+                echo "::warning::PR #$pr: could not record the rerun reservation; not re-running (the next sweep retries)"
+                continue
+              fi
+              for job in $jobs; do
+                gh run rerun --job "$job" -R "$REPO" ||
+                  echo "::warning::PR #$pr: gh run rerun --job $job was refused; its one rerun is spent, the next sweep holds it for a hand rerun"
+              done
             fi
           done
 
