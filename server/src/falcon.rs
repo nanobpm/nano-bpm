@@ -51,6 +51,7 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc;
 
 use crate::ServerImpl;
+use crate::journal::Commit;
 use crate::settles_a_job;
 
 /// Per-connection submission-credit window (creates the client may have in flight
@@ -3339,8 +3340,9 @@ async fn handle_client_frame(
 ///
 /// 1. The engine actor has already applied the command and written to the journal,
 ///    establishing the correct ordering (the reader awaits that actor round-trip).
-/// 2. **We return the `Commit` handle without awaiting it** — fsync happens later.
-/// 3. A detached task awaits the fsync, then replies `200` and wakes job pollers.
+/// 2. **We return the `Commit` handle without awaiting it on the read loop.**
+/// 3. A detached task awaits the commit's durability point, then replies `200`
+///    and wakes job pollers.
 ///
 /// ## Why: group-commit efficiency
 ///
@@ -3350,13 +3352,13 @@ async fn handle_client_frame(
 /// single biggest throughput lever on fsync-latency-bound disks. Measured: ~4×
 /// higher throughput (2280 vs 572 writes/s) than awaiting fsync inline.
 ///
-/// ## Durability trade-off (ack-before-fsync)
+/// ## Durability: the `200` follows the durable write (#3189)
 ///
-/// The `200` reply is sent **before** fsync completes (~5ms window). If the server
-/// crashes in that window, the completion is lost from disk and the job re-activates
-/// after restart (lock expires). This **preserves at-least-once semantics** —
-/// handlers must already be idempotent (standard BPMN worker contract) — and the
-/// durability window is negligible vs typical job lock timeouts (30–60s).
+/// The pipelining is between *commands*, not between a command and its reply:
+/// the `200` is sent only once this command's write reached the journal's
+/// durability point ([`Commit::wait_durable`]). A write whose writer went away
+/// without acknowledging it is answered `503` (retryable), never `200`, so a
+/// success reply always implies a journaled event. See [`job_command_reply`].
 ///
 /// ## Safety
 ///
@@ -3364,11 +3366,8 @@ async fn handle_client_frame(
 /// - **Correlation:** Replies are tagged with `corr`, so relaxed reply ordering is safe.
 /// - **Error path:** Apply-time errors (job not found, not active) carry no commit
 ///   and are replied inline (synchronous failure, no durability concern).
-/// - **REST API:** The `/jobs/{key}/completion` REST endpoint still awaits fsync
-///   before replying; only the Falcon protocol pipelines.
 ///
-/// Analogous to Kafka `acks=1` or RabbitMQ async confirms. See README.md "Stream
-/// durability: ack-before-fsync pipelining" for full rationale.
+/// See README.md "Stream durability: pipelined group commit".
 fn pipeline_job_command(
     server: &ServerImpl,
     conn: &Arc<Connection>,
@@ -3387,13 +3386,9 @@ fn pipeline_job_command(
             let server = server.clone();
             let conn = conn.clone();
             nano_server_raft::caller::spawn(async move {
-                commit.wait().await;
+                let (status, body) = job_command_reply(commit).await;
                 server.signal_jobs_available();
-                conn.send(ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: None,
-                });
+                conn.send(ServerFrame::CommandResult { corr, status, body });
             });
         }
         Err((status, message)) => {
@@ -3403,6 +3398,28 @@ fn pipeline_job_command(
                 body: Some(Value::String(message)),
             });
         }
+    }
+}
+
+/// Detail of the `503` a pipelined job command gets when its write never became
+/// durable (#3189).
+pub(crate) const JOB_COMMAND_NOT_DURABLE: &str =
+    "The command was applied but its journal write was not confirmed durable; retry it.";
+
+/// The `CommandResult` status and body for an applied job-lifecycle command,
+/// once its write settles (#3189). `200` only when the write reached the
+/// journal's durability point; a write whose writer vanished unacknowledged is a
+/// retryable `503`, so a success reply always implies a journaled event (an
+/// at-least-once retry of an applied command is answered by the idempotent
+/// settlement replay, #1181).
+pub(crate) async fn job_command_reply(commit: Commit) -> (u16, Option<Value>) {
+    if commit.wait_durable().await {
+        (200, None)
+    } else {
+        (
+            503,
+            Some(Value::String(JOB_COMMAND_NOT_DURABLE.to_string())),
+        )
     }
 }
 
@@ -7827,5 +7844,38 @@ mod subscription_caller_tests {
             shutdown: Notify::new(),
         });
         (conn, rx)
+    }
+}
+
+/// #3189: a pipelined job command's `200` must imply a durable journal write.
+#[cfg(test)]
+mod job_command_reply_tests {
+    use serde_json::Value;
+    use tokio::sync::oneshot;
+
+    use super::{JOB_COMMAND_NOT_DURABLE, job_command_reply};
+    use crate::journal::Commit;
+
+    #[tokio::test]
+    async fn acked_write_replies_200() {
+        let (tx, rx) = oneshot::channel();
+        tx.send(()).unwrap();
+        assert_eq!(job_command_reply(Commit::from_ack(rx)).await, (200, None));
+        assert_eq!(job_command_reply(Commit::ready()).await, (200, None));
+    }
+
+    /// The defect class: `Commit::wait` resolves when the writer vanishes
+    /// unacked, so a reply gated on it would answer `200` for a write that is
+    /// not in the journal. The reply must be a retryable `503` instead.
+    #[tokio::test]
+    async fn unacknowledged_write_never_replies_200() {
+        let (tx, rx) = oneshot::channel::<()>();
+        drop(tx);
+        let expected = (
+            503,
+            Some(Value::String(JOB_COMMAND_NOT_DURABLE.to_string())),
+        );
+        assert_eq!(job_command_reply(Commit::from_ack(rx)).await, expected);
+        assert_eq!(job_command_reply(Commit::failed()).await, expected);
     }
 }

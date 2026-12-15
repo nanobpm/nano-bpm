@@ -10188,10 +10188,16 @@ impl ServerImpl {
                         now_millis(),
                     );
                 }
-                // REST API: await fsync before replying (synchronous durability).
-                // Contrast with falcon::pipeline_job_command, which replies
-                // immediately and awaits fsync in a detached task for throughput.
-                commit.wait().await;
+                // REST API: await durability before replying. A `204` must imply
+                // a journaled event (#3189): a write whose writer vanished
+                // unacknowledged is a retryable 503, never a success. (The
+                // stream path, `falcon::job_command_reply`, holds the same rule.)
+                if !commit.wait_durable().await {
+                    return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                        ProblemKind::Unavailable,
+                        crate::falcon::JOB_COMMAND_NOT_DURABLE.to_string(),
+                    )));
+                }
                 // Completing a job may advance the token into an off-partition
                 // message catch: route the resulting subscription open/correlate.
                 // The completion request carries no `operationReference` in the
@@ -14962,7 +14968,7 @@ impl ServerImpl {
     }
 
     /// Like [`Self::spawn_routing_if_needed`] but for a source write that is NOT
-    /// yet durable (the pipelined non-Raft stream path acks before fsync):
+    /// yet durable (the pipelined non-Raft stream path returns before fsync):
     /// routing is gated on the source commit becoming durable (#1582). Routed
     /// deliveries carry source-minted keys the peer durably dedups on, so
     /// forwarding before the source persisted could let a peer record a close
@@ -31731,16 +31737,17 @@ impl ServerImpl {
     /// The caller (`falcon::pipeline_job_command`) awaits the commit in a
     /// detached task off the connection's read path, so multiple completions from
     /// many connections can be in flight at once, letting the journal's group-commit
-    /// coalesce their fsyncs into larger batches. This **ack-before-fsync pipelining**
+    /// coalesce their fsyncs into larger batches. This **pipelined group commit**
     /// delivers ~4× higher throughput (measured: 2280 vs 572 writes/s) on fsync-bound
     /// disks.
     ///
     /// Journal arrival order is still correct (frame order) because the engine actor
     /// round-trip below is awaited inline by the reader loop before returning the
-    /// commit handle. If the server crashes after replying `200` but before the fsync
-    /// (~5ms window), the job re-activates on restart (lock expires), preserving
-    /// at-least-once semantics. See README.md "Stream durability: ack-before-fsync
-    /// pipelining" and `falcon::pipeline_job_command` for full rationale.
+    /// commit handle. The `200` is sent only after the write is durable
+    /// (`falcon::job_command_reply`, #3189); a crash before that leaves the worker
+    /// without a reply and the job re-activates on restart (lock expires),
+    /// preserving at-least-once semantics. See README.md "Stream durability:
+    /// pipelined group commit" and `falcon::pipeline_job_command`.
     #[cfg(test)]
     pub(crate) async fn complete_job_for_stream(
         &self,
@@ -31798,7 +31805,7 @@ impl ServerImpl {
         Self::map_job_events(result)
     }
 
-    /// Routes the cross-partition follow-ups of a pipelined (ack-before-fsync)
+    /// Routes the cross-partition follow-ups of a pipelined (group-commit)
     /// non-Raft stream job command only once its source write is durable
     /// (#1582), handing back the commit the pipelined caller still awaits. See
     /// [`Self::route_after_durable`].
@@ -35395,7 +35402,7 @@ fn wire_variables(
 }
 
 /// Whether a forwarded by-key command's peer status counts as success. The
-/// job-lifecycle handlers reply `200` (ack-before-fsync pipeline) and the other
+/// job-lifecycle handlers reply `200` (pipelined group commit) and the other
 /// by-key handlers reply `204`; both mean the command applied.
 fn is_ok_status(status: u16) -> bool {
     status == 200 || status == 204
