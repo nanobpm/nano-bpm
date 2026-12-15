@@ -953,6 +953,17 @@ async fn non_default_tenant_is_rejected_when_multi_tenancy_is_disabled() {
             other => panic!("expected 400, got {other:?}"),
         }
     }
+    {
+        use apis::decision_definition::EvaluateDecisionResponse as Resp;
+        let body: models::DecisionEvaluationInstruction = serde_json::from_value(
+            serde_json::json!({"decisionDefinitionId": "d", "tenantId": "tenant-a"}),
+        )
+        .unwrap();
+        match srv.evaluate_decision_impl(&body).await.unwrap() {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => assert_mt_disabled(&p),
+            other => panic!("expected 400, got {other:?}"),
+        }
+    }
 }
 
 /// #3207: a multipart deployment naming a non-default `tenantId` is rejected

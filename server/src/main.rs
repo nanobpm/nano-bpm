@@ -24158,6 +24158,15 @@ impl ServerImpl {
                 b.tenant_id.clone(),
             ),
         };
+        if let Some(detail) = self
+            .reject_tenant_when_multi_tenancy_disabled(tenant_id.as_deref(), "Evaluate Decision")
+            .await
+        {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                detail,
+            )));
+        }
         let tenant_id = tenant_id.unwrap_or_else(|| "<default>".to_string());
         let variables = variables_map
             .as_ref()

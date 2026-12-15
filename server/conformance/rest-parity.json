@@ -231,6 +231,16 @@
       "compare": []
     },
     {
+      "name": "evaluate-decision-foreign-tenant",
+      "method": "POST",
+      "path": "/v2/decision-definitions/evaluation",
+      "contentType": "application/json",
+      "body": "{\"decisionDefinitionId\":\"d\",\"tenantId\":\"acme\"}",
+      "status": 400,
+      "instancesAfter": 0,
+      "compare": []
+    },
+    {
       "name": "deploy-json-content-type",
       "method": "POST",
       "path": "/v2/deployments",

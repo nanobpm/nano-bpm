@@ -1306,7 +1306,7 @@ fn path_captures_are_percent_decoded() {
 }
 
 /// #3207: with multi-tenancy disabled, a non-default tenant is rejected with
-/// the shared wording — on a deployment and on a signal broadcast.
+/// the shared wording — on a deployment, a signal broadcast and a decision evaluation.
 #[test]
 fn non_default_tenant_is_rejected_when_multi_tenancy_is_disabled() {
     let mut eng = TestEngine::new();
@@ -1327,6 +1327,18 @@ fn non_default_tenant_is_rejected_when_multi_tenancy_is_disabled() {
         "/v2/signals/broadcast",
         &headers.to_string(),
         r#"{"signalName":"go","tenantId":"acme"}"#,
+    );
+    assert_eq!(res.status, 400, "{}", res.body);
+    assert!(
+        res.body.contains("multi-tenancy is disabled"),
+        "{}",
+        res.body
+    );
+    let res = eng.handle_request(
+        "POST",
+        "/v2/decision-definitions/evaluation",
+        &headers.to_string(),
+        r#"{"decisionDefinitionId":"d","tenantId":"acme"}"#,
     );
     assert_eq!(res.status, 400, "{}", res.body);
     assert!(

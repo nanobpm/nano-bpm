@@ -1166,6 +1166,11 @@ impl TestEngine {
                 b.tenant_id.clone(),
             ),
         };
+        reject_foreign_tenant(
+            &self.engine.state().identity,
+            tenant_id.as_deref(),
+            "Evaluate Decision",
+        )?;
         let events = self.exec(Command::EvaluateDecision {
             decision,
             variables: variables(vars),
