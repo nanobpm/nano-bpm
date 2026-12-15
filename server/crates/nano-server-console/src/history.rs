@@ -288,13 +288,19 @@ pub(crate) async fn archived_instance_detail(
     let Some(dir) = lookup_dir(server.history_cold())? else {
         return Ok(None);
     };
-    // The archive is append-only: explicitly deleted history (#1948) stays in
-    // its segments, so the read model's deletion tombstone decides (#1783).
-    if instance_history_deleted(server.store(), key).map_err(|e| {
-        ArchiveLookupIncomplete(format!(
-            "deletion tombstone lookup for instance {key} failed: {e}"
-        ))
-    })? {
+    // A tombstoned key is authoritatively deleted (404) whatever the archive
+    // holds, so decide it before a cold read that may be unavailable (503).
+    // An unowned partition (`None`) is decided after the read (#2717).
+    if server
+        .store()
+        .try_is_instance_history_deleted(key)
+        .map_err(|e| {
+            ArchiveLookupIncomplete(format!(
+                "deletion tombstone lookup for instance {key} failed: {e}"
+            ))
+        })?
+        == Some(true)
+    {
         return Ok(None);
     }
     let store = server.store().clone();
@@ -317,6 +323,13 @@ pub(crate) async fn archived_instance_detail(
     let Some((decoded, at)) = lookup_verdict(found, &coverage)? else {
         return Ok(None);
     };
+    // The archive is append-only: explicitly deleted history (#1948) stays in
+    // its segments, so the read model's deletion tombstone decides (#1783).
+    if instance_history_deleted(server.store(), key, at.archived_at_ms)
+        .map_err(ArchiveLookupIncomplete)?
+    {
+        return Ok(None);
+    }
     let (row, variables, incidents) = decoded?;
     let mut instance = InstanceDto::from(&row);
     instance.archived = Some(ArchiveLocationDto::from(&at));
@@ -371,22 +384,44 @@ fn decode_archived(
     Ok((row, variables, incidents))
 }
 
-/// Whether `key`'s history was explicitly deleted (#1783). Every cold read
-/// path goes through this one check, so deleted history cannot reappear from
-/// the append-only archive on any of them.
+/// Whether the archived record of `key`, appended at `archived_at_ms`, is
+/// explicitly deleted history (#1783). Every cold read path goes through this
+/// one check, so deleted history cannot reappear from the append-only archive
+/// on any of them. `Err` when it cannot be decided: the tombstone lookup
+/// failed, or the record predates the store's deletion coverage (archived
+/// before a v31->v32 upgrade, whose earlier deletions left no tombstone,
+/// #2715) — callers report such a record as unavailable, never serve it.
 fn instance_history_deleted(
     store: &nano_server_storage::readstore::ReadModel,
     key: u64,
+    archived_at_ms: u64,
 ) -> Result<bool, String> {
     match store.try_is_instance_history_deleted(key) {
-        Ok(Some(deleted)) => Ok(deleted),
+        Ok(Some(true)) => return Ok(true),
+        Ok(Some(false)) => {}
         // Another node owns the key's partition: its tombstone is not here,
         // so "not deleted" cannot be claimed (#2717).
-        Ok(None) => Err(format!(
-            "instance {key}'s partition is not owned by this node; its deletion state is unknown"
-        )),
-        Err(e) => Err(e.to_string()),
+        Ok(None) => {
+            return Err(format!(
+                "instance {key}'s partition is not owned by this node; its deletion state is unknown"
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "deletion tombstone lookup for instance {key} failed: {e}"
+            ));
+        }
     }
+    let covered = store
+        .try_instance_history_deletion_covers(key, archived_at_ms)
+        .map_err(|e| format!("deletion coverage lookup for instance {key} failed: {e}"))?;
+    if !covered {
+        return Err(format!(
+            "instance {key} was archived before this read model recorded deletions \
+             (a v31->v32 upgrade); whether its history was deleted cannot be verified"
+        ));
+    }
+    Ok(false)
 }
 
 /// Where a get-by-key fallback reads: `Ok(None)` when no archive is
@@ -614,27 +649,29 @@ pub async fn instances_with_archive(
                 let owned = |p| store.owns_partition(p);
                 let mut coverage = history_cold::scan(&dir, &owned, b, |rec, at| {
                     match rec.process_instance_row() {
-                        Some(row) => match instance_history_deleted(&store, row.key) {
-                            // Deleted history (#1948) is not archive history.
-                            Ok(true) => {}
-                            // Unknown: never show it; count it as unreadable so
-                            // the notice reports the page as incomplete.
-                            Err(_) => undecodable += 1,
-                            Ok(false) => {
-                                if cold_row_matches(&row, state.as_deref(), has_incident)
-                                    && definition(&row)
-                                {
-                                    // Hot wins: the two overlap until pruning commits.
-                                    // A hot-held row is deferred, not dropped: pruning
-                                    // can delete it before the hot fetch below.
-                                    if store.process_instance(row.key).is_none() {
-                                        rows.push((row, at));
-                                    } else {
-                                        deferred.push((row, at));
+                        Some(row) => {
+                            match instance_history_deleted(&store, row.key, at.archived_at_ms) {
+                                // Deleted history (#1948) is not archive history.
+                                Ok(true) => {}
+                                // Unknown: never show it; count it as unreadable so
+                                // the notice reports the page as incomplete.
+                                Err(_) => undecodable += 1,
+                                Ok(false) => {
+                                    if cold_row_matches(&row, state.as_deref(), has_incident)
+                                        && definition(&row)
+                                    {
+                                        // Hot wins: the two overlap until pruning commits.
+                                        // A hot-held row is deferred, not dropped: pruning
+                                        // can delete it before the hot fetch below.
+                                        if store.process_instance(row.key).is_none() {
+                                            rows.push((row, at));
+                                        } else {
+                                            deferred.push((row, at));
+                                        }
                                     }
                                 }
                             }
-                        },
+                        }
                         None => undecodable += 1,
                     }
                     ControlFlow::Continue(())
@@ -671,7 +708,9 @@ pub async fn instances_with_archive(
     );
     // A deferred row's history may have been deleted after the scan: it then
     // left the hot store, but must not rejoin from the archive (#1783).
-    let (kept, unknown) = filter_deleted(back, |k| instance_history_deleted(store, k));
+    let (kept, unknown) = filter_deleted(back, |k, at| {
+        instance_history_deleted(store, k, at.archived_at_ms)
+    });
     cold.extend(kept);
     let mut notice = notice;
     if unknown > 0 {
@@ -734,12 +773,12 @@ pub async fn instances_with_archive(
 /// rather than silently under-report (#1783).
 fn filter_deleted<T, E>(
     rows: Vec<(ProcessInstanceRow, T)>,
-    mut deleted: impl FnMut(u64) -> Result<bool, E>,
+    mut deleted: impl FnMut(u64, &T) -> Result<bool, E>,
 ) -> (Vec<(ProcessInstanceRow, T)>, u64) {
     let mut kept = Vec::with_capacity(rows.len());
     let mut unknown = 0u64;
     for (row, at) in rows {
-        match deleted(row.key) {
+        match deleted(row.key, &at) {
             Ok(false) => kept.push((row, at)),
             Ok(true) => {}
             Err(_) => unknown = unknown.saturating_add(1),
@@ -1314,8 +1353,8 @@ mod tests {
         let owned = nanobpmn_engine_core::compose_key(1, 7);
         let foreign = nanobpmn_engine_core::compose_key(2, 7);
         assert_eq!(nanobpmn_engine_core::partition_of(foreign), 2);
-        assert_eq!(instance_history_deleted(&store, owned), Ok(false));
-        let err = instance_history_deleted(&store, foreign).unwrap_err();
+        assert_eq!(instance_history_deleted(&store, owned, u64::MAX), Ok(false));
+        let err = instance_history_deleted(&store, foreign, u64::MAX).unwrap_err();
         assert!(err.contains("not owned"), "{err}");
     }
 
@@ -1326,7 +1365,7 @@ mod tests {
             (row(2, ProcessInstanceState::Completed, false), ()),
             (row(3, ProcessInstanceState::Completed, false), ()),
         ];
-        let (kept, unknown) = filter_deleted(rows, |k| match k {
+        let (kept, unknown) = filter_deleted(rows, |k, _| match k {
             1 => Ok(false),
             2 => Ok(true),
             _ => Err("io"),

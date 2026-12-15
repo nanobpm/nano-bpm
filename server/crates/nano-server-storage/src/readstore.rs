@@ -433,6 +433,21 @@ impl ReadModel {
         self.slot_by_partition.contains_key(&pid)
     }
 
+    /// Routes [`ReadStore::try_instance_history_deletion_covers`] (#2715) to
+    /// `key`'s owning shard: whether that shard's tombstones cover a history
+    /// archive record of `key` appended at `archived_at_ms`. A key no local
+    /// shard owns has no tombstones here to be incomplete.
+    pub fn try_instance_history_deletion_covers(
+        &self,
+        key: Key,
+        archived_at_ms: u64,
+    ) -> rusqlite::Result<bool> {
+        match self.shard_for(key) {
+            Some(shard) => shard.try_instance_history_deletion_covers(archived_at_ms),
+            None => Ok(true),
+        }
+    }
+
     /// Fallible twin of [`Self::process_instance`]: routes to the key's owning
     /// shard and propagates a query error (e.g. a runtime `SQLITE_IOERR` on a
     /// file-backed read) instead of taking the infallible wrapper's fail-fast

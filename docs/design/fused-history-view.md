@@ -45,7 +45,6 @@ its archived copy decode identically (pinned by
 > off, reads are hot-only (get-by-key misses answer 404, `include=archive`
 > returns hot rows with an `available: false` notice), so deleted history can
 > never come back from the archive. Turning it on by default is gated on
-> https://github.com/nanobpm/nano-bpm/issues/2715,
 > https://github.com/nanobpm/nano-bpm/issues/2716,
 > https://github.com/nanobpm/nano-bpm/issues/2717 and
 > https://github.com/nanobpm/nano-bpm/issues/2734.
@@ -79,13 +78,24 @@ key range can hold its key, and never within an hour of the deletion (an
 archive append in flight); when the archive cannot be fully read it drops
 nothing. The archive format is unchanged.
 
+## Deletions before the v31->v32 upgrade
+
+A store upgraded from v31 or older already projected its history deletions
+without tombstones, and the engine state does not keep them, so they cannot
+be backfilled (https://github.com/nanobpm/nano-bpm/issues/2715). The upgrade
+records its instant in `meta` (`instance_history_deletion_coverage_from_ms`,
+carried across every schema rebuild). A cold read of a record archived before
+that instant cannot prove the instance was not deleted, so it reports the
+record as unavailable: get-by-key answers 503, and `include=archive` hides it
+and marks the page incomplete. Records archived after the upgrade are served
+normally, and the pre-upgrade ones age out with archive retention.
+
 ## Follow-ups
 
 - Console badge and completeness notice: https://github.com/nanobpm/nano-bpm/issues/2675
 - ProcessOS over archived history: https://github.com/nanobpm/nano-bpm/issues/2676
 - Sealed SQLite/Parquet segment format: https://github.com/nanobpm/nano-bpm/issues/2677
 - Cold reads for exporter-backed archives: https://github.com/nanobpm/nano-bpm/issues/2678
-- Backfill deletion tombstones on the v31->v32 upgrade: https://github.com/nanobpm/nano-bpm/issues/2715
 - Keep tombstones until in-flight archive appends finish: https://github.com/nanobpm/nano-bpm/issues/2716
 - Restrict cold reads to owned partitions: https://github.com/nanobpm/nano-bpm/issues/2717
 - Hot/cold merge-order tests and a cold-read concurrency limit: https://github.com/nanobpm/nano-bpm/issues/2734

@@ -2621,6 +2621,131 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// #2715 regression: a warm v31->v32 read-model upgrade creates the
+    /// instance-history tombstone table empty and keeps `exported_position`,
+    /// so a deletion projected before the upgrade has no tombstone. An archived
+    /// record appended before the upgrade is therefore unverifiable: cold
+    /// reads report it unavailable (503 / incomplete page), never serve it,
+    /// while a record archived after the upgrade is served normally.
+    #[tokio::test]
+    async fn pre_upgrade_archive_records_are_unavailable_after_a_v31_upgrade() {
+        use std::sync::Arc;
+
+        use nano_server_storage::history_archive::DirArchive;
+        use nano_server_storage::history_cold::ColdSource;
+        use nano_server_storage::readstore::{ReadModel, ReadStore};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("archive");
+        let db = tmp.path().join("read-model.sqlite");
+        drop(ReadStore::open(Some(&db)).unwrap());
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "DROP TABLE deleted_process_instances; \
+                 UPDATE meta SET v = 31 WHERE k = 'schema_version'; \
+                 UPDATE meta SET v = 5 WHERE k = 'exported_position'; \
+                 DELETE FROM meta WHERE k = 'instance_history_deletion_coverage_from_ms';",
+            )
+            .unwrap();
+        }
+        let journal = crate::Journal::in_memory();
+        let pid = journal.partition_id();
+        let shard = Arc::new(ReadStore::open(Some(&db)).unwrap());
+        assert_eq!(
+            shard.exported_position(),
+            5,
+            "a warm upgrade keeps its cursor"
+        );
+        let store = Arc::new(ReadModel::from_shards(vec![(pid, shard)]));
+        let mut srv =
+            crate::build_server(vec![journal], store, crate::cluster::Topology::single(1));
+        let record = |key: u64| {
+            serde_json::json!({
+                "format": 1,
+                "instanceKey": key,
+                "tables": {"process_instances": [{
+                    "key": key, "process_id": "order", "process_definition_id": "order",
+                    "process_definition_key": "4", "version": 2, "state": 1,
+                    "start_date_ms": 1_700_000_000_000u64, "has_incident": 0, "tags": "",
+                    "business_id": null, "parent_process_instance_key": null,
+                    "parent_element_instance_key": null, "suspended_date_ms": null
+                }]}
+            })
+            .to_string()
+        };
+        // `old` was archived before the upgrade (and may have been deleted
+        // then); `new` after it.
+        let old: u64 = (pid << 52) | 77;
+        let new: u64 = (pid << 52) | 78;
+        let mut archive = DirArchive::open(&dir, pid, 1 << 20).unwrap();
+        archive.append(&[record(old)], 1_700_000_100_000).unwrap();
+        let after_upgrade = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 1_000;
+        archive.append(&[record(new)], after_upgrade).unwrap();
+        srv.history_cold = ColdSource::Dir(dir.clone());
+
+        let host = Host::from(http::uri::Authority::from_static("localhost"));
+        let jar = CookieJar::new();
+        let get = |key: u64| {
+            let srv = srv.clone();
+            let host = host.clone();
+            let jar = jar.clone();
+            async move {
+                apis::instances::Instances::get_instance(
+                    &srv,
+                    &Method::GET,
+                    &host,
+                    &jar,
+                    &models::GetInstancePathParams {
+                        key: key.to_string(),
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let old_res = get(old).await;
+        assert!(
+            !matches!(
+                old_res,
+                apis::instances::GetInstanceResponse::Status200_InstanceDetail(_)
+                    | apis::instances::GetInstanceResponse::Status404_NotFound(_)
+            ),
+            "an unverifiable archived record is unavailable, not served or 404: {old_res:?}"
+        );
+        assert!(matches!(
+            get(new).await,
+            apis::instances::GetInstanceResponse::Status200_InstanceDetail(_)
+        ));
+
+        let apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(page) =
+            apis::instances::Instances::list_instances(
+                &srv,
+                &Method::GET,
+                &host,
+                &jar,
+                &models::ListInstancesQueryParams {
+                    page: None,
+                    page_size: None,
+                    state: None,
+                    has_incident: None,
+                    process_definition_id: None,
+                    process_definition_version: None,
+                    process_definition_key: None,
+                    include: Some("archive".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        let keys: Vec<String> = page.items.iter().map(|i| i.key.clone()).collect();
+        assert_eq!(keys, vec![new.to_string()]);
+        assert!(!page.archive.unwrap().complete);
+    }
+
     /// #1837: gateway back-pressure must reach HTTP clients as `503` with a
     /// `Retry-After`, not collapse to `400`; other errors keep their mapping.
     #[test]
