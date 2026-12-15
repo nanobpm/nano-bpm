@@ -7321,7 +7321,8 @@ impl Engine {
         let ended = event.terminal_instance_key();
         let verify_spill_index = self.spill_index_test_baseline();
         state::apply(&mut self.state, &event);
-        self.spill_index.note_event(&event);
+        self.spill_index
+            .note_event(&event, self.state.instances.len());
         if verify_spill_index {
             self.refresh_spill_index();
         }

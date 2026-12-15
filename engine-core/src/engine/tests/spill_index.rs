@@ -111,16 +111,28 @@ fn spill_index_tracks_every_host_mutation_path() {
 
 /// Spill-index work for one create + one job completion + one count, on an
 /// engine already holding a `backlog` of job-parked instances.
-fn steady_state_visits(backlog: usize) -> u64 {
+/// `timer_backlog` more instances park on a job guarded by an armed timer
+/// boundary, so they retain timers the refresh must not scan.
+fn steady_state_visits(backlog: usize, timer_backlog: usize) -> u64 {
     let mut engine = Engine::new();
     engine
         .apply_command(Command::DeployProcess(linear_with_task()))
         .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(process_with_timer_boundary()))
+        .unwrap();
     for k in 0..backlog {
         create(&mut engine, i64::try_from(k).unwrap());
     }
+    for k in 0..timer_backlog {
+        let mut v = BTreeMap::new();
+        v.insert("k".to_string(), Value::Int(i64::try_from(k).unwrap()));
+        engine
+            .apply_command(Command::create_instance_with("ship", v))
+            .unwrap();
+    }
     let first = create(&mut engine, -1);
-    let activated = engine.activate_jobs("payment", "w", backlog + 1, 1_000, 0);
+    let activated = engine.activate_jobs("payment", "w", backlog + timer_backlog + 1, 1_000, 0);
     let job = activated
         .iter()
         .find(|j| j.instance_key == first)
@@ -147,11 +159,69 @@ fn spill_candidate_count_cost_does_not_grow_with_the_backlog() {
     // Before #3214 every count re-scanned the whole resident set, so this
     // work was `backlog + 1`. The maintained index re-checks only the two
     // instances the commands touched, whatever the backlog.
-    let small = steady_state_visits(64);
-    let large = steady_state_visits(1_024);
+    let small = steady_state_visits(64, 0);
+    let large = steady_state_visits(1_024, 0);
     assert_eq!(
         small, large,
         "per-command spill-index work is backlog-independent"
     );
     assert!(small <= 2, "re-checks only touched instances, got {small}");
+}
+
+#[test]
+fn spill_refresh_cost_does_not_grow_with_a_timer_backlog() {
+    // A dirty refresh must decide the async-token guard from the touched
+    // instance's own tokens, not by scanning every retained timer (#3214).
+    let small = steady_state_visits(40, 64);
+    let large = steady_state_visits(40, 1_024);
+    assert_eq!(small, large, "refresh work is timer-backlog-independent");
+}
+
+#[test]
+fn spill_index_stays_bounded_under_churn_without_refresh() {
+    // Once initialised, a host below its spill cap never refreshes the
+    // index; create/complete/evict churn must not grow it with throughput.
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(process_with_timer_boundary()))
+        .unwrap();
+    // Stay above the test-only per-command verifier bound (32 instances),
+    // which would otherwise refresh the index after every event.
+    for k in 0..40 {
+        let mut v = BTreeMap::new();
+        v.insert("k".to_string(), Value::Int(-1 - k));
+        engine
+            .apply_command(Command::create_instance_with("ship", v))
+            .unwrap();
+    }
+    let _ = engine.spill_candidate_count();
+    for k in 0..2_000 {
+        let mut v = BTreeMap::new();
+        v.insert("k".to_string(), Value::Int(k));
+        let key = engine
+            .apply_command(Command::create_instance_with("ship", v))
+            .unwrap()
+            .iter()
+            .find_map(|e| e.instance_key())
+            .unwrap();
+        let job = engine
+            .activate_jobs("payment", "w", 100, 1_000, 0)
+            .into_iter()
+            .find(|j| j.instance_key == key)
+            .expect("job");
+        engine
+            .apply_command(Command::complete_job(job.key))
+            .unwrap();
+        engine.evict_instances(&[key]);
+        assert!(
+            engine.spill_index_pending() <= 4 * engine.resident_instance_count() + 64,
+            "pending {} after {k} churns, resident {}",
+            engine.spill_index_pending(),
+            engine.resident_instance_count()
+        );
+    }
+    assert_eq!(
+        engine.spill_candidate_count(),
+        engine.resident_spillable_count()
+    );
 }

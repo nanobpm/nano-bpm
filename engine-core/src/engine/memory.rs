@@ -312,7 +312,8 @@ impl Engine {
             }
             event.advance_allocator(self.partition_id, &mut self.next_local);
             state::apply(&mut self.state, &event);
-            self.spill_index.note_event(&event);
+            self.spill_index
+                .note_event(&event, self.state.instances.len());
         }
     }
 
@@ -606,7 +607,7 @@ impl Engine {
         }
         self.state.purge_instance_tree(&closed);
         for key in &closed {
-            self.spill_index.touch(*key);
+            self.spill_index.forget(*key);
         }
         closed
     }
@@ -808,6 +809,18 @@ impl Engine {
         self.spill_index.visits
     }
 
+    /// Test probe (#3214): mutations pending in the spill index (dirty
+    /// instances plus unattributed new tokens, plus instances with recorded
+    /// tokens), so a test can assert the index stays bounded by resident
+    /// state while no host refreshes it.
+    #[doc(hidden)]
+    pub fn spill_index_pending(&self) -> usize {
+        self.spill_index.dirty.len()
+            + self.spill_index.new_tokens.len()
+            + self.spill_index.tokens.len()
+            + self.spill_index.candidates.len()
+    }
+
     /// #3214 drift guard for the engine's own tests: rebuilds the index from
     /// scratch before an event is applied (tests may poke `state` directly
     /// between commands) and returns `true` when the caller must refresh it
@@ -825,12 +838,43 @@ impl Engine {
     }
 
     /// Brings the spill index up to date: a full rebuild when stale, otherwise
-    /// a re-evaluation of just the instances touched since the last refresh.
+    /// a re-evaluation of just the instances touched since the last refresh,
+    /// each against its own async tokens (O(changed), never O(retained
+    /// timers + subscriptions)).
     pub(super) fn refresh_spill_index(&mut self) {
         let mut index = std::mem::take(&mut self.spill_index);
         if index.stale {
             let guarded = self.instances_with_async_token();
             index.candidates.clear();
+            index.tokens.clear();
+            for timer in self.state.timers.values() {
+                index
+                    .tokens
+                    .entry(timer.instance_key)
+                    .or_default()
+                    .insert(timer.key);
+            }
+            for sub in self.state.message_subscriptions.values() {
+                index
+                    .tokens
+                    .entry(sub.instance_key)
+                    .or_default()
+                    .insert(sub.key);
+            }
+            for sub in self.state.signal_subscriptions.values() {
+                index
+                    .tokens
+                    .entry(sub.instance_key)
+                    .or_default()
+                    .insert(sub.key);
+            }
+            for sub in self.state.conditional_subscriptions.values() {
+                index
+                    .tokens
+                    .entry(sub.instance_key)
+                    .or_default()
+                    .insert(sub.key);
+            }
             for (key, instance) in &self.state.instances {
                 index.visits = index.visits.saturating_add(1);
                 if self.is_spillable(key, instance, &guarded) {
@@ -839,16 +883,40 @@ impl Engine {
             }
             index.stale = false;
             index.dirty.clear();
-        } else if !index.dirty.is_empty() {
-            let guarded = self.instances_with_async_token();
+            index.new_tokens.clear();
+        } else {
+            for token in std::mem::take(&mut index.new_tokens) {
+                index.visits = index.visits.saturating_add(1);
+                if let Some((owner, _)) = self.async_token_status(token) {
+                    index.tokens.entry(owner).or_default().insert(token);
+                    index.dirty.insert(owner);
+                }
+            }
+            let empty = std::collections::BTreeSet::new();
             for key in std::mem::take(&mut index.dirty) {
                 index.visits = index.visits.saturating_add(1);
-                let spillable = self
-                    .state
-                    .instances
-                    .get(&key)
-                    .is_some_and(|instance| self.is_spillable(&key, instance, &guarded));
-                if spillable {
+                let Some(instance) = self.state.instances.get(&key) else {
+                    index.candidates.remove(&key);
+                    index.tokens.remove(&key);
+                    continue;
+                };
+                let mut guarded_here = false;
+                if let Some(tokens) = index.tokens.get_mut(&key) {
+                    index.visits = index
+                        .visits
+                        .saturating_add(u64::try_from(tokens.len()).unwrap_or(u64::MAX));
+                    tokens.retain(|token| match self.async_token_status(*token) {
+                        Some((owner, guarding)) if owner == key => {
+                            guarded_here |= guarding;
+                            true
+                        }
+                        _ => false,
+                    });
+                    if tokens.is_empty() {
+                        index.tokens.remove(&key);
+                    }
+                }
+                if !guarded_here && self.is_spillable(&key, instance, &empty) {
                     index.candidates.insert(key);
                 } else {
                     index.candidates.remove(&key);
@@ -961,6 +1029,27 @@ impl Engine {
                 .jobs_by_instance
                 .get(key)
                 .is_some_and(|jobs| !jobs.is_empty())
+    }
+
+    /// `(owner instance, guards it)` for an async token key: whether the timer
+    /// or subscription is in a state that can resume the flow without job
+    /// activation (the per-token half of
+    /// [`instances_with_async_token`](Engine::instances_with_async_token)).
+    pub(crate) fn async_token_status(&self, token: Key) -> Option<(Key, bool)> {
+        use state::MessageSubscriptionState as S;
+        if let Some(t) = self.state.timers.get(&token) {
+            return Some((t.instance_key, t.state == state::TimerState::Created));
+        }
+        if let Some(s) = self.state.message_subscriptions.get(&token) {
+            return Some((s.instance_key, matches!(s.state, S::Open | S::Opening)));
+        }
+        if let Some(s) = self.state.conditional_subscriptions.get(&token) {
+            return Some((s.instance_key, s.state == S::Open));
+        }
+        if let Some(s) = self.state.signal_subscriptions.get(&token) {
+            return Some((s.instance_key, matches!(s.state, S::Open | S::Opening)));
+        }
+        None
     }
 
     /// The set of instance keys holding a token that can resume the flow without
@@ -1213,7 +1302,7 @@ impl Engine {
     }
 
     fn lift_instance(&mut self, key: Key) -> Option<state::InstanceSnapshot> {
-        self.spill_index.touch(key);
+        self.spill_index.forget(key);
         let mut jobs = Vec::new();
         if let Some(job_keys) = self.state.jobs_by_instance.remove(&key) {
             for job_key in job_keys {
@@ -1253,6 +1342,18 @@ impl Engine {
     /// out. Idempotent-ish: re-inserting keys that already exist overwrites them.
     pub fn rehydrate_instance(&mut self, snapshot: state::InstanceSnapshot) {
         self.spill_index.touch(snapshot.instance.key);
+        for timer in &snapshot.timers {
+            self.spill_index.touch_token(timer.key);
+        }
+        for sub in &snapshot.message_subscriptions {
+            self.spill_index.touch_token(sub.key);
+        }
+        for sub in &snapshot.signal_subscriptions {
+            self.spill_index.touch_token(sub.key);
+        }
+        for sub in &snapshot.conditional_subscriptions {
+            self.spill_index.touch_token(sub.key);
+        }
         state::restore_instance_snapshot(&mut self.state, snapshot);
     }
 

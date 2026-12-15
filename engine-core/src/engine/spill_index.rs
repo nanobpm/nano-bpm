@@ -21,7 +21,7 @@
 //! refresh and assert equality, so every engine and host test doubles as a
 //! drift guard for the incremental bookkeeping.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::event::Event;
 use crate::state::Key;
@@ -36,6 +36,15 @@ pub(crate) struct SpillIndex {
     /// `true` when a mutation could not be attributed to an instance: the next
     /// refresh rebuilds from a full scan.
     pub(super) stale: bool,
+    /// Per-instance async tokens (timer and message/signal/conditional
+    /// subscription keys) ever seen for each resident instance, whatever
+    /// their state. Lets an incremental refresh decide an instance's
+    /// async-token guard from its own tokens instead of scanning every
+    /// retained timer and subscription.
+    pub(super) tokens: BTreeMap<Key, BTreeSet<Key>>,
+    /// Token keys created since the last refresh, not yet attributed to an
+    /// owner in `tokens`.
+    pub(super) new_tokens: BTreeSet<Key>,
     /// Test/bench probe: instances the incremental refresh re-evaluated plus
     /// instances visited by full rebuilds. Excludes the debug-only verifier.
     pub(super) visits: u64,
@@ -48,6 +57,8 @@ impl Default for SpillIndex {
         Self {
             candidates: BTreeSet::new(),
             dirty: BTreeSet::new(),
+            tokens: BTreeMap::new(),
+            new_tokens: BTreeSet::new(),
             stale: true,
             visits: 0,
         }
@@ -62,22 +73,81 @@ impl SpillIndex {
         }
     }
 
+    /// Records a newly created async token (timer or subscription key).
+    pub(crate) fn touch_token(&mut self, token: Key) {
+        if !self.stale {
+            self.new_tokens.insert(token);
+        }
+    }
+
+    /// Drops every trace of an instance that left resident state, so evicted
+    /// keys never accumulate in the index between refreshes.
+    pub(crate) fn forget(&mut self, key: Key) {
+        self.candidates.remove(&key);
+        self.dirty.remove(&key);
+        self.tokens.remove(&key);
+    }
+
+    /// Bounds pending work by the resident set: when more mutations are
+    /// pending than a rebuild would visit, fall back to a rebuild, so the
+    /// pending sets cannot grow with historical throughput while no host
+    /// refreshes the index.
+    pub(crate) fn bound_pending(&mut self, resident: usize) {
+        let limit = resident.saturating_mul(2).saturating_add(64);
+        if !self.stale && self.dirty.len().saturating_add(self.new_tokens.len()) > limit {
+            self.invalidate();
+        }
+    }
+
     /// Forces a full rebuild on the next refresh.
     pub(crate) fn invalidate(&mut self) {
         self.stale = true;
         self.dirty.clear();
+        self.new_tokens.clear();
+        self.tokens.clear();
     }
 
-    /// Records the effect of applying `event` to state.
-    pub(crate) fn note_event(&mut self, event: &Event) {
+    /// Records the effect of applying `event` to state (`resident` is the
+    /// resident instance count after it, bounding the pending work).
+    pub(crate) fn note_event(&mut self, event: &Event, resident: usize) {
+        self.note(event);
+        self.bound_pending(resident);
+    }
+
+    fn note(&mut self, event: &Event) {
         if self.stale {
             return;
+        }
+        if let Some(token) = created_async_token(event) {
+            self.touch_token(token);
         }
         match event.instance_key() {
             Some(key) => self.touch(key),
             None if event_never_affects_spillability(event) => {}
             None => self.invalidate(),
         }
+    }
+}
+
+/// The async-token key an event inserts into state (a timer or a message,
+/// signal or conditional subscription). Later state changes of a token are
+/// carried by events naming its instance, whose known tokens are re-checked.
+fn created_async_token(event: &Event) -> Option<Key> {
+    match event {
+        Event::TimerCreated { timer_key, .. } => Some(*timer_key),
+        Event::MessageSubscriptionCreated {
+            subscription_key, ..
+        }
+        | Event::MessageSubscriptionOpening {
+            subscription_key, ..
+        }
+        | Event::SignalSubscriptionCreated {
+            subscription_key, ..
+        }
+        | Event::ConditionalSubscriptionCreated {
+            subscription_key, ..
+        } => Some(*subscription_key),
+        _ => None,
     }
 }
 

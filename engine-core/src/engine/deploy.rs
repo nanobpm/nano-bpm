@@ -32,7 +32,8 @@ impl Engine {
             event.advance_allocator(self.partition_id, &mut self.next_local);
             if event.is_deployment() {
                 state::apply(&mut self.state, event);
-                self.spill_index.note_event(event);
+                self.spill_index
+                    .note_event(event, self.state.instances.len());
             }
         }
     }
@@ -61,7 +62,8 @@ impl Engine {
                 // version-pinned binding, a running instance, or an
                 // EvaluateDecision by an older key must still resolve.
                 state::apply(&mut self.state, event);
-                self.spill_index.note_event(event);
+                self.spill_index
+                    .note_event(event, self.state.instances.len());
             }
         }
     }
