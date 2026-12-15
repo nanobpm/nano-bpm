@@ -152,17 +152,13 @@ fn a_redelivery_is_always_preceded_by_a_lock_expiry() {
         .apply_command(Command::create_instance("order"))
         .unwrap();
     let first = engine.activate_jobs("payment", "a", 1, 30_000, 0)[0].key;
-    assert!(
-        engine
-            .activate_jobs("payment", "b", 1, 30_000, 10)
-            .is_empty()
-    );
+    assert!(engine
+        .activate_jobs("payment", "b", 1, 30_000, 10)
+        .is_empty());
     let expired = engine.expire_jobs(30_000);
-    assert!(
-        expired
-            .iter()
-            .any(|e| matches!(e, Event::JobLockExpired { job_key, .. } if *job_key == first))
-    );
+    assert!(expired
+        .iter()
+        .any(|e| matches!(e, Event::JobLockExpired { job_key, .. } if *job_key == first)));
     assert_eq!(
         engine.activate_jobs("payment", "b", 1, 30_000, 30_001)[0].key,
         first
