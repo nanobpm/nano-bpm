@@ -2406,10 +2406,13 @@ fn rebuild_schema_preserving_retractions(
             };
         // #3206 review: a definition whose deletion is not projected yet still
         // sits in `process_definitions`, but the engine state the reseed seeds
-        // from no longer has it. Keep the XML of every definition an instance
-        // here references, so its retained history still resolves flow ids.
+        // from no longer has it. Keep the XML of every live definition: its
+        // instances may be live here or pruned into the terminal archive (and
+        // restored by archive replay), and either way their retained history
+        // must still resolve flow ids. Deletion always retains XML too, so
+        // this matches the post-deletion state.
         let referenced_xml = if keep == RebuildKeep::ReseedState {
-            referenced_definition_xml(conn)?
+            live_definition_xml(conn)?
         } else {
             Vec::new()
         };
@@ -2467,18 +2470,15 @@ fn retained_definition_xml(conn: &Connection) -> rusqlite::Result<Vec<(i64, Stri
     rows.collect()
 }
 
-/// The XML of every process definition an instance on `conn` references
-/// (#3206 review), read so a reseed keeps it even when the definition's
-/// deletion was never projected. Empty on a database without those tables.
-fn referenced_definition_xml(conn: &Connection) -> rusqlite::Result<Vec<(i64, String)>> {
-    if !table_exists(conn, "process_definitions")? || !table_exists(conn, "process_instances")? {
+/// The XML of every live process definition on `conn` (#3206 review), read
+/// so a reseed keeps it even when the definition's deletion was never
+/// projected — including one whose instances now live only in the terminal
+/// archive. Empty on a database without the table.
+fn live_definition_xml(conn: &Connection) -> rusqlite::Result<Vec<(i64, String)>> {
+    if !table_exists(conn, "process_definitions")? {
         return Ok(Vec::new());
     }
-    let mut stmt = conn.prepare(
-        "SELECT d.key, d.xml FROM process_definitions d \
-         WHERE EXISTS (SELECT 1 FROM process_instances i \
-                       WHERE i.process_definition_key = CAST(d.key AS TEXT))",
-    )?;
+    let mut stmt = conn.prepare("SELECT key, xml FROM process_definitions")?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     rows.collect()
 }
@@ -14851,9 +14851,10 @@ mod definition_xml_tests {
 
     /// #3206 review: a reseed whose engine state no longer has a definition
     /// (its deletion is in the unprojected tail) keeps the XML of every
-    /// definition an instance references; an unreferenced one is not copied.
+    /// live definition — one an instance references, and one whose instances
+    /// were all pruned into the terminal archive (none live here).
     #[test]
-    fn reseed_keeps_xml_of_referenced_definitions() {
+    fn reseed_keeps_xml_of_live_definitions() {
         let store = ReadStore::open(None).unwrap();
         let created = Event::ProcessInstanceCreated {
             instance_key: 5,
@@ -14876,7 +14877,7 @@ mod definition_xml_tests {
             .unwrap();
         store.reset_for_reseed().unwrap();
         assert_eq!(store.history_definition_xml(42).as_deref(), Some("<x42/>"));
-        assert_eq!(store.history_definition_xml(43), None);
+        assert_eq!(store.history_definition_xml(43).as_deref(), Some("<x43/>"));
     }
 
     /// #3206 review: a below-floor recovery projects the surviving tail's

@@ -42979,6 +42979,11 @@ fn sequence_flow_ids(xml: &str, taken: &[(String, String)]) -> Vec<String> {
     let Ok(tokens) = xml::tokenize(xml) else {
         return Vec::new();
     };
+    let taken: std::collections::HashSet<(&str, &str)> = taken
+        .iter()
+        .map(|(s, t)| (s.as_str(), t.as_str()))
+        .collect();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     let mut ids: Vec<String> = Vec::new();
     for token in &tokens {
         let xml::Token::Start { name, attrs, .. } = token else {
@@ -42994,7 +42999,7 @@ fn sequence_flow_ids(xml: &str, taken: &[(String, String)]) -> Vec<String> {
         ) else {
             continue;
         };
-        if taken.iter().any(|(s, t)| s == source && t == target) && !ids.iter().any(|i| i == id) {
+        if taken.contains(&(source, target)) && seen.insert(id) {
             ids.push(id.to_string());
         }
     }
