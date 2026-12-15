@@ -43,7 +43,7 @@ struct Metrics {
     /// barrier that contends with the Raft-log fsync path and stalls appends.
     raft_snapshot_fsync_seconds: Histogram,
     /// Wall time the engine actor spends capturing a periodic streaming
-    /// snapshot (validate + clone + decompose + seal), during which every
+    /// snapshot (validate + clone + seal; decomposition runs off the actor), during which every
     /// create/complete queued behind it waits (#2840). O(live state).
     snapshot_capture_seconds: Histogram,
     /// Serialized bytes of the most recently built snapshot (resident-SM size
@@ -506,7 +506,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     let snapshot_capture_seconds = Histogram::with_opts(
         HistogramOpts::new(
             "nanobpm_snapshot_capture_seconds",
-            "Wall time the engine actor is blocked capturing a periodic streaming snapshot (validate + clone + decompose + seal); commands queue behind it.",
+            "Wall time the engine actor is blocked capturing a periodic streaming snapshot (validate + clone + seal; decomposition runs off the actor); commands queue behind it.",
         )
         .buckets(snapshot_buckets.clone()),
     )

@@ -2223,19 +2223,7 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
 /// [`write_snapshot_streaming`], which additionally never materializes the
 /// whole cold set in the first place.
 pub fn write_snapshot(dir: &Path, snap: EngineSnapshot, covered_events: u64) -> io::Result<()> {
-    let (control_state, resident) = Engine::decompose_state_for_streaming(snap.state);
-    let capture = crate::snapstream::StreamingCapture {
-        control: EngineSnapshot {
-            state: control_state,
-            partition_id: snap.partition_id,
-            next_local: snap.next_local,
-            num_partitions: snap.num_partitions,
-            now: snap.now,
-            start_dispatch_rr: snap.start_dispatch_rr,
-            raft_applied: snap.raft_applied,
-        },
-        resident,
-    };
+    let capture = crate::snapstream::StreamingCapture::deferred(snap);
     write_snapshot_parts(
         dir,
         capture,
@@ -2274,7 +2262,7 @@ fn write_snapshot_parts(
 ) -> io::Result<()> {
     let final_path = dir.join(format!("{SNAP_PREFIX}{covered_events:020}{SNAP_SUFFIX}"));
     let header_line =
-        snapshot_envelope_header_line(dir, capture.control.state.snapshot_format_version())?;
+        snapshot_envelope_header_line(dir, capture.state().snapshot_format_version())?;
     let base_id = floor_stamp(dir, None, covered_events)?;
     crate::snapstream::write_streaming_snapshot_from_stores(
         &final_path,
@@ -2970,22 +2958,10 @@ fn decompose_multi_entries(
     entries
         .into_iter()
         .map(|(partition, covered, snap)| {
-            let (control_state, resident) = Engine::decompose_state_for_streaming(snap.state);
             (
                 partition,
                 covered,
-                crate::snapstream::StreamingCapture {
-                    control: EngineSnapshot {
-                        state: control_state,
-                        partition_id: snap.partition_id,
-                        next_local: snap.next_local,
-                        num_partitions: snap.num_partitions,
-                        now: snap.now,
-                        start_dispatch_rr: snap.start_dispatch_rr,
-                        raft_applied: snap.raft_applied,
-                    },
-                    resident,
-                },
+                crate::snapstream::StreamingCapture::deferred(snap),
                 Vec::new(),
                 crate::snapstream::SpillStores::default(),
                 control_only,
@@ -3043,11 +3019,8 @@ fn write_multi_snapshot_streaming_based(
     base_ids: &crate::snapstream::MultiBaseIds,
 ) -> io::Result<()> {
     let final_path = dir.join(MULTI_SNAP_NAME);
-    let format_version = multi_snapshot_format_version(
-        entries
-            .iter()
-            .map(|(_, _, capture, ..)| &capture.control.state),
-    );
+    let format_version =
+        multi_snapshot_format_version(entries.iter().map(|(_, _, capture, ..)| capture.state()));
     let header_line = snapshot_envelope_header_line(dir, format_version)?;
     crate::snapstream::write_multi_streaming_snapshot(&final_path, &header_line, entries, base_ids)
 }

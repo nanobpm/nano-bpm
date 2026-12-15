@@ -6870,9 +6870,9 @@ impl Journal {
             .engine
             .state()
             .instances
-            .values()
-            .filter(|i| i.variables_spilled)
-            .map(|i| i.key)
+            .iter()
+            .filter(|(_, i)| i.variables_spilled)
+            .map(|(k, _)| *k)
             .collect();
         let mut orphans = Vec::new();
         for key in spilled {
@@ -7023,23 +7023,19 @@ impl Journal {
         if self.fenced {
             return None;
         }
+        // Only the clone runs here; the O(live state) decomposition into the
+        // control skeleton + per-instance payloads is deferred to the off-actor
+        // writer (#3218, `StreamingCapture::into_parts`).
         let full = self.engine.snapshot();
-        // Move the captured state into decomposition (rather than cloning it):
-        // `Engine::snapshot` already cloned the resident `State` off the live
-        // engine, and `decompose_state_for_streaming` consumes it by value, so a
-        // second clone here would keep an unnecessary extra copy of its maps
-        // alive during decomposition — raising peak memory on exactly the
-        // memory-constrained nodes this change targets (#1464 review).
-        let (control_state, resident) = Engine::decompose_state_for_streaming(full.state);
-        let control = nanobpmn_engine_core::EngineSnapshot {
-            state: control_state,
-            partition_id: full.partition_id,
-            next_local: full.next_local,
-            num_partitions: full.num_partitions,
-            now: full.now,
-            start_dispatch_rr: full.start_dispatch_rr,
-            raft_applied: full.raft_applied,
-        };
+        // The variable-spilled resident instances, whose off-heap rows must be
+        // pinned at capture time (a key scan, not a decomposition).
+        let spilled: Vec<Key> = full
+            .state
+            .instances
+            .values()
+            .filter(|i| i.variables_spilled)
+            .map(|i| i.key)
+            .collect();
         let cold_keys: Vec<Key> = self
             .cold
             .as_ref()
@@ -7061,28 +7057,17 @@ impl Journal {
             // snapshot writer: a definitive absence it hits is reported to the
             // leader-propose machinery (#1447) before the build fails closed.
             absences: self.replicated_apply.then(|| self.orphans.inbox.clone()),
-            pins: self.pin_offheap_rows(
-                cold_keys.iter().copied().chain(
-                    resident
-                        .iter()
-                        .filter(|s| s.instance.variables_spilled)
-                        .map(|s| s.instance.key),
-                ),
-            ),
+            pins: self.pin_offheap_rows(cold_keys.iter().copied().chain(spilled.iter().copied())),
             // Lean mode (#1893): the var store's capture-bound read view over
             // the variable-spilled instances, so a re-spill after capture
             // never leaks a newer payload into the snapshot.
-            varstore_pin: self.varstore.as_ref().map(|vs| {
-                vs.pin_view(
-                    resident
-                        .iter()
-                        .filter(|s| s.instance.variables_spilled)
-                        .map(|s| s.instance.key),
-                )
-            }),
+            varstore_pin: self
+                .varstore
+                .as_ref()
+                .map(|vs| vs.pin_view(spilled.iter().copied())),
         };
         Some((
-            crate::snapstream::StreamingCapture { control, resident },
+            crate::snapstream::StreamingCapture::deferred(full),
             cold_keys,
             stores,
         ))
@@ -15074,6 +15059,44 @@ mod tests {
         assert!(journal.orphan_backlog().is_empty(), "not yet absorbed");
         journal.drain_orphan_backlog();
         assert_eq!(journal.orphan_backlog(), vec![keys[0]], "reported");
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // #3218: the engine-actor capture only clones; the O(live state)
+    // decomposition is deferred to the off-actor writer, and the deferred
+    // capture decomposes to exactly what an on-actor decomposition produced.
+    #[test]
+    fn streaming_capture_defers_decomposition_off_the_actor() {
+        let path = restart_store_path("deferred-decompose-3218");
+        let (journal, keys) = spilled_journal(&path, 3);
+        let (capture, _cold_keys, stores) = journal.streaming_snapshot_parts().unwrap();
+        assert!(
+            capture.is_deferred(),
+            "the actor-side capture must not decompose (#3218)"
+        );
+        // The spilled rows are still pinned at capture time, from a key scan.
+        let pinned = stores.varstore_pin.is_some() || !stores.pins.is_empty();
+        assert!(pinned, "spilled instances pinned at capture");
+        assert_eq!(
+            capture.state().snapshot_format_version(),
+            journal.engine.snapshot().state.snapshot_format_version()
+        );
+
+        let full = journal.engine.snapshot();
+        let (want_state, want_resident) = Engine::decompose_state_for_streaming(full.state);
+        let (control, resident) = capture.into_parts();
+        assert_eq!(
+            serde_json::to_value(&control.state).unwrap(),
+            serde_json::to_value(&want_state).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&resident).unwrap(),
+            serde_json::to_value(&want_resident).unwrap()
+        );
+        assert_eq!(resident.len(), keys.len());
+        assert_eq!(control.partition_id, full.partition_id);
+        assert_eq!(control.next_local, full.next_local);
         drop(journal);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
