@@ -10014,7 +10014,8 @@ async fn search_correlated_message_subscriptions_records_history_and_filters() {
     };
     assert!(result.items.is_empty());
 
-    // The open subscription is dropped once correlated.
+    // Once correlated the subscription is no longer open: it surfaces as
+    // CORRELATED, not CREATED (#3211).
     use apis::message_subscription::SearchMessageSubscriptionsResponse as OpenResp;
     let resp = server
         .search_message_subscriptions_impl(&None)
@@ -10024,7 +10025,11 @@ async fn search_correlated_message_subscriptions_records_history_and_filters() {
         panic!("expected a 200 result");
     };
     assert!(
-        result.items.is_empty(),
+        result
+            .items
+            .iter()
+            .all(|i| i.message_subscription_state
+                == models::MessageSubscriptionStateEnum::Correlated),
         "the correlated subscription is no longer open"
     );
 }
@@ -10397,6 +10402,92 @@ async fn search_element_instances_supports_or_filter() {
     let matched = search_ei_with_filter(&server, and_or).await;
     assert_eq!(matched.len(), 1);
     assert_eq!(matched[0].element_id, "a");
+}
+
+/// #3211: Camunda's `elementInstanceScopeKey` filter given a process instance
+/// key returns that instance's root-level element instances (their flow scope
+/// is the process instance). Nano projects a root-level element's scope as `0`,
+/// so the filter must treat the process instance as that scope, both at the top
+/// level and inside an `$or` clause.
+#[tokio::test]
+async fn search_element_instances_scope_key_matches_process_instance_for_root_elements() {
+    let server = ServerImpl::default();
+    let proc = ProcessBuilder::new("scoped")
+        .start_event("s")
+        .user_task("a")
+        .end_event("e")
+        .connect("s", "a")
+        .connect("a", "e")
+        .build()
+        .expect("valid process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("scoped".to_string(), "scoped.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![proc],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    let (instance_key, _) = server
+        .create_for_stream(
+            Some("scoped".into()),
+            None,
+            std::collections::BTreeMap::new(),
+        )
+        .await
+        .expect("create the instance");
+    let by_instance = models::ElementInstanceFilter {
+        process_instance_key: Some(models::ProcessInstanceKey(instance_key.to_string())),
+        element_id: Some(models::ElementIdFilterProperty::String("a".to_string())),
+        ..models::ElementInstanceFilter::new()
+    };
+    let mut projected = false;
+    for _ in 0..200 {
+        if !search_ei_with_filter(&server, by_instance.clone())
+            .await
+            .is_empty()
+        {
+            projected = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(projected, "the user task element instance projects");
+
+    let ids = |items: Vec<models::ElementInstanceResult>| {
+        let mut ids: Vec<String> = items.into_iter().map(|i| i.element_id).collect();
+        ids.sort();
+        ids
+    };
+    let top_level = models::ElementInstanceFilter {
+        element_instance_scope_key: Some(instance_key.to_string()),
+        ..models::ElementInstanceFilter::new()
+    };
+    assert_eq!(
+        ids(search_ei_with_filter(&server, top_level).await),
+        vec!["a".to_string(), "s".to_string()]
+    );
+    let in_or = models::ElementInstanceFilter {
+        dollar_or: Some(vec![models::ElementInstanceFilterFields {
+            element_instance_scope_key: Some(instance_key.to_string()),
+            ..models::ElementInstanceFilterFields::new()
+        }]),
+        ..models::ElementInstanceFilter::new()
+    };
+    assert_eq!(
+        ids(search_ei_with_filter(&server, in_or).await),
+        vec!["a".to_string(), "s".to_string()]
+    );
+    // A key that scopes nothing matches nothing.
+    let unrelated = models::ElementInstanceFilter {
+        element_instance_scope_key: Some((instance_key + 1_000_000).to_string()),
+        ..models::ElementInstanceFilter::new()
+    };
+    assert!(search_ei_with_filter(&server, unrelated).await.is_empty());
 }
 
 /// Runs `searchElementInstances` with the given filter, returning the items.
@@ -24947,6 +25038,155 @@ async fn message_subscription_statistics_group_open_subscriptions_by_definition(
         resp,
         Resp::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult(_)
     ));
+}
+
+/// #3211: Camunda keeps a correlated subscription searchable in state
+/// `CORRELATED` (`searchMessageSubscriptions` filtered by the key a
+/// `searchCorrelatedMessageSubscriptions` result names finds it). Nano drops the
+/// open row on correlation, so the settled subscription is derived from the
+/// correlation history. It is not active, so the active-subscription
+/// statistics must not count it.
+#[tokio::test]
+async fn search_message_subscriptions_keeps_correlated_subscriptions_as_correlated() {
+    use apis::message_subscription::SearchCorrelatedMessageSubscriptionsResponse as CorrResp;
+    use apis::message_subscription::SearchMessageSubscriptionsResponse as Resp;
+    use apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse as StatsResp;
+    let server = ServerImpl::default();
+    let waiter = ProcessBuilder::new("waiter")
+        .start_event("s")
+        .message_intermediate_catch_event("await", "OrderPlaced", "orderId")
+        .user_task("after")
+        .end_event("e")
+        .connect("s", "await")
+        .connect("await", "after")
+        .connect("after", "e")
+        .build()
+        .expect("valid message-catch process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("waiter".to_string(), "waiter.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![waiter],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    let mut vars = std::collections::BTreeMap::new();
+    vars.insert("orderId".to_string(), Value::Str("A1".to_string()));
+    let (waiter_key, _) = server
+        .create_for_stream(Some("waiter".into()), None, vars)
+        .await
+        .expect("create waiter");
+    let correlate = server
+        .correlate_message_impl(&models::MessageCorrelationRequest {
+            business_id: None,
+            name: "OrderPlaced".to_string(),
+            correlation_key: Some("A1".to_string()),
+            variables: None,
+            tenant_id: None,
+        })
+        .await
+        .expect("correlate returns");
+    assert!(matches!(
+        correlate,
+        apis::message::CorrelateMessageResponse::Status200_TheMessageIsCorrelatedToOneOrMoreProcessInstances(_)
+    ));
+
+    let mut subscription_key = None;
+    for _ in 0..200 {
+        let CorrResp::Status200_TheCorrelatedMessageSubscriptionsSearchResult(result) = server
+            .search_correlated_message_subscriptions_impl(&None)
+            .await
+            .expect("search returns")
+        else {
+            panic!("expected a 200 result");
+        };
+        if let Some(item) = result.items.first() {
+            subscription_key = Some(item.subscription_key.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let subscription_key = subscription_key.expect("the correlation is recorded");
+
+    let search = |filter: models::MessageSubscriptionFilter| {
+        let server = &server;
+        async move {
+            let Resp::Status200_TheMessageSubscriptionSearchResult(result) = server
+                .search_message_subscriptions_impl(&Some(models::MessageSubscriptionSearchQuery {
+                    page: None,
+                    sort: None,
+                    filter: Some(filter),
+                }))
+                .await
+                .expect("search returns")
+            else {
+                panic!("expected a 200 result");
+            };
+            result.items
+        }
+    };
+    let by_key = search(models::MessageSubscriptionFilter {
+        message_subscription_key: Some(
+            models::MessageSubscriptionKeyFilterProperty::MessageSubscriptionKey(
+                subscription_key.clone(),
+            ),
+        ),
+        ..models::MessageSubscriptionFilter::new()
+    })
+    .await;
+    assert_eq!(
+        by_key.len(),
+        1,
+        "the correlated subscription stays searchable"
+    );
+    let sub = &by_key[0];
+    assert_eq!(
+        sub.message_subscription_state,
+        models::MessageSubscriptionStateEnum::Correlated
+    );
+    assert_eq!(sub.element_id, "await");
+    assert_eq!(sub.message_name, "OrderPlaced");
+    assert_eq!(sub.process_definition_id, "waiter");
+    assert_eq!(
+        sub.correlation_key,
+        types::Nullable::Present("A1".to_string())
+    );
+    assert_eq!(
+        sub.process_instance_key,
+        types::Nullable::Present(models::ProcessInstanceKey(waiter_key.to_string()))
+    );
+
+    let state =
+        |s| Some(models::MessageSubscriptionStateFilterProperty::MessageSubscriptionStateEnum(s));
+    let correlated = search(models::MessageSubscriptionFilter {
+        message_subscription_state: state(models::MessageSubscriptionStateEnum::Correlated),
+        ..models::MessageSubscriptionFilter::new()
+    })
+    .await;
+    assert_eq!(correlated.len(), 1);
+    let created = search(models::MessageSubscriptionFilter {
+        message_subscription_state: state(models::MessageSubscriptionStateEnum::Created),
+        ..models::MessageSubscriptionFilter::new()
+    })
+    .await;
+    assert!(created.is_empty(), "nothing is still open");
+
+    let StatsResp::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult(stats) =
+        server
+            .get_process_definition_message_subscription_statistics_impl(&None)
+            .await
+            .expect("statistics return")
+    else {
+        panic!("expected a 200 result");
+    };
+    assert!(
+        stats.items.is_empty(),
+        "a correlated subscription is not an active one"
+    );
 }
 
 /// #2925 review: the statistics kernel counts every subscription row but only
