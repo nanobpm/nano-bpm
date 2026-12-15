@@ -1795,7 +1795,7 @@ mod enforcement_policy {
         assert!(applied.enforcement_policy_required());
         assert_eq!(
             applied.state().snapshot_format_version(),
-            crate::SNAPSHOT_FORMAT_VERSION
+            crate::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
         );
 
         let mut staged = Engine::new();
@@ -2403,11 +2403,12 @@ fn identity_revisions_fence_the_snapshot_format() {
     assert!(stamped.state().identity_revision_required());
     assert_eq!(
         stamped.state().snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
     );
     const {
         assert!(
-            crate::SNAPSHOT_FORMAT_VERSION > crate::PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
+            crate::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
+                > crate::PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
         )
     };
     #[cfg(feature = "serde")]
@@ -2415,7 +2416,7 @@ fn identity_revisions_fence_the_snapshot_format() {
         let restored = Engine::from_snapshot(stamped.snapshot());
         assert_eq!(
             restored.state().snapshot_format_version(),
-            crate::SNAPSHOT_FORMAT_VERSION
+            crate::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
         );
     }
 }

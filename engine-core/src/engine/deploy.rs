@@ -371,6 +371,22 @@ impl Engine {
             }
         }
 
+        // #2906 rolling-upgrade boundary: a script-task ad-hoc tool is a
+        // definition shape a pre-#2906 member cannot decode, so it deploys
+        // only under an entry marked `adhoc-script-tools-v1` (every member
+        // supports it). Rejected atomically, before anything is emitted.
+        if !self.adhoc_script_tools {
+            if let Some(process) = processes.iter().find(|p| p.has_adhoc_script_tools()) {
+                return Err(EngineError::InvalidProcessModel {
+                    process_id: process.id.clone(),
+                    reason: "script-task ad-hoc tools need every cluster member to support \
+                             `adhoc-script-tools-v1`; finish the rolling upgrade, then \
+                             redeploy"
+                        .to_string(),
+                });
+            }
+        }
+
         // Structural preflight: a definition handed straight to
         // `DeployProcess`/`DeployResources` bypasses `ProcessBuilder::build`
         // and the BPMN parser, so re-run the shared event-sub-process

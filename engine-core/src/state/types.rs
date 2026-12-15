@@ -1565,6 +1565,15 @@ pub struct AdHocState {
     /// `ElementInstance#isCompletionConditionFulfilled`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub completion_condition_fulfilled: bool,
+    /// Execution-path seeds keyed by the tool's `#innerInstance` key (#2906):
+    /// the activate-element variables a tool was started with, before its own
+    /// input mappings. Reconstructed from `AdHocToolActivated::path_seed`; an
+    /// entry is swept once its inner instance is no longer active.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub path_seeds: BTreeMap<Key, BTreeMap<String, Value>>,
 }
 
 /// Why an incident was raised. Maps to a recovery story and to the REST
@@ -3596,6 +3605,20 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub identity_revision_latched: bool,
+    /// Whether this partition has EVER applied or staged a process definition
+    /// carrying an inline-FEEL script-task ad-hoc tool (#2906,
+    /// [`crate::Event::carries_adhoc_script_tools`]). Never cleared (sticky
+    /// across resource deletion, compaction and restart), so journal replay
+    /// restores it too. A snapshot of a latched state is written at
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 10, which a pre-#2906 reader refuses
+    /// (`FormatMismatch`) instead of failing to decode the unknown tool kind;
+    /// the host also re-derives the `adhoc-script-tools-v1` peer requirement
+    /// from it after a restart. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub adhoc_script_tools_latched: bool,
     /// Whether this partition has EVER applied or staged a process definition
     /// holding an [`crate::model::ElementKind::ReceiveTask`] (#2751). Never
     /// cleared (a deleted definition still sits in a retained snapshot or log

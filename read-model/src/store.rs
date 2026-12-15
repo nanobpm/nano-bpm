@@ -110,6 +110,12 @@ const DELETION_TOMBSTONES_SCHEMA_VERSION: i64 = 30;
 /// (else its creation), so a terminal task never reports a null
 /// `completionDate`.
 const USER_TASK_COMPLETION_DATE_SCHEMA_VERSION: i64 = 34;
+/// The schema version from which an ad-hoc sub-process container is typed
+/// `AD_HOC_SUB_PROCESS` (#2906). Earlier binaries projected the flattened
+/// container as `SERVICE_TASK` into `definition_elements` and
+/// `element_instances`; the migration across it retypes those rows in place
+/// ([`retype_legacy_adhoc_containers`]), keeping history and the cursor.
+const ADHOC_CONTAINER_TYPE_SCHEMA_VERSION: i64 = 37;
 /// `meta` key flagging that this store's DRG/decision version tables await an
 /// additive backfill from the boot engine snapshot before it resumes
 /// projecting (an upgrade boundary, #1954: see
@@ -4734,6 +4740,9 @@ impl ReadStore {
                 [],
             )?;
         }
+        if stored_version.is_none_or(|v| v < ADHOC_CONTAINER_TYPE_SCHEMA_VERSION) {
+            retype_legacy_adhoc_containers(conn)?;
+        }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
         conn.execute(
             "INSERT INTO meta (k, v) VALUES ('schema_version', ?1) \
@@ -8028,11 +8037,15 @@ fn definition_element_rows(
         .elements
         .iter()
         .map(|(id, el)| {
-            (
-                id.clone(),
-                element_type_name(el).to_string(),
-                el.name.clone(),
-            )
+            // An ad-hoc container is flattened to a single job-bearing activity
+            // in the executable graph, but Zeebe reports it as
+            // `AD_HOC_SUB_PROCESS` (#2906).
+            let ty = if def.adhoc.iter().any(|ad| &ad.container_id == id) {
+                "AD_HOC_SUB_PROCESS"
+            } else {
+                element_type_name(el)
+            };
+            (id.clone(), ty.to_string(), el.name.clone())
         })
         .collect();
     for ad in &def.adhoc {
@@ -8045,9 +8058,14 @@ fn definition_element_rows(
             if def.elements.contains_key(&tool.element_id) {
                 continue;
             }
+            // A nested ad-hoc container is pruned into its parent's catalog
+            // but is still an `AD_HOC_SUB_PROCESS` (#2906).
+            let is_container = def.adhoc.iter().any(|a| a.container_id == tool.element_id);
             let ty = match tool.kind {
+                _ if is_container => "AD_HOC_SUB_PROCESS",
                 nanobpmn_engine_core::AdHocToolKind::ServiceTask { .. } => "SERVICE_TASK",
                 nanobpmn_engine_core::AdHocToolKind::UserTask(_) => "USER_TASK",
+                nanobpmn_engine_core::AdHocToolKind::ScriptTask { .. } => "SCRIPT_TASK",
                 nanobpmn_engine_core::AdHocToolKind::CallActivity { .. } => "CALL_ACTIVITY",
                 nanobpmn_engine_core::AdHocToolKind::SubProcess { .. } => "SUB_PROCESS",
                 nanobpmn_engine_core::AdHocToolKind::Other => "UNKNOWN",
@@ -8057,6 +8075,48 @@ fn definition_element_rows(
         }
     }
     rows
+}
+
+/// #2906 upgrade: retypes the ad-hoc containers a pre-v35 binary projected as
+/// `SERVICE_TASK` to `AD_HOC_SUB_PROCESS`, in `definition_elements` and in
+/// `element_instances` (live and completed history alike). A container is
+/// identified by its synthetic `<container>#innerInstance` row, which every
+/// deployed ad-hoc container contributes to `definition_elements`. An instance
+/// whose definition was deleted before the upgrade (its `definition_elements`
+/// rows are gone, its history is kept) is identified instead by a retained
+/// `<container>#innerInstance` child row scoped to it — matched by ONE
+/// uncorrelated subquery (a single scan of the `#innerInstance` rows plus a
+/// primary-key lookup of each parent), so the migration stays linear in the
+/// history size rather than rescanning it per `SERVICE_TASK` row. Only the
+/// `element_type` column moves: keys, states, dates and `exported_position`
+/// are untouched, so no reprojection is needed.
+fn retype_legacy_adhoc_containers(conn: &Connection) -> rusqlite::Result<()> {
+    let postfix = nanobpmn_engine_core::ADHOC_INNER_INSTANCE_ID_POSTFIX;
+    conn.execute(
+        "UPDATE definition_elements SET element_type = 'AD_HOC_SUB_PROCESS' \
+         WHERE element_type = 'SERVICE_TASK' AND EXISTS ( \
+           SELECT 1 FROM definition_elements inner_row \
+           WHERE inner_row.process_definition_key = definition_elements.process_definition_key \
+             AND inner_row.element_id = definition_elements.element_id || ?1)",
+        params![postfix],
+    )?;
+    conn.execute(
+        "UPDATE element_instances SET element_type = 'AD_HOC_SUB_PROCESS' \
+         WHERE element_type = 'SERVICE_TASK' AND (EXISTS ( \
+           SELECT 1 FROM definition_elements d \
+           WHERE d.process_definition_key = CAST(element_instances.process_definition_key AS INTEGER) \
+             AND d.element_id = element_instances.element_id \
+             AND d.element_type = 'AD_HOC_SUB_PROCESS') \
+         OR element_instance_key IN ( \
+           SELECT p.element_instance_key FROM element_instances inner_ei \
+           JOIN element_instances p ON p.element_instance_key = inner_ei.scope_key \
+           WHERE inner_ei.element_id LIKE '%' || ?1 \
+             AND p.element_type = 'SERVICE_TASK' \
+             AND inner_ei.instance_key = p.instance_key \
+             AND inner_ei.element_id = p.element_id || ?1))",
+        params![postfix],
+    )?;
+    Ok(())
 }
 
 fn element_type_name(element: &nanobpmn_engine_core::Element) -> &'static str {
@@ -13670,6 +13730,96 @@ mod writability_tests {
         assert_eq!(row.state, nanobpmn_engine_core::JobState::Activated);
         assert_eq!(row.worker.as_deref(), Some("w2"));
         assert_eq!(row.deadline_ms, Some(70_000));
+        drop(store);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+        std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    /// #2906 upgrade: a read DB stamped before
+    /// [`ADHOC_CONTAINER_TYPE_SCHEMA_VERSION`] (including v35 and v36, which
+    /// `main` shipped before this migration existed) holds an ad-hoc container's
+    /// definition row and instances (one live, one completed) typed
+    /// `SERVICE_TASK`. Opening it under this build retypes them to
+    /// `AD_HOC_SUB_PROCESS`, leaves a genuine service task and every other
+    /// column alone, and keeps the saved export cursor.
+    #[test]
+    fn migration_retypes_pre_2906_adhoc_containers() {
+        for stored in [33, 35, 36] {
+            assert!(stored < super::ADHOC_CONTAINER_TYPE_SCHEMA_VERSION);
+            migration_retypes_pre_2906_adhoc_containers_from(stored);
+        }
+    }
+
+    fn migration_retypes_pre_2906_adhoc_containers_from(stored_version: i64) {
+        let path = scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).expect("fresh open");
+            let conn = store.conn.lock().unwrap();
+            // The pre-change fixture, exactly as the previous binary wrote it.
+            conn.execute_batch(
+                "INSERT INTO definition_elements VALUES \
+                   (5, 'AI_Agent', 'SERVICE_TASK', 'Agent'), \
+                   (5, 'AI_Agent#innerInstance', 'AD_HOC_SUB_PROCESS_INNER_INSTANCE', NULL), \
+                   (5, 'Plain', 'SERVICE_TASK', NULL), \
+                   (6, 'AI_Agent', 'SERVICE_TASK', NULL);
+                 INSERT INTO element_instances (element_instance_key, instance_key, \
+                   process_definition_id, process_definition_key, element_id, element_name, \
+                   element_type, state, start_date_ms, end_date_ms) VALUES \
+                   (101, 1, 'p', '5', 'AI_Agent', 'Agent', 'SERVICE_TASK', 0, 10, NULL), \
+                   (102, 2, 'p', '5', 'AI_Agent', 'Agent', 'SERVICE_TASK', 1, 10, 20), \
+                   (103, 1, 'p', '5', 'Plain', NULL, 'SERVICE_TASK', 0, 10, NULL), \
+                   (104, 3, 'q', '6', 'AI_Agent', NULL, 'SERVICE_TASK', 0, 10, NULL);
+                 INSERT INTO element_instances (element_instance_key, instance_key, \
+                   process_definition_id, process_definition_key, element_id, element_name, \
+                   element_type, state, start_date_ms, end_date_ms, scope_key) VALUES \
+                   (105, 4, 'r', '9', 'AI_Agent', NULL, 'SERVICE_TASK', 1, 10, 20, 4), \
+                   (106, 4, 'r', '9', 'AI_Agent#innerInstance', NULL, \
+                    'AD_HOC_SUB_PROCESS_INNER_INSTANCE', 1, 11, 19, 105);
+                 UPDATE meta SET v = 7 WHERE k = 'exported_position';
+                 UPDATE meta SET v = 33 WHERE k = 'schema_version';",
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                rusqlite::params![stored_version],
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("migration on open");
+        assert_eq!(store.exported_position(), 7, "cursor preserved");
+        let ei = |k| store.element_instance(k).unwrap();
+        assert_eq!(ei(101).element_type, "AD_HOC_SUB_PROCESS");
+        let done = ei(102);
+        assert_eq!(done.element_type, "AD_HOC_SUB_PROCESS", "history retyped");
+        assert_eq!(done.end_date_ms, Some(20), "history kept");
+        assert_eq!(ei(103).element_type, "SERVICE_TASK");
+        // No `#innerInstance` row for definition 6: not an ad-hoc container.
+        assert_eq!(ei(104).element_type, "SERVICE_TASK");
+        // Definition 9 was deleted before the upgrade (no `definition_elements`
+        // rows); its retained `#innerInstance` child identifies the container.
+        assert_eq!(
+            ei(105).element_type,
+            "AD_HOC_SUB_PROCESS",
+            "deleted-definition history retyped"
+        );
+        assert_eq!(ei(106).element_type, "AD_HOC_SUB_PROCESS_INNER_INSTANCE");
+        let def_ty = |k: i64, id: &str| -> String {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT element_type FROM definition_elements \
+                     WHERE process_definition_key = ?1 AND element_id = ?2",
+                    rusqlite::params![k, id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(def_ty(5, "AI_Agent"), "AD_HOC_SUB_PROCESS");
+        assert_eq!(def_ty(5, "Plain"), "SERVICE_TASK");
+        assert_eq!(def_ty(6, "AI_Agent"), "SERVICE_TASK");
         drop(store);
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
@@ -20168,6 +20318,78 @@ mod element_instance_tests {
         // A legacy (default-zero) record must not clobber the known scope.
         store.export(&[&activating(0)]).unwrap();
         assert_eq!(store.element_instance(TASK_EI).unwrap().scope_key, 77);
+    }
+
+    #[test]
+    fn ad_hoc_container_and_script_tool_rows_carry_zeebe_element_types() {
+        // #2906: the ad-hoc container is flattened to a job activity but is
+        // `AD_HOC_SUB_PROCESS` in Zeebe; an inline script tool is `SCRIPT_TASK`.
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                       xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+          <bpmn:process id="p">
+            <bpmn:startEvent id="s" />
+            <bpmn:adHocSubProcess id="AI_Agent">
+              <bpmn:extensionElements><zeebe:taskDefinition type="agent" /></bpmn:extensionElements>
+              <bpmn:scriptTask id="Script">
+                <bpmn:extensionElements>
+                  <zeebe:script expression="=1" resultVariable="r" />
+                </bpmn:extensionElements>
+              </bpmn:scriptTask>
+            </bpmn:adHocSubProcess>
+            <bpmn:endEvent id="e" />
+            <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="AI_Agent" />
+            <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="e" />
+          </bpmn:process>
+        </bpmn:definitions>"#;
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(xml)
+            .unwrap()
+            .remove(0);
+        let rows = super::definition_element_rows(&def);
+        let ty = |id: &str| {
+            rows.iter()
+                .find(|(e, _, _)| e == id)
+                .map(|(_, t, _)| t.clone())
+        };
+        assert_eq!(ty("AI_Agent").as_deref(), Some("AD_HOC_SUB_PROCESS"));
+        assert_eq!(ty("Script").as_deref(), Some("SCRIPT_TASK"));
+    }
+
+    #[test]
+    fn nested_ad_hoc_container_catalog_row_is_ad_hoc_sub_process() {
+        // #2906 review: a nested container is pruned into its parent's tool
+        // catalog, but is still `AD_HOC_SUB_PROCESS`, never `SERVICE_TASK`.
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                       xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+          <bpmn:process id="p">
+            <bpmn:startEvent id="s" />
+            <bpmn:adHocSubProcess id="Outer">
+              <bpmn:extensionElements><zeebe:taskDefinition type="outer" /></bpmn:extensionElements>
+              <bpmn:adHocSubProcess id="Inner">
+                <bpmn:extensionElements><zeebe:taskDefinition type="inner" /></bpmn:extensionElements>
+                <bpmn:serviceTask id="Leaf">
+                  <bpmn:extensionElements><zeebe:taskDefinition type="leaf" /></bpmn:extensionElements>
+                </bpmn:serviceTask>
+              </bpmn:adHocSubProcess>
+            </bpmn:adHocSubProcess>
+            <bpmn:endEvent id="e" />
+            <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Outer" />
+            <bpmn:sequenceFlow id="f2" sourceRef="Outer" targetRef="e" />
+          </bpmn:process>
+        </bpmn:definitions>"#;
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(xml)
+            .unwrap()
+            .remove(0);
+        let rows = super::definition_element_rows(&def);
+        let types: Vec<&str> = rows
+            .iter()
+            .filter(|(e, _, _)| e == "Inner")
+            .map(|(_, t, _)| t.as_str())
+            .collect();
+        assert_eq!(types, vec!["AD_HOC_SUB_PROCESS"]);
+        assert!(
+            rows.iter()
+                .any(|(e, t, _)| e == "Leaf" && t == "SERVICE_TASK")
+        );
     }
 
     #[test]

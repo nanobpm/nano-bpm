@@ -646,6 +646,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                         active: std::collections::BTreeSet::new(),
                         iterations: 0,
                         completion_condition_fulfilled: false,
+                        path_seeds: std::collections::BTreeMap::new(),
                     },
                 );
             }
@@ -659,8 +660,19 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             container_key,
             child_key,
             local_variables,
+            path_seed,
         } => {
             if let Some(instance) = state.instances.get_mut(instance_key) {
+                // The tool's flow scope is its `#innerInstance` (set by its
+                // `ElementActivating`): key the path seed by it, so the tool and
+                // any boundary parked in that inner instance share it (#2906).
+                if !path_seed.is_empty() {
+                    if let Some(inner) = instance.scopes.get(child_key).copied() {
+                        if let Some(adhoc) = instance.adhoc_instances.get_mut(container_key) {
+                            adhoc.path_seeds.insert(inner, path_seed.clone());
+                        }
+                    }
+                }
                 instance.scope_parents.insert(*child_key, *container_key);
                 instance
                     .scope_variables
@@ -694,8 +706,11 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                     .adhoc_instances
                     .get(container_key)
                     .and_then(|a| a.output_collection.clone());
+                let live = &instance.active;
                 if let Some(adhoc) = instance.adhoc_instances.get_mut(container_key) {
                     adhoc.active.remove(child_key);
+                    // Sweep path seeds whose inner instance has ended (#2906).
+                    adhoc.path_seeds.retain(|inner, _| live.contains_key(inner));
                 }
                 if let (Some(name), Some(value)) = (name, output) {
                     if let Some(Value::List(list)) = instance

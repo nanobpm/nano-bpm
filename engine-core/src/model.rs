@@ -1671,6 +1671,17 @@ pub enum AdHocToolKind {
     /// tool element is pruned from the executable graph (ADR 0023 seam 4, mirror
     /// of the retained `io` mapping).
     UserTask(UserTaskProps),
+    /// An inline-FEEL script task tool (`zeebe:script expression=… resultVariable=…`,
+    /// issue #2906). Activating it evaluates `expression` against the tool's
+    /// activating view and stores the result under `result_variable`, then
+    /// completes immediately — no job is created (Zeebe evaluates the script
+    /// inline, exactly like an ordinary [`ElementKind::ScriptTask`]). A
+    /// `scriptTask` that instead declares a `zeebe:taskDefinition` is job-based
+    /// and is a [`AdHocToolKind::ServiceTask`].
+    ScriptTask {
+        expression: String,
+        result_variable: String,
+    },
     /// A call activity tool (issue #1159): activating it spawns a distinct child
     /// process instance of `process_id` — exactly like a call activity on an
     /// ordinary sequence flow — rather than passing straight through to
@@ -2010,6 +2021,20 @@ pub fn tool_properties_of(properties: &BTreeMap<String, String>) -> BTreeMap<Str
 }
 
 impl ProcessDefinition {
+    /// Whether this definition carries an inline-FEEL script-task ad-hoc tool
+    /// ([`AdHocToolKind::ScriptTask`], #2906) in any ad-hoc catalog (nested
+    /// catalogs are listed in [`Self::adhoc`] too). A binary predating the
+    /// variant cannot decode such a definition, so this is the single
+    /// derivation behind the `adhoc-script-tools-v1` capability: the deploy
+    /// gate, the Raft entry/peer requirement and the snapshot format latch.
+    pub fn has_adhoc_script_tools(&self) -> bool {
+        self.adhoc.iter().any(|def| {
+            def.tools
+                .iter()
+                .any(|tool| matches!(tool.kind, AdHocToolKind::ScriptTask { .. }))
+        })
+    }
+
     /// Whether this definition holds an [`ElementKind::ReceiveTask`] (#2751).
     /// A binary predating it cannot deserialize the variant, so the single
     /// derivation behind [`crate::Command::carries_receive_task`], the

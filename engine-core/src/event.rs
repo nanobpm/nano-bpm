@@ -2518,6 +2518,17 @@ pub enum Event {
         container_key: Key,
         child_key: Key,
         local_variables: BTreeMap<String, Value>,
+        /// The tool's execution-path seed (#2906): the activate-element
+        /// variables BEFORE the tool's own input mappings run. Zeebe holds
+        /// these on the tool's `#innerInstance`, which a chained follow-up
+        /// shares, so they (not the tool's task-local inputs/results) are what
+        /// an inner-flow hand-off carries. Empty below the
+        /// `adhoc-script-tools-v1` gate and in records written before #2906.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        )]
+        path_seed: BTreeMap<String, Value>,
     },
     /// An ad-hoc tool child completed: its `output` (the container's evaluated
     /// `output_element`, if any) is appended to the container's accumulated
@@ -3048,6 +3059,25 @@ impl Event {
             Event::DeploymentInstallStaged { records, .. } => {
                 records.iter().any(Event::carries_enforcement_policy)
             }
+            _ => false,
+        }
+    }
+
+    /// Whether this record carries a process definition with an inline-FEEL
+    /// script-task ad-hoc tool (#2906): a `ProcessDeployed` whose definition
+    /// has one, or a staged install batch holding such a record (at any
+    /// nesting). The single record-level derivation behind
+    /// [`crate::Command::carries_adhoc_script_tools`] and the state latch.
+    pub fn carries_adhoc_script_tools(&self) -> bool {
+        match self {
+            Event::ProcessDeployed { process, .. } => process.has_adhoc_script_tools(),
+            Event::DeploymentInstallStaged { records, .. } => {
+                records.iter().any(Event::carries_adhoc_script_tools)
+            }
+            // Seeded execution state (a marked activation's path seed) is
+            // only readable by a script-tools-aware build, whatever the tool
+            // kind, so it latches the fence too (#2911 review).
+            Event::AdHocToolActivated { path_seed, .. } => !path_seed.is_empty(),
             _ => false,
         }
     }

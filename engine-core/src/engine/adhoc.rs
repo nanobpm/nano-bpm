@@ -4,7 +4,7 @@
 //! a private `impl Engine` block. Pure movement of whole methods; no logic
 //! change.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::resolve::{JobProps, ResolvedUserTask};
 use super::{boundary, expression, Engine, EngineError, IoMappingFailure, Step};
@@ -478,6 +478,193 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// The path-seed names an ad-hoc tool child's own scope captures from a
+    /// completion write (#2906): the seed of its `#innerInstance` (agent /
+    /// hand-off variables). `None` when `element_instance_key` is not a live
+    /// tool child, or below the `adhoc-script-tools-v1` gate (the previous
+    /// release routed every name from the flow scope).
+    pub(crate) fn adhoc_tool_seeded_names(
+        &self,
+        instance_key: Key,
+        element_instance_key: Key,
+    ) -> Option<BTreeSet<String>> {
+        if !self.adhoc_script_tools {
+            return None;
+        }
+        let (container_key, inner_key) =
+            self.adhoc_tool_container_of(instance_key, element_instance_key)?;
+        Some(
+            self.state
+                .instances
+                .get(&instance_key)
+                .and_then(|i| i.adhoc_instances.get(&container_key))
+                .and_then(|a| a.path_seeds.get(&inner_key))
+                .map(|seed| seed.keys().cloned().collect())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Splits off the completion writes of a tool WITHOUT output mappings that
+    /// its `#innerInstance` seed captures (#2906, operator review of #2911):
+    /// Zeebe merges them with `mergeDocumentWithPropagationOfUnmodifiedVariable`
+    /// (camunda/camunda#55491), so a seeded name that an input mapping holds
+    /// with an EQUAL value is not consumed by the task scope — it propagates on
+    /// to the inner instance and updates a differing seed there. The tool scope
+    /// flattens task-local inputs over the seed, so this is decided against the
+    /// recorded path seed ([`super::equal_write::seeded_result_scope`]). The
+    /// returned names are removed from `variables`; every other name keeps its
+    /// existing route. Empty below the `adhoc-script-tools-v1` gate.
+    pub(crate) fn adhoc_inner_seed_captures(
+        &self,
+        instance_key: Key,
+        (container_key, inner_key): (Key, Key),
+        tool: (&str, &str),
+        tool_view: &BTreeMap<String, Value>,
+        pending_seed: Option<&BTreeMap<String, Value>>,
+        variables: &mut BTreeMap<String, Value>,
+    ) -> BTreeMap<String, Value> {
+        let mut captured = BTreeMap::new();
+        if !self.adhoc_script_tools {
+            return captured;
+        }
+        // An inline script tool completes in its activation batch, before the
+        // `AdHocToolActivated` that records its seed applies.
+        let Some(seed) = pending_seed.or_else(|| {
+            self.state
+                .instances
+                .get(&instance_key)
+                .and_then(|i| i.adhoc_instances.get(&container_key))
+                .and_then(|a| a.path_seeds.get(&inner_key))
+        }) else {
+            return captured;
+        };
+        let io = self.adhoc_tool_io(instance_key, tool.0, tool.1);
+        if !io.outputs.is_empty() {
+            return captured;
+        }
+        let suppress = self.may_suppress_equal_writes(instance_key);
+        for input in &io.inputs {
+            let Some(root) = crate::engine::resolve::io_target_segments(&input.target)
+                .first()
+                .map(|r| r.to_string())
+            else {
+                continue;
+            };
+            let (Some(value), Some(seeded)) = (variables.get(&root), seed.get(&root)) else {
+                continue;
+            };
+            let task_equal = tool_view.get(&root) == Some(value);
+            if super::equal_write::seeded_result_scope(true, task_equal, seeded == value, suppress)
+                == super::equal_write::SeededResultScope::Inner
+            {
+                if let Some(value) = variables.remove(&root) {
+                    captured.insert(root, value);
+                }
+            }
+        }
+        captured
+    }
+
+    /// The path variables a mid-chain hand-off carries from a completing tool
+    /// into its follow-up(s) (#2906). Zeebe holds the activate-element seed on
+    /// the tool's `#innerInstance`, which the follow-up shares; the tool's own
+    /// input-mapped locals and raw results die with the task. So the hand-off
+    /// carries exactly the seeded names (never task-local inputs, unmapped
+    /// results or non-seeded fields), each with the value the completion left
+    /// on the inner instance:
+    /// - with output mappings (`outputs` is `Some`), a seeded name the output
+    ///   projection targets takes the projected value; every other seed keeps
+    ///   its original value (the raw job/script result stayed task-local);
+    /// - without output mappings, a seeded name that is NOT an input-mapping
+    ///   root takes the tool scope's current value (the result propagated into
+    ///   the nearest scope defining it); an input-mapped root keeps the seed
+    ///   (the result landed on the task-local input and died with it).
+    ///
+    /// Empty below the `adhoc-script-tools-v1` gate, exactly as the previous
+    /// release hands off. The single implementation for both hand-off sites
+    /// (tool completion and inner boundary), so they cannot drift.
+    pub(super) fn adhoc_handoff_path_locals(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        inner_key: Key,
+        tool: Option<(&str, &str, Key)>,
+        outputs: Option<&BTreeMap<String, Value>>,
+    ) -> BTreeMap<String, Value> {
+        if !self.adhoc_script_tools {
+            return BTreeMap::new();
+        }
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            return BTreeMap::new();
+        };
+        let mut carried = instance
+            .adhoc_instances
+            .get(&container_key)
+            .and_then(|a| a.path_seeds.get(&inner_key))
+            .cloned()
+            .unwrap_or_default();
+        let Some((container_element_id, tool_element_id, tool_eik)) = tool else {
+            return carried;
+        };
+        let io = self.adhoc_tool_io(instance_key, container_element_id, tool_element_id);
+        if let Some(outputs) = outputs {
+            Self::overlay_mapped_output_paths(&mut carried, &io.outputs, outputs);
+            return carried;
+        }
+        let input_roots: BTreeSet<String> = io
+            .inputs
+            .iter()
+            .map(|i| {
+                crate::engine::resolve::io_target_segments(&i.target)
+                    .first()
+                    .copied()
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        let scope = instance.scope_variables.get(&tool_eik);
+        for (name, value) in carried.iter_mut() {
+            if input_roots.contains(name) {
+                continue;
+            }
+            if let Some(current) = scope.and_then(|m| m.get(name)) {
+                *value = current.clone();
+            }
+        }
+        carried
+    }
+
+    /// Applies ONLY the explicitly mapped output target paths of `outputs`
+    /// (a tool's single-pass output projection) onto the roots already in
+    /// `carried` (#2906). A dotted target (`toolCall.result`) projects a whole
+    /// root object composed from the tool-local view, whose unmapped siblings
+    /// (e.g. an input-mapped `toolCall.a`) are task-local and must die with the
+    /// task, so only the mapped path is written. Roots absent from `carried`
+    /// are left alone. The single implementation shared by the mid-chain
+    /// hand-off and the leaf `outputElement` view, so they cannot disagree.
+    fn overlay_mapped_output_paths(
+        carried: &mut BTreeMap<String, Value>,
+        mappings: &[crate::model::Mapping],
+        outputs: &BTreeMap<String, Value>,
+    ) {
+        for mapping in mappings {
+            let segments = crate::engine::resolve::io_target_segments(&mapping.target);
+            let Some((root, rest)) = segments.split_first() else {
+                continue;
+            };
+            let Some(seeded) = carried.get_mut(*root) else {
+                continue;
+            };
+            let Some(projected) = outputs
+                .get(*root)
+                .and_then(|v| crate::engine::resolve::value_at_io_path(v, rest))
+            else {
+                continue;
+            };
+            Self::set_io_path(seeded, rest, projected.clone());
+        }
+    }
+
     /// Evaluates an ad-hoc tool's own `zeebe:ioMapping` INPUT mappings (sourced
     /// from the container catalog — the tool element is pruned from the flat
     /// graph) against `view`, the activating variable view. Returns the projected
@@ -701,6 +888,69 @@ impl Engine {
         Some(vec![event])
     }
 
+    /// Overlays onto `view` (the committed variables visible from `element`)
+    /// every write in `pending` — buffered, not-yet-applied events of the same
+    /// batch — that is visible from `element`'s scope chain: for each written
+    /// name, the nearest scope (innermost first) holding it after `pending`
+    /// applies supplies the value.
+    fn overlay_pending_writes(
+        &self,
+        instance_key: Key,
+        element: Key,
+        view: &mut BTreeMap<String, Value>,
+        pending: &[Event],
+    ) {
+        if pending.is_empty() {
+            return;
+        }
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            return;
+        };
+        let mut names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for event in pending {
+            match event {
+                Event::VariablesUpdated {
+                    instance_key: k,
+                    variables,
+                }
+                | Event::ScopedVariablesUpdated {
+                    instance_key: k,
+                    variables,
+                    ..
+                } if *k == instance_key => names.extend(variables.keys().map(String::as_str)),
+                _ => {}
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        let root = instance.key;
+        let mut chain = vec![self.variable_scope_of(instance, element)];
+        while let Some(&cur) = chain.last() {
+            if cur == root || chain.len() > instance.scope_parents.len().saturating_add(1) {
+                break;
+            }
+            match instance.scope_parents.get(&cur) {
+                Some(&parent) if parent != cur => {
+                    chain.push(if parent == 0 { root } else { parent })
+                }
+                _ => chain.push(root),
+            }
+        }
+        for name in names {
+            for &scope in &chain {
+                match Self::value_in_scope(instance, pending, scope, name) {
+                    Ok(Some(value)) => {
+                        view.insert(name.to_string(), value.clone());
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(()) => break,
+                }
+            }
+        }
+    }
+
     /// Activates one ad-hoc "tool" child (ADR 0023 seam 2): instantiates
     /// `element_id` inside the container scope, seeding the agent's
     /// activate-element `variables` as the child's local overlay, and marks it
@@ -714,6 +964,11 @@ impl Engine {
         container_key: Key,
         element_id: String,
         variables: BTreeMap<String, Value>,
+        // Events an enclosing inline fan-out has buffered but not yet applied
+        // (earlier siblings' writes): propagation must see them, or a later
+        // sibling's restoring write is wrongly suppressed against the stale
+        // committed value (#2906 review).
+        pending: &[Event],
     ) -> (Vec<Event>, Vec<Step>) {
         let key_mark = self.next_local;
         let child_key = self.mint_key();
@@ -721,6 +976,13 @@ impl Engine {
         // retries, priority) against: the container scope overlaid with the
         // instruction's seed variables (applied via `AdHocToolActivated` below).
         let mut child_vars = (*self.variables_for_element(instance_key, container_key)).clone();
+        // Earlier siblings of an inline fan-out have buffered writes that are
+        // not yet committed: the activating view must see them, or two
+        // dependent siblings (`r := r + 1`) both read the stale value (#2906
+        // review).
+        if self.adhoc_script_tools {
+            self.overlay_pending_writes(instance_key, container_key, &mut child_vars, pending);
+        }
         child_vars.extend(variables.clone());
 
         // The container element id anchors both the tool's catalog lookups (job
@@ -880,9 +1142,23 @@ impl Engine {
                 }
                 _ => Vec::new(),
             };
-            Ok((job_type, user_task, nested_ids))
+            // An inline script-task tool (#2906) is evaluated here, inline,
+            // against the activating view (container scope + seed + inputs) —
+            // never turned into a job. A failure is the same clean-retry
+            // container incident as every other activation expression.
+            let script_result = match &tool_kind {
+                Some(crate::model::AdHocToolKind::ScriptTask {
+                    expression,
+                    result_variable,
+                }) if nested_def.is_none() => Some((
+                    result_variable.clone(),
+                    expression::evaluate_feel(expression, &child_vars)?.value,
+                )),
+                _ => None,
+            };
+            Ok((job_type, user_task, nested_ids, script_result))
         })();
-        let (resolved_tool_job_type, resolved_user_task, nested_ids) = match prep {
+        let (resolved_tool_job_type, resolved_user_task, nested_ids, script_result) = match prep {
             Ok(prep) => prep,
             Err(failure) => {
                 return self.adhoc_tool_incident(
@@ -896,6 +1172,77 @@ impl Engine {
                 );
             }
         };
+
+        // The script result (#2906) is written like a job result of the tool:
+        // into the tool's own scope (which stands in for its
+        // `AD_HOC_SUB_PROCESS_INNER_INSTANCE`, holding the agent's seed and the
+        // input mappings), so `outputElement` reads it; a name that scope does
+        // not declare propagates on from the container upward (nearest defining
+        // scope, else root) — Zeebe `mergeDocument` from the inner instance —
+        // unless the tool's output mappings own the projection.
+        //
+        // Capture follows the canonical propagation rule (`propagate_variables`,
+        // #1711): a seed holding the name with an EQUAL value does not capture
+        // the write (unless equal-write suppression is off for this instance),
+        // so it keeps propagating upward. A captured result is emitted as its
+        // own `ScopedVariablesUpdated` on the tool scope (not folded into the
+        // activation seed), so the read model projects it like any job result.
+        let mut script_propagation: Option<BTreeMap<String, Value>> = None;
+        let mut script_local_write: Option<BTreeMap<String, Value>> = None;
+        let mut script_inner_write = BTreeMap::new();
+        let script_result = script_result.and_then(|(result_variable, value)| {
+            let mut update = BTreeMap::from([(result_variable, value)]);
+            if let Some(cid) = container_element_id.as_deref() {
+                script_inner_write = self.adhoc_inner_seed_captures(
+                    instance_key,
+                    (container_key, inner_key),
+                    (cid, &element_id),
+                    &local_variables,
+                    Some(&redrive_seed),
+                    &mut update,
+                );
+            }
+            update.pop_first()
+        });
+        if let Some((result_variable, value)) = script_result {
+            let has_outputs = container_element_id.as_deref().is_some_and(|cid| {
+                !self
+                    .adhoc_tool_io(instance_key, cid, &element_id)
+                    .outputs
+                    .is_empty()
+            });
+            let suppress = self.may_suppress_equal_writes(instance_key);
+            let seeded_equal = local_variables.get(&result_variable) == Some(&value);
+            // Only a PATH-SEEDED name is captured by the tool scope (it stands
+            // in for the `#innerInstance`); a task-local input mapping's target
+            // never swallows the result, which propagates on (#2906).
+            let declared = redrive_seed.contains_key(&result_variable);
+            let update = BTreeMap::from([(result_variable, value)]);
+            match super::equal_write::script_result_route(
+                has_outputs,
+                declared,
+                seeded_equal,
+                suppress,
+            ) {
+                super::equal_write::ScriptResultRoute::Propagate => {
+                    // The tool's completion (and its `outputElement`) is queued,
+                    // so a sibling tool activated in the same turn may propagate
+                    // the same variable before this one is collected. Keep a
+                    // local copy in the tool's own scope so its `outputElement`
+                    // reads ITS result, while the write still propagates upward.
+                    // An equal local value needs no record: the canonical
+                    // completion path suppresses it too (#1537).
+                    if !(suppress && seeded_equal) {
+                        script_local_write = Some(update.clone());
+                    }
+                    script_propagation = Some(update);
+                }
+                super::equal_write::ScriptResultRoute::WriteLocal => {
+                    script_local_write = Some(update);
+                }
+                super::equal_write::ScriptResultRoute::Drop => {}
+            }
+        }
 
         let mut events = vec![
             Event::ElementActivating {
@@ -929,8 +1276,36 @@ impl Engine {
                 container_key,
                 child_key,
                 local_variables,
+                // Below the `adhoc-script-tools-v1` gate a pre-#2906 member
+                // replays this record without hand-off seeding: record none.
+                path_seed: if self.adhoc_script_tools {
+                    redrive_seed.clone()
+                } else {
+                    BTreeMap::new()
+                },
             },
         ];
+        if let Some(variables) = script_local_write {
+            events.push(Event::ScopedVariablesUpdated {
+                instance_key,
+                scope_key: child_key,
+                variables,
+            });
+        }
+        if !script_inner_write.is_empty() {
+            // The `#innerInstance` seed captured the unchanged result (#2911).
+            events.push(Event::ScopedVariablesUpdated {
+                instance_key,
+                scope_key: inner_key,
+                variables: script_inner_write,
+            });
+        }
+        if let Some(update) = script_propagation {
+            let mut seen: Vec<Event> = pending.to_vec();
+            seen.extend(events.iter().cloned());
+            let writes = self.propagated_updates(instance_key, container_key, update, false, &seen);
+            events.extend(writes);
+        }
         let mut followups = Vec::new();
 
         // Nested ad-hoc sub-process tool (agent-of-agents, #631): the tool is
@@ -1041,6 +1416,7 @@ impl Engine {
                 Some(
                     crate::model::AdHocToolKind::ServiceTask { .. }
                         | crate::model::AdHocToolKind::UserTask(_)
+                        | crate::model::AdHocToolKind::ScriptTask { .. }
                         | crate::model::AdHocToolKind::CallActivity { .. }
                 )
             )
@@ -1536,6 +1912,33 @@ impl Engine {
         // container (#632 review — a queued activation is invisible to the
         // drain check). Activation reads only the container scope and the
         // catalog, neither of which this boundary's completion touches.
+        // Path-local variables (a seeded `result` the completed tool captured
+        // locally, or a script tool's local result copy) live in the completing
+        // tool's scope, which this hand-off tears down. Carry them into each
+        // follow-up's seed — one fresh copy per target, so parallel follow-ups
+        // never share a scope (#2906).
+        // A boundary path carries the inner instance's seed: the interrupted
+        // (or still-running) tool's task-local scope never reaches it.
+        // The boundary's trigger payload is LOCAL to it and, without output
+        // mappings, propagates to the flow scope: a seeded name it carries
+        // takes the payload's value, or the handler would be seeded with the
+        // stale original and shadow the update (#2906).
+        let payload_scope = (!self
+            .process_of_instance(instance_key)
+            .and_then(|p| p.element(element_id))
+            .is_some_and(|e| !e.io.outputs.is_empty()))
+        .then_some((
+            container_element_id.as_str(),
+            element_id,
+            element_instance_key,
+        ));
+        let path_locals = self.adhoc_handoff_path_locals(
+            instance_key,
+            container_key,
+            inner_key,
+            payload_scope,
+            None,
+        );
         let mut followups = Vec::new();
         for target in targets {
             events.push(Event::SequenceFlowTaken {
@@ -1543,8 +1946,13 @@ impl Engine {
                 from: element_id.to_string(),
                 to: target.clone(),
             });
-            let (more, steps) =
-                self.activate_adhoc_tool(instance_key, container_key, target, BTreeMap::new());
+            let (more, steps) = self.activate_adhoc_tool(
+                instance_key,
+                container_key,
+                target,
+                path_locals.clone(),
+                &events,
+            );
             events.extend(more);
             followups.extend(steps);
         }
@@ -1667,6 +2075,44 @@ impl Engine {
         }]
     }
 
+    /// A completing tool's output-mapping projection (ADR 0023 seam 4), sourced
+    /// from the container catalog (the pruned tool has no element entry, so
+    /// `io_outputs` cannot see it) and evaluated in the child's still-resident
+    /// local scope. A call-activity tool's projection was already evaluated
+    /// once (#1159) and is used verbatim — re-evaluating it against the seeded
+    /// child scope would double-apply chained mappings. A mapping that fails to
+    /// evaluate yields the tool's incident (#939); resolution re-drives the
+    /// completion.
+    fn adhoc_tool_output_updates(
+        &mut self,
+        instance_key: Key,
+        child_eik: Key,
+        container_element_id: &str,
+        tool_element_id: &str,
+        precomputed_output: Option<BTreeMap<String, Value>>,
+    ) -> Result<BTreeMap<String, Value>, Box<Event>> {
+        if let Some(updates) = precomputed_output {
+            return Ok(updates);
+        }
+        let outputs = self
+            .adhoc_tool_io(instance_key, container_element_id, tool_element_id)
+            .outputs;
+        if outputs.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let vars = self.variables_for_element(instance_key, child_eik);
+        self.eval_io_mappings_in(&vars, &outputs)
+            .map_err(|failure| {
+                Box::new(self.io_mapping_incident(
+                    instance_key,
+                    child_eik,
+                    tool_element_id.to_string(),
+                    failure,
+                    state::IoMappingRedrive::Completion,
+                ))
+            })
+    }
+
     pub(super) fn complete_adhoc_tool(
         &mut self,
         instance_key: Key,
@@ -1736,10 +2182,90 @@ impl Engine {
         // nothing is emitted but the incident, and resolution re-drives the
         // tool's completion (reusing a call-activity tool's single-pass output
         // projection, #1176).
+        // Tool output mappings (ADR 0023 seam 4): project the tool's result into
+        // the container scope (see `adhoc_tool_output_updates`). Under a marked
+        // (`adhoc-script-tools-v1`) entry they are evaluated BEFORE
+        // `outputElement`, which reads this projection (Zeebe, #2906). An
+        // unmarked entry keeps the previous release's order and scope exactly —
+        // `outputElement` reads the bare tool scope and the mappings are
+        // evaluated after the type guard — so a mixed-version cluster applying
+        // the same unmarked command reaches the same state (#2906 review).
+        let precomputed_ref = precomputed_output.clone();
+        let overlay_outputs = self.adhoc_script_tools;
+        let mut early_updates: Option<BTreeMap<String, Value>> = None;
+        if overlay_outputs {
+            match self.adhoc_tool_output_updates(
+                instance_key,
+                child_eik,
+                &container_element_id,
+                &tool_element_id,
+                precomputed_output.clone(),
+            ) {
+                Ok(updates) => early_updates = Some(updates),
+                Err(event) => return (vec![*event], Vec::new()),
+            }
+        }
         let output = match output_element.as_deref() {
             None => None,
             Some(expr) => {
-                let vars = self.variables_for_element(instance_key, child_eik);
+                // `outputElement` is evaluated on the `#innerInstance` AFTER the
+                // tool's output mappings merged into it (Zeebe), so it reads the
+                // single-pass projection, not the pre-mapping tool scope (#2906).
+                let mut vars = (*self.variables_for_element(instance_key, child_eik)).clone();
+                if let (Some(updates), Some(_)) = (&early_updates, &precomputed_ref) {
+                    // A call-activity bridge already projected the child's
+                    // result into this view (#1159): apply ONLY the mapped
+                    // output paths over it, never the stale seed (#2906).
+                    let io =
+                        self.adhoc_tool_io(instance_key, &container_element_id, &tool_element_id);
+                    for (k, v) in updates {
+                        if !vars.contains_key(k) {
+                            vars.insert(k.clone(), v.clone());
+                        }
+                    }
+                    Self::overlay_mapped_output_paths(&mut vars, &io.outputs, updates);
+                } else if early_updates.as_ref().is_some_and(BTreeMap::is_empty) {
+                    // No output mappings: read exactly what the hand-off would
+                    // carry (the same path-value rules), so a task-local input
+                    // binding's value dies with the task (#2906).
+                    vars.extend(self.adhoc_handoff_path_locals(
+                        instance_key,
+                        container_key,
+                        inner_key,
+                        Some((&container_element_id, &tool_element_id, child_eik)),
+                        None,
+                    ));
+                } else if let Some(updates) = &early_updates {
+                    // A path-seeded root reads exactly what the hand-off would
+                    // carry: its seed with ONLY the mapped target paths applied
+                    // (task-local input siblings never reach the inner
+                    // instance). Any other projected root overlays whole.
+                    let seed = self
+                        .state
+                        .instances
+                        .get(&instance_key)
+                        .and_then(|i| i.adhoc_instances.get(&container_key))
+                        .and_then(|a| a.path_seeds.get(&inner_key))
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut seeded = seed.clone();
+                    if !updates.is_empty() {
+                        let io = self.adhoc_tool_io(
+                            instance_key,
+                            &container_element_id,
+                            &tool_element_id,
+                        );
+                        Self::overlay_mapped_output_paths(&mut seeded, &io.outputs, updates);
+                    }
+                    for (k, v) in updates {
+                        if !seed.contains_key(k) {
+                            vars.insert(k.clone(), v.clone());
+                        }
+                    }
+                    if !updates.is_empty() {
+                        vars.extend(seeded);
+                    }
+                }
                 match expression::evaluate_collection_element(expr, &vars) {
                     Ok(evaluated) => Some(evaluated.value),
                     Err(failure) => {
@@ -1747,7 +2273,7 @@ impl Engine {
                             instance_key,
                             child_eik,
                             tool_element_id,
-                            precomputed_output.as_ref(),
+                            precomputed_ref.as_ref(),
                             failure,
                         );
                     }
@@ -1816,7 +2342,7 @@ impl Engine {
                     // ordinary (single-activity) tool has `None` here: its output
                     // re-evaluates idempotently against its own unmutated child scope,
                     // so it keeps the plain `redrive: None` → `Step::Complete` path.
-                    let redrive = precomputed_output.clone().map(|precomputed_output| {
+                    let redrive = precomputed_ref.clone().map(|precomputed_output| {
                         state::IoMappingRedrive::AdHocToolOutputCollection { precomputed_output }
                     });
                     return (
@@ -1836,6 +2362,19 @@ impl Engine {
                 }
             }
         }
+        let output_updates = match early_updates {
+            Some(updates) => updates,
+            None => match self.adhoc_tool_output_updates(
+                instance_key,
+                child_eik,
+                &container_element_id,
+                &tool_element_id,
+                precomputed_output,
+            ) {
+                Ok(updates) => updates,
+                Err(event) => return (vec![*event], Vec::new()),
+            },
+        };
         // The append is safe — complete the child now. `ElementCompleted` tears
         // its scope down when the caller applies these events, so any read of the
         // child scope (output mappings / completion condition below) must precede
@@ -1885,47 +2424,6 @@ impl Engine {
             child_key: if path_pending { inner_key } else { child_eik },
             output,
         });
-        // Tool output mappings (ADR 0023 seam 4): project the tool's result into
-        // the container scope, sourced from the container catalog (the pruned tool
-        // has no element entry, so `io_outputs` cannot see it). Evaluated in the
-        // child's local scope while it is still resident — its `ElementCompleted`
-        // above tears the scope down only when the caller applies the events.
-        // Kept for a completion-condition incident's redrive (#1398).
-        let precomputed_ref = precomputed_output.clone();
-        let output_updates = match precomputed_output {
-            // Call-activity tool bridge (#1159): the output mapping was already
-            // projected ONCE against the child's real produced variables. Use it
-            // verbatim — re-evaluating it here against the seeded child scope would
-            // double-apply chained mappings.
-            Some(updates) => updates,
-            None => {
-                let outputs = self
-                    .adhoc_tool_io(instance_key, &container_element_id, &tool_element_id)
-                    .outputs;
-                if outputs.is_empty() {
-                    BTreeMap::new()
-                } else {
-                    let vars = self.variables_for_element(instance_key, child_eik);
-                    match self.eval_io_mappings_in(&vars, &outputs) {
-                        Ok(updates) => updates,
-                        Err(failure) => {
-                            // A tool output mapping that fails to evaluate halts the
-                            // tool with an incident instead of completing it with a
-                            // silently-unset output (#939). The tool does not complete;
-                            // resolution re-drives its completion.
-                            let event = self.io_mapping_incident(
-                                instance_key,
-                                child_eik,
-                                tool_element_id,
-                                failure,
-                                state::IoMappingRedrive::Completion,
-                            );
-                            return (vec![event], Vec::new());
-                        }
-                    }
-                }
-            }
-        };
         if !output_updates.is_empty() {
             events.extend(self.propagated_updates(
                 instance_key,
@@ -2143,6 +2641,14 @@ impl Engine {
         // child's local scope while it is still resident (its `ElementCompleted`
         // above tears the scope down only when the caller applies these events).
         // Kept for a completion-condition incident's redrive (#1398).
+        // Whether the tool projects its result through output mappings (a
+        // call-activity tool always does, via its bridge): decides what the
+        // hand-off carries on the inner instance (#2906).
+        let has_outputs = precomputed_output.is_some()
+            || !self
+                .adhoc_tool_io(instance_key, &container_element_id, &tool_element_id)
+                .outputs
+                .is_empty();
         let precomputed_ref = precomputed_output.clone();
         let output_updates = match precomputed_output {
             // Call-activity tool bridge (#1159): the output mapping was already
@@ -2234,6 +2740,18 @@ impl Engine {
             }
             Ok(AdHocPostTool::Continue) => {}
         }
+        // Path-local variables (a seeded `result` the completed tool captured
+        // locally, or a script tool's local result copy) live in the completing
+        // tool's scope, which this hand-off tears down. Carry them into each
+        // follow-up's seed — one fresh copy per target, so parallel follow-ups
+        // never share a scope (#2906).
+        let path_locals = self.adhoc_handoff_path_locals(
+            instance_key,
+            container_key,
+            inner_key,
+            Some((&container_element_id, &tool_element_id, child_eik)),
+            has_outputs.then_some(&output_updates),
+        );
         // Take each outgoing inner flow and activate its target as a fresh tool
         // child of the container, continuing the execution path.
         let mut followups = Vec::new();
@@ -2247,7 +2765,7 @@ impl Engine {
                 instance_key,
                 container_key,
                 element_id: target,
-                variables: BTreeMap::new(),
+                variables: path_locals.clone(),
             });
         }
         (events, followups)

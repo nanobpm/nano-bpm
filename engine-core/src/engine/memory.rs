@@ -167,6 +167,7 @@ impl Engine {
             fanout_cap_ceiling: usize::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             adhoc_tool_boundaries: true,
+            adhoc_script_tools: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
@@ -1312,7 +1313,20 @@ impl Engine {
 /// snapshot remains. Writing v9 makes such a build refuse the snapshot as
 /// `FormatMismatch` and fall back to replay, which fails closed. Before
 /// revisions the snapshot keeps the version the earlier latches pick.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 9;
+///
+/// Version `10` is written once the partition has applied or staged a process
+/// definition carrying an inline-FEEL script-task ad-hoc tool
+/// (`State::adhoc_script_tools_latched`, #2906). A pre-#2906 build cannot
+/// decode that tool kind; writing v10 makes it refuse the snapshot as a typed
+/// `FormatMismatch` (and fall back to replay, which rejects the definition,
+/// fail closed) rather than fail mid-decode. Before any script tool the
+/// snapshot keeps the version the earlier latches pick.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 10;
+
+/// The snapshot format version written once identity revisions were
+/// depended on but no script-task ad-hoc tool ever was (#2906): the newest
+/// format a pre-#2906 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION: u32 = 9;
 
 /// The snapshot format version written once the enforcement policy was
 /// applied or staged but identity revisions never were (#2803): the newest
@@ -1335,7 +1349,9 @@ pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// The snapshot format version to WRITE for a snapshot whose state has the
-/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once the state depends
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a script-task
+/// ad-hoc tool was ever deployed or staged (#2906), else
+/// [`PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION`] once the state depends
 /// on identity revisions (#2803), else
 /// [`PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION`] once the enforcement
 /// policy was ever applied or staged (#2827), else
@@ -1353,9 +1369,12 @@ pub const fn snapshot_format_version(
     fanout_continuations_latched: bool,
     enforcement_policy_latched: bool,
     identity_revision_latched: bool,
+    adhoc_script_tools_latched: bool,
 ) -> u32 {
-    if identity_revision_latched {
+    if adhoc_script_tools_latched {
         SNAPSHOT_FORMAT_VERSION
+    } else if identity_revision_latched {
+        PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
     } else if enforcement_policy_latched {
         PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
     } else if fanout_continuations_latched {
@@ -1377,6 +1396,7 @@ impl State {
             self.fanout_continuations_latched,
             self.enforcement_policy_required(),
             self.identity_revision_required(),
+            self.adhoc_script_tools_latched,
         )
     }
 

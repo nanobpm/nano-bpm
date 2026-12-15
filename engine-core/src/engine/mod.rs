@@ -34,6 +34,7 @@ pub(crate) mod completion_step;
 mod debug;
 pub(crate) mod definition_suspension;
 mod deploy;
+pub(crate) mod equal_write;
 mod event_gateway_trigger;
 mod event_subprocess;
 mod expression;
@@ -102,7 +103,8 @@ pub use limits::{
 #[cfg(feature = "serde")]
 pub use memory::EngineSnapshot;
 pub use memory::{
-    snapshot_format_version, PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
+    snapshot_format_version, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
+    PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
     PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
     PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
@@ -437,6 +439,17 @@ pub struct Engine {
     /// identically on every replica. `true` unless a Raft entry says
     /// otherwise; host-set per command, never persisted.
     adhoc_tool_boundaries: bool,
+    /// Whether commands run the #2906 ad-hoc script-tool semantics: a
+    /// deployment may carry an inline-FEEL script-task tool, and a job result
+    /// of an ad-hoc tool lands in the tool's own scope (the stand-in for
+    /// Zeebe's `AD_HOC_SUB_PROCESS_INNER_INSTANCE`), so `outputElement` reads
+    /// it. `false` keeps the previous release's behaviour bit-for-bit (a
+    /// script-tool deployment is rejected, a tool's job result routes to the
+    /// container's flow scope), so a replicated entry written before every
+    /// member supports the semantics applies identically on every replica.
+    /// `true` unless a Raft entry says otherwise; host-set per command, never
+    /// persisted.
+    adhoc_script_tools: bool,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.
