@@ -926,10 +926,10 @@ pub fn required_features_for_with(
         FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_RECEIVE_TASK, FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
-        FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
-        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
-        FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
-        FEATURE_TERMINAL_DEADLINES,
+        FEATURE_RESOURCE_DELETION_DRAIN, FEATURE_RESOURCE_DELETION_FENCE,
+        FEATURE_RESOURCE_DELETION_HISTORY_INTENT, FEATURE_STAGED_DEPLOYMENT_INSTALL,
+        FEATURE_START_ADMISSION_SHED, FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS,
+        FEATURE_STORED_VALUE_BOUNDS_V2, FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -980,6 +980,13 @@ pub fn required_features_for_with(
             ) && !required.contains(&FEATURE_RESOURCE_DELETION_HISTORY_INTENT)
             {
                 required.push(FEATURE_RESOURCE_DELETION_HISTORY_INTENT);
+            }
+            // #3209: any deletion may drain (an older peer rejects it
+            // instead and never decodes the drain record).
+            if matches!(item.command, Command::DeleteResource { .. })
+                && !required.contains(&FEATURE_RESOURCE_DELETION_DRAIN)
+            {
+                required.push(FEATURE_RESOURCE_DELETION_DRAIN);
             }
             if (item.message_correlation_ack_v2 || v2_ack)
                 && !required.contains(&FEATURE_MESSAGE_CORRELATION_ACK_V2)
@@ -1143,6 +1150,7 @@ pub fn required_features_for_with(
                 | Command::BeginResourceDeletion { .. }
                 | Command::ReleaseResourceDeletionFenceThrough { .. }
                 | Command::AckResourceDeletionRelease { .. } => FEATURE_RESOURCE_DELETION_FENCE,
+                Command::FinalizeResourceDeletion { .. } => FEATURE_RESOURCE_DELETION_DRAIN,
                 // The stranded-completion repair (#2087, #2145, #2118) ships
                 // inside the v0.16.0 upgrade boundary (quiesced all-nodes
                 // upgrade): no capability gate, so it requires nothing.
@@ -1957,7 +1965,17 @@ mod codec_tests {
                 attempt: 0,
                 delete_history: false,
             })])),
-            vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION]
+            vec![
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION,
+            ]
+        );
+        // #3209: nor does the finalize of a draining deletion.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::FinalizeResourceDeletion {
+                resource_key: 1,
+            })])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN]
         );
         // #2387: a staged install batch never ships to a peer that cannot
         // stage it; an unstaged (`Publish`) install requires nothing new.
@@ -2029,6 +2047,7 @@ mod codec_tests {
             })])),
             vec![
                 nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
                 nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION,
             ]
         );

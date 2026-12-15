@@ -687,6 +687,14 @@ impl Engine {
         self.state.resource_deletion_fence_used
     }
 
+    /// Whether this partition has EVER drained a resource deletion (#3209).
+    /// One-way (latched by `ResourceDeletionDraining`) and survives snapshot
+    /// recovery, so the server re-derives the `resource-deletion-drain-v1`
+    /// peer requirement after a restart.
+    pub fn resource_deletion_drain_ever_used(&self) -> bool {
+        self.state.resource_deletion_drain_used
+    }
+
     /// Whether this partition has EVER recorded a `deleteHistory` cleanup
     /// intent on a resource deletion (#2280). One-way (the intent set is
     /// sticky) and survives snapshot recovery, so the server re-derives the

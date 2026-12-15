@@ -1014,6 +1014,7 @@ fn snapshot_can_cascade(command: &Command, snapshot: &InstanceSnapshot) -> bool 
         | Command::BeginResourceDeletion { .. }
         | Command::ReleaseResourceDeletionFenceThrough { .. }
         | Command::AckResourceDeletionRelease { .. }
+        | Command::FinalizeResourceDeletion { .. }
         | Command::FenceResourceDeletion { .. } => false,
         _ => true,
     }
@@ -3184,6 +3185,7 @@ impl Journal {
             | Command::BeginResourceDeletion { .. }
             | Command::ReleaseResourceDeletionFenceThrough { .. }
             | Command::AckResourceDeletionRelease { .. }
+            | Command::FinalizeResourceDeletion { .. }
             | Command::FenceResourceDeletion { .. } => false,
             Command::CompleteJob { job_key, .. }
             | Command::FailJob { job_key, .. }
@@ -3857,9 +3859,10 @@ impl Journal {
         // poll) has already lost its routing entry, so `targets` cannot name
         // it; its pending loss is tracked separately and blocks the deletion
         // until the replicated resolution applies.
-        // A distributed copy (`distributed: Some(_)`) applies an
-        // already-decided deletion and bypasses live-instance validation, so
-        // it must never be gated here (matches `ColdIndex::command_targets`).
+        // #3209: a process copy decides drain-or-delete on the live count,
+        // and a finalize removes the definition only once none is live, so
+        // both are gated here exactly like the deciding deletion (matches
+        // `ColdIndex::command_targets`); a non-process copy never is.
         if let Some(resource_key) = gate {
             let process_id = self
                 .engine
@@ -4883,6 +4886,12 @@ impl Journal {
             _ => None,
         };
         let audited = self.audited_rejection(&command, caller);
+        // #3209: resident state cannot prove a draining definition has no
+        // cold instance, so a hosted engine never finalizes a drained
+        // deletion inline; the host proposes the live-gated
+        // `FinalizeResourceDeletion` (paged witness) instead. Re-asserted on
+        // every apply, so a replaced or restored engine cannot miss it.
+        self.engine.set_inline_drain_finalize(false);
         let records = match self.engine.apply_command_records_attributed_at(
             command,
             now,
@@ -6630,6 +6639,7 @@ impl Journal {
                 stamp: None,
             }
         };
+        self.engine.set_inline_drain_finalize(false);
         match self.engine.apply_command_at(command, now_millis()) {
             Ok(events) => {
                 // The incident's durability is carried by the writer's ordered
@@ -10307,12 +10317,12 @@ mod tests {
             .any(|e| matches!(e, Event::ProcessInstanceCompleted { instance_key } if *instance_key == key)));
     }
 
-    /// #1954 review: `DeleteResource`'s live-instance gate is residency
-    /// independent. A replica holding the definition's only live instance
-    /// cold-spilled must reject the deletion exactly as one holding it
-    /// resident does, not accept it against replica-local spill state.
+    /// #1954 review, #3209: `DeleteResource`'s live-instance gate is
+    /// residency independent. A replica holding the definition's only live
+    /// instance cold-spilled must drain the deletion exactly as one holding
+    /// it resident does, never delete it against replica-local spill state.
     #[test]
-    fn resource_deletion_rejects_a_cold_spilled_live_instance_like_a_resident_one() {
+    fn resource_deletion_drains_a_cold_spilled_live_instance_like_a_resident_one() {
         let mut hot = cold_journal();
         let mut cold = cold_journal();
         let mut definition = 0;
@@ -10329,20 +10339,31 @@ mod tests {
             attempt: 0,
             delete_history: false,
         };
-        let hot_err = hot.apply_synced(delete()).unwrap_err();
-        let cold_err = cold.apply_synced(delete()).unwrap_err();
+        let hot_events = hot.apply_synced(delete()).unwrap();
+        let cold_events = cold.apply_synced(delete()).unwrap();
         assert!(
-            matches!(hot_err, EngineError::ResourceHasLiveInstances { .. }),
-            "{hot_err:?}"
+            matches!(
+                hot_events.as_slice(),
+                [Event::ResourceDeletionDraining { .. }]
+            ),
+            "{hot_events:?}"
         );
-        assert_eq!(format!("{cold_err:?}"), format!("{hot_err:?}"));
+        assert_eq!(cold_events, hot_events);
+        // Hosted: no inline finalize, and the live-gated finalize pages the
+        // cold witness in, so it finalizes nothing on either replica.
+        let finalize = Command::FinalizeResourceDeletion {
+            resource_key: definition,
+        };
+        assert!(hot.apply_synced(finalize.clone()).unwrap().is_empty());
+        assert!(cold.apply_synced(finalize).unwrap().is_empty());
+        assert!(cold.engine.state().process_by_key(definition).is_some());
     }
 
-    /// #2447 review: every live-instance-gated command
-    /// (`Command::live_instance_gate`) — the deciding deletion, the attempt
-    /// begin and an installing fence — rejects a cold-spilled live instance
-    /// exactly as a resident one, and fails closed on a missing cold row, so
-    /// hot and cold replicas never journal different fences.
+    /// #2447 review, #3209: every live-instance-gated command
+    /// (`Command::live_instance_gate`) — the deciding deletion, a process
+    /// copy and the finalize — decides over a cold-spilled live instance
+    /// exactly as over a resident one, and fails closed on a missing cold
+    /// row, so hot and cold replicas never journal different records.
     #[test]
     fn every_live_instance_gated_command_is_residency_independent() {
         let gated = |definition| {
@@ -10353,13 +10374,14 @@ mod tests {
                     attempt: 0,
                     delete_history: false,
                 },
-                Command::BeginResourceDeletion {
+                Command::DeleteResource {
                     resource_key: definition,
+                    distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+                    attempt: 0,
+                    delete_history: false,
                 },
-                Command::FenceResourceDeletion {
+                Command::FinalizeResourceDeletion {
                     resource_key: definition,
-                    release: false,
-                    attempt: 1,
                 },
             ]
         };
@@ -10373,6 +10395,18 @@ mod tests {
                 let key = deploy_and_create(journal);
                 definition = journal.instance(key).unwrap().process_definition_key;
                 lost_key = key;
+                // The finalize reads the live count only while draining:
+                // decide the deletion while the instance is still resident.
+                if index == 2 {
+                    journal
+                        .apply_synced(Command::DeleteResource {
+                            resource_key: definition,
+                            distributed: None,
+                            attempt: 0,
+                            delete_history: false,
+                        })
+                        .unwrap();
+                }
             }
             assert_eq!(cold.force_cold_spill_all(), 1);
             assert_eq!(lost.force_cold_spill_all(), 1);
@@ -10383,17 +10417,15 @@ mod tests {
                 .forget(&[lost_key])
                 .unwrap();
             let command = gated(definition)[index].clone();
-            let hot_err = hot.apply_synced(command.clone()).unwrap_err();
-            let cold_err = cold.apply_synced(command.clone()).unwrap_err();
+            let hot_events = hot.apply_synced(command.clone()).unwrap();
+            let cold_events = cold.apply_synced(command.clone()).unwrap();
             assert!(
-                matches!(hot_err, EngineError::ResourceHasLiveInstances { .. }),
-                "{command:?}: {hot_err:?}"
+                !hot_events
+                    .iter()
+                    .any(|e| matches!(e, Event::ResourceDeleted { .. })),
+                "{command:?}: {hot_events:?}"
             );
-            assert_eq!(
-                format!("{cold_err:?}"),
-                format!("{hot_err:?}"),
-                "{command:?}"
-            );
+            assert_eq!(cold_events, hot_events, "{command:?}");
             let lost_err = lost.apply_synced(command.clone()).unwrap_err();
             assert!(
                 matches!(lost_err, EngineError::InstanceUnavailable { instance_key } if instance_key == lost_key),
@@ -10601,11 +10633,13 @@ mod tests {
         );
     }
 
-    /// #2380 (review) — a DISTRIBUTED deletion copy applies an already-decided
-    /// deletion, so a pending cold loss must not make this replica reject it
-    /// while a resident replica applies it (divergence).
+    /// #2380 (review), #3209 — a DISTRIBUTED process deletion copy decides
+    /// drain-or-delete on the live count, so a pending cold loss fails it
+    /// closed exactly like the deciding deletion (a resident replica would
+    /// drain, never delete); a copy of a non-process resource reads no live
+    /// count and is never gated.
     #[test]
-    fn distributed_resource_deletion_is_not_gated_by_a_pending_cold_loss() {
+    fn distributed_resource_deletion_is_gated_by_a_pending_cold_loss_only_for_a_process() {
         let mut journal = cold_journal();
         journal.set_replicated_apply(true);
         let key = deploy_and_create(&mut journal);
@@ -10624,6 +10658,16 @@ mod tests {
         let result = journal.apply_synced(Command::DeleteResource {
             resource_key: definition,
             distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+            attempt: 0,
+            delete_history: false,
+        });
+        assert!(
+            matches!(result, Err(EngineError::InstanceUnavailable { instance_key }) if instance_key == key),
+            "{result:?}"
+        );
+        let result = journal.apply_synced(Command::DeleteResource {
+            resource_key: definition,
+            distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Form),
             attempt: 0,
             delete_history: false,
         });

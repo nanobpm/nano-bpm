@@ -22253,8 +22253,8 @@ impl ServerImpl {
         delete_history: bool,
     ) -> Result<(), (u16, String)> {
         use nano_falcon_protocol::cluster_join::{
-            FEATURE_RESOURCE_DELETION, FEATURE_RESOURCE_DELETION_FENCE,
-            FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+            FEATURE_RESOURCE_DELETION, FEATURE_RESOURCE_DELETION_DRAIN,
+            FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
         };
         if self
             .peers
@@ -22263,6 +22263,11 @@ impl ServerImpl {
             && self
                 .peers
                 .all_peers_support(FEATURE_RESOURCE_DELETION_FENCE)
+                .await
+            // #3209: any deletion may drain.
+            && self
+                .peers
+                .all_peers_support(FEATURE_RESOURCE_DELETION_DRAIN)
                 .await
             && (!delete_history
                 || self
@@ -22412,6 +22417,12 @@ impl ServerImpl {
                     nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE,
                 )
                 .await;
+            owner
+                .peers
+                .require_feature(
+                    nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
+                )
+                .await;
             if delete_history {
                 owner
                     .peers
@@ -22485,8 +22496,11 @@ impl ServerImpl {
                         .await;
                 }
             };
+            // #3209: a deletion accepted while instances run drains; its
+            // copies drain every other partition the same way.
             let kind = events.iter().find_map(|e| match e {
-                Event::ResourceDeleted { kind, .. } => Some(*kind),
+                Event::ResourceDeleted { kind, .. }
+                | Event::ResourceDeletionDraining { kind, .. } => Some(*kind),
                 _ => None,
             });
             // Never installed outside a log (#1954 review): every other
@@ -23305,7 +23319,7 @@ impl ServerImpl {
                 let state = journal.engine().state();
                 let mut owed = Vec::new();
                 for (key, targets) in &state.deletion_release_outbox {
-                    let kind = state.deleted_resources.get(key).copied();
+                    let kind = state.decided_deletion_kind(key);
                     for (target, entry) in targets {
                         owed.push((*key, *target, *entry, kind));
                     }
@@ -23371,6 +23385,10 @@ impl ServerImpl {
                 .apply_resource_deletion_copy_on(target, resource_key, copy, None)
                 .await
             {
+                if entry.tombstone && status == 409 {
+                    // #3209: still draining there; owed until it finalizes.
+                    continue;
+                }
                 tracing::warn!(
                     partition = target,
                     resource_key,
@@ -23379,6 +23397,27 @@ impl ServerImpl {
                 );
                 down.push(target);
                 continue;
+            }
+            // #3209: an owed tombstone is acknowledged only once the target
+            // has FINALIZED it (Zeebe's DELETE_COMPLETE): a re-delivered
+            // copy is then a no-op, while one still draining there is
+            // refused (409) and stays owed for a later pass.
+            if entry.tombstone {
+                if let Err((status, detail)) = self
+                    .apply_resource_deletion_copy_on(target, resource_key, copy, None)
+                    .await
+                {
+                    if status != 409 {
+                        tracing::warn!(
+                            partition = target,
+                            resource_key,
+                            status,
+                            "owed resource deletion not yet confirmed; retrying: {detail}"
+                        );
+                        down.push(target);
+                    }
+                    continue;
+                }
             }
             let ack = Command::AckResourceDeletionRelease {
                 resource_key,
@@ -23447,9 +23486,7 @@ impl ServerImpl {
                 journal
                     .engine()
                     .state()
-                    .deleted_resources
-                    .get(&resource_key)
-                    .copied()
+                    .decided_deletion_kind(&resource_key)
             })
             .await
             .flatten();
@@ -23548,6 +23585,13 @@ impl ServerImpl {
                 if let Err((status, detail)) = self
                     .apply_resource_deletion_copy_on(p, resource_key, copy, operation_reference)
                     .await
+                    // #3209: a re-delivered deletion copy still draining on
+                    // `p` is refused (409): it is applied there, and the
+                    // release outbox confirms its finalize.
+                    .or_else(|(status, detail)| match copy {
+                        ResourceDeletionCopy::Delete(_) if status == 409 => Ok(()),
+                        _ => Err((status, detail)),
+                    })
                 {
                     tracing::warn!(
                         partition = p,
@@ -23748,8 +23792,8 @@ impl ServerImpl {
     /// Commits the cross-partition start fence of a resource deletion
     /// (#2279), or its release, on local partition `p` through its
     /// replicated funnel. Also the handler behind the intra-cluster
-    /// `ApplyResourceDeletionFence` frame. A fence on a partition with live
-    /// instances of the definition is rejected 409.
+    /// `ApplyResourceDeletionFence` frame. A fence never rejects live
+    /// instances (#3209): the deletion drains them instead.
     pub(crate) async fn apply_resource_deletion_fence_local(
         &self,
         p: u64,
@@ -28319,7 +28363,7 @@ impl ServerImpl {
             FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
             FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2, FEATURE_RECEIVE_TASK as RT,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
-            FEATURE_RESOURCE_DELETION_FENCE as RDF,
+            FEATURE_RESOURCE_DELETION_DRAIN as RDD, FEATURE_RESOURCE_DELETION_FENCE as RDF,
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
             FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI, FEATURE_START_DISPATCH_ACK as SDA,
         };
@@ -28330,8 +28374,9 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 19] = [
+        const FEATURES: [&str; 20] = [
             LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, IR, AST, RT,
+            RDD,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -28415,6 +28460,11 @@ impl ServerImpl {
                         // pre-#2751 peer; sticky, so a snapshot-only recovery
                         // (deploy entries purged) still requires it.
                         engine.receive_task_required(),
+                        // #3209: a (possibly retained) log or snapshot
+                        // holding a draining deletion is undecodable by a
+                        // pre-#3209 peer; sticky, so it survives the
+                        // finalize, compaction and restart.
+                        engine.resource_deletion_drain_ever_used(),
                     ];
                     (flags, engine.model_capabilities_required())
                 }),
@@ -29927,6 +29977,76 @@ impl ServerImpl {
         }
         // #2447: abort deletion attempts an owner left open.
         self.reconcile_resource_deletion_attempts().await;
+        // #3209: finalize drained deletions (also the bootstrap/restore
+        // reconcile of a draining definition with no local instance).
+        self.finalize_drained_resource_deletions().await;
+    }
+
+    /// Finalizes, on every partition this node leads, each draining resource
+    /// deletion (#3209) whose definition has no resident live instance left
+    /// (Zeebe's `finalizeDrainingDefinitionsWithoutLocalInstances`). The
+    /// engine finalizes inline when an instance ends on an unhosted engine;
+    /// a hosted journal defers it here, so the decision is a replicated
+    /// `FinalizeResourceDeletion` every replica applies at the same log
+    /// position. The command re-checks the live count (cold witnesses
+    /// included), so a stale pre-filter only costs an eventless proposal.
+    /// The deployment partition's release outbox then confirms each
+    /// partition's finalize (`drain_resource_deletion_release_outbox`).
+    /// Returns the number of finalize proposals committed.
+    async fn finalize_drained_resource_deletions(&self) -> usize {
+        let mut finalized = 0;
+        for p in self.engine.topology().local_partitions() {
+            let leads = if self.raft_replicated() {
+                self.i_lead_raft(p)
+            } else {
+                self.route_by_leader(nanobpmn_engine_core::compose_key(p, 0))
+                    .is_none()
+            };
+            if !leads {
+                continue;
+            }
+            let Some(handle) = self.engine_handle_for(p) else {
+                continue;
+            };
+            if !handle.is_alive() {
+                continue;
+            }
+            let drained: Vec<Key> = tokio::time::timeout(
+                ENGINE_HEALTH_PROBE_BOUND,
+                handle.try_with(|journal| {
+                    let state = journal.engine().state();
+                    state
+                        .draining_resource_deletions
+                        .keys()
+                        .filter(|k| state.live_instances_of_definition(**k) == 0)
+                        .copied()
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+            for resource_key in drained {
+                match self
+                    .apply_partition_command_durable_ref(
+                        nanobpmn_engine_core::compose_key(p, 0),
+                        Command::FinalizeResourceDeletion { resource_key },
+                        None,
+                    )
+                    .await
+                {
+                    Ok(_) => finalized += 1,
+                    Err((status, detail)) => tracing::warn!(
+                        partition = p,
+                        resource_key,
+                        status,
+                        "draining resource deletion not yet finalized; retrying: {detail}"
+                    ),
+                }
+            }
+        }
+        finalized
     }
 
     /// This node's legacy deployment-copy journal, as `(partition, handle)`
