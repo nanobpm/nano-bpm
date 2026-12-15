@@ -58,7 +58,7 @@ fn collection(segment: &str) -> Option<ResourceType> {
 }
 
 /// Every query route the API registers (POST `search` / `lookup` /
-/// `statistics` endpoints, plus the GET statistics ones), as spec path
+/// `statistics` / `list` endpoints, plus the GET statistics ones), as spec path
 /// templates under `/v2` with each `{param}` written as `{}`. A request is a
 /// query only when its path matches one of these exactly, never because its
 /// last segment merely *equals* `search` / `lookup` / `statistics`: a
@@ -111,6 +111,7 @@ const QUERY_ROUTES: &[&str] = &[
     "/process-instances/{}/statistics/wait-states",
     "/resources/search",
     "/roles/search",
+    "/secrets/list",
     "/roles/{}/clients/search",
     "/roles/{}/groups/search",
     "/roles/{}/mapping-rules/search",
@@ -689,6 +690,8 @@ mod tests {
                 Action::Read,
                 R::ProcessInstance,
             ),
+            // #3242 review: listing secret names is a read, not SYSTEM/ADMIN.
+            ("/v2/secrets/list", Action::Read, R::System),
             ("/v2/incidents/1/resolution", Action::Update, R::Incident),
             (
                 "/v2/process-definitions/suspension",
@@ -893,7 +896,7 @@ mod tests {
                     continue;
                 };
                 if p.split('/')
-                    .any(|s| matches!(s, "search" | "lookup" | "statistics"))
+                    .any(|s| matches!(s, "search" | "lookup" | "statistics" | "list"))
                 {
                     let norm: Vec<&str> = p
                         .split('/')
