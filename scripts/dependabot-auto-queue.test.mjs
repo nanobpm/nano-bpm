@@ -286,7 +286,7 @@ test("the queue job also sweeps open Dependabot PRs on a schedule", () => {
   assert.match(guard, /github\.event_name == 'schedule'/);
   assert.match(guard, /github\.event_name == 'push'/);
   assert.match(job, /gh pr list -R "\$REPO" --author "app\/dependabot" --base main --state open/);
-  assert.equal(wf.match(/node scripts\/dependabot-auto-queue\.mjs/g).length, 1);
+  assert.equal(wf.match(/node scripts\/dependabot-auto-queue\.mjs pr\.json\)/g).length, 1);
   // Sweep and per-PR runs must serialize in ONE group, or they race past the
   // per-SHA marker check and both post a queue comment.
   const groups = [...job.matchAll(/^\s*group:\s*(.+)$/gm)].map((m) => m[1].trim());
@@ -555,7 +555,7 @@ test("#3193: a cancelled-not-superseded required check is re-run once, not skipp
 test("#3193: a required check cancelled again after the re-run is held with an actionable reason", () => {
   const pr = green();
   pr.statusCheckRollup[0] = ci(required[0].name, "CANCELLED", 42);
-  pr.comments.push({ author: { login: `${BOT}[bot]` }, body: rerunComment(SHA, [42n]) });
+  pr.comments.push({ author: { login: `${BOT}[bot]` }, body: rerunComment(SHA, [{ job: 42n, name: required[0].name }]) });
   const d = decide(pr, required, BOT);
   assert.equal(d.queue, false);
   assert.equal(d.rerun, undefined);
@@ -565,8 +565,8 @@ test("#3193: a required check cancelled again after the re-run is held with an a
 test("#3193: a re-run marker for an older head or by another author does not use up the re-run", () => {
   const pr = green();
   pr.statusCheckRollup[0] = ci(required[0].name, "CANCELLED", 42);
-  pr.comments.push({ author: { login: `${BOT}[bot]` }, body: rerunComment("old", [1n]) },
-    { author: { login: "mallory" }, body: rerunComment(SHA, [42n]) });
+  pr.comments.push({ author: { login: `${BOT}[bot]` }, body: rerunComment("old", [{ job: 1n, name: required[0].name }]) },
+    { author: { login: "mallory" }, body: rerunComment(SHA, [{ job: 42n, name: required[0].name }]) });
   assert.deepEqual(decide(pr, required, BOT).rerun, [jobOf(42, required[0].name)]);
 });
 
@@ -576,7 +576,7 @@ test("#3193: the queue job re-runs the cancelled runs and records the re-run mar
   // Never `--failed`: it would also retry genuinely failed jobs (no CI
   // re-run-on-fail, AGENTS.md).
   assert.doesNotMatch(wf, /gh run rerun[^\n]*--failed/);
-  assert.match(wf, /m\.rerunComment\(/);
+  assert.match(wf, /dependabot-auto-queue\.mjs pr\.json --rerun-comment \$accepted > body\.md/);
   // workflow_call from the sweep grants only contents: read; a job-level
   // actions: write would fail the called workflow at startup.
   assert.doesNotMatch(wf, /actions: write/);
@@ -584,16 +584,33 @@ test("#3193: the queue job re-runs the cancelled runs and records the re-run mar
   // recorded (partial success consumes the head's allowance).
   assert.match(wf, /if gh run rerun --job "\$job"[^\n]*; then\n\s*accepted="\$accepted \$job"/);
   assert.match(wf, /\[ -n "\$accepted" \] \|\| continue/);
-  assert.match(wf, /m\.rerunComment\([^\n]*\n[^\n]*\$accepted > body\.md/);
 });
 
-test("#3193: several required checks cancelled in the same run are re-run together", () => {
+test("#3193: several required checks cancelled in the same run re-run one job per sweep", () => {
   const pr = green();
   pr.statusCheckRollup[0] = ci(required[0].name, "CANCELLED", 7);
   pr.statusCheckRollup[1] = ci(required[1].name, "CANCELLED", 7);
   const d = decide(pr, required, BOT);
   assert.equal(d.queue, false);
-  assert.deepEqual(d.rerun, [jobOf(7, required[0].name), jobOf(7, required[1].name)]);
+  // GitHub refuses a second job rerun while the run's new attempt is queued.
+  assert.deepEqual(d.rerun, [jobOf(7, required[0].name)]);
+  // The first check's marker does not use up the sibling's allowance: once
+  // that attempt has finished, the sibling is re-run next.
+  pr.comments.push({ author: { login: `${BOT}[bot]` }, body: rerunComment(SHA, d.rerunChecks) });
+  pr.statusCheckRollup[0] = ci(required[0].name, "SUCCESS", 7);
+  assert.deepEqual(decide(pr, required, BOT).rerun, [jobOf(7, required[1].name)]);
+});
+
+test("#3193: cancelled checks in different runs are re-run in the same sweep", () => {
+  const pr = green();
+  pr.statusCheckRollup[0] = ci(required[0].name, "CANCELLED", 7);
+  pr.statusCheckRollup[1] = { ...ci(required[1].name, "CANCELLED", 8), workflowName: "Other" };
+  assert.deepEqual(decide(pr, required, BOT).rerun, [jobOf(7, required[0].name), jobOf(8, required[1].name)]);
+});
+
+test("#3193: the held-check advice never suggests --failed", () => {
+  const src = readFileSync(new URL("./dependabot-auto-queue.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(src, /rerun --failed/);
 });
 
 test("#3193: a cancelled required check beside a failed non-required job re-runs only the cancelled job", () => {

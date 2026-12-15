@@ -169,8 +169,11 @@ jobs:
               # decide() counts. Uses the App token (no job-level grant:
               # workflow_call callers grant only contents: read).
               jobs=${decision#rerun }
-              # A refused rerun is warned and skipped; every ACCEPTED rerun is
-              # still recorded, so it consumes the head's one-rerun allowance.
+              # decide() names at most one job per workflow run (GitHub refuses
+              # a second job rerun while the run's new attempt is queued); the
+              # run's other cancelled jobs follow on a later sweep. A refused
+              # rerun is warned and skipped; every ACCEPTED rerun is recorded,
+              # so it consumes that check's one-rerun allowance for the head.
               accepted=""
               for job in $jobs; do
                 if gh run rerun --job "$job" -R "$REPO"; then
@@ -181,8 +184,7 @@ jobs:
               done
               [ -n "$accepted" ] || continue
               # shellcheck disable=SC2086 # accepted is a space-separated id list
-              node -e 'import("./scripts/dependabot-auto-queue.mjs").then(m => process.stdout.write(m.rerunComment(process.argv[1], process.argv.slice(2))))' \
-                "$(jq -r .headRefOid pr.json)" $accepted > body.md
+              node scripts/dependabot-auto-queue.mjs pr.json --rerun-comment $accepted > body.md
               gh pr comment "$pr" -R "$REPO" --body-file body.md
             fi
           done

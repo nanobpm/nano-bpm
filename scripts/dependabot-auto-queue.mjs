@@ -26,11 +26,12 @@ export const QUEUE_APP_LOGIN = "nanobpm-release[bot]";
 // so the same head is never queued twice (CI completes once per workflow run,
 // and several runs can finish on one head).
 export const markerFor = (sha) => `<!-- dependabot-auto-queue sha=${sha} -->`;
-// A hidden marker recording that we re-ran the cancelled required checks of a
-// head (#3193). One re-run per head SHA: a check cancelled again after it is
-// held for a human instead of looping.
-export const rerunMarkerFor = (sha) => `<!-- dependabot-auto-queue rerun sha=${sha} -->`;
-export const MAX_RERUNS_PER_SHA = 1;
+// A hidden marker recording that we re-ran one cancelled required check of a
+// head (#3193). One re-run per (head SHA, check name): a check cancelled again
+// after it is held for a human instead of looping. Keyed on the name, not the
+// job id, because a re-run gives the job a new id.
+export const rerunMarkerFor = (sha, name) =>
+  `<!-- dependabot-auto-queue rerun sha=${sha} check=${encodeURIComponent(name)} -->`;
 
 export function readRequiredChecks(agentsMd) {
   const blocks = [...agentsMd.matchAll(/```merge-protocol\s*\n([\s\S]*?)\n```/g)];
@@ -222,9 +223,12 @@ export function queueState(comments, marker, byBot) {
  *
  * A required check whose latest run is `cancelled` (not superseded) is neither
  * green nor failing: nothing re-runs it, so instead of skipping forever the
- * decision asks for ONE re-run of its workflow run(s) per head SHA (`rerun`,
- * recorded with rerunMarkerFor). Cancelled again after that, it is held with a
- * reason a human can act on.
+ * decision asks for ONE re-run of its cancelled job per head SHA (`rerun`,
+ * recorded with rerunMarkerFor). GitHub refuses a second job re-run while the
+ * run's new attempt is queued or running, so at most one job per run is re-run
+ * per sweep; the run's other cancelled jobs follow once that attempt finishes.
+ * Cancelled again after its re-run, a check is held with a reason a human can
+ * act on.
  */
 // `queueBot` is the login of the App that posts the queue comment; only its
 // markers count, so nobody else can suppress the auto-queue by posting one.
@@ -284,16 +288,20 @@ export function decide(pr, requiredChecks, queueBot, { gate } = {}) {
   const cancelled = checks.filter((c) => c.done && c.conclusion === "cancelled");
   if (cancelled.length) {
     const names = cancelled.map((c) => c.name).join(", ");
-    const jobs = [...new Set(cancelled.map((c) => c.job).filter((j) => j != null))];
-    const reruns = (pr.comments ?? []).filter(
-      (c) => byBot(c.author?.login) && String(c.body ?? "").includes(rerunMarkerFor(pr.headRefOid)),
-    ).length;
-    if (reruns >= MAX_RERUNS_PER_SHA || cancelled.some((c) => c.run == null || c.job == null))
+    const comments = (pr.comments ?? []).filter((c) => byBot(c.author?.login)).map((c) => String(c.body ?? ""));
+    const rerunBefore = cancelled.filter((c) => comments.some((b) => b.includes(rerunMarkerFor(pr.headRefOid, c.name))));
+    if (rerunBefore.length || cancelled.some((c) => c.run == null || c.job == null))
       return skip(
-        `cancelled: ${names}; ${reruns ? `already re-run ${reruns} time(s) for ${pr.headRefOid}` : "not an Actions run"}` +
-          ` — re-run it by hand (gh run rerun --failed) or investigate why it was cancelled`,
+        `cancelled: ${names}; ${rerunBefore.length ? `already re-run once for ${pr.headRefOid}: ${rerunBefore.map((c) => c.name).join(", ")}` : "not an Actions run"}` +
+          ` — re-run it by hand (gh run rerun --job <id>) or investigate why it was cancelled`,
       );
-    return { queue: false, rerun: jobs, reason: `cancelled: ${names}; re-running job(s) ${jobs.join(", ")} once` };
+    // One job per run per sweep: a second `gh run rerun --job` on a run whose
+    // new attempt is already queued is refused by GitHub.
+    const perRun = new Map();
+    for (const c of cancelled) if (!perRun.has(c.run)) perRun.set(c.run, { job: c.job, name: c.name });
+    const rerunChecks = [...perRun.values()];
+    const jobs = rerunChecks.map((c) => c.job);
+    return { queue: false, rerun: jobs, rerunChecks, reason: `cancelled: ${names}; re-running job(s) ${jobs.join(", ")} once` };
   }
 
   for (const { name, acceptedConclusions } of requiredChecks) {
@@ -305,8 +313,10 @@ export function decide(pr, requiredChecks, queueBot, { gate } = {}) {
   return { queue: true, reason: "all required checks green" };
 }
 
-export function rerunComment(sha, jobs) {
-  return `Re-running cancelled required checks (job(s) ${jobs.join(", ")}) once for this head; nothing else re-runs a cancelled check.\n\n${rerunMarkerFor(sha)}\n`;
+// `checks`: the accepted [{ job, name }] entries of decide()'s rerunChecks.
+export function rerunComment(sha, checks) {
+  const list = checks.map((c) => `${c.name} (job ${c.job})`).join(", ");
+  return `Re-running cancelled required check(s) ${list} once for this head; nothing else re-runs a cancelled check.\n\n${checks.map((c) => rerunMarkerFor(sha, c.name)).join("\n")}\n`;
 }
 
 export function queueComment(sha) {
@@ -316,8 +326,15 @@ export function queueComment(sha) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const pr = JSON.parse(readFileSync(process.argv[2], "utf8"));
   const agents = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
-  const { queue, reason, rerun } = decide(pr, readRequiredChecks(agents), process.env.QUEUE_BOT);
-  // `rerun <job-id>...` asks the caller to re-run exactly those cancelled
-  // jobs and record rerunComment() (#3193).
-  console.log(queue ? "queue" : rerun ? `rerun ${rerun.join(" ")}` : `skip: ${reason}`);
+  const { queue, reason, rerun, rerunChecks } = decide(pr, readRequiredChecks(agents), process.env.QUEUE_BOT);
+  if (process.argv[3] === "--rerun-comment") {
+    // `<pr.json> --rerun-comment <accepted job id>...` prints the marker
+    // comment for the jobs whose re-run GitHub accepted.
+    const accepted = new Set(process.argv.slice(4));
+    process.stdout.write(rerunComment(pr.headRefOid, (rerunChecks ?? []).filter((c) => accepted.has(String(c.job)))));
+  } else {
+    // `rerun <job-id>...` asks the caller to re-run exactly those cancelled
+    // jobs and record them with `--rerun-comment` (#3193).
+    console.log(queue ? "queue" : rerun ? `rerun ${rerun.join(" ")}` : `skip: ${reason}`);
+  }
 }
