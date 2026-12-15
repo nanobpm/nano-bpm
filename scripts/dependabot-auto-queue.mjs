@@ -10,7 +10,8 @@
 // Usage: node scripts/dependabot-auto-queue.mjs <pr.json>
 //   <pr.json> is `gh pr view N --json author,baseRefName,isDraft,mergeable,
 //   headRefOid,statusCheckRollup,comments`; env QUEUE_BOT is the App slug
-//   that posts queue comments. Prints `queue` or `skip: <reason>`
+//   that posts queue comments. Prints `queue`, `rerun <job-id>...`
+//   or `skip: <reason>`
 //   on stdout and always exits 0 on a well-formed input.
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -25,6 +26,12 @@ export const QUEUE_APP_LOGIN = "nanobpm-release[bot]";
 // so the same head is never queued twice (CI completes once per workflow run,
 // and several runs can finish on one head).
 export const markerFor = (sha) => `<!-- dependabot-auto-queue sha=${sha} -->`;
+// A hidden marker recording that we re-ran one cancelled required check of a
+// head (#3193). One re-run per (head SHA, check name): a check cancelled again
+// after it is held for a human instead of looping. Keyed on the name, not the
+// job id, because a re-run gives the job a new id.
+export const rerunMarkerFor = (sha, name) =>
+  `<!-- dependabot-auto-queue rerun sha=${sha} check=${encodeURIComponent(name)} -->`;
 
 export function readRequiredChecks(agentsMd) {
   const blocks = [...agentsMd.matchAll(/```merge-protocol\s*\n([\s\S]*?)\n```/g)];
@@ -47,6 +54,7 @@ function checkState(entry) {
     name: entry.name,
     workflow: entry.workflowName ?? "",
     run: runIdOf(entry.detailsUrl),
+    job: jobIdOf(entry.detailsUrl),
     done,
     conclusion: done ? String(entry.conclusion ?? "").toLowerCase() : undefined,
     startedAt,
@@ -60,6 +68,15 @@ const PASSING = new Set(["success", "skipped", "neutral"]);
 // (`.../actions/runs/<run>/job/<job>`); null when it is not an Actions job.
 export function runIdOf(detailsUrl) {
   const m = /\/actions\/runs\/(\d+)(?:\/|$)/.exec(String(detailsUrl ?? ""));
+  return m ? BigInt(m[1]) : null;
+}
+
+// The Actions job id of a CheckRun, from its detailsUrl; null when absent.
+// Reruns target these job ids (#3193), never a whole run's `--failed` set:
+// that would also re-run genuinely failed (non-required) jobs, which is the
+// CI re-run-on-fail AGENTS.md forbids.
+export function jobIdOf(detailsUrl) {
+  const m = /\/actions\/runs\/\d+\/job\/(\d+)(?:[/?#]|$)/.exec(String(detailsUrl ?? ""));
   return m ? BigInt(m[1]) : null;
 }
 
@@ -194,10 +211,30 @@ export function queueState(comments, marker, byBot) {
   return { markers, state };
 }
 
-/** Pure decision: returns { queue: boolean, reason: string }. */
+/**
+ * Pure decision: returns { queue: boolean, reason: string, rerun?: bigint[] }.
+ *
+ * Only the required checks (the AGENTS.md merge-protocol, the one source of
+ * truth shared with branch protection and Mergify `merge_protections`) gate the
+ * decision (#3193). A non-required check (a cache-warming job, a job gated off
+ * for PRs such as the darwin dry run) cannot block the merge, so it does not
+ * hold the queue either. `gate(name)` overrides which check names gate; it
+ * defaults to the required set.
+ *
+ * A required check whose latest run is `cancelled` (not superseded) is neither
+ * green nor failing: nothing re-runs it, so instead of skipping forever the
+ * decision asks for ONE re-run of its cancelled job per head SHA (`rerun`,
+ * recorded with rerunMarkerFor). GitHub refuses a second job re-run while the
+ * run's new attempt is queued or running, so at most one job per run is re-run
+ * per sweep; the run's other cancelled jobs follow once that attempt finishes.
+ * The marker is posted before the re-run is requested (a reservation), so a
+ * re-run GitHub refuses (e.g. a sibling job from a stale attempt) also spends
+ * the allowance: cancelled again, or refused, a check is held with a reason a
+ * human can act on rather than retried forever.
+ */
 // `queueBot` is the login of the App that posts the queue comment; only its
 // markers count, so nobody else can suppress the auto-queue by posting one.
-export function decide(pr, requiredChecks, queueBot) {
+export function decide(pr, requiredChecks, queueBot, { gate } = {}) {
   const skip = (reason) => ({ queue: false, reason });
   if (pr.author?.login !== DEPENDABOT && pr.author?.login !== "app/dependabot")
     return skip(`author ${pr.author?.login} is not ${DEPENDABOT}`);
@@ -215,6 +252,9 @@ export function decide(pr, requiredChecks, queueBot) {
     return skip(`queued ${queued.markers} times for ${pr.headRefOid}; not re-queueing (limit ${MAX_QUEUES_PER_SHA})`);
   if (queued.markers > 0 && queued.state !== "dequeued")
     return skip(`already queued for ${pr.headRefOid} (merge queue state: ${queued.state ?? "unknown"})`);
+
+  const requiredNames = new Set(requiredChecks.map((c) => c.name));
+  const gates = gate ?? ((name) => requiredNames.has(name));
 
   // Per workflow + name, keep every execution that no other execution is
   // unambiguously newer than (#3089). A not-yet-finished run is always newest
@@ -241,12 +281,30 @@ export function decide(pr, requiredChecks, queueBot) {
   const latest = [];
   for (const g of groups.values())
     for (const c of g) if (!g.some((o) => o !== c && dominates(o, c))) latest.push(c);
-  const checks = latest;
-  // Any finished check that failed (required or not) blocks: a red PR is triaged.
-  const failed = checks.filter((c) => c.done && !PASSING.has(c.conclusion));
+  const checks = latest.filter((c) => gates(c.name));
+  // A finished gating check that failed blocks: a red PR is triaged.
+  const failed = checks.filter((c) => c.done && !PASSING.has(c.conclusion) && c.conclusion !== "cancelled");
   if (failed.length) return skip(`failing: ${failed.map((c) => c.name).join(", ")}`);
   const pending = checks.filter((c) => !c.done);
   if (pending.length) return skip(`pending: ${pending.map((c) => c.name).join(", ")}`);
+  const cancelled = checks.filter((c) => c.done && c.conclusion === "cancelled");
+  if (cancelled.length) {
+    const names = cancelled.map((c) => c.name).join(", ");
+    const comments = (pr.comments ?? []).filter((c) => byBot(c.author?.login)).map((c) => String(c.body ?? ""));
+    const rerunBefore = cancelled.filter((c) => comments.some((b) => b.includes(rerunMarkerFor(pr.headRefOid, c.name))));
+    if (rerunBefore.length || cancelled.some((c) => c.run == null || c.job == null))
+      return skip(
+        `cancelled: ${names}; ${rerunBefore.length ? `re-run already requested once for ${pr.headRefOid}: ${rerunBefore.map((c) => c.name).join(", ")}` : "not an Actions run"}` +
+          ` — re-run it by hand (gh run rerun --job <id>) or investigate why it was cancelled`,
+      );
+    // One job per run per sweep: a second `gh run rerun --job` on a run whose
+    // new attempt is already queued is refused by GitHub.
+    const perRun = new Map();
+    for (const c of cancelled) if (!perRun.has(c.run)) perRun.set(c.run, { job: c.job, name: c.name });
+    const rerunChecks = [...perRun.values()];
+    const jobs = rerunChecks.map((c) => c.job);
+    return { queue: false, rerun: jobs, rerunChecks, reason: `cancelled: ${names}; re-running job(s) ${jobs.join(", ")} once` };
+  }
 
   for (const { name, acceptedConclusions } of requiredChecks) {
     const runs = checks.filter((c) => c.name === name);
@@ -257,6 +315,12 @@ export function decide(pr, requiredChecks, queueBot) {
   return { queue: true, reason: "all required checks green" };
 }
 
+// `checks`: the accepted [{ job, name }] entries of decide()'s rerunChecks.
+export function rerunComment(sha, checks) {
+  const list = checks.map((c) => `${c.name} (job ${c.job})`).join(", ");
+  return `Requesting a re-run of cancelled required check(s) ${list} once for this head; nothing else re-runs a cancelled check.\n\n${checks.map((c) => rerunMarkerFor(sha, c.name)).join("\n")}\n`;
+}
+
 export function queueComment(sha) {
   return `${QUEUE_COMMAND}\n\n${markerFor(sha)}\n`;
 }
@@ -264,6 +328,15 @@ export function queueComment(sha) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const pr = JSON.parse(readFileSync(process.argv[2], "utf8"));
   const agents = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
-  const { queue, reason } = decide(pr, readRequiredChecks(agents), process.env.QUEUE_BOT);
-  console.log(queue ? "queue" : `skip: ${reason}`);
+  const { queue, reason, rerun, rerunChecks } = decide(pr, readRequiredChecks(agents), process.env.QUEUE_BOT);
+  if (process.argv[3] === "--rerun-comment") {
+    // `<pr.json> --rerun-comment <job id>...` prints the reservation marker
+    // comment, posted BEFORE those jobs' re-run is requested.
+    const accepted = new Set(process.argv.slice(4));
+    process.stdout.write(rerunComment(pr.headRefOid, (rerunChecks ?? []).filter((c) => accepted.has(String(c.job)))));
+  } else {
+    // `rerun <job-id>...` asks the caller to re-run exactly those cancelled
+    // jobs, reserving them first with `--rerun-comment` (#3193).
+    console.log(queue ? "queue" : rerun ? `rerun ${rerun.join(" ")}` : `skip: ${reason}`);
+  }
 }
