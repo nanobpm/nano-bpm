@@ -62,21 +62,23 @@ export function parseCron(expr) {
 
 /**
  * The longest gap, in ms, between consecutive firings of `exprs` (one
- * workflow's crons together) over a reference year. Wraps around so the gap
- * across the year boundary counts. Returns Infinity if nothing fires.
+ * workflow's crons together), measured between actual consecutive firings
+ * over 2027-2035 (spans two leap days, so Feb-29-only crons get a real gap).
+ * No wrap-around: the window is not a whole number of cron periods, so a
+ * wrapped gap would be invented. Returns Infinity if it fires fewer than twice.
  */
 export function cronPeriodMs(exprs) {
   const matchers = exprs.map(parseCron);
   const start = Date.UTC(2027, 0, 1);
   const minute = 60_000;
-  const span = 2 * 366 * 24 * 60; // two years: covers leap-day and Feb-only crons
+  const span = Math.round((Date.UTC(2036, 0, 1) - start) / minute);
   const fires = [];
   for (let i = 0; i < span; i++) {
     const d = new Date(start + i * minute);
     if (matchers.some((m) => m(d))) fires.push(i);
   }
-  if (fires.length === 0) return Infinity;
-  let gap = span - fires[fires.length - 1] + fires[0];
+  if (fires.length < 2) return Infinity;
+  let gap = 0;
   for (let i = 1; i < fires.length; i++) gap = Math.max(gap, fires[i] - fires[i - 1]);
   return gap * minute;
 }

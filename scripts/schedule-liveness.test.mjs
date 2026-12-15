@@ -11,6 +11,8 @@ test("cron periods: hourly, every 4h, daily, weekly", () => {
   assert.equal(cronPeriodMs(["17 */4 * * *"]), 4 * H);
   assert.equal(cronPeriodMs(["43 3 * * *"]), 24 * H);
   assert.equal(cronPeriodMs(["17 5 * * 1"]), 7 * 24 * H);
+  // No invented wrap-around gap for any weekday.
+  for (let d = 0; d <= 6; d++) assert.equal(cronPeriodMs([`17 5 * * ${d}`]), 7 * 24 * H, `dow ${d}`);
   assert.equal(cronPeriodMs(["0 0 * * 0", "0 0 * * 3"]), 4 * 24 * H);
 });
 
