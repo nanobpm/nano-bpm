@@ -48,8 +48,8 @@ pub(super) struct StrandedWatch {
     /// Resume point of the rotation over `release_parents`, so a parent
     /// re-marked every sweep cannot starve the others of the check budget.
     release_cursor: Option<Key>,
-    /// Releases the last scan found allowed: the only ones the indexed
-    /// decision re-checks.
+    /// Releases the scans since the last indexed decision found allowed: the
+    /// only ones that decision re-checks (it drains them).
     release_candidates: Vec<(Key, Key)>,
     /// Instances classified by the last refresh (cost probe for tests).
     last_classified: usize,
@@ -292,7 +292,15 @@ impl Engine {
         if self.stranded_watch.release_parents.is_empty() {
             self.stranded_watch.release_cursor = None;
         }
-        self.stranded_watch.release_candidates = candidates;
+        // Merge, never overwrite (#3216 review): a host may refresh suspects
+        // more than once before the indexed decision consumes the candidates
+        // (the cold prefetch does), and an overwrite would drop the earlier
+        // batch's releases — possibly forever, if they keep landing there.
+        for candidate in candidates {
+            if !self.stranded_watch.release_candidates.contains(&candidate) {
+                self.stranded_watch.release_candidates.push(candidate);
+            }
+        }
         checks
     }
 
@@ -436,5 +444,23 @@ mod tests {
         assert_eq!(total, releases, "each release checked exactly once");
         assert_eq!(engine.stranded_completion_command_indexed(), None);
         assert_eq!(engine.stranded_last_decided(), 0, "idle once drained");
+    }
+
+    /// #3216 review: a second suspect refresh before the indexed decision
+    /// (the cold-storage prefetch path) must not drop the release candidates
+    /// the first refresh found.
+    #[test]
+    fn repeated_refresh_keeps_earlier_release_candidates() {
+        let mut engine = Engine::new();
+        engine.stranded_completion_command_indexed(); // prime
+        engine.stranded_watch.release_candidates.push((7, 8));
+        engine.stranded_suspects();
+        engine.stranded_suspects();
+        assert_eq!(engine.stranded_watch.release_candidates, vec![(7, 8)]);
+        engine.stranded_completion_command_indexed();
+        assert!(
+            engine.stranded_watch.release_candidates.is_empty(),
+            "decision drains them"
+        );
     }
 }
