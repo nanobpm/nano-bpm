@@ -53,3 +53,23 @@ the candidates charged since the last check. Every chunk then makes net
 progress, and a batch adding more than `SPILL_SHED_CHUNK` candidates cannot
 grow the resident set without bound
 (`spill_backstop_chunked_shed_outpaces_large_raft_batches`).
+
+## Drain scan rate near the cap (#3188)
+
+The 0.22.0 perf matrix drained a 750k single-node backlog at ~321/s
+(0.21: 2.8k/s) while 600k improved. A journal-level reproduction (create N
+at the default 262,144 cap, then FIFO activate+complete) ran **39** backstop
+scans for the 600k drain and **270** for 750k. The 750k flood stopped
+~28.8k creates into a shed window, leaving 258,376 candidates, just under
+the cap. A scan under the cap shed nothing, so its skip was the 3,768 left
+of headroom. A drain keeps the candidate count flat (each activation
+rehydrates one, each completion settles it), so every later scan found the
+same count, and every ~1.9k completions paid a full O(backlog) scan. Whether
+a backlog hit this depended on where `N` fell within a `cap/8` window. That
+is why the cliff appeared at one size and not at a smaller one.
+
+Fix: a scan above low-water (`cap - cap/8`) sheds to low-water even when it
+is still under the cap, so every scan leaves the full `cap/8` window.
+Ratchet: `spill_backstop_drain_scan_rate_is_independent_of_backlog_size`
+sweeps where the flood stops inside a window and bounds the drain's scans to
+one per `cap/16` completions (a drain job charges the window twice).
