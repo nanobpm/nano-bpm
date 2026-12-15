@@ -406,7 +406,11 @@ fn instance_history_deleted(
                 "instance {key}'s partition is not owned by this node; its deletion state is unknown"
             ));
         }
-        Err(e) => return Err(format!("deletion tombstone lookup for instance {key} failed: {e}")),
+        Err(e) => {
+            return Err(format!(
+                "deletion tombstone lookup for instance {key} failed: {e}"
+            ));
+        }
     }
     let covered = store
         .try_instance_history_deletion_covers(key, archived_at_ms)
@@ -1349,8 +1353,8 @@ mod tests {
         let owned = nanobpmn_engine_core::compose_key(1, 7);
         let foreign = nanobpmn_engine_core::compose_key(2, 7);
         assert_eq!(nanobpmn_engine_core::partition_of(foreign), 2);
-        assert_eq!(instance_history_deleted(&store, owned), Ok(false));
-        let err = instance_history_deleted(&store, foreign).unwrap_err();
+        assert_eq!(instance_history_deleted(&store, owned, u64::MAX), Ok(false));
+        let err = instance_history_deleted(&store, foreign, u64::MAX).unwrap_err();
         assert!(err.contains("not owned"), "{err}");
     }
 
