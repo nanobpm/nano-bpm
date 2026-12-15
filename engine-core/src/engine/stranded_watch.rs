@@ -39,8 +39,15 @@ pub(super) struct StrandedWatch {
     suspects: BTreeSet<Key>,
     /// Resume point of the rotating audit.
     audit_cursor: Option<Key>,
+    /// Parents holding a retained call release (#2118) that could be
+    /// releasable — the incremental form of scanning every
+    /// `pending_call_releases` record on each sweep.
+    release_parents: BTreeSet<Key>,
     /// Instances classified by the last refresh (cost probe for tests).
     last_classified: usize,
+    /// Repair decisions + release checks the last indexed sweep made (cost
+    /// probe for tests).
+    last_decided: usize,
 }
 
 impl StrandedWatch {
@@ -64,6 +71,7 @@ impl StrandedWatch {
         if self.dirty.len() > bound {
             self.dirty.retain(|k| resident.contains_key(k));
             self.suspects.retain(|k| resident.contains_key(k));
+            self.release_parents.retain(|k| resident.contains_key(k));
         }
     }
 
@@ -72,6 +80,7 @@ impl StrandedWatch {
     pub(super) fn forget(&mut self, key: Key) {
         self.dirty.remove(&key);
         self.suspects.remove(&key);
+        self.release_parents.remove(&key);
     }
 
     /// Number of pending dirty marks — a probe for the leak tests.
@@ -84,8 +93,11 @@ impl Engine {
     /// Whether `key`'s instance-local shape admits a stranded-completion
     /// repair: a superset of the instances
     /// [`Engine::stranded_completion_repair`] repairs, decided from the
-    /// instance alone (a completed child's repair also reads its parent, so
-    /// every completed call-activity child stays a suspect until evicted).
+    /// instance and its parent's call token: a completed call-activity child
+    /// stays a suspect only while its parent is still parked on the calling
+    /// token, or while the parent is not resident (cold — its state is
+    /// unknown here, so fail towards suspicion). Once the parent leaves the
+    /// call, the child is pruned at the next sweep.
     fn stranded_suspect(&self, key: Key) -> bool {
         let Some(instance) = self.state.instances.get(&key) else {
             return false;
@@ -96,8 +108,18 @@ impl Engine {
                 .values()
                 .all(|element_id| self.is_plain_end_event(key, element_id)),
             ProcessInstanceState::Completed => {
-                instance.parent_process_instance_key.is_some()
-                    && instance.parent_element_instance_key.is_some()
+                let (Some(parent), Some(call_eik)) = (
+                    instance.parent_process_instance_key,
+                    instance.parent_element_instance_key,
+                ) else {
+                    return false;
+                };
+                match self.state.instances.get(&parent) {
+                    None => true,
+                    Some(p) => {
+                        p.state == ProcessInstanceState::Active && p.active.contains_key(&call_eik)
+                    }
+                }
             }
             _ => false,
         }
@@ -110,6 +132,41 @@ impl Engine {
             self.stranded_watch.suspects.remove(&key);
         }
         self.stranded_watch.last_classified = self.stranded_watch.last_classified.saturating_add(1);
+        self.mark_release_parent_of(key);
+    }
+
+    /// Queues the parent whose retained call releases `key`'s change could
+    /// affect: `key` itself when it is a parent with records, or the parent
+    /// of the record holding `key`'s output.
+    fn mark_release_parent_of(&mut self, key: Key) {
+        if self
+            .state
+            .pending_call_releases_by_parent
+            .contains_key(&key)
+        {
+            self.stranded_watch.release_parents.insert(key);
+        }
+        if let Some(record) = self
+            .state
+            .pending_call_releases_by_child
+            .get(&key)
+            .and_then(|eik| self.state.pending_call_releases.get(eik))
+        {
+            self.stranded_watch
+                .release_parents
+                .insert(record.parent_instance_key);
+        }
+    }
+
+    /// Whether any retained release owed to `parent` is releasable now.
+    fn parent_has_allowed_release(&self, parent: Key) -> bool {
+        self.state
+            .pending_call_releases_by_parent
+            .get(&parent)
+            .is_some_and(|eiks| {
+                eiks.iter()
+                    .any(|eik| self.parent_call_release_allowed(parent, *eik))
+            })
     }
 
     /// Brings the suspect set up to date and returns it, in key order. The
@@ -125,10 +182,14 @@ impl Engine {
             // Removal paths (eviction, cold spill, any future one) bypass the
             // dirty marks, so prune non-resident suspects here: the suspect
             // set is bounded by residency whatever path removed an instance.
-            let instances = &self.state.instances;
-            self.stranded_watch
-                .suspects
-                .retain(|key| instances.contains_key(key));
+            // Re-check every suspect, so one whose shape lapsed without a dirty
+            // mark of its own (a completed child whose parent left the call)
+            // drops out: the set tracks live candidates, not history.
+            let suspects = std::mem::take(&mut self.stranded_watch.suspects);
+            self.stranded_watch.suspects = suspects
+                .into_iter()
+                .filter(|key| self.stranded_suspect(*key))
+                .collect();
             let start = self.stranded_watch.audit_cursor;
             let window: Vec<Key> = match start {
                 Some(after) => self
@@ -157,12 +218,26 @@ impl Engine {
         } else {
             let keys: Vec<Key> = self.state.instances.keys().copied().collect();
             self.stranded_watch.suspects.clear();
+            self.stranded_watch.release_parents = self
+                .state
+                .pending_call_releases_by_parent
+                .keys()
+                .copied()
+                .collect();
             for key in keys {
                 self.classify_stranded(key);
             }
             self.stranded_watch.dirty.clear();
             self.stranded_watch.primed = true;
         }
+        // Keep only parents with a releasable record: a release blocked by
+        // its parent (an incident, a live child) becomes allowed only through
+        // an event on the parent or a child, which re-marks it above.
+        let parents = std::mem::take(&mut self.stranded_watch.release_parents);
+        self.stranded_watch.release_parents = parents
+            .into_iter()
+            .filter(|p| self.parent_has_allowed_release(*p))
+            .collect();
         self.stranded_watch.suspects.iter().copied().collect()
     }
 
@@ -172,7 +247,22 @@ impl Engine {
     /// than the backlog. Production hosts sweep through this.
     pub fn stranded_completion_command_indexed(&mut self) -> Option<crate::Command> {
         let suspects = self.stranded_suspects();
-        self.stranded_completion_command_over(&suspects)
+        let parents: Vec<Key> = self
+            .stranded_watch
+            .release_parents
+            .iter()
+            .copied()
+            .collect();
+        let (command, decided) = self.stranded_completion_command_from(&suspects, Some(&parents));
+        self.stranded_watch.last_decided = decided;
+        command
+    }
+
+    /// Repair decisions plus release checks the last
+    /// [`Engine::stranded_completion_command_indexed`] made — a cost probe.
+    #[doc(hidden)]
+    pub fn stranded_last_decided(&self) -> usize {
+        self.stranded_watch.last_decided
     }
 
     /// How many instances the last [`Engine::stranded_suspects`] refresh

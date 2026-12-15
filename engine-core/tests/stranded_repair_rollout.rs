@@ -1168,6 +1168,11 @@ fn steady_sweep_cost(backlog: usize) -> usize {
     let steady = engine.stranded_completion_command_indexed();
     assert_eq!(steady, engine.stranded_completion_command());
     assert!(steady.is_some(), "the stranded child is still found");
+    assert!(
+        engine.stranded_last_decided() < 16,
+        "decided {}",
+        engine.stranded_last_decided()
+    );
     engine.stranded_last_classified()
 }
 
@@ -1191,12 +1196,12 @@ fn removed_instances_leave_the_suspect_set() {
         let h = history(cut, propagate);
         let mut engine = replica(&h);
         engine.stranded_completion_command_indexed();
-        recover(&mut engine);
         let suspects = engine.stranded_suspects();
         assert!(
-            suspects.contains(&h.child),
-            "{cut:?}: completed child is a suspect"
+            suspects.contains(&h.child) || suspects.contains(&h.parent),
+            "{cut:?}: the stranded pair is suspected"
         );
+        recover(&mut engine);
         // Evict, then spill (remove) everything the host may lift to cold.
         let cold = force_eviction(&mut engine);
         let cold_keys: Vec<Key> = cold.iter().map(|s| s.instance.key).collect();
@@ -1255,8 +1260,9 @@ fn replayed_transitions_surface_strands_outside_the_audit_window() {
 }
 
 /// #3216 review: runtime-emitted transitions mark dirty too. The healthy
-/// run completes the child at runtime after priming; the completed child is
-/// a suspect, outside the audit window, so only the runtime mark finds it.
+/// run completes the child at runtime after priming, outside the audit
+/// window; the runtime mark classifies it, and because the parent already
+/// left the calling token the completed child is NOT kept as a suspect.
 #[test]
 fn runtime_transitions_mark_instances_outside_the_audit_window() {
     let h = history_with_backlog(Cut::None, true, ISOLATING_BACKLOG);
@@ -1280,7 +1286,7 @@ fn runtime_transitions_mark_instances_outside_the_audit_window() {
         .unwrap();
     let suspects = engine.stranded_suspects();
     assert!(engine.stranded_last_classified() < ISOLATING_BACKLOG);
-    assert!(suspects.contains(&h.child), "{suspects:?}");
+    assert!(!suspects.contains(&h.child), "{suspects:?}");
     // Healthy: the parent was released, so nothing is repaired.
     assert_eq!(engine.stranded_completion_command_indexed(), None);
     assert_eq!(engine.stranded_completion_command(), None);
@@ -1335,4 +1341,55 @@ fn dirty_marks_stay_bounded_without_sweeps() {
         "dirty marks leaked: {}",
         engine.stranded_dirty_count()
     );
+}
+
+/// Runs `n` healthy parent/child call-activity pairs to completion in one
+/// engine (every child completes and its parent is released).
+fn healthy_completed_children(n: usize) -> Engine {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(child_model()))
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(parent_model(true)))
+        .unwrap();
+    for _ in 0..n {
+        engine
+            .apply_command(Command::create_instance("feature"))
+            .unwrap();
+    }
+    engine.stranded_completion_command_indexed(); // prime
+    let jobs = engine
+        .apply_command(Command::activate_jobs("work", "w", n, 60_000, 0))
+        .unwrap();
+    for job in jobs.iter().filter_map(|e| match e {
+        Event::JobActivated { job_key, .. } => Some(*job_key),
+        _ => None,
+    }) {
+        engine
+            .apply_command(Command::complete_job_with(
+                job,
+                BTreeMap::from([("result".to_string(), Value::Int(1))]),
+            ))
+            .unwrap();
+    }
+    engine
+}
+
+/// #3216 review: a completed child whose parent already left the calling
+/// token is healthy, so it must leave the suspect set; otherwise a backlog
+/// of resident completed children makes every sweep O(backlog) decisions.
+#[test]
+fn released_completed_children_are_not_suspects() {
+    let mut costs = Vec::new();
+    for n in [50, 200] {
+        let mut engine = healthy_completed_children(n);
+        assert_eq!(engine.stranded_completion_command_indexed(), None);
+        assert_eq!(engine.stranded_completion_command(), None);
+        // Steady sweep: nothing touched.
+        assert_eq!(engine.stranded_completion_command_indexed(), None);
+        assert_eq!(engine.stranded_suspect_count(), 0, "n={n}");
+        costs.push(engine.stranded_last_decided());
+    }
+    assert_eq!(costs[0], costs[1], "decisions must not scale: {costs:?}");
 }

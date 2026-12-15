@@ -104,7 +104,7 @@ impl Engine {
 
     /// The apply-side re-check of a leader-decided call release (#2145): the
     /// kernel's `ReleaseParent` rule over the parent-side facts only.
-    fn parent_call_release_allowed(&self, parent: Key, call_eik: Key) -> bool {
+    pub(super) fn parent_call_release_allowed(&self, parent: Key, call_eik: Key) -> bool {
         let mut facts = Facts {
             lifecycle: Lifecycle::Completed,
             tokens: 0,
@@ -331,12 +331,26 @@ impl Engine {
     /// [`Engine::stranded_completion_command`] restricted to `keys` (in key
     /// order); keys no longer resident are skipped.
     pub(super) fn stranded_completion_command_over(&self, keys: &[Key]) -> Option<crate::Command> {
+        self.stranded_completion_command_from(keys, None).0
+    }
+
+    /// Shared body of the full and indexed decisions. `release_parents`
+    /// restricts the retained-release checks to those parents' records
+    /// (`None`: every record). Returns the command and how many repair
+    /// decisions plus release checks it made.
+    pub(super) fn stranded_completion_command_from(
+        &self,
+        keys: &[Key],
+        release_parents: Option<&[Key]>,
+    ) -> (Option<crate::Command>, usize) {
+        let mut decided = 0usize;
         let mut instance_keys = Vec::new();
         let mut call_releases = Vec::new();
         for key in keys {
             let Some(instance) = self.state.instances.get(key) else {
                 continue;
             };
+            decided = decided.saturating_add(1);
             match self.stranded_completion_repair(*key) {
                 Repair::None => {}
                 Repair::CompleteEndEvents | Repair::CompleteInstance => instance_keys.push(*key),
@@ -352,20 +366,40 @@ impl Engine {
         }
         // #2118: a retained release is named by its parent's call activity,
         // so it is found even when the completed child's shell is gone.
-        for (call_eik, record) in &self.state.pending_call_releases {
-            if self.parent_call_release_allowed(record.parent_instance_key, *call_eik) {
-                call_releases.push((record.parent_instance_key, *call_eik));
+        let mut check = |parent: Key, call_eik: Key| {
+            decided = decided.saturating_add(1);
+            if self.parent_call_release_allowed(parent, call_eik) {
+                call_releases.push((parent, call_eik));
+            }
+        };
+        match release_parents {
+            None => {
+                for (call_eik, record) in &self.state.pending_call_releases {
+                    check(record.parent_instance_key, *call_eik);
+                }
+            }
+            Some(parents) => {
+                for parent in parents {
+                    if let Some(eiks) = self.state.pending_call_releases_by_parent.get(parent) {
+                        for call_eik in eiks {
+                            check(*parent, *call_eik);
+                        }
+                    }
+                }
             }
         }
         call_releases.sort_unstable();
         call_releases.dedup();
         if instance_keys.is_empty() && call_releases.is_empty() {
-            return None;
+            return (None, decided);
         }
-        Some(crate::Command::RecoverStrandedCompletions {
-            instance_keys,
-            call_releases,
-        })
+        (
+            Some(crate::Command::RecoverStrandedCompletions {
+                instance_keys,
+                call_releases,
+            }),
+            decided,
+        )
     }
 
     /// Applies [`crate::Command::RecoverStrandedCompletions`]: re-decides each
