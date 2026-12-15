@@ -121,6 +121,13 @@ impl SpillIndex {
         if let Some(token) = created_async_token(event) {
             self.touch_token(token);
         }
+        // A history deletion purges the whole resident call-activity tree
+        // but names only its root: the descendants it removes are unnamed,
+        // so their index entries can only be dropped by a rebuild.
+        if matches!(event, Event::ProcessInstanceHistoryDeleted { .. }) {
+            self.invalidate();
+            return;
+        }
         match event.instance_key() {
             Some(key) => self.touch(key),
             None if event_never_affects_spillability(event) => {}
@@ -187,4 +194,30 @@ fn event_never_affects_spillability(event: &Event) -> bool {
             | Event::ProcessStartTimerArmed { .. }
             | Event::MessageStartSubscriptionCreated { .. }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A history deletion purges a whole resident call-activity tree, but
+    /// names only the root: the index must not keep the descendants' token
+    /// entries (or candidacy) alive, or repeated tree deletions grow it with
+    /// historical throughput.
+    #[test]
+    fn tree_history_deletion_drops_descendant_entries() {
+        let mut index = SpillIndex {
+            stale: false,
+            ..SpillIndex::default()
+        };
+        let (root, child) = (1, 2);
+        index.tokens.insert(child, BTreeSet::from([10]));
+        index.candidates.insert(child);
+        index.note_event(
+            &Event::ProcessInstanceHistoryDeleted { instance_key: root },
+            0,
+        );
+        assert!(!index.tokens.contains_key(&child), "descendant tokens kept");
+        assert!(!index.candidates.contains(&child) || index.stale);
+    }
 }
