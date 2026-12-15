@@ -227,7 +227,7 @@ impl Engine {
     /// failed) or an open incident — the legitimate reasons an end event can
     /// rest ACTIVATED (an end-event execution listener, a failed output
     /// mapping).
-    fn instance_owns_pending_work(&self, instance: &state::ProcessInstance) -> bool {
+    pub(super) fn instance_owns_pending_work(&self, instance: &state::ProcessInstance) -> bool {
         let pending_job = self
             .state
             .jobs_by_instance
@@ -334,14 +334,14 @@ impl Engine {
         self.stranded_completion_command_from(keys, None).0
     }
 
-    /// Shared body of the full and indexed decisions. `release_parents`
-    /// restricts the retained-release checks to those parents' records
+    /// Shared body of the full and indexed decisions. `releases` restricts
+    /// the retained-release checks to those `(parent, call activity)` records
     /// (`None`: every record). Returns the command and how many repair
     /// decisions plus release checks it made.
     pub(super) fn stranded_completion_command_from(
         &self,
         keys: &[Key],
-        release_parents: Option<&[Key]>,
+        releases: Option<&[(Key, Key)]>,
     ) -> (Option<crate::Command>, usize) {
         let mut decided = 0usize;
         let mut instance_keys = Vec::new();
@@ -372,19 +372,15 @@ impl Engine {
                 call_releases.push((parent, call_eik));
             }
         };
-        match release_parents {
+        match releases {
             None => {
                 for (call_eik, record) in &self.state.pending_call_releases {
                     check(record.parent_instance_key, *call_eik);
                 }
             }
-            Some(parents) => {
-                for parent in parents {
-                    if let Some(eiks) = self.state.pending_call_releases_by_parent.get(parent) {
-                        for call_eik in eiks {
-                            check(*parent, *call_eik);
-                        }
-                    }
+            Some(releases) => {
+                for (parent, call_eik) in releases {
+                    check(*parent, *call_eik);
                 }
             }
         }

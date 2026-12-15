@@ -1444,3 +1444,57 @@ fn evicting_a_completed_child_keeps_its_retained_release_parent_queued() {
     assert!(full.is_some(), "full scan finds the retained release");
     assert_eq!(engine.stranded_completion_command_indexed(), full);
 }
+
+/// `n` listener-free instances resting on an end event whose output mapping
+/// failed: each holds an open incident, so none is repairable.
+fn incident_held_end_events(n: usize) -> Engine {
+    let def = ProcessBuilder::new("end-inc")
+        .start_event("s")
+        .end_event("e")
+        .with_io(
+            "e",
+            nanobpmn_engine_core::IoMapping {
+                inputs: Vec::new(),
+                outputs: vec![nanobpmn_engine_core::Mapping {
+                    source: "=assert(bad, bad instance of number) + 1".to_string(),
+                    target: "out".to_string(),
+                }],
+            },
+        )
+        .connect("s", "e")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    for _ in 0..n {
+        engine
+            .apply_command(Command::create_instance_with(
+                "end-inc",
+                BTreeMap::from([("bad".to_string(), Value::Str("x".into()))]),
+            ))
+            .unwrap();
+    }
+    engine
+}
+
+/// #3216 review: an end event held by an open incident is not repairable,
+/// so it must not stay a suspect — otherwise every sweep re-decides the
+/// whole incident backlog.
+#[test]
+fn incident_held_end_events_are_not_suspects() {
+    let mut costs = Vec::new();
+    for n in [50, 200] {
+        let mut engine = incident_held_end_events(n);
+        assert_eq!(
+            engine.active_incidents().len(),
+            n,
+            "setup: one incident each"
+        );
+        assert_eq!(engine.stranded_completion_command_indexed(), None);
+        assert_eq!(engine.stranded_completion_command(), None);
+        assert_eq!(engine.stranded_completion_command_indexed(), None);
+        assert_eq!(engine.stranded_suspect_count(), 0, "n={n}");
+        costs.push(engine.stranded_last_decided());
+    }
+    assert_eq!(costs[0], costs[1], "decisions must not scale: {costs:?}");
+}

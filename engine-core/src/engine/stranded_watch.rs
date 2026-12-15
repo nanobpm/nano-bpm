@@ -19,7 +19,7 @@
 //! later sweep re-audits a bounded, rotating window of [`AUDIT_BUDGET`]
 //! instances.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::Engine;
 use crate::state::{Key, ProcessInstanceState};
@@ -41,13 +41,35 @@ pub(super) struct StrandedWatch {
     audit_cursor: Option<Key>,
     /// Parents holding a retained call release (#2118) that could be
     /// releasable — the incremental form of scanning every
-    /// `pending_call_releases` record on each sweep.
-    release_parents: BTreeSet<Key>,
+    /// `pending_call_releases` record on each sweep — each with its resumable
+    /// per-release scan, so one parent with many blocked releases costs a
+    /// bounded slice of [`STRANDED_AUDIT_BUDGET`] checks per sweep.
+    release_parents: BTreeMap<Key, ReleaseScan>,
+    /// Resume point of the rotation over `release_parents`, so a parent
+    /// re-marked every sweep cannot starve the others of the check budget.
+    release_cursor: Option<Key>,
+    /// Releases the last scan found allowed: the only ones the indexed
+    /// decision re-checks.
+    release_candidates: Vec<(Key, Key)>,
     /// Instances classified by the last refresh (cost probe for tests).
     last_classified: usize,
     /// Repair decisions + release checks the last indexed sweep made (cost
     /// probe for tests).
     last_decided: usize,
+    /// Release checks the last suspect refresh made (folded into
+    /// `last_decided`).
+    last_release_checks: usize,
+}
+
+/// Progress of one parent's cyclic scan over its retained releases.
+#[derive(Debug, Default, Clone, Copy)]
+struct ReleaseScan {
+    /// Last call activity checked; the scan resumes after it (wrapping).
+    cursor: Option<Key>,
+    /// Checks left in the current full cycle; `None` = a fresh cycle.
+    remaining: Option<usize>,
+    /// Whether the current cycle found an allowed release.
+    found: bool,
 }
 
 impl StrandedWatch {
@@ -71,13 +93,21 @@ impl StrandedWatch {
         if self.dirty.len() > bound {
             self.dirty.retain(|k| resident.contains_key(k));
             self.suspects.retain(|k| resident.contains_key(k));
-            self.release_parents.retain(|k| resident.contains_key(k));
+            self.release_parents.retain(|k, _| resident.contains_key(k));
         }
     }
 
     /// Drops every mark for `key`, so a removed instance holds no index
     /// memory. Removal paths call [`Engine::forget_stranded`] instead, which
     /// first carries `key`'s release-parent mark over to its parent.
+    fn mark_release_parent(&mut self, parent: Key) {
+        let scan = self.release_parents.entry(parent).or_default();
+        // A fresh full cycle from where the scan stands, so later releases
+        // are never starved by a parent that is re-marked every sweep.
+        scan.remaining = None;
+        scan.found = false;
+    }
+
     fn forget(&mut self, key: Key) {
         self.dirty.remove(&key);
         self.suspects.remove(&key);
@@ -116,10 +146,16 @@ impl Engine {
             return false;
         };
         match instance.state {
-            ProcessInstanceState::Active => instance
-                .active
-                .values()
-                .all(|element_id| self.is_plain_end_event(key, element_id)),
+            // An instance holding a pending job or an open incident (e.g. a
+            // failed end-event output mapping) is never repaired; the job or
+            // incident changing is an event on the instance, which dirties it.
+            ProcessInstanceState::Active => {
+                instance
+                    .active
+                    .values()
+                    .all(|element_id| self.is_plain_end_event(key, element_id))
+                    && !self.instance_owns_pending_work(instance)
+            }
             ProcessInstanceState::Completed => {
                 let (Some(parent), Some(call_eik)) = (
                     instance.parent_process_instance_key,
@@ -160,29 +196,98 @@ impl Engine {
             .pending_call_releases_by_parent
             .contains_key(&key)
         {
-            self.stranded_watch.release_parents.insert(key);
+            self.stranded_watch.mark_release_parent(key);
         }
-        if let Some(record) = self
+        if let Some(parent) = self
             .state
             .pending_call_releases_by_child
             .get(&key)
             .and_then(|eik| self.state.pending_call_releases.get(eik))
+            .map(|record| record.parent_instance_key)
         {
-            self.stranded_watch
-                .release_parents
-                .insert(record.parent_instance_key);
+            self.stranded_watch.mark_release_parent(parent);
         }
     }
 
-    /// Whether any retained release owed to `parent` is releasable now.
-    fn parent_has_allowed_release(&self, parent: Key) -> bool {
-        self.state
-            .pending_call_releases_by_parent
-            .get(&parent)
-            .is_some_and(|eiks| {
-                eiks.iter()
-                    .any(|eik| self.parent_call_release_allowed(parent, *eik))
-            })
+    /// Advances the queued parents' release scans by at most
+    /// [`STRANDED_AUDIT_BUDGET`] checks in total, rotating over the parents,
+    /// and records the allowed releases found. A parent leaves the queue once
+    /// a full cycle over its releases finds none allowed: a blocked release
+    /// becomes allowed only through an event on the parent or a child, which
+    /// re-marks it. Returns the number of checks made.
+    fn scan_release_parents(&mut self) -> usize {
+        let mut budget = STRANDED_AUDIT_BUDGET;
+        let mut checks = 0usize;
+        let mut candidates = Vec::new();
+        let start = self.stranded_watch.release_cursor;
+        let order: Vec<Key> = match start {
+            Some(after) => {
+                let watch = &self.stranded_watch.release_parents;
+                watch
+                    .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+                    .chain(watch.range(..=after))
+                    .map(|(k, _)| *k)
+                    .collect()
+            }
+            None => self
+                .stranded_watch
+                .release_parents
+                .keys()
+                .copied()
+                .collect(),
+        };
+        for parent in order {
+            if budget == 0 {
+                break;
+            }
+            self.stranded_watch.release_cursor = Some(parent);
+            let Some(mut scan) = self.stranded_watch.release_parents.get(&parent).copied() else {
+                continue;
+            };
+            let Some(eiks) = self.state.pending_call_releases_by_parent.get(&parent) else {
+                self.stranded_watch.release_parents.remove(&parent);
+                continue;
+            };
+            let mut remaining = scan.remaining.unwrap_or(eiks.len()).min(eiks.len());
+            while remaining > 0 && budget > 0 {
+                let next = scan
+                    .cursor
+                    .and_then(|c| {
+                        eiks.range((std::ops::Bound::Excluded(c), std::ops::Bound::Unbounded))
+                            .next()
+                    })
+                    .or_else(|| eiks.iter().next())
+                    .copied();
+                let Some(eik) = next else {
+                    break;
+                };
+                scan.cursor = Some(eik);
+                remaining -= 1;
+                budget -= 1;
+                checks = checks.saturating_add(1);
+                if self.parent_call_release_allowed(parent, eik) {
+                    scan.found = true;
+                    candidates.push((parent, eik));
+                }
+            }
+            if remaining > 0 {
+                scan.remaining = Some(remaining);
+                self.stranded_watch.release_parents.insert(parent, scan);
+            } else if scan.found {
+                // Keep a parent with releasable work queued for a fresh cycle
+                // until its releases are applied (which re-marks it anyway).
+                scan.remaining = None;
+                scan.found = false;
+                self.stranded_watch.release_parents.insert(parent, scan);
+            } else {
+                self.stranded_watch.release_parents.remove(&parent);
+            }
+        }
+        if self.stranded_watch.release_parents.is_empty() {
+            self.stranded_watch.release_cursor = None;
+        }
+        self.stranded_watch.release_candidates = candidates;
+        checks
     }
 
     /// Brings the suspect set up to date and returns it, in key order. The
@@ -238,22 +343,16 @@ impl Engine {
                 .state
                 .pending_call_releases_by_parent
                 .keys()
-                .copied()
+                .map(|k| (*k, ReleaseScan::default()))
                 .collect();
+            self.stranded_watch.release_cursor = None;
             for key in keys {
                 self.classify_stranded(key);
             }
             self.stranded_watch.dirty.clear();
             self.stranded_watch.primed = true;
         }
-        // Keep only parents with a releasable record: a release blocked by
-        // its parent (an incident, a live child) becomes allowed only through
-        // an event on the parent or a child, which re-marks it above.
-        let parents = std::mem::take(&mut self.stranded_watch.release_parents);
-        self.stranded_watch.release_parents = parents
-            .into_iter()
-            .filter(|p| self.parent_has_allowed_release(*p))
-            .collect();
+        self.stranded_watch.last_release_checks = self.scan_release_parents();
         self.stranded_watch.suspects.iter().copied().collect()
     }
 
@@ -263,14 +362,10 @@ impl Engine {
     /// than the backlog. Production hosts sweep through this.
     pub fn stranded_completion_command_indexed(&mut self) -> Option<crate::Command> {
         let suspects = self.stranded_suspects();
-        let parents: Vec<Key> = self
-            .stranded_watch
-            .release_parents
-            .iter()
-            .copied()
-            .collect();
-        let (command, decided) = self.stranded_completion_command_from(&suspects, Some(&parents));
-        self.stranded_watch.last_decided = decided;
+        let releases = std::mem::take(&mut self.stranded_watch.release_candidates);
+        let (command, decided) = self.stranded_completion_command_from(&suspects, Some(&releases));
+        self.stranded_watch.last_decided =
+            decided.saturating_add(self.stranded_watch.last_release_checks);
         command
     }
 
@@ -298,5 +393,42 @@ impl Engine {
     #[doc(hidden)]
     pub fn stranded_suspect_count(&self) -> usize {
         self.stranded_watch.suspects.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #3216 review: one parent with many blocked retained releases must be
+    /// audited at the individual-release level — each sweep makes at most
+    /// [`STRANDED_AUDIT_BUDGET`] counted checks, resumes where it stopped,
+    /// and drops the parent after one full cycle finds nothing releasable.
+    #[test]
+    fn blocked_releases_on_one_parent_are_checked_in_bounded_counted_slices() {
+        let releases = STRANDED_AUDIT_BUDGET * 3 + 7;
+        let mut engine = Engine::new();
+        engine.stranded_completion_command_indexed(); // prime
+                                                      // A non-resident parent is never parked, so every release is blocked.
+        let parent: Key = 1_000_000;
+        engine.state.pending_call_releases_by_parent.insert(
+            parent,
+            (0..releases as Key).map(|i| 2_000_000 + i).collect(),
+        );
+        engine.stranded_watch.mark_release_parent(parent);
+        let mut total = 0;
+        let mut sweeps = 0;
+        while engine.stranded_watch.release_parents.contains_key(&parent) {
+            assert_eq!(engine.stranded_completion_command_indexed(), None);
+            let decided = engine.stranded_last_decided();
+            assert!(decided <= STRANDED_AUDIT_BUDGET, "sweep decided {decided}");
+            assert!(decided > 0, "checks must be counted");
+            total += decided;
+            sweeps += 1;
+            assert!(sweeps <= 4, "scan must make progress");
+        }
+        assert_eq!(total, releases, "each release checked exactly once");
+        assert_eq!(engine.stranded_completion_command_indexed(), None);
+        assert_eq!(engine.stranded_last_decided(), 0, "idle once drained");
     }
 }
