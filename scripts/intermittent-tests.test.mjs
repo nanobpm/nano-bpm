@@ -1976,3 +1976,31 @@ test("classify: the real console e2e setup ties agent-session-scrubber.spec.ts t
   }
   assert.equal(classify(t, ["website/src/index.ts"], ctx).intermittent, true);
 });
+
+test("fatal Cargo errors without a `could not compile` summary are real reds (#3065)", () => {
+  const log = [
+    "FAIL [ 1.0s] crate-a::bin tests::t",
+    "thread 'tests::t' panicked at crate-a/src/a.rs:1:1",
+    "------------",
+    "Summary [ 2.0s] 1 test run: 0 passed, 1 failed",
+    "FAIL [ 1.0s] crate-a::bin tests::t",
+    "error: test run failed",
+    "error: linking with `cc` failed: exit status: 1",
+    "error: could not exec the linker `cc`",
+    "error: process didn't exit successfully: `/home/r/.rustup/toolchains/stable/bin/rustc --crate-name big --edition=2021 src/lib.rs` (signal: 9, SIGKILL: kill)",
+    "error: process didn't exit successfully: `/home/r/.cargo/bin/sccache /home/r/.rustup/toolchains/stable/bin/rustc --crate-name big src/lib.rs` (signal: 6, SIGABRT: process abort signal)",
+    "error: process didn't exit successfully: `/w/target/debug/deps/crate_a-0123abcd` (signal: 11, SIGSEGV: invalid memory reference)",
+    "error: process didn't exit successfully: `/w/rustc/target/debug/deps/crate_a-0123abcd` (signal: 11, SIGSEGV: invalid memory reference)",
+    "error: process didn't exit successfully: `/w/target/debug/deps/rustc-0123abcd --nocapture` (signal: 11, SIGSEGV: invalid memory reference)",
+    "error: could not find `Cargo.toml` in `/w` or any parent directory",
+  ].join("\n");
+  assert.deepEqual(parseBuildFailures(log).map((b) => b.name), [
+    "cargo: linking with `cc` failed: exit status: 1",
+    "cargo: could not exec the linker `cc`",
+    "cargo: rustc did not exit successfully (signal: 9, SIGKILL: kill)",
+    "cargo: rustc did not exit successfully (signal: 6, SIGABRT: process abort signal)",
+    "cargo: could not find `Cargo.toml` in `/w` or any parent directory",
+  ]);
+  const v = runVerdicts(log, [{ name: "tests::t", framework: "nextest" }], () => ({ intermittent: true, reason: "suspect" }));
+  assert.ok(v.filter((x) => !x.c.intermittent).length >= 5);
+});
