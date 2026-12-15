@@ -18596,8 +18596,11 @@ impl ServerImpl {
 
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
         let rows: Vec<(u64, String, Option<u64>)> = self
-            .matched_message_subscriptions(filter)
+            .matched_message_subscriptions(filter, SubscriptionHistory::Exclude)
             .into_iter()
+            // Only open subscriptions are active; a settled `CORRELATED` row
+            // (#3211) is history.
+            .filter(|e| e.state == models::MessageSubscriptionStateEnum::Created)
             .filter_map(|e| {
                 let key = e.process_definition_key.as_deref()?.parse::<u64>().ok()?;
                 Some((key, e.process_definition_id, e.process_instance_key))
@@ -18638,6 +18641,97 @@ impl ServerImpl {
         )
     }
 
+    /// The settled (`CORRELATED`) instance-scoped subscriptions (#3211),
+    /// derived from the correlation history: Camunda keeps a correlated
+    /// subscription searchable, while Nano's `message_subscriptions` table
+    /// holds only open ones. One row per subscription key that is no longer
+    /// open (a still-open one, such as a non-interrupting boundary that
+    /// correlated, stays `CREATED`), carrying its latest correlation.
+    /// Message-start correlations (no element instance) are skipped: their
+    /// subscription is the definition-scoped `START_EVENT` row, which stays
+    /// open. The definition is the one the instance ran when it consumed the
+    /// message (#2045), as `searchCorrelatedMessageSubscriptions` reports it.
+    /// A subscription deleted without correlating (`DELETED` in Camunda) is
+    /// not materialised.
+    fn correlated_message_subscription_entries(
+        &self,
+        open: &[MsgSubEntry],
+        by_instance: &std::collections::HashMap<u64, &readstore::ProcessInstanceRow>,
+        definitions: &[readstore::ProcessDefinitionRow],
+    ) -> Vec<MsgSubEntry> {
+        let open_keys: std::collections::HashSet<u64> =
+            open.iter().map(|e| e.subscription_key).collect();
+        let snapshots: std::collections::HashMap<(u64, u64), String> = self
+            .store
+            .message_correlation_definitions()
+            .into_iter()
+            .map(|(m, s, d)| ((m, s), d))
+            .collect();
+        let definition_ids: std::collections::HashMap<String, &str> = definitions
+            .iter()
+            .map(|d| (d.key.to_string(), d.process_id.as_str()))
+            .collect();
+        let versions: std::collections::HashMap<String, i32> = definitions
+            .iter()
+            .map(|d| (d.key.to_string(), d.version))
+            .collect();
+        let mut latest: std::collections::BTreeMap<
+            u64,
+            readstore::CorrelatedMessageSubscriptionRow,
+        > = std::collections::BTreeMap::new();
+        for row in self.store.correlated_message_subscriptions() {
+            if row.element_instance_key == 0 || open_keys.contains(&row.subscription_key) {
+                continue;
+            }
+            // Rows arrive in durable journal (projection) order: every
+            // correlation of one subscription is projected on that
+            // subscription's shard, and each shard returns its rows in insert
+            // order (`ORDER BY rowid`). So the last row seen is the latest
+            // correlation. Timestamps cannot order them (a projected batch
+            // shares one), nor can message keys (they encode the minting
+            // partition, not correlation order).
+            latest.insert(row.subscription_key, row);
+        }
+        latest
+            .into_values()
+            .filter_map(|row| {
+                let inst = by_instance.get(&row.instance_key)?;
+                let (process_definition_id, process_definition_key) =
+                    correlation_definition_attribution(
+                        snapshots.get(&(row.message_key, row.subscription_key)),
+                        &definition_ids,
+                        &inst.process_definition_id,
+                        &inst.process_definition_key,
+                    );
+                let process_definition_version = versions
+                    .get(&process_definition_key)
+                    .copied()
+                    .unwrap_or(inst.version);
+                Some(MsgSubEntry {
+                    subscription_key: row.subscription_key,
+                    process_definition_id,
+                    process_definition_key: Some(process_definition_key),
+                    process_instance_key: Some(row.instance_key),
+                    element_id: row.element_id,
+                    element_instance_key: Some(row.element_instance_key),
+                    last_updated_ms: row.correlation_time_ms,
+                    message_name: row.message_name,
+                    correlation_key: Some(row.correlation_key),
+                    process_definition_version: Some(process_definition_version),
+                    // The subscription's opening-time business ID (the
+                    // subscription contract), not the instance's value when the
+                    // message correlated; a pre-upgrade row that never captured
+                    // it falls back to the correlation-time value.
+                    business_id: row.subscription_business_id.unwrap_or(row.business_id),
+                    tool_name: None,
+                    tool_properties: std::collections::HashMap::new(),
+                    is_start_event: false,
+                    state: models::MessageSubscriptionStateEnum::Correlated,
+                })
+            })
+            .collect()
+    }
+
     /// The retained message subscriptions (instance-scoped `PROCESS_EVENT` and
     /// definition-scoped `START_EVENT` rows) matching a Zeebe
     /// `MessageSubscriptionFilter`. The single source for
@@ -18647,9 +18741,8 @@ impl ServerImpl {
     fn matched_message_subscriptions(
         &self,
         filter: Option<&models::MessageSubscriptionFilter>,
+        history: SubscriptionHistory,
     ) -> Vec<MsgSubEntry> {
-        let state_str = models::MessageSubscriptionStateEnum::Created.to_string();
-
         let subs = self.store.message_subscriptions();
         let start_subs = self.store.message_start_subscriptions();
 
@@ -18691,9 +18784,28 @@ impl ServerImpl {
                     tool_name: None,
                     tool_properties: std::collections::HashMap::new(),
                     is_start_event: false,
+                    state: models::MessageSubscriptionStateEnum::Created,
                 })
             })
             .collect();
+        // Derive the settled history only when it can reach the result: the
+        // caller wants it and the state filter admits `CORRELATED` (the same
+        // predicate the row filter below applies, so skipping is exact). The
+        // history scan reads every correlation and definition snapshot.
+        let wants_history = history == SubscriptionHistory::Include
+            && filter.is_none_or(|f| {
+                query::match_message_subscription_state(
+                    &f.message_subscription_state,
+                    &models::MessageSubscriptionStateEnum::Correlated.to_string(),
+                )
+            });
+        if wants_history {
+            entries.extend(self.correlated_message_subscription_entries(
+                &entries,
+                &by_instance,
+                &definitions,
+            ));
+        }
 
         // Definition-scoped message start event subscriptions (#1499). The
         // subscription key is the read model's canonical derived key
@@ -18716,6 +18828,7 @@ impl ServerImpl {
                 tool_name: sub.tool_name,
                 tool_properties: serde_json::from_str(&sub.tool_properties).unwrap_or_default(),
                 is_start_event: true,
+                state: models::MessageSubscriptionStateEnum::Created,
             })
         }));
 
@@ -18754,7 +18867,7 @@ impl ServerImpl {
                         && query::match_string_opt(&f.correlation_key, e.correlation_key.as_deref())
                         && query::match_message_subscription_state(
                             &f.message_subscription_state,
-                            &state_str,
+                            &e.state.to_string(),
                         )
                         && query::match_message_subscription_type(
                             &f.message_subscription_type,
@@ -18784,8 +18897,10 @@ impl ServerImpl {
     /// * `message_subscriptions` retains only *open*, instance-scoped
     ///   subscriptions (a running element instance parked on a message catch),
     ///   dropped on correlate/cancel/terminate. Every retained row surfaces with
-    ///   `state = CREATED` and `type = PROCESS_EVENT`; settled subscriptions are
-    ///   not materialised and so are not returned. Process-definition attributes
+    ///   `state = CREATED` and `type = PROCESS_EVENT`. A correlated subscription
+    ///   is derived from `correlated_message_subscriptions` and surfaces as
+    ///   `CORRELATED` (#3211); one deleted without correlating is not
+    ///   materialised. Process-definition attributes
     ///   are resolved by joining each subscription's instance to
     ///   `process_instances`.
     /// * `message_start_subscriptions` (#1499) retains the definition-scoped
@@ -18800,10 +18915,9 @@ impl ServerImpl {
     ) -> Result<apis::message_subscription::SearchMessageSubscriptionsResponse, ()> {
         use apis::message_subscription::SearchMessageSubscriptionsResponse as Resp;
 
-        let state_str = models::MessageSubscriptionStateEnum::Created.to_string();
         let type_str = msg_sub_type_str;
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let mut matched = self.matched_message_subscriptions(filter);
+        let mut matched = self.matched_message_subscriptions(filter, SubscriptionHistory::Include);
 
         let sort = query::sort_keys(
             body.as_ref().and_then(|q| q.sort.as_ref()),
@@ -18833,11 +18947,10 @@ impl ServerImpl {
                 "businessId" => query::opt_str_sort_val(e.business_id.as_deref()),
                 "toolName" => query::opt_str_sort_val(e.tool_name.as_deref()),
                 "messageSubscriptionType" => query::SortVal::Str(type_str(e)),
-                // Constant in Nano: every retained subscription is `CREATED`
-                // (`state_str`), and `processDefinitionName` /
-                // `inboundConnectorType` are never projected (null), so all
-                // rows tie and the subscription-key tiebreak orders them.
-                "messageSubscriptionState" => query::SortVal::Str(state_str.clone()),
+                "messageSubscriptionState" => query::SortVal::Str(e.state.to_string()),
+                // `processDefinitionName` / `inboundConnectorType` are never
+                // projected (null), so all rows tie and the subscription-key
+                // tiebreak orders them.
                 "processDefinitionName" | "inboundConnectorType" => query::SortVal::Num(0),
                 "messageSubscriptionKey" => query::SortVal::Num(e.subscription_key as i128),
                 "tenantId" => query::SortVal::Str("<default>".to_string()),
@@ -18886,7 +18999,7 @@ impl ServerImpl {
                         }
                         None => types::Nullable::Null,
                     },
-                    message_subscription_state: models::MessageSubscriptionStateEnum::Created,
+                    message_subscription_state: e.state,
                     last_updated_date: last_updated,
                     message_name: e.message_name,
                     correlation_key: match e.correlation_key {
@@ -34568,7 +34681,7 @@ fn match_element_instance_fields(
             .is_none_or(|k| ei.incident_key.is_some_and(|ik| k.0 == ik.to_string()))
         && f.element_instance_scope_key
             .as_deref()
-            .is_none_or(|v| v == ei.scope_key.to_string())
+            .is_none_or(|v| v == element_instance_flow_scope_key(ei).to_string())
         && f.tenant_id.as_deref().is_none_or(|v| {
             let t = if ei.tenant_id.is_empty() {
                 "<default>"
@@ -34577,6 +34690,20 @@ fn match_element_instance_fields(
             };
             v == t
         })
+}
+
+/// The key of an element instance's flow scope, as Camunda's
+/// `elementInstanceScopeKey` filter sees it (#3211): the enclosing element
+/// instance (sub-process, multi-instance body, …) or, for a root-level element,
+/// the process instance itself. The read model stores a root-level element's
+/// scope as `0` (the engine's root sentinel, also what a legacy record without
+/// the field decodes to), so that maps to the owning process instance.
+fn element_instance_flow_scope_key(ei: &readstore::ElementInstanceRow) -> u64 {
+    if ei.scope_key == 0 {
+        ei.instance_key
+    } else {
+        ei.scope_key
+    }
 }
 
 /// Copies the shared filter fields out of a top-level `ElementInstanceFilter`
@@ -42868,6 +42995,15 @@ mod identity_stamp_kernel_tests {
     }
 }
 
+/// Whether [`ServerImpl::matched_message_subscriptions`] derives the settled
+/// (`CORRELATED`) subscriptions from the correlation history (#3211).
+/// Active-only callers (statistics) exclude it to skip the history scan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubscriptionHistory {
+    Include,
+    Exclude,
+}
+
 /// One message subscription row as seen by the message-subscription reads.
 struct MsgSubEntry {
     subscription_key: u64,
@@ -42898,6 +43034,9 @@ struct MsgSubEntry {
     tool_properties: std::collections::HashMap<String, String>,
     /// The Zeebe `messageSubscriptionType` of this row.
     is_start_event: bool,
+    /// `CREATED` for an open subscription, `CORRELATED` for a settled one
+    /// derived from the correlation history (#3211).
+    state: models::MessageSubscriptionStateEnum,
 }
 
 /// The Zeebe `messageSubscriptionType` string of a row: the single source for

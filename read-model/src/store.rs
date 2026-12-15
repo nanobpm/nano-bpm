@@ -41,7 +41,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 37;
+const SCHEMA_VERSION: i64 = 38;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -116,6 +116,10 @@ const USER_TASK_COMPLETION_DATE_SCHEMA_VERSION: i64 = 34;
 /// `element_instances`; the migration across it retypes those rows in place
 /// ([`retype_legacy_adhoc_containers`]), keeping history and the cursor.
 const ADHOC_CONTAINER_TYPE_SCHEMA_VERSION: i64 = 37;
+/// v38: correlation history records the subscription's opening-time business
+/// ID, captured on in-flight paced reservations; a migration backfills the
+/// reservations a pre-v38 store holds from their open waits.
+const SUBSCRIPTION_BUSINESS_ID_SCHEMA_VERSION: i64 = 38;
 /// `meta` key flagging that this store's DRG/decision version tables await an
 /// additive backfill from the boot engine snapshot before it resumes
 /// projecting (an upgrade boundary, #1954: see
@@ -146,7 +150,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 3636815021102418345;
+const SCHEMA_FINGERPRINT: i64 = -8719370218222052071;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -558,6 +562,13 @@ CREATE TABLE correlated_message_subscriptions (
     correlation_key        TEXT NOT NULL,
     correlation_time_ms    INTEGER NOT NULL,
     partition_id           INTEGER NOT NULL,
+    -- the subscription's business ID as captured when it OPENED (the message
+    -- subscription contract), distinct from `business_id` above, which is the
+    -- instance's value at correlation time (the correlation record contract).
+    -- `subscription_business_id_captured = 0` marks a pre-upgrade row that
+    -- never recorded it.
+    subscription_business_id          TEXT,
+    subscription_business_id_captured INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (message_key, subscription_key)
 );
 CREATE INDEX idx_correlated_message_subscriptions_instance ON correlated_message_subscriptions(instance_key);
@@ -572,6 +583,12 @@ CREATE TABLE paced_message_correlations (
     element_id             TEXT NOT NULL,
     message_name           TEXT NOT NULL,
     correlation_key        TEXT NOT NULL,
+    -- the open wait's opening-time business ID (see
+    -- `correlated_message_subscriptions.subscription_business_id`);
+    -- `business_id_captured = 0` marks it unknown (a reservation from before
+    -- the upgrade, or one rebuilt after its open wait was already gone)
+    business_id            TEXT,
+    business_id_captured   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (subscription_key, message_key)
 );
 CREATE INDEX idx_paced_message_correlations_instance ON paced_message_correlations(instance_key);
@@ -1385,17 +1402,34 @@ fn copy_correlations_to_archive(
         } else {
             "main.correlated_message_subscriptions c"
         };
-        conn.execute(
-            &format!(
-                "INSERT OR REPLACE INTO terminal_archive.correlated_message_subscriptions \
-                 ({cols}) SELECT {select} FROM {source}"
-            ),
-            [],
-        )?;
+        conn.execute(&archive_correlation_upsert(&cols, &select, source), [])?;
         Ok(())
     })();
     let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
     copy
+}
+
+/// The write-through of correlation history rows into the archive: an UPSERT
+/// on the history key, so the main store's row wins over an archived row with
+/// the same key while the archived row KEEPS its `rowid`. `INSERT OR REPLACE`
+/// would delete and re-insert it, moving a replayed older correlation after
+/// newer ones; archive reads and the restore order history by `rowid`, so the
+/// older correlation would then pose as the subscription's latest. `cols` are
+/// the target columns, `select` the matching source expressions.
+fn archive_correlation_upsert(cols: &str, select: &str, source: &str) -> String {
+    let updates = cols
+        .split(", ")
+        .filter(|c| *c != "\"message_key\"" && *c != "\"subscription_key\"")
+        .map(|c| format!("{c} = excluded.{c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // `WHERE true` resolves SQLite's INSERT … SELECT … ON CONFLICT parse
+    // ambiguity when `source` is a join.
+    format!(
+        "INSERT INTO terminal_archive.correlated_message_subscriptions ({cols}) \
+         SELECT {select} FROM {source} WHERE true \
+         ON CONFLICT(message_key, subscription_key) DO UPDATE SET {updates}"
+    )
 }
 
 /// Version of the one-time terminal-archive backfill (stored as the value of
@@ -2202,6 +2236,38 @@ enum RebuildKeep {
     ReseedState,
 }
 
+/// Creates (if absent) the connection-local stash of opening-time business
+/// IDs a below-floor reseed carries across its destructive rebuild. Keyed by
+/// `(subscription_key, message_key)`; `message_key = -1` is an open wait's
+/// row, any other key a paced reservation's capture.
+const OPENING_BUSINESS_ID_STASH: &str = "CREATE TEMP TABLE IF NOT EXISTS _reseed_business_ids (\
+     subscription_key INTEGER NOT NULL, message_key INTEGER NOT NULL, business_id TEXT, \
+     PRIMARY KEY (subscription_key, message_key))";
+
+/// #3229 review: the engine snapshot a reseed rebuilds from carries no
+/// opening-time business ID, so the seed would take the instance's CURRENT
+/// value for a reconstructed wait or reservation. Stash the captured ones
+/// before the wipe; [`project_engine_state`] prefers them and clears the
+/// stash. Lives in `temp`, so the main-schema drop does not touch it.
+fn stash_opening_business_ids(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(OPENING_BUSINESS_ID_STASH)?;
+    conn.execute_batch("DELETE FROM temp._reseed_business_ids")?;
+    if table_exists(conn, "message_subscriptions")? {
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO temp._reseed_business_ids \
+             SELECT subscription_key, -1, business_id FROM main.message_subscriptions",
+        )?;
+    }
+    if table_exists(conn, "paced_message_correlations")? {
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO temp._reseed_business_ids \
+             SELECT subscription_key, message_key, business_id \
+             FROM main.paced_message_correlations WHERE business_id_captured != 0",
+        )?;
+    }
+    Ok(())
+}
+
 /// Destructively rebuilds the schema on `conn` while carrying the
 /// archive-retraction outbox across the rebuild, so a queued retraction is
 /// never lost to a reset or an incompatible-schema rebuild (#1948).
@@ -2267,6 +2333,9 @@ fn rebuild_schema_preserving_retractions(
             keep != RebuildKeep::CorrelationSnapshots && table_exists(conn, "audit_logs")?;
         if keep_audit {
             audit::stash_audit(conn, keep == RebuildKeep::ReseedState)?;
+        }
+        if keep == RebuildKeep::ReseedState {
+            stash_opening_business_ids(conn)?;
         }
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
@@ -2573,6 +2642,21 @@ fn copy_terminal_rows(conn: &Connection, keys: &[Key]) -> rusqlite::Result<()> {
         )?;
         for table in TERMINAL_ARCHIVE_DEP_TABLES {
             let cols = shared_column_list(conn, "main", "terminal_archive", table)?;
+            if table == "correlated_message_subscriptions" {
+                // Keep an archived history row's `rowid` (see
+                // [`archive_correlation_upsert`]): `INSERT OR REPLACE` would move
+                // a replayed older correlation after newer ones.
+                conn.execute(
+                    &archive_correlation_upsert(
+                        &cols,
+                        &cols,
+                        "(SELECT * FROM main.correlated_message_subscriptions \
+                         WHERE instance_key IN (SELECT key FROM _terminal_copy) ORDER BY rowid)",
+                    ),
+                    [],
+                )?;
+                continue;
+            }
             conn.execute(
                 &format!(
                     "INSERT OR REPLACE INTO terminal_archive.{table} ({cols}) \
@@ -3354,6 +3438,10 @@ pub struct CorrelatedMessageSubscriptionRow {
     /// The owning process instance's `businessId` as it stood when this
     /// artifact was created (snapshot — a later assignment does not enrich it).
     pub business_id: Option<String>,
+    /// The subscription's `businessId` as captured when it OPENED: the value a
+    /// message-subscription view reports. Outer `None` marks a pre-upgrade row
+    /// that never recorded it; inner `None` means it opened without one.
+    pub subscription_business_id: Option<Option<String>>,
 }
 
 pub struct ProcessDefinitionRow {
@@ -4743,6 +4831,21 @@ impl ReadStore {
         if stored_version.is_none_or(|v| v < ADHOC_CONTAINER_TYPE_SCHEMA_VERSION) {
             retype_legacy_adhoc_containers(conn)?;
         }
+        // A reservation in flight across the upgrade has no opening-time
+        // business ID: backfill it from its still-open wait. One whose wait a
+        // routed close already dropped stays unknown (`business_id_captured =
+        // 0`), so its acknowledgement never records a guessed NULL.
+        if stored_version.is_none_or(|v| v < SUBSCRIPTION_BUSINESS_ID_SCHEMA_VERSION) {
+            conn.execute(
+                "UPDATE paced_message_correlations SET \
+                 business_id = (SELECT m.business_id FROM message_subscriptions m \
+                     WHERE m.subscription_key = paced_message_correlations.subscription_key), \
+                 business_id_captured = 1 \
+                 WHERE business_id_captured = 0 AND EXISTS (SELECT 1 FROM message_subscriptions m \
+                     WHERE m.subscription_key = paced_message_correlations.subscription_key)",
+                [],
+            )?;
+        }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
         conn.execute(
             "INSERT INTO meta (k, v) VALUES ('schema_version', ?1) \
@@ -5113,9 +5216,10 @@ impl ReadStore {
                     "correlated_message_subscriptions",
                 )?;
                 conn.execute(
-                    &format!(
-                        "INSERT OR REPLACE INTO terminal_archive.correlated_message_subscriptions \
-                         ({cols}) SELECT {cols} FROM main.correlated_message_subscriptions"
+                    &archive_correlation_upsert(
+                        &cols,
+                        &cols,
+                        "main.correlated_message_subscriptions",
                     ),
                     [],
                 )?;
@@ -5220,7 +5324,7 @@ impl ReadStore {
                 conn.execute(
                     &format!(
                         "INSERT OR IGNORE INTO main.{table} ({cols}) \
-                         SELECT {cols} FROM terminal_archive.{table}"
+                         SELECT {cols} FROM terminal_archive.{table} ORDER BY rowid"
                     ),
                     [],
                 )?;
@@ -6404,7 +6508,7 @@ impl ReadStore {
         let conn =
             Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mut stmt = conn.prepare(&format!(
-            "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM correlated_message_subscriptions"
+            "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM correlated_message_subscriptions ORDER BY rowid"
         ))?;
         let rows = stmt.query_map([], map_correlated_message_subscription)?;
         rows.collect()
@@ -6692,7 +6796,7 @@ impl ReadStore {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM correlated_message_subscriptions"
+                "SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS} FROM correlated_message_subscriptions ORDER BY rowid"
             ))
             .or_corrupt("prepare correlated_message_subscriptions");
         let rows = stmt
@@ -7806,7 +7910,8 @@ fn map_message_start_subscription(
 
 /// Column list for `correlated_message_subscriptions` selects.
 const CORRELATED_MESSAGE_SUBSCRIPTION_COLS: &str = "message_key, subscription_key, instance_key, element_instance_key, element_id, \
-     message_name, correlation_key, correlation_time_ms, partition_id, business_id";
+     message_name, correlation_key, correlation_time_ms, partition_id, business_id, \
+     subscription_business_id, subscription_business_id_captured";
 
 fn map_correlated_message_subscription(
     r: &rusqlite::Row,
@@ -7822,6 +7927,11 @@ fn map_correlated_message_subscription(
         correlation_time_ms: r.get::<_, i64>(7)? as u64,
         partition_id: r.get::<_, i64>(8)? as i32,
         business_id: r.get(9)?,
+        subscription_business_id: if r.get::<_, i64>(11)? != 0 {
+            Some(r.get(10)?)
+        } else {
+            None
+        },
     })
 }
 
@@ -9005,6 +9115,18 @@ fn project_engine_state(
     state: &nanobpmn_engine_core::State,
     now_ms: u64,
 ) -> rusqlite::Result<()> {
+    // Opening-time business IDs a reseed stashed (see
+    // [`stash_opening_business_ids`]); empty outside a reseed.
+    tx.execute_batch(OPENING_BUSINESS_ID_STASH)?;
+    project_engine_state_rows(tx, state, now_ms)?;
+    tx.execute_batch("DELETE FROM temp._reseed_business_ids")
+}
+
+fn project_engine_state_rows(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    now_ms: u64,
+) -> rusqlite::Result<()> {
     // 0) Deletion tombstones (#2278), so a deploy record replayed after the
     //    reseed cannot resurrect a version the engine already deleted.
     insert_deletion_tombstones(tx, state)?;
@@ -9451,7 +9573,12 @@ fn project_engine_state(
                 "INSERT INTO message_subscriptions (subscription_key, instance_key, \
                  element_instance_key, element_id, message_name, correlation_key, created_at_ms, \
                  non_interrupting, business_id) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, (SELECT business_id FROM process_instances WHERE key = ?2)) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, \
+                 CASE WHEN EXISTS (SELECT 1 FROM temp._reseed_business_ids \
+                     WHERE subscription_key = ?1 AND message_key = -1) \
+                 THEN (SELECT business_id FROM temp._reseed_business_ids \
+                     WHERE subscription_key = ?1 AND message_key = -1) \
+                 ELSE (SELECT business_id FROM process_instances WHERE key = ?2) END) \
                  ON CONFLICT(subscription_key) DO UPDATE SET \
                  element_instance_key = excluded.element_instance_key, \
                  element_id = excluded.element_id, \
@@ -9472,9 +9599,31 @@ fn project_engine_state(
         }
         if let Some(awaiting) = &sub.awaiting_ack {
             tx.cexecute(
-                "INSERT OR REPLACE INTO paced_message_correlations (subscription_key, \
+                // The opening-time business ID is known only while the open
+                // wait row exists. When a routed close already dropped it, keep
+                // the value the reservation captured (never overwrite it with
+                // an unknown NULL); a fresh row records it as unknown.
+                "INSERT INTO paced_message_correlations (subscription_key, \
                      message_key, instance_key, element_instance_key, element_id, \
-                     message_name, correlation_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                     message_name, correlation_key, business_id, business_id_captured) \
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, \
+                     CASE WHEN EXISTS (SELECT 1 FROM temp._reseed_business_ids \
+                         WHERE subscription_key = ?1 AND message_key = ?2) \
+                     THEN (SELECT business_id FROM temp._reseed_business_ids \
+                         WHERE subscription_key = ?1 AND message_key = ?2) \
+                     ELSE (SELECT business_id FROM message_subscriptions WHERE subscription_key = ?1) END, \
+                     EXISTS (SELECT 1 FROM temp._reseed_business_ids \
+                         WHERE subscription_key = ?1 AND message_key = ?2) \
+                     OR EXISTS (SELECT 1 FROM message_subscriptions WHERE subscription_key = ?1) \
+                     ON CONFLICT(subscription_key, message_key) DO UPDATE SET \
+                     instance_key = excluded.instance_key, \
+                     element_instance_key = excluded.element_instance_key, \
+                     element_id = excluded.element_id, \
+                     message_name = excluded.message_name, \
+                     correlation_key = excluded.correlation_key, \
+                     business_id = CASE WHEN excluded.business_id_captured != 0 \
+                         THEN excluded.business_id ELSE business_id END, \
+                     business_id_captured = MAX(business_id_captured, excluded.business_id_captured)",
                 params![
                     sub.key as i64,
                     awaiting.message_key as i64,
@@ -9875,6 +10024,10 @@ fn project_state(
     project_event(tx, event, position, now_ms)
 }
 
+/// A `paced_message_correlations` row: instance, host, element, message name,
+/// correlation key, the opening-time business ID and whether it was captured.
+type PacedCapture = (i64, i64, String, String, String, Option<String>, bool);
+
 /// One instance-scoped `correlated_message_subscriptions` history row.
 struct CorrelationHistory<'a> {
     subscription_key: Key,
@@ -9884,6 +10037,10 @@ struct CorrelationHistory<'a> {
     element_id: &'a str,
     message_name: &'a str,
     correlation_key: &'a str,
+    /// The business ID the subscription captured when it OPENED; `None`
+    /// when it is unknown (recorded with `subscription_business_id_captured
+    /// = 0`, so readers fall back to the correlation-time value).
+    subscription_business_id: Option<Option<&'a str>>,
 }
 
 /// #2037: the message shard never sees the owning instance's migration, so a
@@ -9941,8 +10098,9 @@ fn insert_correlation_history(
     tx.cexecute(
         "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
          instance_key, element_instance_key, element_id, message_name, correlation_key, \
-         correlation_time_ms, partition_id, business_id) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT business_id FROM process_instances WHERE key = ?3)) \
+         correlation_time_ms, partition_id, business_id, subscription_business_id, \
+         subscription_business_id_captured) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, (SELECT business_id FROM process_instances WHERE key = ?3), ?10, ?11) \
          ON CONFLICT(message_key, subscription_key) DO NOTHING",
         params![
             h.message_key as i64,
@@ -9956,6 +10114,8 @@ fn insert_correlation_history(
             // 1-based partition id (Camunda/Zeebe convention), to
             // match the topology mapping in main.rs.
             (partition_of(h.subscription_key) + 1) as i64,
+            h.subscription_business_id.flatten(),
+            h.subscription_business_id.is_some() as i64,
         ],
     )?;
     // #2147: queue the row for the post-commit write-through to the archive.
@@ -9991,15 +10151,17 @@ fn project_message_correlation(
         // or partial seeding), skip the history insert entirely rather than
         // record a row with an empty message name / correlation key that
         // would silently corrupt `searchCorrelatedMessageSubscriptions`.
-        let captured: Option<(String, String, bool)> = tx
+        let captured: Option<(String, String, bool, Option<String>)> = tx
             .query_row(
-                "SELECT message_name, correlation_key, non_interrupting \
+                "SELECT message_name, correlation_key, non_interrupting, business_id \
                  FROM message_subscriptions WHERE subscription_key = ?1",
                 params![subscription_key as i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?)),
             )
             .optional()?;
-        if let Some((message_name, correlation_key, non_interrupting)) = captured {
+        if let Some((message_name, correlation_key, non_interrupting, subscription_business_id)) =
+            captured
+        {
             insert_correlation_history(
                 tx,
                 now_ms,
@@ -10011,6 +10173,7 @@ fn project_message_correlation(
                     element_id,
                     message_name: &message_name,
                     correlation_key: &correlation_key,
+                    subscription_business_id: Some(subscription_business_id.as_deref()),
                 },
             )?;
             // A non-interrupting boundary subscription stays open in the
@@ -11027,9 +11190,9 @@ fn project_event(
             tx.cexecute(
                 "INSERT OR REPLACE INTO paced_message_correlations (subscription_key, \
                  message_key, instance_key, element_instance_key, element_id, message_name, \
-                 correlation_key) \
+                 correlation_key, business_id, business_id_captured) \
                  SELECT subscription_key, ?2, instance_key, element_instance_key, element_id, \
-                 message_name, correlation_key FROM message_subscriptions \
+                 message_name, correlation_key, business_id, 1 FROM message_subscriptions \
                  WHERE subscription_key = ?1",
                 params![*subscription_key as i64, *message_key as i64],
             )?;
@@ -11073,18 +11236,36 @@ fn project_event(
             element_id: resolved_element_id,
             ..
         } => {
-            let captured: Option<(i64, i64, String, String, String)> = tx
+            let captured: Option<PacedCapture> = tx
                 .query_row(
                     "SELECT instance_key, element_instance_key, element_id, message_name, \
-                     correlation_key FROM paced_message_correlations \
+                     correlation_key, business_id, business_id_captured \
+                     FROM paced_message_correlations \
                      WHERE subscription_key = ?1 AND message_key = ?2",
                     params![*subscription_key as i64, *message_key as i64],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get::<_, i64>(6)? != 0,
+                        ))
+                    },
                 )
                 .optional()?;
             if *consumed
-                && let Some((instance_key, host_key, element_id, message_name, correlation_key)) =
-                    &captured
+                && let Some((
+                    instance_key,
+                    host_key,
+                    element_id,
+                    message_name,
+                    correlation_key,
+                    subscription_business_id,
+                    business_id_captured,
+                )) = &captured
             {
                     insert_correlation_history(
                         tx,
@@ -11100,6 +11281,8 @@ fn project_event(
                             element_id: resolved_element_id.as_ref().unwrap_or(element_id),
                             message_name,
                             correlation_key,
+                            subscription_business_id: business_id_captured
+                                .then_some(subscription_business_id.as_deref()),
                         },
                     )?;
             }
@@ -16603,6 +16786,28 @@ mod definition_xml_tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// #3229: correlations of one subscription come back in durable journal
+    /// (insert) order, not key order, so the latest one is the last row even
+    /// when a later message has a smaller key and the same batch timestamp.
+    #[test]
+    fn correlated_message_subscriptions_preserve_insert_order() {
+        let store = ReadStore::open(None).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+                 instance_key, element_instance_key, element_id, message_name, correlation_key, \
+                 correlation_time_ms, partition_id, business_id) VALUES \
+                 (90, 7, 1, 2, 'old', 'm', 'c', 5, 1, NULL), \
+                 (10, 7, 1, 2, 'new', 'm', 'c', 5, 1, NULL);",
+            )
+            .unwrap();
+        }
+        let corr = store.correlated_message_subscriptions();
+        let order: Vec<_> = corr.iter().map(|r| r.element_id.as_str()).collect();
+        assert_eq!(order, ["old", "new"]);
+    }
+
     #[test]
     fn upgrading_from_before_message_start_subscriptions_backfills_them_from_engine_state() {
         use nanobpmn_engine_core::{MessageStartSubscription, State};
@@ -18844,6 +19049,19 @@ mod decision_deletion_tests {
         };
         // A correlation record is created when the message correlates.
         assert_eq!((corr_bid(30), corr_bid(40)), (None, order.clone()));
+        // ...but the subscription each correlated through opened before the
+        // assignment, so its opening-time business ID stays absent (#3229).
+        let sub_bid_at_open = |k| {
+            corr.iter()
+                .find(|c| c.message_key == k)
+                .unwrap()
+                .subscription_business_id
+                .clone()
+        };
+        assert_eq!(
+            (sub_bid_at_open(30), sub_bid_at_open(40)),
+            (Some(None), Some(None))
+        );
         let dec_bid = |k| {
             store.decision_instances_by_evaluation_key(k)[0]
                 .business_id
@@ -21004,6 +21222,191 @@ mod element_instance_tests {
         assert_eq!(corr[0].element_id, "await-v2");
     }
 
+    /// #3229: a business ID assigned between the subscription opening and an
+    /// ack-paced consumption leaves the history's OPENING-time business ID
+    /// absent, while the correlation record keeps the correlation-time one.
+    #[test]
+    fn paced_history_keeps_the_subscriptions_opening_time_business_id() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&deploy(), &created(), &paced_sub_created(3302)])
+            .unwrap();
+        store
+            .export(&[&Event::ProcessInstanceBusinessIdAssigned {
+                instance_key: INST,
+                business_id: "order-1".into(),
+            }])
+            .unwrap();
+        store
+            .export(&[&paced_delivery(3302, 42), &paced_ack(3302, 42, false, true)])
+            .unwrap();
+        let corr = store.correlated_message_subscriptions();
+        assert_eq!(corr.len(), 1);
+        assert_eq!(corr[0].subscription_business_id, Some(None));
+        assert_eq!(corr[0].business_id.as_deref(), Some("order-1"));
+    }
+
+    fn paced_opened_with_business_id(store: &ReadStore, sub: Key, msg: Key) {
+        store
+            .export(&[
+                &deploy(),
+                &created(),
+                &Event::ProcessInstanceBusinessIdAssigned {
+                    instance_key: INST,
+                    business_id: "order-1".into(),
+                },
+                &paced_sub_created(sub),
+                &paced_delivery(sub, msg),
+            ])
+            .unwrap();
+    }
+
+    fn canceled_awaiting_state(sub: Key, msg: Key) -> nanobpmn_engine_core::State {
+        use nanobpmn_engine_core::{
+            AwaitingAck, MessageSubscription, MessageSubscriptionKind, MessageSubscriptionState,
+            State,
+        };
+        let mut state = State::default();
+        state.message_subscriptions.insert(
+            sub,
+            MessageSubscription {
+                start_message_key: None,
+                key: sub,
+                instance_key: INST,
+                element_instance_key: TASK_EI,
+                element_id: "await".into(),
+                message_name: "OrderPlaced".into(),
+                correlation_key: "P1".into(),
+                state: MessageSubscriptionState::Canceled,
+                kind: MessageSubscriptionKind::IntermediateCatch,
+                correlated_message_keys: Default::default(),
+                awaiting_ack: Some(AwaitingAck {
+                    message_key: msg,
+                    delivery_key: 900 + msg,
+                }),
+                rescan_from: None,
+                resume_pending: false,
+                resume_generation: 0,
+                deferred: false,
+                last_answered_delivery: 0,
+            },
+        );
+        state
+    }
+
+    /// #3229 (Copilot r4933182187): a routed close drops the open wait while a
+    /// consuming ack is in flight; a snapshot reconcile then cannot see the
+    /// opening-time business ID and must keep the reservation's capture, not
+    /// overwrite it with NULL.
+    #[test]
+    fn snapshot_reconcile_keeps_the_paced_opening_business_id() {
+        let store = ReadStore::open(None).unwrap();
+        paced_opened_with_business_id(&store, 3303, 43);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM message_subscriptions WHERE subscription_key = 3303",
+                [],
+            )
+            .unwrap();
+        store
+            .seed_from_engine_state(&canceled_awaiting_state(3303, 43))
+            .unwrap();
+        store.export(&[&paced_ack(3303, 43, true, true)]).unwrap();
+        let corr = store.correlated_message_subscriptions();
+        assert_eq!(corr.len(), 1);
+        assert_eq!(
+            corr[0].subscription_business_id,
+            Some(Some("order-1".into()))
+        );
+    }
+
+    /// #3229 (Copilot r4933443338): a below-floor reseed wipes the store
+    /// before seeding from a snapshot that carries no opening-time business
+    /// ID; the reservation's capture (here: opened with none, `order-1`
+    /// assigned later) must survive the reset instead of becoming unknown.
+    #[test]
+    fn reseed_keeps_the_paced_opening_business_id() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&deploy(), &created(), &paced_sub_created(3305)])
+            .unwrap();
+        store
+            .export(&[
+                &Event::ProcessInstanceBusinessIdAssigned {
+                    instance_key: INST,
+                    business_id: "order-1".into(),
+                },
+                &paced_delivery(3305, 45),
+            ])
+            .unwrap();
+        store.reset_for_reseed().unwrap();
+        store
+            .seed_from_engine_state(&canceled_awaiting_state(3305, 45))
+            .unwrap();
+        store.export(&[&paced_ack(3305, 45, true, true)]).unwrap();
+        let corr = store.correlated_message_subscriptions();
+        assert_eq!(corr.len(), 1);
+        assert_eq!(corr[0].subscription_business_id, Some(None));
+    }
+
+    /// #3229: a reservation rebuilt from the snapshot after its open wait is
+    /// gone never claims a NULL opening-time business ID: it is unknown, so
+    /// the history row falls back to the correlation-time value.
+    #[test]
+    fn snapshot_rebuilt_paced_capture_without_open_wait_is_unknown() {
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&deploy(), &created()]).unwrap();
+        store
+            .seed_from_engine_state(&canceled_awaiting_state(3304, 44))
+            .unwrap();
+        store.export(&[&paced_ack(3304, 44, true, true)]).unwrap();
+        let corr = store.correlated_message_subscriptions();
+        assert_eq!(corr.len(), 1);
+        assert_eq!(corr[0].subscription_business_id, None);
+    }
+
+    /// #3229 (Copilot r4933182101): a v37 store upgraded with a reservation
+    /// in flight backfills its opening-time business ID from the open wait;
+    /// one whose wait is already gone stays unknown rather than NULL.
+    #[test]
+    fn upgrade_backfills_in_flight_paced_business_ids() {
+        for open_wait_kept in [true, false] {
+            let base = temp_base(&format!("3229-upgrade-{open_wait_kept}"));
+            let path = base.join("s.sqlite");
+            {
+                let store = ReadStore::open(Some(&path)).unwrap();
+                paced_opened_with_business_id(&store, 3305, 45);
+            }
+            {
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                conn.execute_batch(
+                    "ALTER TABLE paced_message_correlations DROP COLUMN business_id_captured;
+                     UPDATE paced_message_correlations SET business_id = NULL;
+                     UPDATE meta SET v = 37 WHERE k = 'schema_version';",
+                )
+                .unwrap();
+                if !open_wait_kept {
+                    conn.execute("DELETE FROM message_subscriptions", [])
+                        .unwrap();
+                }
+            }
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store.export(&[&paced_ack(3305, 45, true, true)]).unwrap();
+            let corr = store.correlated_message_subscriptions();
+            assert_eq!(corr.len(), 1);
+            let want = open_wait_kept.then(|| Some("order-1".to_string()));
+            assert_eq!(
+                corr[0].subscription_business_id, want,
+                "kept={open_wait_kept}"
+            );
+            drop(store);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
     /// #2037 (Copilot r4706477790): a persistent subscription's open wait is
     /// re-pointed to the ack's resolved (post-migration) element, on both the
     /// accepted and the deferred arm; a legacy ack leaves it unchanged.
@@ -22095,7 +22498,8 @@ mod element_instance_tests {
                  INSERT INTO correlated_message_subscriptions \
                  SELECT c.business_id, c.message_key + n.i, c.subscription_key + n.i, \
                    c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
-                   c.correlation_key, c.correlation_time_ms, c.partition_id \
+                   c.correlation_key, c.correlation_time_ms, c.partition_id, \
+               c.subscription_business_id, c.subscription_business_id_captured \
                  FROM correlated_message_subscriptions c, n",
                 rusqlite::params![extra],
             )
@@ -22130,7 +22534,8 @@ mod element_instance_tests {
              INSERT INTO correlated_message_subscriptions \
              SELECT c.business_id, c.message_key + n.i, c.subscription_key + n.i, \
                c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
-               c.correlation_key, c.correlation_time_ms, c.partition_id \
+               c.correlation_key, c.correlation_time_ms, c.partition_id, \
+               c.subscription_business_id, c.subscription_business_id_captured \
              FROM correlated_message_subscriptions c, n",
             rusqlite::params![2 * chunk],
         )
@@ -22153,7 +22558,8 @@ mod element_instance_tests {
              INSERT INTO correlated_message_subscriptions \
              SELECT c.business_id, c.message_key + 1000000 + n.i, c.subscription_key + 1000000 + n.i, \
                c.instance_key, c.element_instance_key, c.element_id, c.message_name, \
-               c.correlation_key, c.correlation_time_ms, c.partition_id \
+               c.correlation_key, c.correlation_time_ms, c.partition_id, \
+               c.subscription_business_id, c.subscription_business_id_captured \
              FROM (SELECT * FROM correlated_message_subscriptions LIMIT 1) c, n",
             [],
         )
@@ -22573,6 +22979,85 @@ mod element_instance_tests {
         let after = shard_b.correlated_message_subscriptions();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].element_id, "replayed", "the replayed row wins");
+        drop(shard_b);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #3229 (Copilot r4933181961): an overlapping replay of an OLDER
+    /// correlation after `reset()` must not move its archived row after the
+    /// newer one, or the archive restore would expose it as the latest.
+    #[test]
+    fn replaying_an_older_correlation_keeps_the_archive_order() {
+        let base = temp_base("3229-archive-order");
+        let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let with_element = |msg: Key, element: &str| {
+            let mut events = remote_correlation_events(7_000_010, msg);
+            for e in &mut events {
+                if let Event::RemoteMessageCorrelation { element_id, .. }
+                | Event::MessageSubscriptionCreated { element_id, .. } = e
+                {
+                    *element_id = element.to_string();
+                }
+            }
+            events
+        };
+        let older = with_element(50, "older");
+        let newer = with_element(51, "newer");
+        shard_b.export(&older.iter().collect::<Vec<_>>()).unwrap();
+        shard_b.export(&newer.iter().collect::<Vec<_>>()).unwrap();
+        shard_b.reset().unwrap();
+        shard_b.export(&older.iter().collect::<Vec<_>>()).unwrap();
+        let archived: Vec<_> = shard_b
+            .archived_correlated_message_subscriptions()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.message_key)
+            .collect();
+        assert_eq!(archived, vec![50, 51], "archive keeps correlation order");
+        shard_b.reset_for_reseed().unwrap();
+        shard_b.replay_terminal_archive().unwrap();
+        let after = shard_b.correlated_message_subscriptions();
+        assert_eq!(after.last().map(|r| r.element_id.as_str()), Some("newer"));
+        drop(shard_b);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #3229 (Copilot r4933443445): the terminal capture copies correlation
+    /// history too; capturing a replayed OLDER correlation must not move its
+    /// archived row after the newer one either.
+    #[test]
+    fn terminal_capture_of_an_older_correlation_keeps_the_archive_order() {
+        let base = temp_base("3229-terminal-order");
+        let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let with_element = |msg: Key, element: &str| {
+            let mut events = remote_correlation_events(7_000_011, msg);
+            for e in &mut events {
+                if let Event::RemoteMessageCorrelation { element_id, .. }
+                | Event::MessageSubscriptionCreated { element_id, .. } = e
+                {
+                    *element_id = element.to_string();
+                }
+            }
+            events
+        };
+        let older = with_element(52, "older");
+        let newer = with_element(53, "newer");
+        shard_b.export(&older.iter().collect::<Vec<_>>()).unwrap();
+        shard_b.export(&newer.iter().collect::<Vec<_>>()).unwrap();
+        shard_b.reset().unwrap();
+        shard_b.export(&older.iter().collect::<Vec<_>>()).unwrap();
+        {
+            let conn = shard_b.conn.lock().unwrap();
+            let archive = shard_b.archive_path.clone().unwrap();
+            super::copy_terminal_to_archive(&conn, &archive, &[INST]).unwrap();
+        }
+        let archived: Vec<_> = shard_b
+            .archived_correlated_message_subscriptions()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.message_key)
+            .collect();
+        assert_eq!(archived, vec![52, 53], "terminal capture keeps order");
         drop(shard_b);
         let _ = std::fs::remove_dir_all(&base);
     }
