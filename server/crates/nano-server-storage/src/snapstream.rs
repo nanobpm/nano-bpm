@@ -159,30 +159,104 @@ fn control_frame_key(state: &nanobpmn_engine_core::State) -> &'static str {
     }
 }
 
-/// The decomposed halves of a streaming capture, produced on the engine thread
-/// (a consistent read of the live state) and consumed off it (the streaming
+/// A streaming capture: the engine state read on the engine thread (a
+/// consistent read of the live state), consumed off it (the streaming
 /// serialize). Splitting the two lets the Raft snapshot builder capture on the
 /// state-machine worker and stream to disk from a blocking task, so the engine
 /// actor never performs the (potentially long) serialize.
 ///
-/// `resident` holds the resident instances' self-contained payloads; `control`
-/// is the same engine state with `instances` emptied. Neither contains the cold
-/// set — cold instances are read from the spill store as they stream out.
+/// A capture taken on the engine actor is **deferred** (#3218): it holds the
+/// whole cloned [`EngineSnapshot`], and the O(live state) decomposition into a
+/// control skeleton plus one self-contained payload per resident instance
+/// ([`Engine::decompose_state_for_streaming`](nanobpmn_engine_core::Engine::decompose_state_for_streaming))
+/// runs only in [`into_parts`](StreamingCapture::into_parts), on the off-actor
+/// writer. Neither form contains the cold set — cold instances are read from
+/// the spill store as they stream out.
 pub struct StreamingCapture {
-    pub control: EngineSnapshot,
-    pub resident: Vec<InstanceSnapshot>,
+    inner: CaptureForm,
+}
+
+enum CaptureForm {
+    /// Already split: `control` is the engine state with `instances` emptied;
+    /// `resident` holds the resident instances' self-contained payloads.
+    Split {
+        control: EngineSnapshot,
+        resident: Vec<InstanceSnapshot>,
+    },
+    /// The whole captured snapshot, not yet decomposed.
+    Deferred(EngineSnapshot),
 }
 
 impl StreamingCapture {
+    /// A capture already split into its control skeleton and resident payloads.
+    pub fn split(control: EngineSnapshot, resident: Vec<InstanceSnapshot>) -> Self {
+        Self {
+            inner: CaptureForm::Split { control, resident },
+        }
+    }
+
+    /// A capture of the whole snapshot whose decomposition is deferred to
+    /// [`into_parts`](StreamingCapture::into_parts) — the form the engine actor
+    /// produces, so the decomposition never runs on the actor (#3218).
+    pub fn deferred(full: EngineSnapshot) -> Self {
+        Self {
+            inner: CaptureForm::Deferred(full),
+        }
+    }
+
+    /// Whether the decomposition is still pending (it has not run yet).
+    pub fn is_deferred(&self) -> bool {
+        matches!(self.inner, CaptureForm::Deferred(_))
+    }
+
+    /// The captured engine state's control-level fields (latches, identity,
+    /// definitions). Decomposition only moves instance-owned entities out, so
+    /// every control-level query (e.g. `snapshot_format_version`) answers the
+    /// same on either form.
+    pub fn state(&self) -> &nanobpmn_engine_core::State {
+        match &self.inner {
+            CaptureForm::Split { control, .. } => &control.state,
+            CaptureForm::Deferred(full) => &full.state,
+        }
+    }
+
+    /// The control skeleton and the resident per-instance payloads, decomposing
+    /// a deferred capture now. Call it off the engine actor.
+    pub fn into_parts(self) -> (EngineSnapshot, Vec<InstanceSnapshot>) {
+        match self.inner {
+            CaptureForm::Split { control, resident } => (control, resident),
+            CaptureForm::Deferred(full) => {
+                let (state, resident) =
+                    nanobpmn_engine_core::Engine::decompose_state_for_streaming(full.state);
+                (
+                    EngineSnapshot {
+                        state,
+                        partition_id: full.partition_id,
+                        next_local: full.next_local,
+                        num_partitions: full.num_partitions,
+                        now: full.now,
+                        start_dispatch_rr: full.start_dispatch_rr,
+                        raft_applied: full.raft_applied,
+                    },
+                    resident,
+                )
+            }
+        }
+    }
+
     /// Reassembles a full, self-contained [`EngineSnapshot`] from the control
     /// half plus every instance payload (resident and cold alike). Used on the
     /// *restore* side, where the whole working set is about to become resident
     /// anyway (a snapshot install / boot rebuilds the engine in memory).
-    pub fn reassemble(mut self, cold: Vec<InstanceSnapshot>) -> EngineSnapshot {
-        for snap in self.resident.into_iter().chain(cold) {
-            nanobpmn_engine_core::restore_instance_snapshot(&mut self.control.state, snap);
+    pub fn reassemble(self, cold: Vec<InstanceSnapshot>) -> EngineSnapshot {
+        let (mut control, resident) = match self.inner {
+            CaptureForm::Split { control, resident } => (control, resident),
+            CaptureForm::Deferred(full) => (full, Vec::new()),
+        };
+        for snap in resident.into_iter().chain(cold) {
+            nanobpmn_engine_core::restore_instance_snapshot(&mut control.state, snap);
         }
-        self.control
+        control
     }
 }
 
@@ -463,13 +537,15 @@ pub fn write_streaming_snapshot_from_stores(
     } = stores;
     // Shared by both readers; held until the write is done (#1880, #1885).
     let pins = Arc::new(pins);
+    // Off the engine actor: decompose a deferred capture here (#3218).
+    let (control, resident) = capture.into_parts();
     write_streaming_snapshot(StreamWrite {
         path,
         header_line,
         covered_events,
         base_id,
-        control: capture.control,
-        instances: capture.resident,
+        control,
+        instances: resident,
         cold: cold_keys,
         read_cold: {
             let absences = absences.clone();
@@ -831,6 +907,24 @@ fn write_multi_streaming_snapshot_inner(
     entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
     base_ids: &std::collections::BTreeMap<u64, u64>,
 ) -> std::io::Result<()> {
+    // Off the engine actor: decompose any deferred capture here (#3218).
+    let entries: Vec<_> = entries
+        .into_iter()
+        .map(
+            |(partition, covered, capture, cold_keys, stores, control_only)| {
+                let (control, resident) = capture.into_parts();
+                (
+                    partition,
+                    covered,
+                    control,
+                    resident,
+                    cold_keys,
+                    stores,
+                    control_only,
+                )
+            },
+        )
+        .collect();
     let file = File::create(tmp)?;
     let mut w = BufWriter::new(file);
 
@@ -838,13 +932,13 @@ fn write_multi_streaming_snapshot_inner(
     w.write_all(b"\n")?;
 
     // Every partition's control frame first (instance-free skeletons).
-    for (partition, covered_events, capture, _, _, _) in &entries {
+    for (partition, covered_events, control, _, _, _, _) in &entries {
         serde_json::to_writer(
             &mut w,
             &MultiControlFrame {
                 partition: *partition,
                 covered_events: *covered_events,
-                control: capture.control.clone(),
+                control: control.clone(),
                 base_id: base_ids.get(partition).copied(),
             },
         )
@@ -854,7 +948,7 @@ fn write_multi_streaming_snapshot_inner(
 
     // Then stream every partition's instances through shared bounded chunks.
     let mut chunk: Vec<(u64, InstanceSnapshot)> = Vec::with_capacity(STREAM_CHUNK_INSTANCES);
-    for (partition, _covered, capture, cold_keys, stores, control_only) in entries {
+    for (partition, _covered, _control, resident, cold_keys, stores, control_only) in entries {
         let SpillStores {
             cold: cold_store,
             spill: spill_store,
@@ -891,7 +985,7 @@ fn write_multi_streaming_snapshot_inner(
             }
             Ok(())
         };
-        for snap in capture.resident {
+        for snap in resident {
             push(&mut chunk, &mut w, snap)?;
         }
         for key in cold_keys {
@@ -1260,10 +1354,7 @@ mod tests {
                 vec![(
                     0,
                     5,
-                    StreamingCapture {
-                        control: control_snapshot(&control, &engine),
-                        resident,
-                    },
+                    StreamingCapture::split(control_snapshot(&control, &engine), resident),
                     Vec::new(),
                     SpillStores::default(),
                     false,
@@ -1821,10 +1912,7 @@ mod tests {
             &header_line(),
             7,
             None,
-            StreamingCapture {
-                control: control_snapshot(&control, &engine),
-                resident: vec![snap],
-            },
+            StreamingCapture::split(control_snapshot(&control, &engine), vec![snap]),
             &[],
             SpillStores {
                 cold: None,
@@ -1880,10 +1968,7 @@ mod tests {
             &header_line(),
             7,
             None,
-            StreamingCapture {
-                control: control_snapshot(&control, &engine),
-                resident: vec![snap],
-            },
+            StreamingCapture::split(control_snapshot(&control, &engine), vec![snap]),
             &[],
             SpillStores {
                 cold: None,
@@ -1969,10 +2054,7 @@ mod tests {
             &header_line(),
             7,
             None,
-            StreamingCapture {
-                control: control_snapshot(&control, &engine),
-                resident: vec![spilled_snap],
-            },
+            StreamingCapture::split(control_snapshot(&control, &engine), vec![spilled_snap]),
             &[cold_key],
             SpillStores {
                 cold: Some(Arc::clone(&store)),
@@ -2071,10 +2153,7 @@ mod tests {
             &header_line(),
             7,
             None,
-            StreamingCapture {
-                control: control_snapshot(&control, &engine),
-                resident: vec![snap],
-            },
+            StreamingCapture::split(control_snapshot(&control, &engine), vec![snap]),
             &[],
             SpillStores {
                 cold: None,
