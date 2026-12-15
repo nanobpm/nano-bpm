@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { MAX_QUEUES_PER_SHA, QUEUE_APP_LOGIN, decide, markerFor, queueComment, readRequiredChecks, sameJob } from "./dependabot-auto-queue.mjs";
+import { MAX_QUEUES_PER_SHA, QUEUE_APP_LOGIN, decide, markerFor, queueComment, readRequiredChecks, rerunComment, sameJob } from "./dependabot-auto-queue.mjs";
 
 const BOT = "nano-release";
 
@@ -43,10 +43,6 @@ for (const [label, mutate] of [
     pr.statusCheckRollup[0].conclusion = null;
   }],
   ["missing required check", (pr) => pr.statusCheckRollup.shift()],
-  ["failing extra check", (pr) => pr.statusCheckRollup.push({
-    __typename: "CheckRun", name: "audit", status: "COMPLETED", conclusion: "FAILURE" })],
-  ["pending status context", (pr) => pr.statusCheckRollup.push({
-    __typename: "StatusContext", context: "ext", state: "PENDING" })],
   ["already queued for this head", (pr) => pr.comments.push({ author: { login: `app/${BOT}` }, body: queueComment(SHA) })],
 ]) {
   test(`does not queue: ${label}`, () => {
@@ -208,13 +204,16 @@ test("a REST-sourced App marker suppresses a second queue comment", () => {
 // fixtures are the real "Publish c8ctl binaries" rollup entries of
 // https://github.com/nanobpm/nano-bpm/pull/2784 and
 // https://github.com/nanobpm/nano-bpm/pull/2783.
+// The supersession tests below exercise run/attempt bookkeeping on synthetic,
+// non-required job names, so they let every check gate (#3193).
+const GATE_ALL = { gate: () => true };
 const fixture = (n) => JSON.parse(readFileSync(
   new URL(`./fixtures/dependabot-auto-queue/pr-${n}-publish-runs.json`, import.meta.url), "utf8"));
 
 test("#2784: a cancelled run superseded by a green run of the same workflow does not block", () => {
   const pr = green();
   pr.statusCheckRollup.push(...fixture(2784));
-  assert.deepEqual(decide(pr, required, BOT), { queue: true, reason: "all required checks green" });
+  assert.deepEqual(decide(pr, required, BOT, GATE_ALL), { queue: true, reason: "all required checks green" });
 });
 
 test("#2783: only the latest run's own cancelled jobs block, not the superseded run's", () => {
@@ -222,7 +221,7 @@ test("#2783: only the latest run's own cancelled jobs block, not the superseded 
   // but the superseded run's placeholder job is no longer what blocks it.
   const pr = green();
   pr.statusCheckRollup.push(...fixture(2783));
-  const d = decide(pr, required, BOT);
+  const d = decide(pr, required, BOT, GATE_ALL);
   assert.equal(d.queue, false);
   assert.doesNotMatch(d.reason, /matrix\.asset/);
   assert.match(d.reason, /darwin-arm64/);
@@ -238,7 +237,7 @@ test("guard: a cancelled duplicate run plus a successful run decides queue", () 
   const pr = green();
   pr.statusCheckRollup.push(job(1, "only-in-cancelled", "CANCELLED"), job(1, "build", "CANCELLED"),
     job(2, "build", "SUCCESS"), job(2, "renamed", "SUCCESS"));
-  assert.equal(decide(pr, required, BOT).queue, true);
+  assert.equal(decide(pr, required, BOT, GATE_ALL).queue, true);
 });
 
 for (const [label, later] of [
@@ -249,7 +248,7 @@ for (const [label, later] of [
   test(`a cancelled run still blocks when ${label}`, () => {
     const pr = green();
     pr.statusCheckRollup.push(job(1, "only-in-cancelled", "CANCELLED"), ...later);
-    assert.equal(decide(pr, required, BOT).queue, false);
+    assert.equal(decide(pr, required, BOT, GATE_ALL).queue, false);
   });
 }
 
@@ -257,13 +256,13 @@ test("a green run of another workflow does not supersede a cancelled run", () =>
   const pr = green();
   pr.statusCheckRollup.push(job(1, "only-in-cancelled", "CANCELLED"),
     { ...job(2, "build", "SUCCESS"), workflowName: "Other" });
-  assert.equal(decide(pr, required, BOT).queue, false);
+  assert.equal(decide(pr, required, BOT, GATE_ALL).queue, false);
 });
 
 test("an older green run does not supersede a newer cancelled run", () => {
   const pr = green();
   pr.statusCheckRollup.push(job(2, "only-in-cancelled", "CANCELLED"), job(1, "build", "SUCCESS"));
-  assert.equal(decide(pr, required, BOT).queue, false);
+  assert.equal(decide(pr, required, BOT, GATE_ALL).queue, false);
 });
 
 // #3089: nothing re-evaluated a PR whose last evaluation skipped. The same
@@ -301,7 +300,7 @@ test("an older run's late-starting success does not hide the newest run's failur
     at(job(1, "build", "CANCELLED"), "2026-01-01T00:00:00Z"),
     at(job(2, "build", "SUCCESS"), "2026-01-01T00:10:00Z"),
     at(job(3, "build", "FAILURE"), "2026-01-01T00:05:00Z"));
-  const d = decide(pr, required, BOT);
+  const d = decide(pr, required, BOT, GATE_ALL);
   assert.equal(d.queue, false);
   assert.match(d.reason, /failing: build/);
 });
@@ -312,7 +311,7 @@ test("a later rerun of an older run id that fails is not hidden by a newer id's 
   pr.statusCheckRollup.push(
     at(job(2, "build", "SUCCESS"), "2026-01-01T00:05:00Z"),
     at(job(1, "build", "FAILURE"), "2026-01-01T00:10:00Z"));
-  const d = decide(pr, required, BOT);
+  const d = decide(pr, required, BOT, GATE_ALL);
   assert.equal(d.queue, false);
   assert.match(d.reason, /failing: build/);
 });
@@ -323,7 +322,7 @@ test("a later rerun of an older run id that passes supersedes a newer id's failu
   pr.statusCheckRollup.push(
     at(job(1, "build", "FAILURE"), "2026-01-01T00:00:00Z"),
     at(job(2, "build", "SUCCESS"), "2026-01-01T00:10:00Z"));
-  assert.equal(decide(pr, required, BOT).queue, true);
+  assert.equal(decide(pr, required, BOT, GATE_ALL).queue, true);
 });
 
 // #3089 review: a rerun keeps its original run id, so a later rerun of an
@@ -336,7 +335,7 @@ test("a later rerun of an older run that fails one job and cancels another block
     at(job(200, "upload", "SUCCESS"), "2026-01-01T00:05:00Z"),
     at(job(100, "build", "FAILURE"), "2026-01-01T00:10:00Z"),
     at(job(100, "upload", "CANCELLED"), "2026-01-01T00:10:00Z"));
-  assert.equal(decide(pr, required, BOT).queue, false);
+  assert.equal(decide(pr, required, BOT, GATE_ALL).queue, false);
 });
 
 test("a later cancelled-only rerun of an older run is not discarded", () => {
@@ -345,7 +344,7 @@ test("a later cancelled-only rerun of an older run is not discarded", () => {
   pr.statusCheckRollup.push(
     at(job(200, "build", "SUCCESS"), "2026-01-01T00:05:00Z"),
     at(job(100, "build", "CANCELLED"), "2026-01-01T00:10:00Z"));
-  assert.equal(decide(pr, required, BOT).queue, false);
+  assert.equal(decide(pr, required, BOT, GATE_ALL).queue, false);
 });
 
 test("the decision does not depend on rollup entry order (every permutation)", () => {
@@ -360,7 +359,7 @@ test("the decision does not depend on rollup entry order (every permutation)", (
   const results = new Set(perms(entries).map((p) => {
     const pr = green();
     pr.statusCheckRollup.push(...p);
-    return JSON.stringify(decide(pr, required, BOT));
+    return JSON.stringify(decide(pr, required, BOT, GATE_ALL));
   }));
   assert.equal(results.size, 1);
   // Run 2 dominates run 1 (larger id, later start); run 3 is ambiguous with
@@ -375,7 +374,7 @@ test("an ambiguous failure is kept regardless of entry order", () => {
       at(job(3, "build", "SUCCESS"), "2026-01-01T00:05:00Z")];
     const pr = green();
     pr.statusCheckRollup.push(...order.map((i) => e[i]));
-    assert.equal(decide(pr, required, BOT).queue, false);
+    assert.equal(decide(pr, required, BOT, GATE_ALL).queue, false);
   }
 });
 
@@ -387,7 +386,7 @@ test("a staggered later run does not hide a failed rerun of an older run", () =>
     at(job(200, "upload", "SUCCESS"), "2026-01-01T00:20:00Z", "2026-01-01T00:21:00Z"),
     at(job(100, "build", "FAILURE"), "2026-01-01T00:10:00Z", "2026-01-01T00:10:30Z"),
     at(job(100, "upload", "CANCELLED"), "2026-01-01T00:11:00Z", "2026-01-01T00:11:30Z"));
-  const d = decide(pr, required, BOT);
+  const d = decide(pr, required, BOT, GATE_ALL);
   assert.equal(d.queue, false);
   assert.match(d.reason, /failing: .*build/);
 });
@@ -399,7 +398,7 @@ test("a successful same-id rerun with different job names supersedes the cancell
     at(job(100, "Build ${{ matrix.asset }}", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
     at(job(100, "Build linux", "SUCCESS"), "2026-01-01T01:00:00Z", "2026-01-01T01:05:00Z"),
     at(job(100, "Build darwin", "SUCCESS"), "2026-01-01T01:00:00Z", "2026-01-01T01:06:00Z"));
-  assert.deepEqual(decide(pr, required, BOT), { queue: true, reason: "all required checks green" });
+  assert.deepEqual(decide(pr, required, BOT, GATE_ALL), { queue: true, reason: "all required checks green" });
 });
 
 test("a failed later attempt of the same run id still blocks", () => {
@@ -408,7 +407,7 @@ test("a failed later attempt of the same run id still blocks", () => {
   pr.statusCheckRollup.push(
     at(job(100, "Build ${{ matrix.asset }}", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
     at(job(100, "Build linux", "FAILURE"), "2026-01-01T01:00:00Z", "2026-01-01T01:05:00Z"));
-  const d = decide(pr, required, BOT);
+  const d = decide(pr, required, BOT, GATE_ALL);
   assert.equal(d.queue, false);
   assert.match(d.reason, /failing: Build linux/);
 });
@@ -419,9 +418,9 @@ test("a needs-chain job after a cancelled job is the same attempt, not a rerun",
   pr.statusCheckRollup.push(
     at(job(100, "build", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
     at(job(100, "report", "SUCCESS"), "2026-01-01T00:02:00Z", "2026-01-01T00:03:00Z"));
-  const d = decide(pr, required, BOT);
+  const d = decide(pr, required, BOT, GATE_ALL);
   assert.equal(d.queue, false);
-  assert.match(d.reason, /failing: build/);
+  assert.match(d.reason, /cancelled: build/);
 });
 
 test("sameJob matches an unexpanded matrix placeholder to its expansions only", () => {
@@ -438,7 +437,7 @@ test("a same-id partial rerun keeps an unreplaced failure of the earlier attempt
     at(job(100, "Build linux", "FAILURE"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
     at(job(100, "Build darwin", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
     at(job(100, "Build darwin", "SUCCESS"), "2026-01-01T01:00:00Z", "2026-01-01T01:05:00Z"));
-  const d = decide(pr, required, BOT);
+  const d = decide(pr, required, BOT, GATE_ALL);
   assert.equal(d.queue, false);
   assert.match(d.reason, /failing: Build linux/);
 });
@@ -450,9 +449,9 @@ test("a same-id partial rerun keeps an unreplaced cancellation of the earlier at
     at(job(100, "Build linux", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
     at(job(100, "Build darwin", "CANCELLED"), "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z"),
     at(job(100, "Build darwin", "SUCCESS"), "2026-01-01T01:00:00Z", "2026-01-01T01:05:00Z"));
-  const d = decide(pr, required, BOT);
+  const d = decide(pr, required, BOT, GATE_ALL);
   assert.equal(d.queue, false);
-  assert.match(d.reason, /failing: Build linux/);
+  assert.match(d.reason, /cancelled: Build linux/);
 });
 
 // #3156: the "already queued" marker must be read against the CURRENT merge
@@ -507,4 +506,72 @@ test("re-queues of one head are bounded so a genuinely failing PR cannot loop (#
 test("guard: the queue marker never decides alone — current state decides (#3156)", () => {
   for (const state of [null, "queued", "checking", "dequeued", "merged"])
     assert.equal(decide(queuedOnce(state), required, BOT).queue, state === "dequeued", `state=${state}`);
+});
+
+// #3193: only the required checks (AGENTS.md merge-protocol, shared with branch
+// protection and Mergify) gate, and a cancelled required check is re-run once.
+const ci = (name, conclusion, run = 7, status = "COMPLETED") => ({
+  __typename: "CheckRun", workflowName: "CI", name, status, conclusion,
+  startedAt: "2026-01-01T00:00:00Z",
+  detailsUrl: `https://github.com/o/r/actions/runs/${run}/job/1`,
+});
+
+test("#3193: a failed non-required check (cache warming) does not hold the queue", () => {
+  const pr = green();
+  pr.statusCheckRollup.push(ci("warm / warm zeebe-traces cache", "FAILURE"));
+  assert.equal(decide(pr, required, BOT).queue, true);
+});
+
+test("#3193: a gated-off check (cancelled darwin dry run) does not hold the queue", () => {
+  const pr = green();
+  pr.statusCheckRollup.push(ci("Build darwin (PR dry run)", "CANCELLED", 8),
+    ci("Build darwin (PR dry run)", "CANCELLED", 9));
+  assert.equal(decide(pr, required, BOT).queue, true);
+});
+
+test("#3193: a pending non-required check does not hold the queue", () => {
+  const pr = green();
+  pr.statusCheckRollup.push({ __typename: "StatusContext", context: "ext", state: "PENDING" });
+  assert.equal(decide(pr, required, BOT).queue, true);
+});
+
+test("#3193: a failed required check still blocks", () => {
+  const pr = green();
+  pr.statusCheckRollup[0] = ci(required[0].name, "FAILURE");
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.equal(d.rerun, undefined);
+});
+
+test("#3193: a cancelled-not-superseded required check is re-run once, not skipped or queued", () => {
+  const pr = green();
+  pr.statusCheckRollup[0] = ci(required[0].name, "CANCELLED", 42);
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.deepEqual(d.rerun, [42n]);
+});
+
+test("#3193: a required check cancelled again after the re-run is held with an actionable reason", () => {
+  const pr = green();
+  pr.statusCheckRollup[0] = ci(required[0].name, "CANCELLED", 42);
+  pr.comments.push({ author: { login: `${BOT}[bot]` }, body: rerunComment(SHA, [42n]) });
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.equal(d.rerun, undefined);
+  assert.match(d.reason, /cancelled: .*re-run it by hand/);
+});
+
+test("#3193: a re-run marker for an older head or by another author does not use up the re-run", () => {
+  const pr = green();
+  pr.statusCheckRollup[0] = ci(required[0].name, "CANCELLED", 42);
+  pr.comments.push({ author: { login: `${BOT}[bot]` }, body: rerunComment("old", [1n]) },
+    { author: { login: "mallory" }, body: rerunComment(SHA, [42n]) });
+  assert.deepEqual(decide(pr, required, BOT).rerun, [42n]);
+});
+
+test("#3193: the queue job re-runs the cancelled runs and records the re-run marker", () => {
+  const wf = readFileSync(new URL("../.github/workflows/dependabot-auto-queue.yml", import.meta.url), "utf8");
+  assert.match(wf, /gh run rerun "\$run" -R "\$REPO" --failed/);
+  assert.match(wf, /m\.rerunComment\(/);
+  assert.match(wf, /^\s+actions: write$/m);
 });
