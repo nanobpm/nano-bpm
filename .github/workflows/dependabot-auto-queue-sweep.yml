@@ -5,7 +5,7 @@
 # called workflow `github.event_name` is the caller's (`schedule`), which
 # selects the sweep branch of that job and skips `rerun-ci`.
 #
-# The cron lives in this schedule-only workflow because, declared on
+# The cron lives in this workflow (schedule + workflow_dispatch only) because, declared on
 # dependabot-auto-queue.yml next to its busy `workflow_run` trigger, GitHub
 # never fired it (#3179). scripts/schedule-liveness.mjs (run daily by
 # workflow-startup-guard.yml) fails when any scheduled workflow stops firing.

@@ -49,9 +49,9 @@ test("every scheduled workflow's crons parse and fire", () => {
 
 // #3179: dependabot-auto-queue.yml combined `schedule` with a busy
 // `workflow_run` trigger and GitHub never fired its cron, while every
-// schedule-only workflow in the repo ran. Scheduled entry points stay in
-// workflows whose only other trigger is workflow_dispatch.
-test("scheduled workflows are schedule-only (plus workflow_dispatch)", () => {
+// workflow without a workflow_run trigger ran. A scheduled workflow must
+// never also trigger on workflow_run.
+test("scheduled workflows never also trigger on workflow_run", () => {
   for (const { file } of scheduledWorkflows(wfDir)) {
     const src = readFileSync(new URL(file, wfDir), "utf8");
     const on = src.slice(src.search(/^on:/m), src.search(/^(permissions|jobs|concurrency|env):/m));

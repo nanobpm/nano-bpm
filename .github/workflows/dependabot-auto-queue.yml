@@ -75,8 +75,9 @@ on:
   # same `queue` job and the same decide() run over every open Dependabot PR
   # into main. The cron lives there, not here: declared on this busy
   # workflow_run workflow, GitHub never fired it (#3179), while every
-  # schedule-only workflow ran. scripts/schedule-liveness.test.mjs keeps
-  # scheduled workflows schedule-only.
+  # scheduled workflow without workflow_run ran.
+  # scripts/schedule-liveness.test.mjs keeps workflow_run off every
+  # scheduled workflow.
   workflow_call:
   workflow_dispatch:
 
