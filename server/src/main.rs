@@ -12147,6 +12147,17 @@ impl ServerImpl {
         }
     }
 
+    /// Cluster-wide status (`GET /cluster/v2/status`, #3210): the default
+    /// tenant's [`Self::get_status_impl`] decision, folded by
+    /// [`cluster_status_from_tenant_up`].
+    pub(crate) async fn get_cluster_status_impl(&self) -> apis::cluster::GetClusterStatusResponse {
+        let up = matches!(
+            self.get_status_impl().await,
+            Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader)
+        );
+        cluster_status_from_tenant_up(up)
+    }
+
     /// Health of the default physical tenant (Zeebe `getStatus`, #2863): 204
     /// when at least one partition has a leader that can commit, else 503.
     /// The decision is [`cluster_status_up_decision`] over every configured
@@ -12166,17 +12177,6 @@ impl ServerImpl {
     /// forward timeout however many partitions are hosted, and the call returns
     /// 204 at the first confirmed probe (Camunda `StatusController`: UP once any
     /// partition has a healthy leader) instead of waiting for the slow ones.
-    /// Cluster-wide status (`GET /cluster/v2/status`, #3210): the default
-    /// tenant's [`Self::get_status_impl`] decision, folded by
-    /// [`cluster_status_from_tenant_up`].
-    pub(crate) async fn get_cluster_status_impl(&self) -> apis::cluster::GetClusterStatusResponse {
-        let up = matches!(
-            self.get_status_impl().await,
-            Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader)
-        );
-        cluster_status_from_tenant_up(up)
-    }
-
     pub(crate) async fn get_status_impl(&self) -> Result<apis::cluster::GetStatusResponse, ()> {
         use apis::cluster::GetStatusResponse as Resp;
         let n = self.engine.topology().num_partitions;
