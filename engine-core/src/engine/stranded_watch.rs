@@ -95,9 +95,10 @@ impl Engine {
     /// [`Engine::stranded_completion_repair`] repairs, decided from the
     /// instance and its parent's call token: a completed call-activity child
     /// stays a suspect only while its parent is still parked on the calling
-    /// token, or while the parent is not resident (cold — its state is
-    /// unknown here, so fail towards suspicion). Once the parent leaves the
-    /// call, the child is pruned at the next sweep.
+    /// token — `Active` or `Suspended`, since suspension keeps the token and
+    /// resume dirties only the parent — or while the parent is not resident
+    /// (cold — its state is unknown here, so fail towards suspicion). Once
+    /// the parent leaves the call, the child is pruned at the next sweep.
     fn stranded_suspect(&self, key: Key) -> bool {
         let Some(instance) = self.state.instances.get(&key) else {
             return false;
@@ -117,7 +118,10 @@ impl Engine {
                 match self.state.instances.get(&parent) {
                     None => true,
                     Some(p) => {
-                        p.state == ProcessInstanceState::Active && p.active.contains_key(&call_eik)
+                        matches!(
+                            p.state,
+                            ProcessInstanceState::Active | ProcessInstanceState::Suspended
+                        ) && p.active.contains_key(&call_eik)
                     }
                 }
             }

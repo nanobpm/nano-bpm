@@ -1393,3 +1393,30 @@ fn released_completed_children_are_not_suspects() {
     }
     assert_eq!(costs[0], costs[1], "decisions must not scale: {costs:?}");
 }
+
+/// #3216 review: suspending a parked parent keeps its call token, so its
+/// legacy completed child must stay a suspect across a sweep; resuming only
+/// dirties the parent, and a child pruned meanwhile would wait for the
+/// rotating audit (backlog-dependent delay).
+#[test]
+fn a_suspended_parents_completed_child_stays_a_suspect_across_sweeps() {
+    let h = legacy(history_with_backlog(
+        Cut::ChildCompletedParentParked,
+        false,
+        ISOLATING_BACKLOG,
+    ));
+    let mut engine = replica(&h);
+    assert!(engine.stranded_completion_command_indexed().is_some());
+    engine
+        .apply_command(Command::suspend_instance(h.parent))
+        .unwrap();
+    assert_eq!(engine.stranded_completion_command_indexed(), None);
+    assert!(engine.stranded_suspect_count() >= 1);
+    engine
+        .apply_command(Command::resume_instance(h.parent))
+        .unwrap();
+    let cmd = engine
+        .stranded_completion_command_indexed()
+        .expect("resumed parent's completed child must be repaired at once");
+    assert_eq!(Some(cmd), engine.stranded_completion_command());
+}
