@@ -8,7 +8,7 @@
 //! The property drives random sequences of create, activate (volatile and
 //! leased), lock expiry, complete and fail over one engine and checks every
 //! activation against the set of jobs currently locked.
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use proptest::prelude::*;
 
@@ -49,7 +49,7 @@ fn op() -> impl Strategy<Value = Op> {
 }
 
 /// Removes from `locked` every job whose lock an event released.
-fn release(locked: &mut BTreeSet<Key>, events: &[Event]) {
+fn release(locked: &mut BTreeMap<Key, Option<String>>, events: &[Event]) {
     for e in events {
         match e {
             Event::JobLockExpired { job_key, .. }
@@ -68,7 +68,8 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
         .apply_command(Command::DeployProcess(linear_with_task()))
         .map_err(|e| TestCaseError::fail(format!("deploy: {e:?}")))?;
     let mut now = 0u64;
-    let mut locked: BTreeSet<Key> = BTreeSet::new();
+    // Each locked job with the lease token of its current activation, if leased.
+    let mut locked: BTreeMap<Key, Option<String>> = BTreeMap::new();
     for op in ops {
         match op {
             Op::Create => {
@@ -92,7 +93,7 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                 );
                 for job in jobs {
                     prop_assert!(
-                        locked.insert(job.key),
+                        locked.insert(job.key, job.lease_token.clone()).is_none(),
                         "job {} delivered again without a lock release",
                         job.key
                     );
@@ -104,18 +105,21 @@ fn run(ops: &[Op]) -> Result<(), TestCaseError> {
                 release(&mut locked, &events);
             }
             Op::Complete { pick } => {
-                if let Some(&key) = locked.iter().nth(*pick % locked.len().max(1)) {
-                    if let Ok(events) = engine.apply_command(Command::complete_job(key)) {
-                        release(&mut locked, &events);
-                    }
+                if let Some((&key, token)) = locked.iter().nth(*pick % locked.len().max(1)) {
+                    let cmd = Command::complete_job(key).with_lease_token(token.clone());
+                    let events = engine
+                        .apply_command(cmd)
+                        .map_err(|e| TestCaseError::fail(format!("settle {key}: {e:?}")))?;
+                    release(&mut locked, &events);
                 }
             }
             Op::Fail { pick, retries } => {
-                if let Some(&key) = locked.iter().nth(*pick % locked.len().max(1)) {
-                    if let Ok(events) = engine.apply_command(Command::fail_job(key, *retries, "x"))
-                    {
-                        release(&mut locked, &events);
-                    }
+                if let Some((&key, token)) = locked.iter().nth(*pick % locked.len().max(1)) {
+                    let cmd = Command::fail_job(key, *retries, "x").with_lease_token(token.clone());
+                    let events = engine
+                        .apply_command(cmd)
+                        .map_err(|e| TestCaseError::fail(format!("settle {key}: {e:?}")))?;
+                    release(&mut locked, &events);
                 }
             }
         }
@@ -148,17 +152,13 @@ fn a_redelivery_is_always_preceded_by_a_lock_expiry() {
         .apply_command(Command::create_instance("order"))
         .unwrap();
     let first = engine.activate_jobs("payment", "a", 1, 30_000, 0)[0].key;
-    assert!(
-        engine
-            .activate_jobs("payment", "b", 1, 30_000, 10)
-            .is_empty()
-    );
+    assert!(engine
+        .activate_jobs("payment", "b", 1, 30_000, 10)
+        .is_empty());
     let expired = engine.expire_jobs(30_000);
-    assert!(
-        expired
-            .iter()
-            .any(|e| matches!(e, Event::JobLockExpired { job_key, .. } if *job_key == first))
-    );
+    assert!(expired
+        .iter()
+        .any(|e| matches!(e, Event::JobLockExpired { job_key, .. } if *job_key == first)));
     assert_eq!(
         engine.activate_jobs("payment", "b", 1, 30_000, 30_001)[0].key,
         first
