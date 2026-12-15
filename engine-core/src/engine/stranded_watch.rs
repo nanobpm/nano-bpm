@@ -97,9 +97,7 @@ impl StrandedWatch {
         }
     }
 
-    /// Drops every mark for `key`, so a removed instance holds no index
-    /// memory. Removal paths call [`Engine::forget_stranded`] instead, which
-    /// first carries `key`'s release-parent mark over to its parent.
+    /// Queues `parent` for a fresh release scan cycle.
     fn mark_release_parent(&mut self, parent: Key) {
         let scan = self.release_parents.entry(parent).or_default();
         // A fresh full cycle from where the scan stands, so later releases
@@ -108,6 +106,9 @@ impl StrandedWatch {
         scan.found = false;
     }
 
+    /// Drops every mark for `key`, so a removed instance holds no index
+    /// memory. Removal paths call [`Engine::forget_stranded`] instead, which
+    /// first carries `key`'s release-parent mark over to its parent.
     fn forget(&mut self, key: Key) {
         self.dirty.remove(&key);
         self.suspects.remove(&key);
@@ -220,6 +221,9 @@ impl Engine {
         let mut checks = 0usize;
         let mut candidates = Vec::new();
         let start = self.stranded_watch.release_cursor;
+        // Every parent that keeps releases costs at least one check, so a
+        // budget-sized snapshot bounds the per-sweep cost by the budget, not
+        // by the number of queued parents; the cursor resumes the rest.
         let order: Vec<Key> = match start {
             Some(after) => {
                 let watch = &self.stranded_watch.release_parents;
@@ -227,6 +231,7 @@ impl Engine {
                     .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
                     .chain(watch.range(..=after))
                     .map(|(k, _)| *k)
+                    .take(STRANDED_AUDIT_BUDGET)
                     .collect()
             }
             None => self
@@ -234,6 +239,7 @@ impl Engine {
                 .release_parents
                 .keys()
                 .copied()
+                .take(STRANDED_AUDIT_BUDGET)
                 .collect(),
         };
         for parent in order {
