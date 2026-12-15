@@ -100,3 +100,33 @@ fn insert_timer_over_armed_with_new_deadline_moves_entry() {
     assert_eq!(state.armed_timers_by_due.len(), 1);
     state.assert_armed_timer_index_consistent();
 }
+
+/// Scaling guard (#3215): the precheck must read only the armed index, never
+/// the retained fired/cancelled history. History grows while the armed set
+/// stays fixed, so the index (the precheck's whole input) stays fixed; and a
+/// due timer planted directly in `timers` (bypassing the index) is invisible
+/// to the precheck — the old full-history scan would report it, so this
+/// rejects a revert without relying on wall-clock timing.
+#[test]
+fn due_precheck_is_independent_of_timer_history() {
+    let mut state = State::default();
+    state.insert_timer(armed(1, 50_000, TimerState::Created));
+    for history in [10u64, 1_000, 10_000] {
+        for k in 0..history {
+            let key = 1_000_000 + k;
+            let disarmed = if k % 2 == 0 {
+                TimerState::Triggered
+            } else {
+                TimerState::Canceled
+            };
+            state.insert_timer(armed(key, 10, disarmed));
+        }
+        assert_eq!(state.armed_timers_by_due.len(), 1);
+        assert!(!state.has_due_armed_timer(49_999));
+        assert!(state.has_due_armed_timer(50_000));
+        state.assert_armed_timer_index_consistent();
+    }
+    // Bypass the index: only a history scan could see this timer.
+    state.timers.insert(2, armed(2, 10, TimerState::Created));
+    assert!(!state.has_due_armed_timer(49_999));
+}

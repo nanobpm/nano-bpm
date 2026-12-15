@@ -1181,9 +1181,10 @@ impl Engine {
         // `drain_owned` rescan would be quadratic with a backlog (#1476).
         let owners: BTreeSet<Key> = keys.iter().copied().collect();
         let mut timers_by = group_owned(&mut state.timers, &owners);
-        for timer in timers_by.values().flatten() {
-            state.armed_timers_by_due.remove(&(timer.due_at, timer.key));
-        }
+        // Re-derive the index from the timers left behind (normally none)
+        // rather than removing each drained timer: linear in the remainder,
+        // not O(N log N) in the drained set (#3223 review).
+        state.rebuild_armed_timer_index();
         let mut msg_by = group_owned(&mut state.message_subscriptions, &owners);
         let mut sig_by = group_owned(&mut state.signal_subscriptions, &owners);
         let mut cond_by = group_owned(&mut state.conditional_subscriptions, &owners);

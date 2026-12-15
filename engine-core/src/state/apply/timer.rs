@@ -14,28 +14,17 @@ pub(super) fn apply_timer(state: &mut State, event: &Event) {
             kind,
             repetitions,
         } => {
-            state.armed_timers_by_due.insert((*due_at, *timer_key));
-            if let Some(previous) = state.timers.insert(
-                *timer_key,
-                Timer {
-                    key: *timer_key,
-                    instance_key: *instance_key,
-                    element_instance_key: *element_instance_key,
-                    element_id: element_id.clone(),
-                    due_at: *due_at,
-                    state: TimerState::Created,
-                    kind: kind.clone(),
-                    repetitions: *repetitions,
-                },
-            ) {
-                // A re-created key with a different deadline must not leave
-                // its old slot behind.
-                if previous.due_at != *due_at {
-                    state
-                        .armed_timers_by_due
-                        .remove(&(previous.due_at, *timer_key));
-                }
-            }
+            // One index-maintaining insertion path shared with restore.
+            state.insert_timer(Timer {
+                key: *timer_key,
+                instance_key: *instance_key,
+                element_instance_key: *element_instance_key,
+                element_id: element_id.clone(),
+                due_at: *due_at,
+                state: TimerState::Created,
+                kind: kind.clone(),
+                repetitions: *repetitions,
+            });
         }
 
         Event::TimerTriggered { timer_key, .. } => {

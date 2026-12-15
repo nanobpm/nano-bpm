@@ -4910,9 +4910,16 @@ impl State {
             .retain(|_, t| !victims.contains(&t.instance_key));
         self.incidents
             .retain(|_, i| !victims.contains(&i.instance_key));
-        self.timers
-            .retain(|_, t| !victims.contains(&t.instance_key));
-        self.rebuild_armed_timer_index();
+        // Deindex only the victims' timers in the same pass, so evicting a
+        // timer-free instance costs nothing extra (#3223 review).
+        let armed = &mut self.armed_timers_by_due;
+        self.timers.retain(|_, t| {
+            let keep = !victims.contains(&t.instance_key);
+            if !keep {
+                armed.remove(&(t.due_at, t.key));
+            }
+            keep
+        });
         self.message_subscriptions
             .retain(|_, s| !victims.contains(&s.instance_key));
         self.signal_subscriptions
