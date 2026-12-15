@@ -567,6 +567,25 @@ pub enum Event {
         tombstone: bool,
     },
 
+    /// #3209 (Camunda 8.10 parity, Zeebe `DRAINING`): the deletion of the
+    /// process definition `resource_key` was accepted on `partition` while
+    /// instances of it are still live there. The definition refuses new
+    /// instances on that partition from this log position, its live instances
+    /// run to their end, and `Command::FinalizeResourceDeletion` emits the
+    /// partition's `ResourceDeleted` (with this `kind` and `delete_history`)
+    /// once the last of them has ended. Per-partition, routed by the explicit
+    /// `partition`. Additive, replay-safe new variant.
+    ResourceDeletionDraining {
+        partition: u64,
+        resource_key: Key,
+        kind: crate::engine::resource_deletion::DeletedResourceKind,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        delete_history: bool,
+    },
+
     /// An identity state change (ADR 0071, #2701), written on partition 0
     /// by [`crate::Command::Identity`] and installed on every other partition
     /// through [`crate::Command::InstallDeployment`]. Keyed by the entity key
@@ -3376,6 +3395,7 @@ impl Event {
             | Event::ResourceDeletionFenceReleasedThrough { .. }
             | Event::ResourceDeletionReleaseQueued { .. }
             | Event::ResourceDeletionReleaseAcked { .. }
+            | Event::ResourceDeletionDraining { .. }
             | Event::MessageStartLockAcquired { .. }
             | Event::MessageStartDeferred { .. }
             | Event::MessageStartDeferredRemoved { .. }
@@ -3603,7 +3623,8 @@ impl Event {
             | Event::ResourceDeletionFenceChanged { partition, .. }
             | Event::ResourceDeletionFenceReleasedThrough { partition, .. }
             | Event::ResourceDeletionReleaseQueued { partition, .. }
-            | Event::ResourceDeletionReleaseAcked { partition, .. } => *partition,
+            | Event::ResourceDeletionReleaseAcked { partition, .. }
+            | Event::ResourceDeletionDraining { partition, .. } => *partition,
             // The acknowledgement is recorded on the SENDER, which minted the
             // delivery key; `partition` names the target (r4786571419).
             Event::StartInstanceDispatchAcknowledged { delivery_key, .. } => {

@@ -85,6 +85,29 @@ pub fn apply(state: &mut State, event: &Event) {
             tombstone,
             ..
         } => resource::apply_release_acked(state, *resource_key, *target, *through, *tombstone),
+        Event::ResourceDeletionDraining {
+            resource_key,
+            kind,
+            delete_history,
+            ..
+        } => {
+            // Zeebe `DRAINING` unsubscribes the definition's start events:
+            // a draining definition starts no instance by timer or message.
+            let key = *resource_key;
+            state
+                .start_timers
+                .retain(|_, t| t.process_definition_key != key);
+            state
+                .message_start_subscriptions
+                .retain(|_, s| s.process_definition_key != key);
+            state.draining_resource_deletions.insert(
+                *resource_key,
+                crate::engine::resource_deletion::DrainingDeletion {
+                    kind: *kind,
+                    delete_history: *delete_history,
+                },
+            );
+        }
         Event::DecisionRequirementsDeployed { .. }
         | Event::DecisionDeployed { .. }
         | Event::FormDeployed { .. }

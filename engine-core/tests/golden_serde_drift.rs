@@ -1821,6 +1821,13 @@ fn build_event_witnesses() -> Vec<Event> {
             through: 29,
             tombstone: true,
         },
+        // #3209: a deletion draining on a partition with live instances.
+        Event::ResourceDeletionDraining {
+            partition: 1,
+            resource_key: 28,
+            kind: nanobpmn_engine_core::DeletedResourceKind::Process,
+            delete_history: true,
+        },
     ];
     out.extend(identity_witnesses());
     out

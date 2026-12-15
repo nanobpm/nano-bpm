@@ -291,6 +291,8 @@
   "FenceResourceDeletion.attempt",
   "FenceResourceDeletion.release",
   "FenceResourceDeletion.resource_key",
+  "FinalizeResourceDeletion",
+  "FinalizeResourceDeletion.resource_key",
   "First",
   "Id",
   "Identity",

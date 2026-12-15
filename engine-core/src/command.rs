@@ -228,6 +228,18 @@ pub enum Command {
         #[cfg_attr(feature = "serde", serde(default))]
         tombstone: bool,
     },
+    /// Finalizes, on this partition, a deletion that is draining here
+    /// (#3209; Zeebe `finalizeDeletionIfDraining`): once no instance of the
+    /// process definition is live at this log position it emits the
+    /// partition's [`Event::ResourceDeleted`] (with the kind and
+    /// `deleteHistory` intent the [`Event::ResourceDeletionDraining`]
+    /// recorded); otherwise, and when nothing drains, it emits nothing. The
+    /// host proposes it through each partition's own log on a reconcile tick
+    /// and after a restart, so a partition whose last instance ended, or
+    /// that restored with no local instance left, finalizes. Live-instance
+    /// gated ([`Command::live_instance_gate`]), so a cold-spilled instance
+    /// blocks it on every replica alike. Idempotent.
+    FinalizeResourceDeletion { resource_key: Key },
     /// Create a **cluster variable** (#1657; Zeebe `ClusterVariableIntent.CREATE`).
     /// `tenant_id` `None` is the global scope. Rejected with
     /// [`crate::EngineError::ClusterVariableAlreadyExists`] when one already
@@ -1680,17 +1692,17 @@ impl Command {
     /// command added here is routed everywhere at once.
     pub fn live_instance_gate(&self) -> Option<Key> {
         match self {
+            // #3209: a process copy drains or deletes by the live count, and
+            // a finalize removes the definition only once none is live, so
+            // both read it too. Begin and fence never read it (live
+            // instances drain rather than reject).
             Command::DeleteResource {
                 resource_key,
-                distributed: None,
+                distributed:
+                    None | Some(crate::engine::resource_deletion::DeletedResourceKind::Process),
                 ..
             }
-            | Command::BeginResourceDeletion { resource_key }
-            | Command::FenceResourceDeletion {
-                resource_key,
-                release: false,
-                ..
-            } => Some(*resource_key),
+            | Command::FinalizeResourceDeletion { resource_key } => Some(*resource_key),
             _ => None,
         }
     }
@@ -1717,6 +1729,7 @@ impl Command {
                 | Command::BeginResourceDeletion { .. }
                 | Command::ReleaseResourceDeletionFenceThrough { .. }
                 | Command::AckResourceDeletionRelease { .. }
+                | Command::FinalizeResourceDeletion { .. }
         ) || self.routed_delivery_key().is_some()
     }
 
@@ -1874,6 +1887,9 @@ impl Command {
                 h.key(*target);
                 h.key(*through);
                 h.str(if *tombstone { "tombstone" } else { "release" });
+            }
+            Command::FinalizeResourceDeletion { resource_key } => {
+                h.key(*resource_key);
             }
             Command::CreateClusterVariable {
                 tenant_id, name, ..
@@ -2206,6 +2222,7 @@ impl Command {
                 "release_resource_deletion_fence_through"
             }
             Command::AckResourceDeletionRelease { .. } => "ack_resource_deletion_release",
+            Command::FinalizeResourceDeletion { .. } => "finalize_resource_deletion",
             Command::CreateClusterVariable { .. } => "create_cluster_variable",
             Command::UpdateClusterVariable { .. } => "update_cluster_variable",
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",
@@ -2349,6 +2366,7 @@ impl Command {
             | Command::BeginResourceDeletion { .. }
             | Command::ReleaseResourceDeletionFenceThrough { .. }
             | Command::AckResourceDeletionRelease { .. }
+            | Command::FinalizeResourceDeletion { .. }
             | Command::DeleteClusterVariable { .. }
             | Command::AssignUserTask { .. }
             | Command::UnassignUserTask { .. }

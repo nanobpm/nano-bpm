@@ -13356,7 +13356,10 @@ fn project_event(
         | Event::ResourceDeletionFenceChanged { .. }
         | Event::ResourceDeletionFenceReleasedThrough { .. }
         | Event::ResourceDeletionReleaseQueued { .. }
-        | Event::ResourceDeletionReleaseAcked { .. } => {}
+        | Event::ResourceDeletionReleaseAcked { .. }
+        // #3209: the drain is engine-internal; the deletion projects via the
+        // finalizing `ResourceDeleted`.
+        | Event::ResourceDeletionDraining { .. } => {}
     }
     Ok(delta)
 }

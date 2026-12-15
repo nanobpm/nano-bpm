@@ -38,31 +38,90 @@ impl DeletedResourceKind {
     }
 }
 
+/// A deletion draining on one partition (#3209): the kind and
+/// `deleteHistory` intent its finalizing `ResourceDeleted` carries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DrainingDeletion {
+    pub kind: DeletedResourceKind,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub delete_history: bool,
+}
+
 /// What a `DeleteResource` command does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DeletionStep {
     /// The key names no deployed resource: rejected as not found.
     NotFound,
     /// The key names a process definition that still has live (active,
-    /// suspended or terminating) instances: rejected (Camunda 8.8 refuses to
-    /// delete a definition while instances of it are running).
-    RejectLiveInstances,
+    /// suspended or terminating) instances on this partition (#3209, Camunda
+    /// 8.10 / Zeebe `DRAINING`): the deletion is accepted, the definition
+    /// refuses new instances here, and it is removed (`ResourceDeleted`) by
+    /// [`finalize_step`] once its last local instance has ended. Emit
+    /// `ResourceDeletionDraining`.
+    Drain,
     /// Delete the resource: emit `ResourceDeleted`.
     Delete,
     /// A per-partition copy of a deletion this partition already applied:
     /// emit nothing (idempotent retry).
     AlreadyDeleted,
+    /// A per-partition copy of a deletion this partition is still draining
+    /// (#3209): emit nothing and refuse retryably, so the deployment
+    /// partition's release outbox acknowledges the copy only once this
+    /// partition has finalized it (Zeebe's `DELETE_COMPLETE` report).
+    StillDraining,
 }
 
 /// The decision for a per-partition copy of a committed deletion
-/// (`DeleteResource { distributed: Some(_) }`): never rejected, and a no-op
-/// once the partition holds the tombstone.
-pub fn distributed_step(tombstoned: bool) -> DeletionStep {
+/// (`DeleteResource { distributed: Some(_) }`): a no-op once the partition
+/// holds the tombstone, a retryable refusal while it drains (#3209), and
+/// otherwise [`deletion_step`] over the local live instances.
+pub fn distributed_step(
+    tombstoned: bool,
+    draining: bool,
+    kind: DeletedResourceKind,
+    live_instances: usize,
+) -> DeletionStep {
     if tombstoned {
         DeletionStep::AlreadyDeleted
+    } else if draining {
+        DeletionStep::StillDraining
     } else {
-        DeletionStep::Delete
+        deletion_step(Some(kind), live_instances)
     }
+}
+
+/// What a `FinalizeResourceDeletion` command does on one partition (#3209).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FinalizeStep {
+    /// No deletion of the resource is draining here: emit nothing.
+    NotDraining,
+    /// Instances of the draining definition are still live here: emit
+    /// nothing; a later finalize re-checks.
+    Wait,
+    /// The last local instance has ended: emit `ResourceDeleted`.
+    Finalize,
+}
+
+/// The single per-partition finalize decision of a draining deletion
+/// (#3209; Zeebe `finalizeDeletionIfDraining` and, on bootstrap,
+/// `finalizeDrainingDefinitionsWithoutLocalInstances`). The tombstone wins:
+/// a partition that already removed the resource finalizes nothing twice.
+pub fn finalize_step(tombstoned: bool, draining: bool, live_instances: usize) -> FinalizeStep {
+    if tombstoned || !draining {
+        FinalizeStep::NotDraining
+    } else if live_instances > 0 {
+        FinalizeStep::Wait
+    } else {
+        FinalizeStep::Finalize
+    }
+}
+
+/// Whether a `FinalizeResourceDeletion` reads the live-instance count at all
+/// (#3209): only while the resource drains here, so a storage layer pages in
+/// no cold witness (and never fails closed on an unreadable one) for a no-op.
+pub fn finalize_consults_live(tombstoned: bool, draining: bool) -> bool {
+    finalize_step(tombstoned, draining, 1) == FinalizeStep::Wait
 }
 
 /// What a `FenceResourceDeletion` command does on one partition (#2279).
@@ -70,9 +129,6 @@ pub fn distributed_step(tombstoned: bool) -> DeletionStep {
 pub enum FenceStep {
     /// The partition already holds the deletion tombstone: nothing to fence.
     AlreadyDeleted,
-    /// Instances of the definition are still live on this partition: the
-    /// deletion is rejected, and nothing is fenced.
-    RejectLiveInstances,
     /// The fence is already held for this attempt: emit nothing (idempotent
     /// retry).
     AlreadyFenced,
@@ -85,10 +141,10 @@ pub enum FenceStep {
 }
 
 /// The decision for the cross-partition start fence of a resource deletion
-/// (#2279). The fence is checked at the partition's own log position, so a
-/// `CreateInstance` ordered before it is counted as live here, and one ordered
-/// after it is rejected by [`creation_fenced`]. There is no window between
-/// the live check and the fence.
+/// (#2279). The fence is installed at the partition's own log position, so a
+/// `CreateInstance` ordered after it is rejected by [`creation_fenced`]. Live
+/// instances never reject it (#3209, Camunda 8.10): they keep running, and
+/// the deletion drains on this partition until the last one ends.
 ///
 /// `held` is the attempt of the fence held on this partition (`None` when no
 /// fence is held, `Some(0)` for a fence installed before attempts existed),
@@ -97,13 +153,7 @@ pub enum FenceStep {
 /// fence never lapses on its own: only a release of its own attempt, or the
 /// tombstone, lifts it. A copy of an attempt at or below `released`, or
 /// below the held one, is stale and changes nothing.
-pub fn fence_step(
-    tombstoned: bool,
-    held: Option<u64>,
-    released: u64,
-    attempt: u64,
-    live_instances: usize,
-) -> FenceStep {
+pub fn fence_step(tombstoned: bool, held: Option<u64>, released: u64, attempt: u64) -> FenceStep {
     let superseded = match held {
         Some(h) => attempt < h,
         None => false,
@@ -112,27 +162,11 @@ pub fn fence_step(
         FenceStep::AlreadyDeleted
     } else if attempt != 0 && (attempt <= released || superseded) {
         FenceStep::Stale
-    } else if live_instances > 0 {
-        FenceStep::RejectLiveInstances
     } else if held == Some(attempt) || (attempt == 0 && held.is_some()) {
         FenceStep::AlreadyFenced
     } else {
         FenceStep::Fence
     }
-}
-
-/// Whether a `FenceResourceDeletion` of `attempt` (or a fresh begin) would
-/// consult the live-instance count at all (#2447 review): only when
-/// [`fence_step`] could select [`FenceStep::RejectLiveInstances`]. A
-/// tombstoned or stale attempt is a no-op whatever is live, so a storage
-/// layer must not page in (and fail closed on) a cold witness for it.
-pub fn fence_consults_live(
-    tombstoned: bool,
-    held: Option<u64>,
-    released: u64,
-    attempt: u64,
-) -> bool {
-    fence_step(tombstoned, held, released, attempt, 1) == FenceStep::RejectLiveInstances
 }
 
 /// Whether a release of `attempt` emits `ResourceDeletionFenceChanged`
@@ -302,10 +336,11 @@ pub fn decide_admitted(held: Option<u64>, released: u64, attempt: u64) -> bool {
 }
 
 /// Whether a new instance of a definition is refused because a deletion fence
-/// is held on it (#2279). Refused retryably: the deletion either completes
-/// (the definition is then gone) or is rejected and releases the fence.
-pub fn creation_fenced(fenced: bool) -> bool {
-    fenced
+/// is held on it (#2279) or its deletion is draining here (#3209). Refused
+/// retryably: the deletion either completes (the definition is then gone) or
+/// is aborted and releases the fence.
+pub fn creation_fenced(fenced: bool, draining: bool) -> bool {
+    fenced || draining
 }
 
 /// The single canonical deletion decision. Only a process definition can have
@@ -313,9 +348,7 @@ pub fn creation_fenced(fenced: bool) -> bool {
 pub fn deletion_step(kind: Option<DeletedResourceKind>, live_instances: usize) -> DeletionStep {
     match kind {
         None => DeletionStep::NotFound,
-        Some(DeletedResourceKind::Process) if live_instances > 0 => {
-            DeletionStep::RejectLiveInstances
-        }
+        Some(DeletedResourceKind::Process) if live_instances > 0 => DeletionStep::Drain,
         Some(_) => DeletionStep::Delete,
     }
 }
@@ -330,9 +363,10 @@ pub const fn records_cleanup_intent(kind: DeletedResourceKind, delete_history: b
 
 /// Whether a `DeleteResource` command (deciding copy) ends with the durable
 /// cleanup intent recorded: the deletion is committed ([`deletion_step`] is
-/// `Delete`, so the `ResourceDeleted` record is emitted) and the record
-/// carries an intent ([`records_cleanup_intent`]). A rejected deletion (not
-/// found, or a process definition with live instances) never records one.
+/// `Delete`, so the `ResourceDeleted` record is emitted, or `Drain`, whose
+/// finalize emits it with the same intent, #3209) and the record carries an
+/// intent ([`records_cleanup_intent`]). A rejected deletion (not found)
+/// never records one.
 /// The composition the engine performs across the command handler and the
 /// applier, stated once for the proof and the tests.
 #[cfg(any(test, kani))]
@@ -342,7 +376,9 @@ pub fn deletion_records_cleanup_intent(
     delete_history: bool,
 ) -> bool {
     match (deletion_step(kind, live_instances), kind) {
-        (DeletionStep::Delete, Some(k)) => records_cleanup_intent(k, delete_history),
+        (DeletionStep::Delete | DeletionStep::Drain, Some(k)) => {
+            records_cleanup_intent(k, delete_history)
+        }
         _ => false,
     }
 }

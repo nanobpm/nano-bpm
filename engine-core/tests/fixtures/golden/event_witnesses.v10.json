@@ -737,6 +737,14 @@
     }
   },
   {
+    "ResourceDeletionDraining": {
+      "delete_history": true,
+      "kind": "Process",
+      "partition": 1,
+      "resource_key": 28
+    }
+  },
+  {
     "IdentityChanged": {
       "record": {
         "UserCreated": {

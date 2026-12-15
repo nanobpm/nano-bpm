@@ -164,6 +164,11 @@ impl Engine {
     /// acknowledging it — the debug/normal-apply parity contract.
     pub(super) fn finish_drained_command(&mut self, log: &mut Vec<Event>) {
         self.cascade_cancel_children(log, 0);
+        // #3209: a draining deletion whose last instance this command ended
+        // finalizes here, in the same batch (Zeebe `finalizeDeletionIfDraining`).
+        if self.inline_drain_finalize && !self.defer_gate_follow_ons {
+            self.finalize_drained_deletions(log);
+        }
         // The v2 latch (#2037) is recorded BEFORE the owed ack, so the first
         // command applied under a v2 envelope already answers in v2.
         self.emit_message_correlation_ack_v2_activation(log);
@@ -186,6 +191,47 @@ impl Engine {
         self.state.assert_buffered_message_id_index_consistent();
         #[cfg(test)]
         self.state.assert_armed_timer_index_consistent();
+    }
+
+    /// Emits the `ResourceDeleted` of every deletion draining here whose
+    /// definition has no live instance left (#3209): the gather for the
+    /// [`resource_deletion::finalize_step`] kernel, over the resident state.
+    fn finalize_drained_deletions(&mut self, log: &mut Vec<Event>) {
+        // Only a command that ended or moved an instance can drain one.
+        if self.state.draining_resource_deletions.is_empty()
+            || !log.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::ProcessInstanceCompleted { .. }
+                        | Event::ProcessInstanceTerminated { .. }
+                        | Event::ProcessInstanceMigrated { .. }
+                )
+            })
+        {
+            return;
+        }
+        let draining: Vec<(Key, resource_deletion::DrainingDeletion)> = self
+            .state
+            .draining_resource_deletions
+            .iter()
+            .map(|(k, d)| (*k, *d))
+            .collect();
+        for (resource_key, d) in draining {
+            let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
+            let live = self.state.live_instances_of_definition(resource_key);
+            if resource_deletion::finalize_step(tombstoned, true, live)
+                == resource_deletion::FinalizeStep::Finalize
+            {
+                self.emit(
+                    log,
+                    Event::ResourceDeleted {
+                        resource_key,
+                        kind: d.kind,
+                        delete_history: d.delete_history,
+                    },
+                );
+            }
+        }
     }
 
     /// Drops every per-command scratch field on every exit (success, rejection
@@ -670,9 +716,7 @@ impl Engine {
                 }
                 // A definition fenced by an in-flight deletion admits no new
                 // instance on this partition (#2279): retryable.
-                if resource_deletion::creation_fenced(
-                    self.state.deletion_fenced_resources.contains(&resolved_key),
-                ) {
+                if self.state.creation_blocked_by_deletion(&resolved_key) {
                     return Err(EngineError::ResourceDeletionInProgress {
                         resource_key: resolved_key,
                     });
@@ -3145,9 +3189,7 @@ impl Engine {
                                 process_definition_key: p.key,
                             });
                         }
-                        if resource_deletion::creation_fenced(
-                            self.state.deletion_fenced_resources.contains(&p.key),
-                        ) {
+                        if self.state.creation_blocked_by_deletion(&p.key) {
                             return Err(EngineError::ResourceDeletionInProgress {
                                 resource_key: p.key,
                             });
@@ -3174,11 +3216,7 @@ impl Engine {
                 // start would be lost. Refuse the whole evaluation retryably,
                 // before minting anything, exactly as the scoped form does.
                 for (definition_key, definition) in &candidates {
-                    if resource_deletion::creation_fenced(
-                        self.state
-                            .deletion_fenced_resources
-                            .contains(definition_key),
-                    ) && definition.elements.values().any(|e| {
+                    if self.state.creation_blocked_by_deletion(definition_key) && definition.elements.values().any(|e| {
                         e.parent.is_none()
                             && matches!(&e.kind, ElementKind::ConditionalStartEvent { condition }
                                 if conditional_start_holds(condition, &variables))
@@ -3193,11 +3231,7 @@ impl Engine {
                 // second time, so the start loop can never mint on a fenced
                 // definition whatever the condition reads (#2279 review).
                 candidates.retain(|(definition_key, _)| {
-                    !resource_deletion::creation_fenced(
-                        self.state
-                            .deletion_fenced_resources
-                            .contains(definition_key),
-                    )
+                    !self.state.creation_blocked_by_deletion(definition_key)
                 });
                 candidates.sort_by(|a, b| a.1.id.cmp(&b.1.id));
                 for (definition_key, definition) in candidates {
@@ -3727,17 +3761,82 @@ impl Engine {
             } => {
                 // A per-partition copy (#1954): the deletion was decided on the
                 // deployment partition; apply it here at this log position
-                // unless the tombstone is already present.
+                // unless the tombstone is already present. Gather: the
+                // tombstone, a drain already under way and the definition's
+                // live instances resident here (#3209).
                 let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
-                if resource_deletion::distributed_step(tombstoned)
-                    == resource_deletion::DeletionStep::Delete
+                let draining = self
+                    .state
+                    .draining_resource_deletions
+                    .contains_key(&resource_key);
+                let live = if tombstoned
+                    || draining
+                    || kind != resource_deletion::DeletedResourceKind::Process
                 {
+                    0
+                } else {
+                    self.state.live_instances_of_definition(resource_key)
+                };
+                // Decide: the pure kernel.
+                match resource_deletion::distributed_step(tombstoned, draining, kind, live) {
+                    resource_deletion::DeletionStep::Delete => {
+                        self.emit(
+                            &mut log,
+                            Event::ResourceDeleted {
+                                resource_key,
+                                kind,
+                                delete_history,
+                            },
+                        );
+                    }
+                    resource_deletion::DeletionStep::Drain => {
+                        self.emit(
+                            &mut log,
+                            Event::ResourceDeletionDraining {
+                                partition: self.partition_id,
+                                resource_key,
+                                kind,
+                                delete_history,
+                            },
+                        );
+                    }
+                    // Not yet finalized here: the deployment partition's
+                    // outbox keeps the copy owed until it is (#3209).
+                    resource_deletion::DeletionStep::StillDraining => {
+                        return Err(EngineError::ResourceDeletionDraining { resource_key });
+                    }
+                    resource_deletion::DeletionStep::AlreadyDeleted
+                    | resource_deletion::DeletionStep::NotFound => {}
+                }
+            }
+
+            Command::FinalizeResourceDeletion { resource_key } => {
+                // Gather (#3209): the tombstone, the drain and, only while
+                // draining, the live instances of the definition at this log
+                // position (a cold witness is paged in by the storage layer).
+                let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
+                let draining = self
+                    .state
+                    .draining_resource_deletions
+                    .get(&resource_key)
+                    .copied();
+                let live =
+                    if resource_deletion::finalize_consults_live(tombstoned, draining.is_some()) {
+                        self.state.live_instances_of_definition(resource_key)
+                    } else {
+                        0
+                    };
+                // Decide: the pure kernel.
+                if let (resource_deletion::FinalizeStep::Finalize, Some(d)) = (
+                    resource_deletion::finalize_step(tombstoned, draining.is_some(), live),
+                    draining,
+                ) {
                     self.emit(
                         &mut log,
                         Event::ResourceDeleted {
                             resource_key,
-                            kind,
-                            delete_history,
+                            kind: d.kind,
+                            delete_history: d.delete_history,
                         },
                     );
                 }
@@ -3802,15 +3901,9 @@ impl Engine {
                         }
                     }
                 } else {
-                    let live = self.state.live_instances_of_definition(resource_key);
-                    // Decide: the pure kernel.
-                    match resource_deletion::fence_step(tombstoned, held, released, attempt, live) {
-                        resource_deletion::FenceStep::RejectLiveInstances => {
-                            return Err(EngineError::ResourceHasLiveInstances {
-                                resource_key,
-                                live_instances: live,
-                            });
-                        }
+                    // Decide: the pure kernel. Live instances never reject
+                    // the fence (#3209): they drain.
+                    match resource_deletion::fence_step(tombstoned, held, released, attempt) {
                         resource_deletion::FenceStep::Fence => {
                             self.emit(
                                 &mut log,
@@ -3839,18 +3932,21 @@ impl Engine {
                 if !tombstoned && self.state.deployed_resource_kind(resource_key).is_none() {
                     return Err(EngineError::ResourceNotFound { resource_key });
                 }
+                // A deletion already decided and draining here (#3209) opens
+                // no new attempt: it completes once its instances end.
+                if !tombstoned
+                    && self
+                        .state
+                        .draining_resource_deletions
+                        .contains_key(&resource_key)
+                {
+                    return Err(EngineError::ResourceDeletionInProgress { resource_key });
+                }
                 let held = self.state.deletion_fence_held_attempt(resource_key);
                 let released = self.state.deletion_fence_released_attempt(resource_key);
                 let attempt = resource_deletion::next_attempt(held, released);
-                let live = self.state.live_instances_of_definition(resource_key);
                 // Decide: the pure kernel. A fresh attempt is never stale.
-                match resource_deletion::fence_step(tombstoned, held, released, attempt, live) {
-                    resource_deletion::FenceStep::RejectLiveInstances => {
-                        return Err(EngineError::ResourceHasLiveInstances {
-                            resource_key,
-                            live_instances: live,
-                        });
-                    }
+                match resource_deletion::fence_step(tombstoned, held, released, attempt) {
                     resource_deletion::FenceStep::Fence => {
                         self.emit(
                             &mut log,
@@ -3930,6 +4026,14 @@ impl Engine {
                 {
                     return Err(EngineError::ResourceDeletionInProgress { resource_key });
                 }
+                // Already decided and draining here (#3209): not decided twice.
+                if self
+                    .state
+                    .draining_resource_deletions
+                    .contains_key(&resource_key)
+                {
+                    return Err(EngineError::ResourceDeletionInProgress { resource_key });
+                }
                 // Gather: classify the key and count the definition's live
                 // instances resident on this partition.
                 let kind = self.state.deployed_resource_kind(resource_key);
@@ -3940,16 +4044,35 @@ impl Engine {
                     _ => 0,
                 };
                 // Decide: the pure kernel.
-                match (resource_deletion::deletion_step(kind, live), kind) {
-                    (resource_deletion::DeletionStep::Delete, Some(kind)) => {
-                        self.emit(
-                            &mut log,
-                            Event::ResourceDeleted {
-                                resource_key,
-                                kind,
-                                delete_history,
-                            },
-                        );
+                let step = resource_deletion::deletion_step(kind, live);
+                match (step, kind) {
+                    (
+                        resource_deletion::DeletionStep::Delete
+                        | resource_deletion::DeletionStep::Drain,
+                        Some(kind),
+                    ) => {
+                        if step == resource_deletion::DeletionStep::Drain {
+                            // #3209 (Camunda 8.10): accepted while instances
+                            // run; finalized here once the last one ends.
+                            self.emit(
+                                &mut log,
+                                Event::ResourceDeletionDraining {
+                                    partition: self.partition_id,
+                                    resource_key,
+                                    kind,
+                                    delete_history,
+                                },
+                            );
+                        } else {
+                            self.emit(
+                                &mut log,
+                                Event::ResourceDeleted {
+                                    resource_key,
+                                    kind,
+                                    delete_history,
+                                },
+                            );
+                        }
                         // The deletion copies every other partition is owed
                         // are queued with the decision itself (#2447), so a
                         // crash before the fan-out never strands a fence.
@@ -3969,12 +4092,6 @@ impl Engine {
                                 target += 1;
                             }
                         }
-                    }
-                    (resource_deletion::DeletionStep::RejectLiveInstances, _) => {
-                        return Err(EngineError::ResourceHasLiveInstances {
-                            resource_key,
-                            live_instances: live,
-                        });
                     }
                     _ => return Err(EngineError::ResourceNotFound { resource_key }),
                 }
@@ -4238,11 +4355,10 @@ impl Engine {
                 // A migration lands a live instance on the target exactly like a
                 // create does, so a target fenced by an in-flight deletion
                 // refuses it retryably (#2279).
-                if resource_deletion::creation_fenced(
-                    self.state
-                        .deletion_fenced_resources
-                        .contains(&target_process_definition_key),
-                ) {
+                if self
+                    .state
+                    .creation_blocked_by_deletion(&target_process_definition_key)
+                {
                     return Err(EngineError::ResourceDeletionInProgress {
                         resource_key: target_process_definition_key,
                     });
@@ -5100,7 +5216,7 @@ impl Engine {
                             .state
                             .suspended_process_definitions
                             .contains(&target_key),
-                        target_fenced: self.state.deletion_fenced_resources.contains(&target_key),
+                        target_fenced: self.state.creation_blocked_by_deletion(&target_key),
                     },
                 );
                 // A start held back by an in-flight deletion (#2279): reject

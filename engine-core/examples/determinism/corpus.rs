@@ -1427,6 +1427,11 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         through: 1,
         tombstone: false,
     });
+    // #3209: the per-partition finalize of a draining deletion (a no-op
+    // here: nothing drains).
+    g.push(Command::FinalizeResourceDeletion {
+        resource_key: fenced_key,
+    });
 
     // ---- Suspend then cancel (#1863) ---------------------------------------
     // A SUSPENDED root: the legacy cancel (the gate-closed, mixed-version
