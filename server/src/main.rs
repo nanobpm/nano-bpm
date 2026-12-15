@@ -33989,6 +33989,23 @@ impl ServerImpl {
             .map(|(name, _)| name.clone())
             .collect();
 
+        // Camunda parity (#3208): only an expression with a leading `=` is
+        // FEEL; any other value is a static literal that evaluates to its own
+        // text, never parsed (so FEEL-invalid text is a 200, not a 400). A
+        // literal reads no variable, so it carries no secret provenance.
+        if !body.expression.trim_start().starts_with('=') {
+            return Ok(Resp::Status200_ExpressionEvaluatedSuccessfully(
+                models::ExpressionEvaluationResult {
+                    expression: body.expression.clone(),
+                    result: types::Nullable::Present(types::Object(serde_json::Value::String(
+                        body.expression.clone(),
+                    ))),
+                    warnings: Vec::new(),
+                    referenced_secrets: Vec::new(),
+                },
+            ));
+        }
+
         // Ad-hoc evaluation is off the replicated apply path, so it opts into
         // the host clock/entropy explicitly (#1663); the builtins fail closed
         // without an installed environment.
