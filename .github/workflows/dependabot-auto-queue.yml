@@ -90,11 +90,6 @@ permissions:
 jobs:
   queue:
     name: queue green Dependabot PR
-    # Re-running a cancelled required check (#3193) uses the App token; this
-    # grant covers the GITHUB_TOKEN fallback and documents the need.
-    permissions:
-      contents: read
-      actions: write
     if: >-
       github.event_name == 'schedule' ||
       github.event_name == 'push' ||
@@ -171,9 +166,17 @@ jobs:
               # superseded it (#3193): re-run its failed/cancelled jobs ONCE
               # per head, recorded by a marker comment that decide() counts.
               runs=${decision#rerun }
+              # Re-running a cancelled required check (#3193) uses the App
+              # token (no job-level grant: workflow_call callers grant only
+              # contents: read). A refused rerun skips this PR, not the loop.
+              rerun_ok=1
               for run in $runs; do
-                gh run rerun "$run" -R "$REPO" --failed
+                if ! gh run rerun "$run" -R "$REPO" --failed; then
+                  echo "::warning::PR #$pr: gh run rerun $run failed; the next sweep retries"
+                  rerun_ok=0
+                fi
               done
+              [ "$rerun_ok" = 1 ] || continue
               # shellcheck disable=SC2086 # runs is a space-separated id list
               node -e 'import("./scripts/dependabot-auto-queue.mjs").then(m => process.stdout.write(m.rerunComment(process.argv[1], process.argv.slice(2))))' \
                 "$(jq -r .headRefOid pr.json)" $runs > body.md

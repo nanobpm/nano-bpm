@@ -278,7 +278,7 @@ export function decide(pr, requiredChecks, queueBot, { gate } = {}) {
     const reruns = (pr.comments ?? []).filter(
       (c) => byBot(c.author?.login) && String(c.body ?? "").includes(rerunMarkerFor(pr.headRefOid)),
     ).length;
-    if (reruns >= MAX_RERUNS_PER_SHA || runs.length < cancelled.length)
+    if (reruns >= MAX_RERUNS_PER_SHA || cancelled.some((c) => c.run == null))
       return skip(
         `cancelled: ${names}; ${reruns ? `already re-run ${reruns} time(s) for ${pr.headRefOid}` : "not an Actions run"}` +
           ` — re-run it by hand (gh run rerun --failed) or investigate why it was cancelled`,

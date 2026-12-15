@@ -573,5 +573,19 @@ test("#3193: the queue job re-runs the cancelled runs and records the re-run mar
   const wf = readFileSync(new URL("../.github/workflows/dependabot-auto-queue.yml", import.meta.url), "utf8");
   assert.match(wf, /gh run rerun "\$run" -R "\$REPO" --failed/);
   assert.match(wf, /m\.rerunComment\(/);
-  assert.match(wf, /^\s+actions: write$/m);
+  // workflow_call from the sweep grants only contents: read; a job-level
+  // actions: write would fail the called workflow at startup.
+  assert.doesNotMatch(wf, /actions: write/);
+  // A refused rerun skips that PR (no marker), it does not abort the loop.
+  assert.match(wf, /if ! gh run rerun "\$run"/);
+  assert.match(wf, /\[ "\$rerun_ok" = 1 \] \|\| continue/);
+});
+
+test("#3193: several required checks cancelled in the same run are re-run together", () => {
+  const pr = green();
+  pr.statusCheckRollup[0] = ci(required[0].name, "CANCELLED", 7);
+  pr.statusCheckRollup[1] = ci(required[1].name, "CANCELLED", 7);
+  const d = decide(pr, required, BOT);
+  assert.equal(d.queue, false);
+  assert.deepEqual(d.rerun, [7n]);
 });
