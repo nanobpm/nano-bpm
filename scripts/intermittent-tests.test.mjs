@@ -1882,14 +1882,11 @@ test("classify: PR 2887's app change ties the agent-session-scrubber spec, not i
   // spec was never intermittent. Replays that PR's changed files, with the
   // real console Playwright config read through the parser.
   const repoFiles = ["console/package.json", "console/playwright.config.ts", "console/e2e/agent-session-scrubber.spec.ts", "process-explorer/package.json"];
-  const read = (p) =>
-    p === "console/package.json"
-      ? JSON.stringify({ dependencies: { "@nanobpm/process-explorer": "file:../process-explorer" } })
-      : p === "console/playwright.config.ts"
-        ? readFileSync(new URL("../console/playwright.config.ts", import.meta.url), "utf8")
-        : null;
+  // The checked-in config AND manifest (not stubs), so an edit to either
+  // that drops the process-explorer tie fails here (#2892).
+  const read = (p) => (p === "console/package.json" || p === "console/playwright.config.ts" ? readFileSync(join(root, p), "utf8") : null);
   const subjectDirs = e2eSubjectDirs("console/e2e/agent-session-scrubber.spec.ts", repoFiles, read);
-  assert.deepEqual(subjectDirs, ["console", "process-explorer"]);
+  assert.ok(subjectDirs.includes("console") && subjectDirs.includes("process-explorer"), String(subjectDirs));
   const changed = ["console/e2e/fixtures.ts", "console/src/lib/explorerSource.ts", "process-explorer/src/Explorer.tsx", "process-explorer/src/dataSource.tsx", "server/src/resource_deletion_tests.rs"];
   for (const name of [
     "badge opens the session; the playhead steps through the turn log",
