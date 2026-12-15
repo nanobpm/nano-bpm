@@ -14,8 +14,9 @@
 #    per-head-SHA marker in the comment prevents double-queueing. The queue
 #    still rebases the PR on `main` and the `merge_protections` gate applies.
 #
-#    The same job also runs hourly (schedule / workflow_dispatch) over every
-#    open Dependabot PR, so a PR whose evaluation skipped is retried (#3089).
+#    The same job also runs hourly (dependabot-auto-queue-sweep.yml calls this
+#    workflow) and on workflow_dispatch over every open Dependabot PR, so a PR
+#    whose evaluation skipped is retried (#3089, #3179).
 #
 # 2. `rerun-ci` (after the secret-free "Dependabot push" workflow): CI runs on
 #    pull_request only for
@@ -70,10 +71,14 @@ on:
   # Sweep (#3089): a workflow_run completion is the only other trigger, so a
   # PR whose last evaluation skipped (mergeable=UNKNOWN after the bounded
   # poll, a missed trigger, a superseded cancelled run) was never looked at
-  # again. Hourly, the same `queue` job and the same decide() run over every
-  # open Dependabot PR into main.
-  schedule:
-    - cron: "17 * * * *"
+  # again. Hourly, dependabot-auto-queue-sweep.yml calls this workflow, so the
+  # same `queue` job and the same decide() run over every open Dependabot PR
+  # into main. The cron lives there, not here: declared on this busy
+  # workflow_run workflow, GitHub never fired it (#3179), while every
+  # scheduled workflow without workflow_run ran.
+  # scripts/schedule-liveness.test.mjs keeps workflow_run off every
+  # scheduled workflow.
+  workflow_call:
   workflow_dispatch:
 
 permissions:

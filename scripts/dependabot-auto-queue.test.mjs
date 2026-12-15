@@ -271,7 +271,13 @@ test("an older green run does not supersede a newer cancelled run", () => {
 // open Dependabot PR — shared, not a second implementation.
 test("the queue job also sweeps open Dependabot PRs on a schedule", () => {
   const wf = readFileSync(new URL("../.github/workflows/dependabot-auto-queue.yml", import.meta.url), "utf8");
-  assert.match(wf, /^ {2}schedule:\s*\n\s*- cron: "[^"]+"/m);
+  // #3179: the cron lives in a schedule-only caller; this workflow is called.
+  const sweep = readFileSync(new URL("../.github/workflows/dependabot-auto-queue-sweep.yml", import.meta.url), "utf8");
+  assert.match(sweep, /^ {2}schedule:\s*\n\s*- cron: "[^"]+"/m);
+  assert.match(sweep, /uses: \.\/\.github\/workflows\/dependabot-auto-queue\.yml/);
+  assert.match(sweep, /secrets: inherit/);
+  assert.match(wf, /^ {2}workflow_call:/m);
+  assert.doesNotMatch(wf, /^ {2}schedule:/m);
   const job = wf.slice(wf.indexOf("\n  queue:"), wf.indexOf("\n  rerun-ci:"));
   const guard = job.slice(job.indexOf("if:"), job.indexOf("runs-on:"));
   assert.match(guard, /github\.event_name == 'schedule'/);

@@ -1,0 +1,26 @@
+# Hourly Dependabot auto-queue sweep (#3089, #3179).
+#
+# Calls dependabot-auto-queue.yml, whose `queue` job (one implementation,
+# one decide()) then evaluates every open Dependabot PR into main. Inside a
+# called workflow `github.event_name` is the caller's (`schedule`), which
+# selects the sweep branch of that job and skips `rerun-ci`.
+#
+# The cron lives in this workflow (schedule + workflow_dispatch only) because, declared on
+# dependabot-auto-queue.yml next to its busy `workflow_run` trigger, GitHub
+# never fired it (#3179). scripts/schedule-liveness.mjs (run daily by
+# workflow-startup-guard.yml) fails when any scheduled workflow stops firing.
+
+name: Dependabot auto-queue sweep
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    uses: ./.github/workflows/dependabot-auto-queue.yml
+    secrets: inherit
