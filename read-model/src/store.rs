@@ -2404,6 +2404,15 @@ fn rebuild_schema_preserving_retractions(
             } else {
                 Vec::new()
             };
+        // #3206 review: a definition whose deletion is not projected yet still
+        // sits in `process_definitions`, but the engine state the reseed seeds
+        // from no longer has it. Keep the XML of every definition an instance
+        // here references, so its retained history still resolves flow ids.
+        let referenced_xml = if keep == RebuildKeep::ReseedState {
+            referenced_definition_xml(conn)?
+        } else {
+            Vec::new()
+        };
         if keep == RebuildKeep::ReseedState {
             stash_opening_business_ids(conn)?;
         }
@@ -2418,7 +2427,7 @@ fn rebuild_schema_preserving_retractions(
             )?;
         }
         stamp_instance_history_deletion_coverage(conn, coverage_from)?;
-        for (key, xml) in &retained_xml {
+        for (key, xml) in retained_xml.iter().chain(&referenced_xml) {
             conn.execute(
                 "INSERT OR IGNORE INTO retained_definition_xml (key, xml) VALUES (?1, ?2)",
                 params![key, xml],
@@ -2454,6 +2463,22 @@ fn rebuild_schema_preserving_retractions(
 /// can carry it.
 fn retained_definition_xml(conn: &Connection) -> rusqlite::Result<Vec<(i64, String)>> {
     let mut stmt = conn.prepare("SELECT key, xml FROM retained_definition_xml")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.collect()
+}
+
+/// The XML of every process definition an instance on `conn` references
+/// (#3206 review), read so a reseed keeps it even when the definition's
+/// deletion was never projected. Empty on a database without those tables.
+fn referenced_definition_xml(conn: &Connection) -> rusqlite::Result<Vec<(i64, String)>> {
+    if !table_exists(conn, "process_definitions")? || !table_exists(conn, "process_instances")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT d.key, d.xml FROM process_definitions d \
+         WHERE EXISTS (SELECT 1 FROM process_instances i \
+                       WHERE i.process_definition_key = CAST(d.key AS TEXT))",
+    )?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
     rows.collect()
 }
@@ -5439,6 +5464,41 @@ impl ReadStore {
         }
         delete_history_from_archive(&conn, self.archive_path.as_deref(), &deleted)?;
         drain_archive_retractions(&conn, self.archive_path.as_deref())
+    }
+
+    /// Projects the `SequenceFlowTaken` events of a below-floor recovery's
+    /// surviving journal tail (#3206 review). The reseed plants the cursor
+    /// past that tail without exporting it, and the engine state it seeds
+    /// from carries no traversal history, so this is the only place those
+    /// flows reach the read model. Run it before the tail's history
+    /// deletions are retracted, so a deleted instance's flows go with it.
+    /// Idempotent: a flow row is a distinct `(instance, source, target)`.
+    pub fn restore_surviving_sequence_flows<'a>(
+        &self,
+        events: impl IntoIterator<Item = &'a Event>,
+    ) -> rusqlite::Result<()> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let body = (|| -> rusqlite::Result<()> {
+            for event in events {
+                if let Event::SequenceFlowTaken {
+                    instance_key,
+                    from,
+                    to,
+                } = event
+                {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO sequence_flows_taken \
+                         (instance_key, source_element_id, target_element_id) \
+                         VALUES (?1, ?2, ?3)",
+                        params![*instance_key as i64, from, to],
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        commit_or_rollback(&conn, body)
     }
 
     /// Replays the durable terminal-audit archive (issue #831) into this shard,
@@ -10490,12 +10550,13 @@ fn project_resource_deleted(
     match kind {
         K::Process => {
             // #3206 review: retained history (`deleteHistory: false`) still
-            // needs the XML to resolve its taken flows to flow ids.
+            // needs the XML to resolve its taken flows to flow ids. Kept
+            // unconditionally: an instance retention already pruned into the
+            // terminal archive is not visible here, yet a below-floor
+            // recovery restores it with its flows.
             tx.cexecute(
                 "INSERT OR IGNORE INTO retained_definition_xml (key, xml) \
-                 SELECT key, xml FROM process_definitions WHERE key = ?1 \
-                 AND EXISTS (SELECT 1 FROM process_instances \
-                             WHERE process_definition_key = CAST(?1 AS TEXT))",
+                 SELECT key, xml FROM process_definitions WHERE key = ?1",
                 params![key],
             )?;
             tx.cexecute(
@@ -14747,8 +14808,9 @@ mod definition_xml_tests {
 
     /// #3206 review: deleting a definition while keeping its instance
     /// history (`deleteHistory: false`) keeps its XML for resolving that
-    /// history's taken flows, also across a reseed; a definition with no
-    /// instances on this shard keeps nothing.
+    /// history's taken flows, also across a reseed. A definition with no live
+    /// instance keeps it too: retention may have pruned its instances into
+    /// the terminal archive, which a below-floor recovery restores.
     #[test]
     fn deleted_definition_xml_is_retained_for_retained_history() {
         use nanobpmn_engine_core::DeletedResourceKind as K;
@@ -14781,9 +14843,62 @@ mod definition_xml_tests {
             .unwrap();
         assert_eq!(store.process_definition_xml(42), None);
         assert_eq!(store.history_definition_xml(42).as_deref(), Some("<x42/>"));
-        assert_eq!(store.history_definition_xml(43), None);
+        assert_eq!(store.history_definition_xml(43).as_deref(), Some("<x43/>"));
         store.reset_for_reseed().unwrap();
         assert_eq!(store.history_definition_xml(42).as_deref(), Some("<x42/>"));
+        assert_eq!(store.history_definition_xml(43).as_deref(), Some("<x43/>"));
+    }
+
+    /// #3206 review: a reseed whose engine state no longer has a definition
+    /// (its deletion is in the unprojected tail) keeps the XML of every
+    /// definition an instance references; an unreferenced one is not copied.
+    #[test]
+    fn reseed_keeps_xml_of_referenced_definitions() {
+        let store = ReadStore::open(None).unwrap();
+        let created = Event::ProcessInstanceCreated {
+            instance_key: 5,
+            process_id: "p".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 42,
+            version: 1,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        store
+            .export(&[
+                &deployed_event(42, "<x42/>"),
+                &deployed_event_versioned("q", 43, 1, "<x43/>"),
+                &created,
+            ])
+            .unwrap();
+        store.reset_for_reseed().unwrap();
+        assert_eq!(store.history_definition_xml(42).as_deref(), Some("<x42/>"));
+        assert_eq!(store.history_definition_xml(43), None);
+    }
+
+    /// #3206 review: a below-floor recovery projects the surviving tail's
+    /// taken flows (the engine state carries none); re-running it adds
+    /// nothing. The tail's history deletions are retracted after it.
+    #[test]
+    fn surviving_sequence_flows_are_restored_idempotently() {
+        let store = ReadStore::open(None).unwrap();
+        let flow = |instance_key| Event::SequenceFlowTaken {
+            instance_key,
+            from: "start".to_string(),
+            to: "end".to_string(),
+        };
+        let (a, b) = (flow(1), flow(2));
+        store.reset_for_reseed().unwrap();
+        store.restore_surviving_sequence_flows([&a, &b]).unwrap();
+        store.restore_surviving_sequence_flows([&a]).unwrap();
+        assert_eq!(
+            store.sequence_flows_taken(1),
+            vec![("start".to_string(), "end".to_string())]
+        );
+        assert_eq!(store.sequence_flows_taken(2).len(), 1);
     }
 
     /// #2278: every deploy-record kind (`Event::is_deployment`) that arrives
