@@ -69,6 +69,7 @@ mod step_guard;
 pub(crate) mod stranded_completion;
 mod stranded_repair;
 mod stranded_watch;
+pub use stranded_watch::STRANDED_AUDIT_BUDGET;
 pub(crate) mod timer_cycle;
 mod timers_catch;
 #[cfg(any(test, kani))]

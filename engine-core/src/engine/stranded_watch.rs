@@ -45,10 +45,38 @@ pub(super) struct StrandedWatch {
 
 impl StrandedWatch {
     /// Marks `key` for re-classification at the next sweep.
-    pub(super) fn touch(&mut self, key: Key) {
-        if self.primed {
-            self.dirty.insert(key);
+    ///
+    /// The marks must stay bounded even when no sweep ever drains them (a
+    /// follower, or a former leader after demotion, keeps applying events but
+    /// never sweeps): once `dirty` outgrows the resident set by
+    /// [`STRANDED_AUDIT_BUDGET`], the non-resident marks are pruned. Pruning
+    /// halves the set back under residency, so the amortized cost per touch
+    /// stays O(log n) and memory is bounded by residency, never by history.
+    pub(super) fn touch<V>(&mut self, key: Key, resident: &std::collections::BTreeMap<Key, V>) {
+        if !self.primed {
+            return;
         }
+        self.dirty.insert(key);
+        let bound = resident
+            .len()
+            .saturating_mul(2)
+            .saturating_add(STRANDED_AUDIT_BUDGET);
+        if self.dirty.len() > bound {
+            self.dirty.retain(|k| resident.contains_key(k));
+            self.suspects.retain(|k| resident.contains_key(k));
+        }
+    }
+
+    /// Drops every mark for `key` (called by the removal paths: eviction,
+    /// cold spill), so a removed instance holds no index memory.
+    pub(super) fn forget(&mut self, key: Key) {
+        self.dirty.remove(&key);
+        self.suspects.remove(&key);
+    }
+
+    /// Number of pending dirty marks — a probe for the leak tests.
+    pub(super) fn dirty_len(&self) -> usize {
+        self.dirty.len()
     }
 }
 
@@ -152,6 +180,12 @@ impl Engine {
     #[doc(hidden)]
     pub fn stranded_last_classified(&self) -> usize {
         self.stranded_watch.last_classified
+    }
+
+    /// Number of pending dirty marks — a probe for the leak tests.
+    #[doc(hidden)]
+    pub fn stranded_dirty_count(&self) -> usize {
+        self.stranded_watch.dirty_len()
     }
 
     /// Size of the current suspect set — a probe for the leak tests.

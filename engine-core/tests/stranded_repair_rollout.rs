@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nanobpmn_engine_core::{
     Command, Engine, Event, InstanceSnapshot, Key, ProcessBuilder, ProcessDefinition,
-    ProcessInstanceState, Value,
+    ProcessInstanceState, Value, STRANDED_AUDIT_BUDGET,
 };
 
 fn child_model() -> ProcessDefinition {
@@ -99,8 +99,41 @@ struct History {
 /// completion's events only up to `cut`. The parent already holds a
 /// `result` the child's output overwrites, so the release REPLACES output.
 fn history(cut: Cut, propagate_child_output: bool) -> History {
+    history_with_backlog(cut, propagate_child_output, 0)
+}
+
+/// A healthy, untouched instance parked on a service task (backlog filler).
+fn backlog_model() -> ProcessDefinition {
+    ProcessBuilder::new("bk")
+        .start_event("s")
+        .service_task("t", "bk-work")
+        .end_event("e")
+        .connect("s", "t")
+        .connect("t", "e")
+        .build()
+        .unwrap()
+}
+
+/// [`history`], preceded by `backlog` healthy instances whose keys all sort
+/// BEFORE the parent/child pair, so a rotating audit window starting after
+/// the backlog's first [`STRANDED_AUDIT_BUDGET`] keys cannot see the pair.
+fn history_with_backlog(cut: Cut, propagate_child_output: bool, backlog: usize) -> History {
     let mut engine = Engine::new();
     let mut events = Vec::new();
+    if backlog > 0 {
+        events.extend(
+            engine
+                .apply_command(Command::DeployProcess(backlog_model()))
+                .unwrap(),
+        );
+        for _ in 0..backlog {
+            events.extend(
+                engine
+                    .apply_command(Command::create_instance("bk"))
+                    .unwrap(),
+            );
+        }
+    }
     events.extend(
         engine
             .apply_command(Command::DeployProcess(child_model()))
@@ -1177,4 +1210,129 @@ fn removed_instances_leave_the_suspect_set() {
         assert_eq!(engine.stranded_suspect_count(), suspects.len(), "{cut:?}");
         assert!(!suspects.contains(&h.child), "{cut:?}");
     }
+}
+
+/// Backlog size for the isolation tests: enough that, after the startup
+/// sweep, the next audit window (backlog keys `BUDGET..2*BUDGET`) cannot
+/// reach the parent/child pair, whose keys sort after the whole backlog.
+const ISOLATING_BACKLOG: usize = 2 * STRANDED_AUDIT_BUDGET + 8;
+
+/// Where the job completion (the stranding tail) starts in `h.events`.
+fn tail_start(h: &History) -> usize {
+    h.events
+        .iter()
+        .position(
+            |e| matches!(e, Event::JobCompleted { instance_key, .. } if *instance_key == h.child),
+        )
+        .unwrap()
+}
+
+/// #3216 review: replayed transitions alone must surface a stranded
+/// instance — the pair sits outside the audit window of the sweep that runs
+/// after the stranding tail, so only the replay dirty marks can find it.
+#[test]
+fn replayed_transitions_surface_strands_outside_the_audit_window() {
+    for (cut, propagate) in CUTS {
+        let h = history_with_backlog(cut, propagate, ISOLATING_BACKLOG);
+        let split = tail_start(&h);
+        let mut engine = Engine::new();
+        engine.apply_replayed_events(h.events[..split].to_vec());
+        // Startup sweep (full) + one sweep: the cursor now points past the
+        // backlog's first page.
+        engine.stranded_suspects();
+        engine.stranded_suspects();
+        engine.apply_replayed_events(h.events[split..].to_vec());
+        let suspects = engine.stranded_suspects();
+        assert!(
+            engine.stranded_last_classified() < ISOLATING_BACKLOG,
+            "{cut:?}: the sweep must be incremental, not a full pass"
+        );
+        assert!(suspects.contains(&h.child), "{cut:?}: {suspects:?}");
+        let indexed = engine.stranded_completion_command_indexed();
+        assert!(indexed.is_some(), "{cut:?}");
+        assert_eq!(indexed, engine.stranded_completion_command(), "{cut:?}");
+    }
+}
+
+/// #3216 review: runtime-emitted transitions mark dirty too. The healthy
+/// run completes the child at runtime after priming; the completed child is
+/// a suspect, outside the audit window, so only the runtime mark finds it.
+#[test]
+fn runtime_transitions_mark_instances_outside_the_audit_window() {
+    let h = history_with_backlog(Cut::None, true, ISOLATING_BACKLOG);
+    let split = tail_start(&h);
+    let mut engine = Engine::new();
+    engine.apply_replayed_events(h.events[..split].to_vec());
+    engine.stranded_suspects();
+    engine.stranded_suspects();
+    let job = h.events[split..]
+        .iter()
+        .find_map(|e| match e {
+            Event::JobCompleted { job_key, .. } => Some(*job_key),
+            _ => None,
+        })
+        .unwrap();
+    engine
+        .apply_command(Command::complete_job_with(
+            job,
+            BTreeMap::from([("result".to_string(), Value::Int(42))]),
+        ))
+        .unwrap();
+    let suspects = engine.stranded_suspects();
+    assert!(engine.stranded_last_classified() < ISOLATING_BACKLOG);
+    assert!(suspects.contains(&h.child), "{suspects:?}");
+    // Healthy: the parent was released, so nothing is repaired.
+    assert_eq!(engine.stranded_completion_command_indexed(), None);
+    assert_eq!(engine.stranded_completion_command(), None);
+}
+
+/// #3216 review: a stranded child lifted out of residency BEFORE priming
+/// and paged back in outside the next audit window is found only through the
+/// rehydration dirty mark.
+#[test]
+fn rehydrated_strands_outside_the_audit_window_are_found() {
+    let h = history_with_backlog(Cut::ChildOnEndEvent, true, ISOLATING_BACKLOG);
+    let mut engine = replica(&h);
+    let expected = engine.stranded_completion_command();
+    assert!(expected.is_some());
+    let snapshot = engine.snapshot_instance_unpinned(h.child).unwrap();
+    assert!(engine.instance(h.child).is_none(), "child left residency");
+    engine.stranded_suspects();
+    engine.stranded_suspects();
+    engine.rehydrate_instance(snapshot);
+    let suspects = engine.stranded_suspects();
+    assert!(engine.stranded_last_classified() < ISOLATING_BACKLOG);
+    assert!(suspects.contains(&h.child), "{suspects:?}");
+    assert_eq!(engine.stranded_completion_command_indexed(), expected);
+}
+
+/// #3216 review: a replica that applies events but never sweeps (a
+/// follower, or a demoted leader) must not accumulate dirty marks for
+/// instances that have left residency.
+#[test]
+fn dirty_marks_stay_bounded_without_sweeps() {
+    let h = history(Cut::None, true);
+    let mut engine = replica(&h);
+    engine.stranded_suspects(); // primed, as a leader would be
+    engine
+        .apply_command(Command::DeployProcess(backlog_model()))
+        .unwrap();
+    for _ in 0..(4 * STRANDED_AUDIT_BUDGET) {
+        let created = engine
+            .apply_command(Command::create_instance("bk"))
+            .unwrap();
+        let key = created
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+                _ => None,
+            })
+            .unwrap();
+        assert!(engine.snapshot_instance_unpinned(key).is_some());
+    }
+    assert!(
+        engine.stranded_dirty_count() <= STRANDED_AUDIT_BUDGET,
+        "dirty marks leaked: {}",
+        engine.stranded_dirty_count()
+    );
 }

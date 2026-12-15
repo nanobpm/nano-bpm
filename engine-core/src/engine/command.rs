@@ -7327,7 +7327,8 @@ impl Engine {
             self.refresh_spill_index();
         }
         if let Some(instance_key) = event.instance_key() {
-            self.stranded_watch.touch(instance_key);
+            self.stranded_watch
+                .touch(instance_key, &self.state.instances);
         }
         log.push(event);
         if let Some(instance_key) = ended {

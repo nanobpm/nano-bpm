@@ -316,7 +316,8 @@ impl Engine {
             self.spill_index
                 .note_event(&event, self.state.instances.len());
             if let Some(instance_key) = event.instance_key() {
-                self.stranded_watch.touch(instance_key);
+                self.stranded_watch
+                    .touch(instance_key, &self.state.instances);
             }
         }
     }
@@ -608,6 +609,9 @@ impl Engine {
                 self.dirty_vars.remove(key);
                 self.forgotten_vars.insert(*key);
             }
+        }
+        for key in &closed {
+            self.stranded_watch.forget(*key);
         }
         self.state.purge_instance_tree(&closed);
         for key in &closed {
@@ -1328,6 +1332,7 @@ impl Engine {
         let incidents = drain_owned(&mut self.state.incidents, key);
 
         let instance = self.state.remove_instance(key)?;
+        self.stranded_watch.forget(key);
         Some(state::InstanceSnapshot {
             instance,
             jobs,
@@ -1360,7 +1365,7 @@ impl Engine {
         }
         let key = snapshot.instance.key;
         state::restore_instance_snapshot(&mut self.state, snapshot);
-        self.stranded_watch.touch(key);
+        self.stranded_watch.touch(key, &self.state.instances);
     }
 
     /// Streaming/sidecar snapshot support (#1337): lifts **every** instance —
