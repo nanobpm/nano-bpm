@@ -3,6 +3,7 @@
 //! every timer ever created. Fired and cancelled timers are retained in
 //! `State::timers`, so the scan grew with the whole history.
 use super::*;
+use crate::state::{State, Timer, TimerKind, TimerState};
 
 const INSTANCES: u64 = 200;
 
@@ -43,11 +44,14 @@ fn due_precheck_tracks_only_armed_timers() {
     assert!(!engine.state().has_due_armed_timer(earliest - 1));
     assert!(engine.state().has_due_armed_timer(earliest));
 
-    let restored = Engine::from_snapshot(engine.snapshot());
-    assert_eq!(
-        restored.state().armed_timers_by_due,
-        engine.state().armed_timers_by_due
-    );
+    #[cfg(feature = "serde")]
+    {
+        let restored = Engine::from_snapshot(engine.snapshot());
+        assert_eq!(
+            restored.state().armed_timers_by_due,
+            engine.state().armed_timers_by_due
+        );
+    }
 
     engine.trigger_timers(10_000);
     assert!(engine.state().armed_timers_by_due.is_empty());
@@ -55,4 +59,44 @@ fn due_precheck_tracks_only_armed_timers() {
     // Every timer is still retained (fired or cancelled): the history the
     // old precheck scanned on every tick.
     assert_eq!(engine.state().timers.len() as u64, INSTANCES);
+}
+
+fn armed(key: Key, due_at: u64, state: TimerState) -> Timer {
+    Timer {
+        key,
+        instance_key: 1,
+        element_instance_key: 1,
+        element_id: "wait".to_string(),
+        due_at,
+        state,
+        kind: TimerKind::IntermediateCatch,
+        repetitions: None,
+    }
+}
+
+/// Overwriting an armed timer with a disarmed one (triggered or cancelled)
+/// must drop its index entry.
+#[test]
+fn insert_timer_over_armed_with_disarmed_deindexes() {
+    for disarmed in [TimerState::Triggered, TimerState::Canceled] {
+        let mut state = State::default();
+        state.insert_timer(armed(7, 1_000, TimerState::Created));
+        state.insert_timer(armed(7, 1_000, disarmed));
+        assert!(state.armed_timers_by_due.is_empty());
+        assert!(!state.has_due_armed_timer(u64::MAX));
+        state.assert_armed_timer_index_consistent();
+    }
+}
+
+/// Overwriting an armed timer with a different deadline must move the entry.
+#[test]
+fn insert_timer_over_armed_with_new_deadline_moves_entry() {
+    let mut state = State::default();
+    state.insert_timer(armed(7, 1_000, TimerState::Created));
+    state.insert_timer(armed(7, 9_000, TimerState::Created));
+    assert!(!state.has_due_armed_timer(1_000));
+    assert!(state.has_due_armed_timer(9_000));
+    state.insert_timer(armed(7, 9_000, TimerState::Created));
+    assert_eq!(state.armed_timers_by_due.len(), 1);
+    state.assert_armed_timer_index_consistent();
 }

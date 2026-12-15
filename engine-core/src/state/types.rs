@@ -4575,6 +4575,25 @@ impl State {
         }
     }
 
+    /// Inserts `timer` into [`State::timers`], keeping
+    /// [`State::armed_timers_by_due`] in step: a replaced timer's entry is
+    /// removed before the new one is indexed, so overwriting a key never
+    /// leaves a stale deadline behind (#3223 review).
+    pub(crate) fn insert_timer(&mut self, timer: Timer) {
+        self.index_timer(&timer);
+        if let Some(previous) = self.timers.insert(timer.key, timer) {
+            let replaced = (previous.due_at, previous.key);
+            let current = self
+                .timers
+                .get(&previous.key)
+                .filter(|t| t.state == TimerState::Created)
+                .map(|t| (t.due_at, t.key));
+            if current != Some(replaced) {
+                self.armed_timers_by_due.remove(&replaced);
+            }
+        }
+    }
+
     /// Removes `timer` from [`State::armed_timers_by_due`].
     pub(crate) fn deindex_timer(&mut self, timer: &Timer) {
         self.armed_timers_by_due.remove(&(timer.due_at, timer.key));
@@ -5741,8 +5760,7 @@ pub fn restore_instance_snapshot(state: &mut State, snapshot: InstanceSnapshot) 
         resync_job_index(state, job_key);
     }
     for timer in timers {
-        state.index_timer(&timer);
-        state.timers.insert(timer.key, timer);
+        state.insert_timer(timer);
     }
     for sub in message_subscriptions {
         state.message_subscriptions.insert(sub.key, sub);
