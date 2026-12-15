@@ -17436,15 +17436,21 @@ impl ServerImpl {
     /// Every open wait state in the read model whose type `wants` accepts —
     /// the single collector behind `searchElementInstanceWaitStates` and
     /// `getProcessInstanceWaitStateStatistics` (#3206). It scans every job,
-    /// subscription, user task and timer across all instances; callers that
-    /// need one instance filter the result (see that endpoint's note).
+    /// subscription, user task and timer across all instances, or — with
+    /// `instance` set — only that process instance's rows, read through the
+    /// `instance_key` indexes so a per-instance poll never loads the retained
+    /// history of every other instance.
     fn collect_wait_states(
         &self,
         wants: &dyn Fn(models::WaitStateTypeEnum) -> bool,
+        instance: Option<u64>,
     ) -> Vec<WaitState> {
         // `elementType` and `tenantId` are resolved from the element-instance
         // read model (the jobs/subscriptions rows do not carry them).
-        let element_instances = self.store.element_instances();
+        let element_instances = match instance {
+            Some(k) => self.store.element_instances_of_instance(k),
+            None => self.store.element_instances(),
+        };
         let ei_by_key: std::collections::HashMap<u64, &readstore::ElementInstanceRow> =
             element_instances
                 .iter()
@@ -17474,7 +17480,10 @@ impl ServerImpl {
         // JOB wait states: an element instance parked on an activatable/locked
         // job (`Created`/`Activated`). Failed/terminal jobs are not wait states.
         let jobs = if wants(models::WaitStateTypeEnum::Job) {
-            self.store.jobs()
+            match instance {
+                Some(k) => self.store.jobs_of_instance(k),
+                None => self.store.jobs(),
+            }
         } else {
             Vec::new()
         };
@@ -17514,7 +17523,10 @@ impl ServerImpl {
         // subscription. Correlation key is null for start events (never tracked
         // here) so an empty stored key projects as null.
         let message_subscriptions = if wants(models::WaitStateTypeEnum::Message) {
-            self.store.message_subscriptions()
+            match instance {
+                Some(k) => self.store.message_subscriptions_of_instance(k),
+                None => self.store.message_subscriptions(),
+            }
         } else {
             Vec::new()
         };
@@ -17554,7 +17566,10 @@ impl ServerImpl {
         // `elementId`/`elementType: USER_TASK`, plus `taskKey` (and `dueDate` when
         // the task declared one).
         let user_tasks = if wants(models::WaitStateTypeEnum::UserTask) {
-            self.store.user_tasks()
+            match instance {
+                Some(k) => self.store.user_tasks_of_instance(k),
+                None => self.store.user_tasks(),
+            }
         } else {
             Vec::new()
         };
@@ -17595,7 +17610,10 @@ impl ServerImpl {
             || wants(models::WaitStateTypeEnum::Signal)
             || wants(models::WaitStateTypeEnum::Condition)
         {
-            self.store.event_waits()
+            match instance {
+                Some(k) => self.store.event_waits_of_instance(k),
+                None => self.store.event_waits(),
+            }
         } else {
             Vec::new()
         };
@@ -17649,11 +17667,9 @@ impl ServerImpl {
                 ),
             )));
         };
-        // Cost note: `collect_wait_states` scans all open waits (O(all
-        // waits)) and this filters to one instance. The read model has no
-        // per-instance wait index yet; per-instance polling of this endpoint
-        // pays that full scan each request.
-        let states = self.collect_wait_states(&|_| true);
+        // Scoped to this instance through the `instance_key` indexes; the
+        // filter below is a belt-and-braces guard on the scoped read.
+        let states = self.collect_wait_states(&|_| true, Some(key));
         let items = wait_state_statistics(
             states
                 .iter()
@@ -17693,7 +17709,8 @@ impl ServerImpl {
             .process_definition_key
             .parse::<u64>()
             .ok()
-            .and_then(|k| self.store.process_definition_xml(k))
+            // A deleted definition whose history was kept still resolves.
+            .and_then(|k| self.store.history_definition_xml(k))
             .unwrap_or_default();
         let root =
             readstore::RootResolver::new(|k| self.store.process_instance(k)).root_of_row(&instance);
@@ -17754,7 +17771,7 @@ impl ServerImpl {
             filter.is_none_or(|f| query::match_wait_state_type(&f.wait_state_type, &t.to_string()))
         };
 
-        let states = self.collect_wait_states(&wants);
+        let states = self.collect_wait_states(&wants, None);
 
         // One memoised root resolver for both the filter and projection passes,
         // so a wait state's root chain is walked once even though the two passes

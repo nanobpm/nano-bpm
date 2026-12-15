@@ -166,7 +166,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -6975751825007997705;
+const SCHEMA_FINGERPRINT: i64 = -3141912574679218170;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -449,6 +449,14 @@ CREATE TABLE decision_requirements_versions (
 -- the engine's `state.deleted_resources`. Survives every schema rebuild.
 CREATE TABLE deleted_resources (
     resource_key INTEGER PRIMARY KEY
+);
+-- XML of a deleted process definition whose instance history was retained
+-- (#3206 review): `getProcessInstanceSequenceFlows` resolves a retained
+-- instance's taken flows to flow ids from it. Written only when this shard
+-- still holds instances of the definition; carried across a reseed.
+CREATE TABLE retained_definition_xml (
+    key INTEGER PRIMARY KEY,
+    xml TEXT NOT NULL
 );
 -- Instance-history deletion tombstones (#1783): every instance key a
 -- ProcessInstanceHistoryDeleted removed (the root and each resolved
@@ -2380,6 +2388,22 @@ fn rebuild_schema_preserving_retractions(
         if keep_audit {
             audit::stash_audit(conn, keep == RebuildKeep::ReseedState)?;
         }
+        // #3206 review: taken-flow history is an immutable fact the engine
+        // snapshot does not carry, so a reseed keeps it for every instance —
+        // a still-running one is not in the terminal archive. A journal
+        // replay re-derives it, so only the reseed carries it.
+        let flows =
+            if keep == RebuildKeep::ReseedState && table_exists(conn, "sequence_flows_taken")? {
+                taken_sequence_flows(conn)?
+            } else {
+                Vec::new()
+            };
+        let retained_xml =
+            if keep == RebuildKeep::ReseedState && table_exists(conn, "retained_definition_xml")? {
+                retained_definition_xml(conn)?
+            } else {
+                Vec::new()
+            };
         if keep == RebuildKeep::ReseedState {
             stash_opening_business_ids(conn)?;
         }
@@ -2394,6 +2418,19 @@ fn rebuild_schema_preserving_retractions(
             )?;
         }
         stamp_instance_history_deletion_coverage(conn, coverage_from)?;
+        for (key, xml) in &retained_xml {
+            conn.execute(
+                "INSERT OR IGNORE INTO retained_definition_xml (key, xml) VALUES (?1, ?2)",
+                params![key, xml],
+            )?;
+        }
+        for (instance_key, source, target) in &flows {
+            conn.execute(
+                "INSERT OR IGNORE INTO sequence_flows_taken \
+                 (instance_key, source_element_id, target_element_id) VALUES (?1, ?2, ?3)",
+                params![instance_key, source, target],
+            )?;
+        }
         for key in &tombstones {
             conn.execute(
                 "INSERT OR IGNORE INTO deleted_resources (resource_key) VALUES (?1)",
@@ -2411,6 +2448,33 @@ fn rebuild_schema_preserving_retractions(
         enqueue_archive_decision_retractions(conn, &pending_evaluations)
     })();
     commit_or_rollback(conn, body)
+}
+
+/// Every retained deleted-definition XML on `conn` (#3206), read so a reseed
+/// can carry it.
+fn retained_definition_xml(conn: &Connection) -> rusqlite::Result<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare("SELECT key, xml FROM retained_definition_xml")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.collect()
+}
+
+/// The SQL `WHERE` clause restricting a per-instance read to `instance`
+/// (bound as `?1`), or nothing for an unscoped read.
+fn instance_filter(instance: Option<Key>) -> &'static str {
+    if instance.is_some() {
+        " WHERE instance_key = ?1"
+    } else {
+        ""
+    }
+}
+
+/// Every taken-flow row on `conn` (#3206), read so a reseed can carry them.
+fn taken_sequence_flows(conn: &Connection) -> rusqlite::Result<Vec<(i64, String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT instance_key, source_element_id, target_element_id FROM sequence_flows_taken",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    rows.collect()
 }
 
 /// Every persisted deletion tombstone on `conn` (#2278), read so a schema
@@ -6731,21 +6795,51 @@ impl ReadStore {
     }
 
     pub fn jobs(&self) -> Vec<JobRow> {
+        self.jobs_scoped(None)
+    }
+
+    /// [`Self::jobs`] of one process instance only, selected by the
+    /// `instance_key` index (#3206 review: per-instance wait polling).
+    pub fn jobs_of_instance(&self, instance_key: Key) -> Vec<JobRow> {
+        self.jobs_scoped(Some(instance_key))
+    }
+
+    fn jobs_scoped(&self, instance: Option<Key>) -> Vec<JobRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let filter = instance_filter(instance);
         let mut stmt = conn
-            .prepare(&format!("SELECT {JOB_COLS} FROM jobs"))
+            .prepare(&format!("SELECT {JOB_COLS} FROM jobs{filter}"))
             .or_corrupt("prepare jobs");
-        let rows = stmt.query_map([], map_job).or_corrupt("query jobs");
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(instance.map(|k| k as i64)),
+                map_job,
+            )
+            .or_corrupt("query jobs");
         rows.filter_map(Result::ok).collect()
     }
 
     pub fn user_tasks(&self) -> Vec<UserTaskRow> {
+        self.user_tasks_scoped(None)
+    }
+
+    /// [`Self::user_tasks`] of one process instance only, selected by the
+    /// `instance_key` index (#3206 review: per-instance wait polling).
+    pub fn user_tasks_of_instance(&self, instance_key: Key) -> Vec<UserTaskRow> {
+        self.user_tasks_scoped(Some(instance_key))
+    }
+
+    fn user_tasks_scoped(&self, instance: Option<Key>) -> Vec<UserTaskRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let filter = instance_filter(instance);
         let mut stmt = conn
-            .prepare(&format!("SELECT {USER_TASK_COLS} FROM user_tasks"))
+            .prepare(&format!("SELECT {USER_TASK_COLS} FROM user_tasks{filter}"))
             .or_corrupt("prepare user_tasks");
         let rows = stmt
-            .query_map([], map_user_task)
+            .query_map(
+                rusqlite::params_from_iter(instance.map(|k| k as i64)),
+                map_user_task,
+            )
             .or_corrupt("query user_tasks");
         rows.filter_map(Result::ok).collect()
     }
@@ -6785,14 +6879,28 @@ impl ReadStore {
 
     /// All element-instance rows in this shard.
     pub fn element_instances(&self) -> Vec<ElementInstanceRow> {
+        self.element_instances_scoped(None)
+    }
+
+    /// [`Self::element_instances`] of one process instance only, selected by the
+    /// `instance_key` index (#3206 review: per-instance wait polling).
+    pub fn element_instances_of_instance(&self, instance_key: Key) -> Vec<ElementInstanceRow> {
+        self.element_instances_scoped(Some(instance_key))
+    }
+
+    fn element_instances_scoped(&self, instance: Option<Key>) -> Vec<ElementInstanceRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let filter = instance_filter(instance);
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT {ELEMENT_INSTANCE_COLS} FROM element_instances"
+                "SELECT {ELEMENT_INSTANCE_COLS} FROM element_instances{filter}"
             ))
             .or_corrupt("prepare element_instances");
         let rows = stmt
-            .query_map([], map_element_instance)
+            .query_map(
+                rusqlite::params_from_iter(instance.map(|k| k as i64)),
+                map_element_instance,
+            )
             .or_corrupt("query element_instances");
         rows.filter_map(Result::ok).collect()
     }
@@ -6837,14 +6945,31 @@ impl ReadStore {
 
     /// All open message subscriptions in this shard (MESSAGE wait states).
     pub fn message_subscriptions(&self) -> Vec<MessageSubscriptionRow> {
+        self.message_subscriptions_scoped(None)
+    }
+
+    /// [`Self::message_subscriptions`] of one process instance only, selected by the
+    /// `instance_key` index (#3206 review: per-instance wait polling).
+    pub fn message_subscriptions_of_instance(
+        &self,
+        instance_key: Key,
+    ) -> Vec<MessageSubscriptionRow> {
+        self.message_subscriptions_scoped(Some(instance_key))
+    }
+
+    fn message_subscriptions_scoped(&self, instance: Option<Key>) -> Vec<MessageSubscriptionRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let filter = instance_filter(instance);
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT {MESSAGE_SUBSCRIPTION_COLS} FROM message_subscriptions"
+                "SELECT {MESSAGE_SUBSCRIPTION_COLS} FROM message_subscriptions{filter}"
             ))
             .or_corrupt("prepare message_subscriptions");
         let rows = stmt
-            .query_map([], map_message_subscription)
+            .query_map(
+                rusqlite::params_from_iter(instance.map(|k| k as i64)),
+                map_message_subscription,
+            )
             .or_corrupt("query message_subscriptions");
         rows.filter_map(Result::ok).collect()
     }
@@ -6867,29 +6992,43 @@ impl ReadStore {
 
     /// All open timer / signal / conditional waits in this shard.
     pub fn event_waits(&self) -> Vec<EventWaitRow> {
+        self.event_waits_scoped(None)
+    }
+
+    /// [`Self::event_waits`] of one process instance only, selected by the
+    /// `instance_key` index (#3206 review: per-instance wait polling).
+    pub fn event_waits_of_instance(&self, instance_key: Key) -> Vec<EventWaitRow> {
+        self.event_waits_scoped(Some(instance_key))
+    }
+
+    fn event_waits_scoped(&self, instance: Option<Key>) -> Vec<EventWaitRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let filter = instance_filter(instance);
         let mut stmt = conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT wait_key, wait_type, instance_key, element_instance_key, element_id, \
-                 detail, due_at_ms FROM event_waits",
-            )
+                 detail, due_at_ms FROM event_waits{filter}",
+            ))
             .or_corrupt("prepare event_waits");
         let rows = stmt
-            .query_map([], |r| {
-                let code: String = r.get(1)?;
-                let Some(wait_type) = EventWaitType::parse(&code) else {
-                    return Ok(None);
-                };
-                Ok(Some(EventWaitRow {
-                    wait_key: r.get::<_, i64>(0)? as Key,
-                    wait_type,
-                    instance_key: r.get::<_, i64>(2)? as Key,
-                    element_instance_key: r.get::<_, i64>(3)? as Key,
-                    element_id: r.get(4)?,
-                    detail: r.get(5)?,
-                    due_at_ms: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
-                }))
-            })
+            .query_map(
+                rusqlite::params_from_iter(instance.map(|k| k as i64)),
+                |r| {
+                    let code: String = r.get(1)?;
+                    let Some(wait_type) = EventWaitType::parse(&code) else {
+                        return Ok(None);
+                    };
+                    Ok(Some(EventWaitRow {
+                        wait_key: r.get::<_, i64>(0)? as Key,
+                        wait_type,
+                        instance_key: r.get::<_, i64>(2)? as Key,
+                        element_instance_key: r.get::<_, i64>(3)? as Key,
+                        element_id: r.get(4)?,
+                        detail: r.get(5)?,
+                        due_at_ms: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
+                    }))
+                },
+            )
             .or_corrupt("query event_waits");
         rows.filter_map(|r| r.ok().flatten()).collect()
     }
@@ -7352,6 +7491,21 @@ impl ReadStore {
         )
         .optional()
         .or_corrupt("query process_definition_xml")
+    }
+
+    /// The XML of process definition `key` for resolving retained instance
+    /// history (#3206 review): the live definition, else the copy kept when it
+    /// was deleted while its instance history was retained.
+    pub fn history_definition_xml(&self, key: Key) -> Option<String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.query_row(
+            "SELECT xml FROM process_definitions WHERE key = ?1 \
+             UNION ALL SELECT xml FROM retained_definition_xml WHERE key = ?1 LIMIT 1",
+            params![key as i64],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .or_corrupt("query history_definition_xml")
     }
 
     /// The `zeebe:formDefinition formId` declared on a process definition's start
@@ -10335,6 +10489,15 @@ fn project_resource_deleted(
     )?;
     match kind {
         K::Process => {
+            // #3206 review: retained history (`deleteHistory: false`) still
+            // needs the XML to resolve its taken flows to flow ids.
+            tx.cexecute(
+                "INSERT OR IGNORE INTO retained_definition_xml (key, xml) \
+                 SELECT key, xml FROM process_definitions WHERE key = ?1 \
+                 AND EXISTS (SELECT 1 FROM process_instances \
+                             WHERE process_definition_key = CAST(?1 AS TEXT))",
+                params![key],
+            )?;
             tx.cexecute(
                 "DELETE FROM process_definitions WHERE key = ?1",
                 params![key],
@@ -14580,6 +14743,47 @@ mod definition_xml_tests {
                 &deleted(7, K::DecisionRequirements),
             ])
             .unwrap();
+    }
+
+    /// #3206 review: deleting a definition while keeping its instance
+    /// history (`deleteHistory: false`) keeps its XML for resolving that
+    /// history's taken flows, also across a reseed; a definition with no
+    /// instances on this shard keeps nothing.
+    #[test]
+    fn deleted_definition_xml_is_retained_for_retained_history() {
+        use nanobpmn_engine_core::DeletedResourceKind as K;
+        let store = ReadStore::open(None).unwrap();
+        let created = Event::ProcessInstanceCreated {
+            instance_key: 5,
+            process_id: "p".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 42,
+            version: 1,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let deleted = |resource_key| Event::ResourceDeleted {
+            resource_key,
+            kind: K::Process,
+            delete_history: false,
+        };
+        store
+            .export(&[
+                &deployed_event(42, "<x42/>"),
+                &deployed_event_versioned("q", 43, 1, "<x43/>"),
+                &created,
+                &deleted(42),
+                &deleted(43),
+            ])
+            .unwrap();
+        assert_eq!(store.process_definition_xml(42), None);
+        assert_eq!(store.history_definition_xml(42).as_deref(), Some("<x42/>"));
+        assert_eq!(store.history_definition_xml(43), None);
+        store.reset_for_reseed().unwrap();
+        assert_eq!(store.history_definition_xml(42).as_deref(), Some("<x42/>"));
     }
 
     /// #2278: every deploy-record kind (`Event::is_deployment`) that arrives
@@ -28689,6 +28893,54 @@ mod history_deletion_tests {
             vec![("start".to_string(), "other".to_string())]
         );
         assert!(store.sequence_flows_taken(3).is_empty());
+    }
+
+    /// #3206 review: the per-instance wait readers select only that
+    /// instance's rows (through the `instance_key` index), the unscoped
+    /// readers every row.
+    #[test]
+    fn instance_scoped_wait_readers_select_one_instance() {
+        let store = ReadStore::open(None).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO event_waits (wait_key, wait_type, instance_key, \
+                 element_instance_key, element_id, detail) VALUES \
+                 (1, 'TIMER', 10, 11, 't', ''), (2, 'TIMER', 20, 21, 't', '')",
+            )
+            .unwrap();
+        }
+        assert_eq!(store.event_waits().len(), 2);
+        let one = store.event_waits_of_instance(20);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].wait_key, 2);
+        assert!(store.event_waits_of_instance(30).is_empty());
+        assert!(store.jobs_of_instance(20).is_empty());
+        assert!(store.user_tasks_of_instance(20).is_empty());
+        assert!(store.element_instances_of_instance(20).is_empty());
+        assert!(store.message_subscriptions_of_instance(20).is_empty());
+    }
+
+    /// #3206 review: a still-running instance is not in the terminal
+    /// archive, so its taken-flow history must survive a below-floor reseed
+    /// by itself; a journal-replay `reset` re-derives it and drops it.
+    #[test]
+    fn active_instance_sequence_flows_survive_reseed() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&Event::SequenceFlowTaken {
+                instance_key: 7,
+                from: "start".to_string(),
+                to: "task".to_string(),
+            }])
+            .unwrap();
+        store.reset_for_reseed().unwrap();
+        assert_eq!(
+            store.sequence_flows_taken(7),
+            vec![("start".to_string(), "task".to_string())]
+        );
+        store.reset().unwrap();
+        assert!(store.sequence_flows_taken(7).is_empty());
     }
 
     /// #3206 review: taken-flow history of a completed instance survives a
