@@ -1057,6 +1057,49 @@ fn rest_parity_fixtures_match_the_native_gateway_expectations() {
     }
 }
 
+/// #2905 / #3200: the native-only `documentFixtures` of
+/// `server/conformance/rest-parity.json` exercise the `/v2/documents` API,
+/// which `handle()` does not serve yet. Pin that no documents operation is
+/// routed and that every fixture is still rejected here, so the day wasm serves
+/// documents this fails and the fixtures move into the shared `fixtures`
+/// section, where both transports must agree.
+#[test]
+fn document_fixtures_are_not_served_by_wasm_yet() {
+    let documents: Vec<String> = spec_operations()
+        .into_iter()
+        .filter(|(_, path, _, _, _)| path.starts_with("/documents"))
+        .map(|(_, _, id, _, _)| id)
+        .collect();
+    assert!(!documents.is_empty(), "no documents operations in the spec");
+    for r in ROUTES {
+        assert!(
+            !documents.iter().any(|id| id == r.operation_id),
+            "{} is now routed: move the documentFixtures into `fixtures` (#3200)",
+            r.operation_id
+        );
+    }
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../server/conformance");
+    let raw: J =
+        serde_json::from_str(&std::fs::read_to_string(format!("{dir}/rest-parity.json")).unwrap())
+            .unwrap();
+    let fixtures = raw["documentFixtures"].as_array().unwrap();
+    assert!(!fixtures.is_empty(), "no documentFixtures");
+    for f in fixtures {
+        let name = f["name"].as_str().unwrap();
+        let mut eng = TestEngine::new();
+        let headers = f["contentType"].as_str().map_or(String::new(), |ct| {
+            json!({ "content-type": ct }).to_string()
+        });
+        let res = eng.handle_request(
+            f["method"].as_str().unwrap(),
+            f["path"].as_str().unwrap(),
+            &headers,
+            f["body"].as_str().unwrap(),
+        );
+        assert!(res.status >= 400, "{name}: served by wasm: {}", res.body);
+    }
+}
+
 /// Review on https://github.com/nanobpm/nano-bpm/pull/2153: native
 /// `OptionalJson` treats only a zero-byte body as absent, so a
 /// whitespace-only JSON body is a syntax rejection (400) before any mutation
