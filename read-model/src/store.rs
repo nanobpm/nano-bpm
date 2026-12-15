@@ -2236,6 +2236,38 @@ enum RebuildKeep {
     ReseedState,
 }
 
+/// Creates (if absent) the connection-local stash of opening-time business
+/// IDs a below-floor reseed carries across its destructive rebuild. Keyed by
+/// `(subscription_key, message_key)`; `message_key = -1` is an open wait's
+/// row, any other key a paced reservation's capture.
+const OPENING_BUSINESS_ID_STASH: &str = "CREATE TEMP TABLE IF NOT EXISTS _reseed_business_ids (\
+     subscription_key INTEGER NOT NULL, message_key INTEGER NOT NULL, business_id TEXT, \
+     PRIMARY KEY (subscription_key, message_key))";
+
+/// #3229 review: the engine snapshot a reseed rebuilds from carries no
+/// opening-time business ID, so the seed would take the instance's CURRENT
+/// value for a reconstructed wait or reservation. Stash the captured ones
+/// before the wipe; [`project_engine_state`] prefers them and clears the
+/// stash. Lives in `temp`, so the main-schema drop does not touch it.
+fn stash_opening_business_ids(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(OPENING_BUSINESS_ID_STASH)?;
+    conn.execute_batch("DELETE FROM temp._reseed_business_ids")?;
+    if table_exists(conn, "message_subscriptions")? {
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO temp._reseed_business_ids \
+             SELECT subscription_key, -1, business_id FROM main.message_subscriptions",
+        )?;
+    }
+    if table_exists(conn, "paced_message_correlations")? {
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO temp._reseed_business_ids \
+             SELECT subscription_key, message_key, business_id \
+             FROM main.paced_message_correlations WHERE business_id_captured != 0",
+        )?;
+    }
+    Ok(())
+}
+
 /// Destructively rebuilds the schema on `conn` while carrying the
 /// archive-retraction outbox across the rebuild, so a queued retraction is
 /// never lost to a reset or an incompatible-schema rebuild (#1948).
@@ -2301,6 +2333,9 @@ fn rebuild_schema_preserving_retractions(
             keep != RebuildKeep::CorrelationSnapshots && table_exists(conn, "audit_logs")?;
         if keep_audit {
             audit::stash_audit(conn, keep == RebuildKeep::ReseedState)?;
+        }
+        if keep == RebuildKeep::ReseedState {
+            stash_opening_business_ids(conn)?;
         }
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
@@ -2607,6 +2642,21 @@ fn copy_terminal_rows(conn: &Connection, keys: &[Key]) -> rusqlite::Result<()> {
         )?;
         for table in TERMINAL_ARCHIVE_DEP_TABLES {
             let cols = shared_column_list(conn, "main", "terminal_archive", table)?;
+            if table == "correlated_message_subscriptions" {
+                // Keep an archived history row's `rowid` (see
+                // [`archive_correlation_upsert`]): `INSERT OR REPLACE` would move
+                // a replayed older correlation after newer ones.
+                conn.execute(
+                    &archive_correlation_upsert(
+                        &cols,
+                        &cols,
+                        "(SELECT * FROM main.correlated_message_subscriptions \
+                         WHERE instance_key IN (SELECT key FROM _terminal_copy) ORDER BY rowid)",
+                    ),
+                    [],
+                )?;
+                continue;
+            }
             conn.execute(
                 &format!(
                     "INSERT OR REPLACE INTO terminal_archive.{table} ({cols}) \
@@ -9065,6 +9115,18 @@ fn project_engine_state(
     state: &nanobpmn_engine_core::State,
     now_ms: u64,
 ) -> rusqlite::Result<()> {
+    // Opening-time business IDs a reseed stashed (see
+    // [`stash_opening_business_ids`]); empty outside a reseed.
+    tx.execute_batch(OPENING_BUSINESS_ID_STASH)?;
+    project_engine_state_rows(tx, state, now_ms)?;
+    tx.execute_batch("DELETE FROM temp._reseed_business_ids")
+}
+
+fn project_engine_state_rows(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    now_ms: u64,
+) -> rusqlite::Result<()> {
     // 0) Deletion tombstones (#2278), so a deploy record replayed after the
     //    reseed cannot resurrect a version the engine already deleted.
     insert_deletion_tombstones(tx, state)?;
@@ -9511,7 +9573,12 @@ fn project_engine_state(
                 "INSERT INTO message_subscriptions (subscription_key, instance_key, \
                  element_instance_key, element_id, message_name, correlation_key, created_at_ms, \
                  non_interrupting, business_id) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, (SELECT business_id FROM process_instances WHERE key = ?2)) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, \
+                 CASE WHEN EXISTS (SELECT 1 FROM temp._reseed_business_ids \
+                     WHERE subscription_key = ?1 AND message_key = -1) \
+                 THEN (SELECT business_id FROM temp._reseed_business_ids \
+                     WHERE subscription_key = ?1 AND message_key = -1) \
+                 ELSE (SELECT business_id FROM process_instances WHERE key = ?2) END) \
                  ON CONFLICT(subscription_key) DO UPDATE SET \
                  element_instance_key = excluded.element_instance_key, \
                  element_id = excluded.element_id, \
@@ -9540,8 +9607,14 @@ fn project_engine_state(
                      message_key, instance_key, element_instance_key, element_id, \
                      message_name, correlation_key, business_id, business_id_captured) \
                      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, \
-                     (SELECT business_id FROM message_subscriptions WHERE subscription_key = ?1), \
-                     EXISTS (SELECT 1 FROM message_subscriptions WHERE subscription_key = ?1) \
+                     CASE WHEN EXISTS (SELECT 1 FROM temp._reseed_business_ids \
+                         WHERE subscription_key = ?1 AND message_key = ?2) \
+                     THEN (SELECT business_id FROM temp._reseed_business_ids \
+                         WHERE subscription_key = ?1 AND message_key = ?2) \
+                     ELSE (SELECT business_id FROM message_subscriptions WHERE subscription_key = ?1) END, \
+                     EXISTS (SELECT 1 FROM temp._reseed_business_ids \
+                         WHERE subscription_key = ?1 AND message_key = ?2) \
+                     OR EXISTS (SELECT 1 FROM message_subscriptions WHERE subscription_key = ?1) \
                      ON CONFLICT(subscription_key, message_key) DO UPDATE SET \
                      instance_key = excluded.instance_key, \
                      element_instance_key = excluded.element_instance_key, \
@@ -21250,6 +21323,35 @@ mod element_instance_tests {
         );
     }
 
+    /// #3229 (Copilot r4933443338): a below-floor reseed wipes the store
+    /// before seeding from a snapshot that carries no opening-time business
+    /// ID; the reservation's capture (here: opened with none, `order-1`
+    /// assigned later) must survive the reset instead of becoming unknown.
+    #[test]
+    fn reseed_keeps_the_paced_opening_business_id() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&deploy(), &created(), &paced_sub_created(3305)])
+            .unwrap();
+        store
+            .export(&[
+                &Event::ProcessInstanceBusinessIdAssigned {
+                    instance_key: INST,
+                    business_id: "order-1".into(),
+                },
+                &paced_delivery(3305, 45),
+            ])
+            .unwrap();
+        store.reset_for_reseed().unwrap();
+        store
+            .seed_from_engine_state(&canceled_awaiting_state(3305, 45))
+            .unwrap();
+        store.export(&[&paced_ack(3305, 45, true, true)]).unwrap();
+        let corr = store.correlated_message_subscriptions();
+        assert_eq!(corr.len(), 1);
+        assert_eq!(corr[0].subscription_business_id, Some(None));
+    }
+
     /// #3229: a reservation rebuilt from the snapshot after its open wait is
     /// gone never claims a NULL opening-time business ID: it is unknown, so
     /// the history row falls back to the correlation-time value.
@@ -22916,6 +23018,46 @@ mod element_instance_tests {
         shard_b.replay_terminal_archive().unwrap();
         let after = shard_b.correlated_message_subscriptions();
         assert_eq!(after.last().map(|r| r.element_id.as_str()), Some("newer"));
+        drop(shard_b);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #3229 (Copilot r4933443445): the terminal capture copies correlation
+    /// history too; capturing a replayed OLDER correlation must not move its
+    /// archived row after the newer one either.
+    #[test]
+    fn terminal_capture_of_an_older_correlation_keeps_the_archive_order() {
+        let base = temp_base("3229-terminal-order");
+        let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let with_element = |msg: Key, element: &str| {
+            let mut events = remote_correlation_events(7_000_011, msg);
+            for e in &mut events {
+                if let Event::RemoteMessageCorrelation { element_id, .. }
+                | Event::MessageSubscriptionCreated { element_id, .. } = e
+                {
+                    *element_id = element.to_string();
+                }
+            }
+            events
+        };
+        let older = with_element(52, "older");
+        let newer = with_element(53, "newer");
+        shard_b.export(&older.iter().collect::<Vec<_>>()).unwrap();
+        shard_b.export(&newer.iter().collect::<Vec<_>>()).unwrap();
+        shard_b.reset().unwrap();
+        shard_b.export(&older.iter().collect::<Vec<_>>()).unwrap();
+        {
+            let conn = shard_b.conn.lock().unwrap();
+            let archive = shard_b.archive_path.clone().unwrap();
+            super::copy_terminal_to_archive(&conn, &archive, &[INST]).unwrap();
+        }
+        let archived: Vec<_> = shard_b
+            .archived_correlated_message_subscriptions()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.message_key)
+            .collect();
+        assert_eq!(archived, vec![52, 53], "terminal capture keeps order");
         drop(shard_b);
         let _ = std::fs::remove_dir_all(&base);
     }
