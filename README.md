@@ -841,7 +841,8 @@ completions are therefore in flight together and share one group-commit fsync,
 measured at **4× higher throughput** (2280 vs 572 writes/s) than awaiting fsync
 inline on the read loop. A success reply always implies a journaled event: a
 write the journal writer never acknowledged is answered with a retryable `503`
-(#3189). The REST `/jobs/{key}/completion` endpoint holds the same rule.
+(#3189). The REST job commands (`/jobs/{key}/completion`, `/failure` and
+`/error`, on both the direct and the Raft path) hold the same rule.
 
 See [`docs/falcon-design.md`](docs/falcon-design.md) for the full
 design rationale,
