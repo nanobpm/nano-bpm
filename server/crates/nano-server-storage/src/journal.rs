@@ -844,9 +844,18 @@ fn spill_touched_instances(events: &[Event]) -> usize {
 /// left under the cap, clamped to `cap/8`, at least
 /// [`SPILL_CHECK_INTERVAL`], so a scan runs once per ~cap/8 commands and the
 /// per-create share stays bounded by `N / (cap/8)`.
+///
+/// The low-water shed also applies **between** low-water and the cap (#3188).
+/// Otherwise a scan finding the count just under the cap (a create flood that
+/// stopped mid-window) left only that sliver of headroom as the skip, and a FIFO
+/// drain — which rehydrates one candidate per activation and settles it, so the
+/// count stays flat — re-ran the O(N) scan every few hundred completions for
+/// the whole drain: drain throughput collapsed at backlogs whose flood happened
+/// to stop near the cap. Shedding to low-water leaves the full `cap/8` window
+/// after every scan, whatever the backlog size.
 fn spill_backstop_plan(cap: usize, resident: usize) -> (usize, u32) {
     let low = cap.saturating_sub(cap / 8);
-    let target = if resident > cap { low } else { cap };
+    let target = if resident > low { low } else { cap };
     let after = resident.min(target);
     let headroom = cap.saturating_sub(after);
     // Clamp to cap/8 as well (#2866 review): the skip is a window, so a far-under
@@ -5311,6 +5320,16 @@ impl Journal {
                 self.spill_scans = self.spill_scans.saturating_add(1);
                 let resident = self.engine.resident_spillable_count();
                 let (target, skip) = spill_backstop_plan(cap, resident);
+                // #3188: lets a perf rerun see the backstop's scan cadence
+                // (`RUST_LOG=nano_server_storage::journal=debug`).
+                tracing::debug!(
+                    scans = self.spill_scans,
+                    instances = self.engine.resident_instance_count(),
+                    candidates = resident,
+                    target,
+                    skip,
+                    "var-spill backstop full scan"
+                );
                 (resident, Key::MIN, target, skip, 0)
             }
         };
@@ -11827,6 +11846,75 @@ mod tests {
         );
     }
 
+    /// #3188 ratchet: the drain's backstop scan rate must not depend on where
+    /// the pre-created backlog happened to stop. A FIFO drain rehydrates one
+    /// spilled instance per activation and completes it, so the resident spill
+    /// candidate count stays flat for the whole drain. When the create flood
+    /// stopped with that count just under the cap, the skip window (the headroom
+    /// left under the cap) was tiny, so the drain ran a full O(backlog) scan
+    /// every few hundred completions instead of every `cap/8`: at 750k (cap
+    /// 262,144) the scan rate jumped ~7x over 600k and drain collapsed ~9x.
+    /// Every scan must leave at least the `cap/8` window, whatever the backlog
+    /// size, so drain scans stay bounded by completions / (cap/8).
+    #[test]
+    fn spill_backstop_drain_scan_rate_is_independent_of_backlog_size() {
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 4096;
+        let window = CAP / 8;
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        // Sweep where the flood stops inside a shed window, including just short
+        // of the cap (the 750k cell's shape) and right after a shed (600k's).
+        for extra in [0, window / 2, window - 64, window - 8] {
+            let backlog = 2 * CAP + extra;
+            let mut journal = Journal::in_memory();
+            let store =
+                Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+            journal.set_var_spill_adaptive(
+                Arc::clone(&store),
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0,
+                CAP,
+            );
+            let _ = journal
+                .apply_synced(Command::DeployProcess(demo()))
+                .unwrap();
+            for _ in 0..backlog {
+                let _ = journal
+                    .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                    .unwrap();
+            }
+            let scans_before = journal.spill_scan_count();
+            let mut completed = 0usize;
+            loop {
+                let jobs = journal.activate_jobs("demo-work", "w", 32, 600_000, 0);
+                if jobs.is_empty() {
+                    break;
+                }
+                for job in jobs {
+                    let _ = journal
+                        .apply_synced(Command::complete_job(job.key))
+                        .unwrap();
+                    completed += 1;
+                }
+            }
+            assert_eq!(completed, backlog, "the drain completes the whole backlog");
+            let scans = journal.spill_scan_count() - scans_before;
+            // A drain job charges the window twice (its activation rehydrates a
+            // candidate, its completion touches it), so a full window lasts
+            // cap/16 jobs.
+            let bound = (2 * completed / window) as u64 + 2;
+            assert!(
+                scans <= bound,
+                "backlog {backlog}: {scans} backstop scans during a {completed}-job drain \
+                 (bound {bound}: one per cap/16 completions)"
+            );
+        }
+    }
+
     #[test]
     fn spill_backstop_sheds_in_bounded_chunks() {
         // #2879 ratchet: the low-water plan sheds cap/8 candidates; no single
@@ -12427,6 +12515,10 @@ mod tests {
         assert_eq!(super::spill_backstop_plan(8000, 9000), (7000, 1000));
         // Far under the cap the skip is still clamped to cap/8 (#2866 review).
         assert_eq!(super::spill_backstop_plan(8000, 100), (8000, 1000));
+        // Under the cap but above low-water still sheds to low-water, so the
+        // skip keeps the full cap/8 window (#3188), not the sliver under the cap.
+        assert_eq!(super::spill_backstop_plan(8000, 7900), (7000, 1000));
+        assert_eq!(super::spill_backstop_plan(8000, 7000), (8000, 1000));
         assert_eq!(super::spill_backstop_plan(1, 3), (1, 256));
         assert_eq!(super::spill_backstop_plan(0, 5), (0, 256));
     }
