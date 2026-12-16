@@ -640,3 +640,26 @@ test("#3193: a cancelled check without a job id is held, not re-run", () => {
   assert.equal(d.rerun, undefined);
   assert.equal(d.queue, false);
 });
+
+// #3195: an older run re-run after a newer one keeps its id but starts later,
+// so neither execution dominates and both stay. The re-run allowance is per
+// (head SHA, check name), so only one of them — the newest — is re-run.
+test("#3195: one check cancelled in two out-of-order runs is re-run once, newest run only", () => {
+  const name = required[0].name;
+  const older = { ...ci(name, "CANCELLED", 7), startedAt: "2026-01-01T00:05:00Z" }; // re-run of run 7
+  const newer = { ...ci(name, "CANCELLED", 8), startedAt: "2026-01-01T00:01:00Z" };
+  for (const order of [[older, newer], [newer, older]]) {
+    const pr = green();
+    pr.statusCheckRollup[0] = order[0];
+    pr.statusCheckRollup.push(order[1]);
+    const d = decide(pr, required, BOT);
+    assert.equal(d.queue, false);
+    assert.deepEqual(d.rerun, [jobOf(7, name)]);
+    assert.deepEqual(d.rerunChecks.map((c) => c.name), [name]);
+    // Across workflows too: the allowance is keyed by name, not by run.
+    const pr2 = green();
+    pr2.statusCheckRollup[0] = order[0];
+    pr2.statusCheckRollup.push({ ...order[1], workflowName: order[1] === newer ? "Other" : "CI" });
+    assert.equal(decide(pr2, required, BOT).rerun.length, 1);
+  }
+});
