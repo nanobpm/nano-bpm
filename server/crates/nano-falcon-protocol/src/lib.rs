@@ -305,9 +305,21 @@ mod lease_contract_tests {
                 resource_key: 42,
                 kind: nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements,
                 operation_reference: None,
+                drain: false,
             }
         ));
         assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        // #3209: a drain-stamped copy carries the stamp on the wire.
+        let wire = serde_json::json!({
+            "type": "applyResourceDeletion", "corr": 5, "partition": 2,
+            "resourceKey": 42, "kind": "Process", "drain": true
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ApplyResourceDeletion { drain: true, .. }
+        ));
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
@@ -329,6 +341,7 @@ mod lease_contract_tests {
                 release: true,
                 operation_reference: None,
                 attempt: 0,
+                drain: false,
             }
         ));
         assert!(!frame.is_public());
@@ -336,7 +349,7 @@ mod lease_contract_tests {
         // #2447: an attempt-scoped fence carries its attempt on the wire.
         let wire = serde_json::json!({
             "type": "applyResourceDeletionFence", "corr": 7, "partition": 2,
-            "resourceKey": 42, "release": false, "attempt": 3
+            "resourceKey": 42, "release": false, "attempt": 3, "drain": true
         });
         let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
         assert!(matches!(
@@ -344,6 +357,7 @@ mod lease_contract_tests {
             ClientFrame::ApplyResourceDeletionFence {
                 attempt: 3,
                 release: false,
+                drain: true,
                 ..
             }
         ));
@@ -1899,6 +1913,13 @@ pub enum ClientFrame {
         kind: nanobpmn_engine_core::DeletedResourceKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_reference: Option<i64>,
+        /// #3209: the copy's drain stamp (`Command::DeleteResource::drain`):
+        /// a partition with live instances drains instead of deleting. Set
+        /// only while every peer advertises
+        /// [`cluster_join::FEATURE_RESOURCE_DELETION_DRAIN`]; absent (`false`)
+        /// is the legacy copy.
+        #[serde(default, skip_serializing_if = "is_false")]
+        drain: bool,
     },
     /// **Intra-cluster only.** Installs (`release: false`) or lifts
     /// (`release: true`) the cross-partition start fence of a resource
@@ -1920,6 +1941,12 @@ pub enum ClientFrame {
         operation_reference: Option<i64>,
         #[serde(default, skip_serializing_if = "is_zero_attempt")]
         attempt: u64,
+        /// #3209: the fence's drain stamp
+        /// (`Command::FenceResourceDeletion::drain`): it ignores live
+        /// instances (the deletion drains them). Absent (`false`) is the
+        /// legacy fence, answered 409 while instances are live.
+        #[serde(default, skip_serializing_if = "is_false")]
+        drain: bool,
     },
 }
 

@@ -76,8 +76,16 @@ pub fn apply(state: &mut State, event: &Event) {
             target,
             through,
             tombstone,
+            drain,
             ..
-        } => resource::apply_release_queued(state, *resource_key, *target, *through, *tombstone),
+        } => {
+            // #3209: a drain-stamped owed copy latches the drain requirement
+            // even where this partition deleted immediately.
+            if *drain {
+                state.resource_deletion_drain_used = true;
+            }
+            resource::apply_release_queued(state, *resource_key, *target, *through, *tombstone)
+        }
         Event::ResourceDeletionReleaseAcked {
             resource_key,
             target,
@@ -85,6 +93,35 @@ pub fn apply(state: &mut State, event: &Event) {
             tombstone,
             ..
         } => resource::apply_release_acked(state, *resource_key, *target, *through, *tombstone),
+        Event::ResourceDeletionDraining {
+            resource_key,
+            kind,
+            delete_history,
+            ..
+        } => {
+            // Zeebe `DRAINING` unsubscribes the definition's start events:
+            // a draining definition starts no instance by timer or message.
+            let key = *resource_key;
+            state
+                .start_timers
+                .retain(|_, t| t.process_definition_key != key);
+            state
+                .message_start_subscriptions
+                .retain(|_, s| s.process_definition_key != key);
+            state.resource_deletion_drain_used = true;
+            // The decided drain supersedes the attempt's start fence (it
+            // refuses new instances on its own), so no recovery ever aborts
+            // a decided deletion as an orphaned attempt.
+            state.deletion_fenced_resources.remove(&key);
+            state.deletion_fence_attempt.remove(&key);
+            state.draining_resource_deletions.insert(
+                *resource_key,
+                crate::engine::resource_deletion::DrainingDeletion {
+                    kind: *kind,
+                    delete_history: *delete_history,
+                },
+            );
+        }
         Event::DecisionRequirementsDeployed { .. }
         | Event::DecisionDeployed { .. }
         | Event::FormDeployed { .. }

@@ -700,6 +700,7 @@ async fn deployment_seed_carries_deleted_versions_without_tombstones() {
                     distributed: None,
                     attempt: 0,
                     delete_history: false,
+                    drain: true,
                 })
                 .expect("delete v2")
                 .1
@@ -743,6 +744,7 @@ async fn deployment_seed_carries_deleted_versions_without_tombstones() {
             distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
             attempt: 0,
             delete_history: false,
+            drain: true,
         })
         .expect("deletion copy applies")
         .1
@@ -1825,7 +1827,10 @@ async fn single_partition_recovery_aborts_an_orphaned_deletion_attempt() {
     apply_on_partition(
         &server,
         0,
-        Command::BeginResourceDeletion { resource_key: key },
+        Command::BeginResourceDeletion {
+            resource_key: key,
+            drain: true,
+        },
     )
     .await;
     assert_eq!(fenced_on(&server, 0, key).await, Some(1));
@@ -1905,11 +1910,15 @@ async fn outbox_release_through_watermark_lifts_an_older_held_fence() {
     let mut log = Vec::new();
     let k77 = deploy_logged(&server, "aborted", &mut log).await;
     let k88 = deploy_logged(&server, "in_flight", &mut log).await;
-    let begin = |k| Command::BeginResourceDeletion { resource_key: k };
+    let begin = |k| Command::BeginResourceDeletion {
+        resource_key: k,
+        drain: true,
+    };
     let fence = |k, release, attempt| Command::FenceResourceDeletion {
         resource_key: k,
         release,
         attempt,
+        drain: true,
     };
     apply_logged(&server, 0, begin(k77), &mut log).await;
     apply_on_partition(&server, 1, fence(k77, false, 1)).await;
@@ -1945,7 +1954,10 @@ async fn committed_release_lifts_within_a_bound_under_a_saturated_pipeline() {
     apply_logged(
         &server,
         0,
-        Command::BeginResourceDeletion { resource_key: k },
+        Command::BeginResourceDeletion {
+            resource_key: k,
+            drain: true,
+        },
         &mut log,
     )
     .await;
@@ -1956,6 +1968,7 @@ async fn committed_release_lifts_within_a_bound_under_a_saturated_pipeline() {
             resource_key: k,
             release: false,
             attempt: 1,
+            drain: true,
         },
     )
     .await;
@@ -1966,6 +1979,7 @@ async fn committed_release_lifts_within_a_bound_under_a_saturated_pipeline() {
             resource_key: k,
             release: true,
             attempt: 1,
+            drain: true,
         },
         &mut log,
     )
@@ -2115,7 +2129,10 @@ async fn outbox_is_not_delivered_until_partition_zero_is_durable() {
     apply_logged(
         &server,
         0,
-        Command::BeginResourceDeletion { resource_key: k },
+        Command::BeginResourceDeletion {
+            resource_key: k,
+            drain: true,
+        },
         &mut log,
     )
     .await;
@@ -2126,6 +2143,7 @@ async fn outbox_is_not_delivered_until_partition_zero_is_durable() {
             resource_key: k,
             release: false,
             attempt: 1,
+            drain: true,
         },
     )
     .await;
@@ -2136,6 +2154,7 @@ async fn outbox_is_not_delivered_until_partition_zero_is_durable() {
             resource_key: k,
             release: true,
             attempt: 1,
+            drain: true,
         },
         &mut log,
     )
@@ -2179,7 +2198,10 @@ async fn outbox_survives_a_down_target_and_a_leader_change_mid_drain() {
     apply_logged(
         &first,
         0,
-        Command::BeginResourceDeletion { resource_key: key },
+        Command::BeginResourceDeletion {
+            resource_key: key,
+            drain: true,
+        },
         &mut log,
     )
     .await;
@@ -2187,6 +2209,7 @@ async fn outbox_survives_a_down_target_and_a_leader_change_mid_drain() {
         resource_key: key,
         release: true,
         attempt: 1,
+        drain: true,
     };
     apply_logged(&first, 0, abort, &mut log).await;
     assert!(first.leads_deployment_partition());
@@ -2227,6 +2250,7 @@ async fn outbox_survives_a_down_target_and_a_leader_change_mid_drain() {
             resource_key: key,
             release: false,
             attempt: 1,
+            drain: true,
         },
     )
     .await;
@@ -2254,7 +2278,10 @@ async fn outbox_delivers_owed_tombstones() {
     apply_logged(
         &server,
         0,
-        Command::BeginResourceDeletion { resource_key: key },
+        Command::BeginResourceDeletion {
+            resource_key: key,
+            drain: true,
+        },
         &mut log,
     )
     .await;
@@ -2265,6 +2292,7 @@ async fn outbox_delivers_owed_tombstones() {
             resource_key: key,
             release: false,
             attempt: 1,
+            drain: true,
         },
     )
     .await;
@@ -2273,6 +2301,7 @@ async fn outbox_delivers_owed_tombstones() {
         distributed: None,
         attempt: 1,
         delete_history: false,
+        drain: true,
     };
     apply_logged(&server, 0, decide, &mut log).await;
     assert_eq!(server.drain_resource_deletion_release_outbox().await, 1);
@@ -2367,14 +2396,18 @@ async fn delete_history_intent_is_gated_on_peer_support_and_recovered() {
         replication_factor: 2,
     };
     use nano_falcon_protocol::cluster_join::{
-        FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_FENCE as FF,
+        FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_DRAIN as FD,
+        FEATURE_RESOURCE_DELETION_FENCE as FF,
     };
-    // Peers on the #2279 binary: they decode `ResourceDeleted` and the
-    // fence, but drop the `deleteHistory` intent. Only the new gate can
-    // refuse here — the pre-existing deletion/fence check passes.
+    // Peers that decode `ResourceDeleted`, the fence and the drain, but
+    // drop the `deleteHistory` intent. Only the new gate can refuse here —
+    // the pre-existing deletion/fence/drain check passes.
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
-        server.peers.seed_link_with_features(node, &[F, FF]).await;
+        server
+            .peers
+            .seed_link_with_features(node, &[F, FF, FD])
+            .await;
     }
     assert!(
         server.resource_deletion_cluster_ready(false).await.is_ok(),
@@ -2397,7 +2430,7 @@ async fn delete_history_intent_is_gated_on_peer_support_and_recovered() {
     for node in [1, 2] {
         server
             .peers
-            .seed_link_with_features(node, &[F, FF, H])
+            .seed_link_with_features(node, &[F, FF, FD, H])
             .await;
     }
     assert!(server.resource_deletion_cluster_ready(true).await.is_ok());
@@ -2420,6 +2453,90 @@ async fn delete_history_intent_is_gated_on_peer_support_and_recovered() {
     assert!(!server.peers.requires_feature(H), "precondition");
     let _transport = server.raft_transport_for_start().await;
     assert!(server.peers.requires_feature(H));
+}
+
+/// #3209: a peer that cannot drain never decodes the drain record, so a
+/// deletion is drain-stamped only while every peer advertises the drain;
+/// otherwise it runs unstamped (legacy: live instances reject it, 409) and
+/// latches no drain requirement. A `deleteHistory` deletion is never
+/// stamped. A recovered drain re-derives the sticky requirement before Raft
+/// start.
+#[tokio::test]
+async fn resource_deletion_drain_is_gated_on_peer_support_and_recovered() {
+    use nano_falcon_protocol::cluster_join::{
+        FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_DRAIN as FD,
+        FEATURE_RESOURCE_DELETION_FENCE as FF,
+    };
+    let topology = || cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+    };
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    for node in [1, 2] {
+        server.peers.seed_link_with_features(node, &[F, FF]).await;
+    }
+    assert_eq!(
+        server.resource_deletion_cluster_ready(false).await,
+        Ok(false),
+        "a deletion against non-draining peers runs unstamped (legacy)"
+    );
+    assert!(!server.peers.requires_feature(FD));
+    // A re-driven copy is unstamped while a peer is known not to drain.
+    assert!(!server.resource_deletion_copy_drain().await);
+    for node in [1, 2] {
+        server
+            .peers
+            .seed_link_with_features(node, &[F, FF, FD])
+            .await;
+    }
+    assert_eq!(
+        server.resource_deletion_cluster_ready(false).await,
+        Ok(true)
+    );
+    assert!(server.resource_deletion_copy_drain().await);
+    // A `deleteHistory` deletion never drains (it would leave the history of
+    // instances that end later behind): it is refused while any is live.
+    for node in [1, 2] {
+        server
+            .peers
+            .seed_link_with_features(
+                node,
+                &[
+                    F,
+                    FF,
+                    FD,
+                    nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+                ],
+            )
+            .await;
+    }
+    assert_eq!(
+        server.resource_deletion_cluster_ready(true).await,
+        Ok(false)
+    );
+
+    let journal = Journal::in_memory_from_events(
+        0,
+        vec![Event::ResourceDeletionDraining {
+            partition: 0,
+            resource_key: 7,
+            kind: nanobpmn_engine_core::DeletedResourceKind::Process,
+            delete_history: false,
+        }],
+    );
+    assert!(
+        journal.engine().resource_deletion_drain_ever_used(),
+        "precondition"
+    );
+    let server = build_server_in_memory(vec![journal], topology());
+    assert!(!server.peers.requires_feature(FD), "precondition");
+    let _transport = server.raft_transport_for_start().await;
+    assert!(server.peers.requires_feature(FD));
 }
 
 /// #1954 review: a node recovering persisted resource-deletion tombstones
@@ -3796,6 +3913,7 @@ async fn resource_deletion_fan_out_reaches_a_peer_that_was_down() {
         .distribute_resource_deletion(
             def,
             nanobpmn_engine_core::DeletedResourceKind::Process,
+            true,
             None,
         )
         .await;

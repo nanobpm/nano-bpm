@@ -7502,6 +7502,7 @@ mod tests {
                 distributed: None,
                 attempt: 0,
                 delete_history: false,
+                drain: true,
             })
             .unwrap();
         let refs: Vec<&Event> = deleted.iter().collect();
@@ -8435,6 +8436,7 @@ mod tests {
                     distributed: None,
                     attempt: 0,
                     delete_history: false,
+                    drain: true,
                 },
             ],
         ));

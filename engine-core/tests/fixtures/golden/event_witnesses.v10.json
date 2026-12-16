@@ -728,12 +728,30 @@
     }
   },
   {
+    "ResourceDeletionReleaseQueued": {
+      "drain": true,
+      "partition": 1,
+      "resource_key": 28,
+      "target": 2,
+      "through": 29,
+      "tombstone": true
+    }
+  },
+  {
     "ResourceDeletionReleaseAcked": {
       "partition": 1,
       "resource_key": 28,
       "target": 2,
       "through": 29,
       "tombstone": true
+    }
+  },
+  {
+    "ResourceDeletionDraining": {
+      "delete_history": true,
+      "kind": "Process",
+      "partition": 1,
+      "resource_key": 28
     }
   },
   {

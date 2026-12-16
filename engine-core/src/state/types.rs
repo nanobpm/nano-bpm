@@ -3277,6 +3277,30 @@ pub struct State {
     #[cfg_attr(feature = "serde", serde(default))]
     pub deletion_release_outbox:
         BTreeMap<Key, BTreeMap<u64, crate::engine::resource_deletion::ReleaseOutboxEntry>>,
+    /// #3209 (Zeebe `DRAINING`): deletions accepted on this partition while
+    /// instances of the process definition were still live here, by resource
+    /// key. The definition refuses new instances while it drains; the
+    /// partition's `ResourceDeleted` (emitted by
+    /// `Command::FinalizeResourceDeletion` once no local instance is live)
+    /// removes the entry. Per-partition, maintained by
+    /// `ResourceDeletionDraining`. Omitted when empty, so older snapshots
+    /// deserialize with none and unaffected snapshots keep their bytes.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub draining_resource_deletions:
+        BTreeMap<Key, crate::engine::resource_deletion::DrainingDeletion>,
+    /// One-way latch (#3209): this partition has applied a
+    /// `ResourceDeletionDraining` record. See
+    /// `Engine::resource_deletion_drain_ever_used`. Omitted while unlatched,
+    /// so older snapshots deserialize unlatched and unaffected snapshots
+    /// keep their bytes.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub resource_deletion_drain_used: bool,
     /// One-way latch (#2279): this partition has applied a
     /// `ResourceDeletionFenceChanged` record. See
     /// `Engine::resource_deletion_fence_ever_used`. `serde(default)` so older
@@ -5361,6 +5385,29 @@ impl State {
             Some(crate::engine::resource_deletion::DeletedResourceKind::Resource)
         } else {
             None
+        }
+    }
+
+    /// Whether a new instance of the definition `key` is refused here because
+    /// a deletion fence is held on it (#2279) or its deletion is draining
+    /// (#3209). The single gather for the `creation_fenced` kernel.
+    pub fn creation_blocked_by_deletion(&self, key: &Key) -> bool {
+        crate::engine::resource_deletion::creation_fenced(
+            self.deletion_fenced_resources.contains(key),
+            self.draining_resource_deletions.contains_key(key),
+        )
+    }
+
+    /// The kind of the deletion this partition has decided or applied for
+    /// `key` (#3209): its tombstone, else its draining record. `None` when
+    /// no deletion of `key` was decided here.
+    pub fn decided_deletion_kind(
+        &self,
+        key: &Key,
+    ) -> Option<crate::engine::resource_deletion::DeletedResourceKind> {
+        match self.deleted_resources.get(key) {
+            Some(kind) => Some(*kind),
+            None => self.draining_resource_deletions.get(key).map(|d| d.kind),
         }
     }
 

@@ -387,6 +387,16 @@ pub struct Engine {
     /// backlog scan and its activation latch wait for the next command.
     /// Per-command scratch, cleared on every exit.
     defer_gate_follow_ons: bool,
+    /// #3209: whether a command that leaves a draining process definition
+    /// with no live instance finalizes its deletion inline (Zeebe
+    /// `finalizeDeletionIfDraining`). True for an in-memory engine, where
+    /// every instance is resident. A host that spills instances out of
+    /// memory (the storage journal) turns it off: resident state cannot
+    /// prove a definition has no cold instance, so the host proposes the
+    /// live-gated [`crate::Command::FinalizeResourceDeletion`] instead. A
+    /// host setting, never replicated state: every replica of a log runs
+    /// the same host.
+    inline_drain_finalize: bool,
     /// The CURRENT replicated envelope's remote-buffered-delivery bit (#1949),
     /// as last passed to [`Engine::set_remote_buffered_delivery`]. Drives the
     /// one-time [`Event::RemoteBufferedDeliveryActivated`] record.
@@ -898,6 +908,11 @@ pub enum EngineError {
     /// completes (the definition is then gone) or is rejected and lifts the
     /// fence.
     ResourceDeletionInProgress { resource_key: Key },
+    /// #3209: a per-partition copy of a deletion this partition is still
+    /// draining (instances of the definition are live here). Deterministic:
+    /// the deployment partition's release outbox keeps the copy owed, and
+    /// re-delivers it, until this partition has finalized the deletion.
+    ResourceDeletionDraining { resource_key: Key },
     /// `EvaluateDecision` referenced a decision (by id or key) that was never
     /// deployed. `reference` describes it (`id 'x'` / `key 123`).
     DecisionNotFound { reference: String },
@@ -1645,6 +1660,13 @@ impl std::fmt::Display for EngineError {
                     "process definition {resource_key} is being deleted; retry"
                 )
             }
+            EngineError::ResourceDeletionDraining { resource_key } => {
+                write!(
+                    f,
+                    "process definition {resource_key} is deleted once its running \
+                     instances on this partition end"
+                )
+            }
             EngineError::StartAdmissionShed { delivery_key } => {
                 write!(
                     f,
@@ -2021,6 +2043,7 @@ impl EngineError {
             EngineError::ProcessNotFound { .. }
             | EngineError::DefinitionNotYetInstalled { .. }
             | EngineError::ResourceDeletionInProgress { .. }
+            | EngineError::ResourceDeletionDraining { .. }
             | EngineError::StartDispatchAckPending { .. }
             | EngineError::StartAdmissionShed { .. }
             | EngineError::ProcessDefinitionSuspended { .. }

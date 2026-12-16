@@ -302,6 +302,16 @@ pub const FEATURE_RESOURCE_DELETION_FENCE: &str = "resource-deletion-fence-v1";
 /// does not.
 pub const FEATURE_RESOURCE_DELETION_HISTORY_INTENT: &str = "resource-deletion-history-intent-v1";
 
+/// Draining resource deletion (#3209, Camunda 8.10): this binary accepts a
+/// deletion of a process definition with running instances, applies the
+/// `Event::ResourceDeletionDraining` record and the
+/// `Command::FinalizeResourceDeletion` command, and answers a re-delivered
+/// copy of a deletion still draining with a refusal. An older binary rejects
+/// the deletion instead (409) and decodes neither, so a gateway deletes a
+/// resource only while every peer advertises this, and an entry carrying a
+/// deletion or finalize never ships to a peer that does not.
+pub const FEATURE_RESOURCE_DELETION_DRAIN: &str = "resource-deletion-drain-v1";
+
 /// Cluster-wide history listing for `deleteHistory` (#2281): this binary
 /// answers `ListDefinitionInstances { ended: true }` with every ended instance
 /// of the definitions across its live read model and terminal archive, failing
@@ -406,6 +416,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
     FEATURE_RESOURCE_DELETION_FENCE,
     FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+    FEATURE_RESOURCE_DELETION_DRAIN,
     FEATURE_DEFINITION_HISTORY_LISTING,
     FEATURE_FENCED_DEFINITION_HISTORY_LISTING,
     FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING,

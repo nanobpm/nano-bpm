@@ -926,10 +926,10 @@ pub fn required_features_for_with(
         FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_RECEIVE_TASK, FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
-        FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
-        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
-        FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
-        FEATURE_TERMINAL_DEADLINES,
+        FEATURE_RESOURCE_DELETION_DRAIN, FEATURE_RESOURCE_DELETION_FENCE,
+        FEATURE_RESOURCE_DELETION_HISTORY_INTENT, FEATURE_STAGED_DEPLOYMENT_INSTALL,
+        FEATURE_START_ADMISSION_SHED, FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS,
+        FEATURE_STORED_VALUE_BOUNDS_V2, FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -980,6 +980,21 @@ pub fn required_features_for_with(
             ) && !required.contains(&FEATURE_RESOURCE_DELETION_HISTORY_INTENT)
             {
                 required.push(FEATURE_RESOURCE_DELETION_HISTORY_INTENT);
+            }
+            // #3209: only a drain-stamped deletion entry may drain (an older
+            // peer would reject live instances, or delete under one, instead
+            // and never decodes the drain record). An unstamped entry keeps
+            // the legacy semantics every version applies alike, so it ships
+            // to an older peer and a retained pre-upgrade log replays as it
+            // was written.
+            if matches!(
+                item.command,
+                Command::DeleteResource { drain: true, .. }
+                    | Command::BeginResourceDeletion { drain: true, .. }
+                    | Command::FenceResourceDeletion { drain: true, .. }
+            ) && !required.contains(&FEATURE_RESOURCE_DELETION_DRAIN)
+            {
+                required.push(FEATURE_RESOURCE_DELETION_DRAIN);
             }
             if (item.message_correlation_ack_v2 || v2_ack)
                 && !required.contains(&FEATURE_MESSAGE_CORRELATION_ACK_V2)
@@ -1143,6 +1158,7 @@ pub fn required_features_for_with(
                 | Command::BeginResourceDeletion { .. }
                 | Command::ReleaseResourceDeletionFenceThrough { .. }
                 | Command::AckResourceDeletionRelease { .. } => FEATURE_RESOURCE_DELETION_FENCE,
+                Command::FinalizeResourceDeletion { .. } => FEATURE_RESOURCE_DELETION_DRAIN,
                 // The stranded-completion repair (#2087, #2145, #2118) ships
                 // inside the v0.16.0 upgrade boundary (quiesced all-nodes
                 // upgrade): no capability gate, so it requires nothing.
@@ -1949,15 +1965,44 @@ mod codec_tests {
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_PROCESS_INSTANCE_HISTORY_DELETION]
         );
-        // #1954: a resource deletion never ships to a peer that cannot decode it.
+        // #1954: a resource deletion never ships to a peer that cannot decode
+        // it; #3209: an unstamped (legacy) one needs nothing more, while a
+        // drain-stamped one, a deciding command or a per-partition copy,
+        // also needs a peer that drains.
+        for distributed in [
+            None,
+            Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+        ] {
+            assert_eq!(
+                required_features_for(&req(vec![entry(Command::DeleteResource {
+                    resource_key: 1,
+                    distributed,
+                    attempt: 0,
+                    delete_history: false,
+                    drain: false,
+                })])),
+                vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION]
+            );
+            assert_eq!(
+                required_features_for(&req(vec![entry(Command::DeleteResource {
+                    resource_key: 1,
+                    distributed,
+                    attempt: 0,
+                    delete_history: false,
+                    drain: true,
+                })])),
+                vec![
+                    nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
+                    nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION,
+                ]
+            );
+        }
+        // #3209: nor does the finalize of a draining deletion.
         assert_eq!(
-            required_features_for(&req(vec![entry(Command::DeleteResource {
+            required_features_for(&req(vec![entry(Command::FinalizeResourceDeletion {
                 resource_key: 1,
-                distributed: None,
-                attempt: 0,
-                delete_history: false,
             })])),
-            vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION]
+            vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN]
         );
         // #2387: a staged install batch never ships to a peer that cannot
         // stage it; an unstaged (`Publish`) install requires nothing new.
@@ -2026,6 +2071,7 @@ mod codec_tests {
                 distributed: None,
                 attempt: 0,
                 delete_history: true,
+                drain: false,
             })])),
             vec![
                 nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
@@ -2033,22 +2079,48 @@ mod codec_tests {
             ]
         );
         // #2279: nor does its cross-partition start fence.
+        // #3209: a drain-stamped fence also needs a peer that drains.
         for release in [false, true] {
             assert_eq!(
                 required_features_for(&req(vec![entry(Command::FenceResourceDeletion {
                     resource_key: 1,
                     release,
                     attempt: 2,
+                    drain: false,
                 })])),
                 vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE]
             );
         }
-        // #2447: nor does the attempt that opens a deletion on partition 0.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::FenceResourceDeletion {
+                resource_key: 1,
+                release: false,
+                attempt: 2,
+                drain: true,
+            })])),
+            vec![
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE,
+            ]
+        );
+        // #2447: nor does the attempt that opens a deletion on partition 0;
+        // #3209: a drain-stamped one also needs a peer that drains.
         assert_eq!(
             required_features_for(&req(vec![entry(Command::BeginResourceDeletion {
                 resource_key: 1,
+                drain: false,
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE]
+        );
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::BeginResourceDeletion {
+                resource_key: 1,
+                drain: true,
+            })])),
+            vec![
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE,
+            ]
         );
         // #2447: nor does the release outbox (the monotone release and its
         // acknowledgement), so an older member never sees its records.

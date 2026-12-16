@@ -54,6 +54,7 @@ ALL_HARNESSES=(
   resource_deletion_successor_latest_is_max_of_rest
   resource_deletion_dispatched_start_exact
   resource_deletion_fence_step_exact
+  resource_deletion_finalize_step_exact
   resource_deletion_fence_attempts_exact
   resource_deletion_release_outbox_exact
   resource_deletion_cleanup_intent_iff_committed
