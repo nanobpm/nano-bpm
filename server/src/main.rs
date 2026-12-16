@@ -566,8 +566,6 @@ impl StoredClusterVariable {
     }
 }
 
-/// The engine kind for a REST kind (`JSON` when the request omits it — Camunda
-/// 8.10: "Defaults to JSON if not specified").
 /// The kind of `resource_key`'s deletion while it is unfinished anywhere in
 /// the cluster, read from the deployment partition's state (#3209 review):
 /// draining here, or tombstoned here as a process with a deletion copy still
@@ -587,6 +585,8 @@ fn draining_deletion_kind_in(
     (kind == nanobpmn_engine_core::DeletedResourceKind::Process && copy_owed).then_some(kind)
 }
 
+/// The engine kind for a REST kind (`JSON` when the request omits it — Camunda
+/// 8.10: "Defaults to JSON if not specified").
 fn cluster_variable_engine_kind(
     kind: Option<models::ClusterVariableKindEnum>,
 ) -> nanobpmn_engine_core::ClusterVariableKind {
