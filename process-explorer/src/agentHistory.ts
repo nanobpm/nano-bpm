@@ -345,7 +345,10 @@ export function totals(items: readonly HistoryItem[], upTo: number): Totals {
  *  inside a still-running process rests at the worker-reported `IDLE` status
  *  indefinitely (e.g. every earlier round of a convergence loop). `IDLE` means
  *  "no job is working on this agent": nothing is in flight, so the explorer
- *  shows it as settled and does not refetch its history on live edges. If a new
+ *  shows it as settled. Its history is still refetched on live edges (see
+ *  `historyMayChange`): `IDLE` is not immutable, since settling a job can
+ *  discard pending turns and a run can resume and return to `IDLE` between
+ *  notifications. If a new
  *  job resumes the agent, the worker moves it out of `IDLE` (THINKING, …); the
  *  agent-instances query is still live, so the run turns active again. */
 const SETTLED: ReadonlySet<AgentInstanceStatusEnum> = new Set([
@@ -358,12 +361,20 @@ export function isAgentActive(status: AgentInstanceStatusEnum): boolean {
   return !SETTLED.has(status);
 }
 
+/** Statuses after which a run's history can no longer change. A subset of
+ *  `SETTLED`: `IDLE` reads as settled but its history may still change. */
+const HISTORY_FINAL: ReadonlySet<AgentInstanceStatusEnum> = new Set([
+  "COMPLETED",
+  "UNKNOWN",
+]);
+
 /** React Query key prefix of one run's history (`[AGENT_HISTORY_KEY, key]`). */
 export const AGENT_HISTORY_KEY = "agent-history";
 
 /** Live-edge filter (nano-bpm#3255): whether the query under `queryKey` may
  *  change. Only an agent-history query (`[AGENT_HISTORY_KEY, agentInstanceKey]`)
- *  of a known, settled run is excluded; every other query, and the history of
+ *  of a known run in a final status (`COMPLETED`/`UNKNOWN`, not `IDLE`) is
+ *  excluded; every other query, and the history of
  *  a run not (yet) in `instances`, may change. */
 export function historyMayChange(
   queryKey: readonly unknown[],
@@ -371,7 +382,7 @@ export function historyMayChange(
 ): boolean {
   if (queryKey[0] !== AGENT_HISTORY_KEY) return true;
   const run = instances?.find((i) => i.agentInstanceKey === queryKey[1]);
-  return run === undefined || isAgentActive(run.status);
+  return run === undefined || !HISTORY_FINAL.has(run.status);
 }
 
 export interface ElementAgents {

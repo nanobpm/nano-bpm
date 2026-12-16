@@ -101,7 +101,7 @@ export default function InstanceDetail({
   // process instance, grouped by BPMN element, drawn as badges; `agentElement`
   // is the element whose session scrubber is open.
   const { data: agentInstances } = useAgentInstances(instanceKey);
-  // A settled run's history is immutable: leave it out of live refetches
+  // A final (COMPLETED/UNKNOWN) run's history is immutable: leave it out of live refetches
   // (nano-bpm#3255). Its status still refreshes via AGENT_INSTANCES_KEY, so a
   // resumed run becomes live again on the next edge.
   useLiveInvalidation(

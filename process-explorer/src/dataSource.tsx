@@ -194,7 +194,7 @@ export function useExplorerData(): ExplorerDataSource {
 }
 
 /** Decides whether a cached query (its full key) may change on a live edge;
- *  `false` leaves it alone (e.g. a settled agent run's immutable history). */
+ *  `false` leaves it alone (e.g. a completed agent run's immutable history). */
 export type LiveQueryFilter = (queryKey: readonly unknown[]) => boolean;
 
 /**

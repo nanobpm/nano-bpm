@@ -70,34 +70,35 @@ test("a source's cache inherits the host's default query options", () => {
 // cancel and restart it (the agent history sat on "Loading…" forever).
 test("live edges faster than the fetch do not livelock the query", async () => {
   const qc = new QueryClient();
+  // Each fetch resolves only when the test says so: no timer ordering.
+  const pending: Array<() => void> = [];
   let calls = 0;
-  const fetchMs = 30;
-  const p = qc.fetchQuery({
-    queryKey: ["agent-history", "1"],
-    queryFn: async () => {
-      calls++;
-      await new Promise((r) => setTimeout(r, fetchMs));
-      return ["item"];
-    },
-  });
+  const queryFn = () => {
+    calls++;
+    return new Promise<string[]>((r) => pending.push(() => r(["item"])));
+  };
   // Invalidation refetches active queries only, so mount an observer (the
   // open panel).
   const obs = new QueryObserver(qc, {
     queryKey: ["agent-history", "1"],
-    queryFn: async () => {
-      calls++;
-      await new Promise((r) => setTimeout(r, fetchMs));
-      return ["item"];
-    },
+    queryFn,
   });
   const unsub = obs.subscribe(() => {});
-  for (let i = 0; i < 10; i++) {
-    invalidateOnLiveEdge(qc, ["agent-history"]);
-    await new Promise((r) => setTimeout(r, fetchMs / 3));
-  }
-  await p;
+  await Promise.resolve();
+  assert.equal(calls, 1);
+  // Ten edges while the first fetch is still pending: none cancels/restarts it.
+  for (let i = 0; i < 10; i++) invalidateOnLiveEdge(qc, ["agent-history"]);
+  await Promise.resolve();
+  assert.equal(calls, 1, "an edge restarted the in-flight fetch");
+  pending.shift()!();
+  // The coalesced edges lead to exactly one follow-up fetch.
+  for (let i = 0; i < 20 && calls < 2; i++)
+    await new Promise((r) => setTimeout(r, 0));
+  assert.equal(calls, 2);
+  pending.shift()!();
+  for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 0));
+  assert.equal(calls, 2);
   assert.deepEqual(qc.getQueryData(["agent-history", "1"]), ["item"]);
-  assert.ok(calls <= 5, `fetch restarted ${calls} times`);
   unsub();
   qc.clear();
 });

@@ -438,9 +438,18 @@ test("a single instant still yields a non-zero window", () => {
   assert.ok(w.endMs > w.startMs);
 });
 
-test("historyMayChange: only a known settled run's history is skipped (nano-bpm#3255)", () => {
-  const runs = [agent("1", "e", "IDLE", 1), agent("2", "e", "THINKING", 2)];
+test("historyMayChange: only a known final run's history is skipped (nano-bpm#3255)", () => {
+  const runs = [
+    agent("1", "e", "COMPLETED", 1),
+    agent("2", "e", "THINKING", 2),
+    agent("4", "e", "UNKNOWN", 4),
+    agent("5", "e", "IDLE", 5),
+  ];
   assert.equal(historyMayChange(["agent-history", "1"], runs), false);
+  assert.equal(historyMayChange(["agent-history", "4"], runs), false);
+  // IDLE reads as settled, but settling can discard turns and a run can
+  // resume and return to IDLE between notifications: keep refreshing it.
+  assert.equal(historyMayChange(["agent-history", "5"], runs), true);
   assert.equal(historyMayChange(["agent-history", "2"], runs), true);
   assert.equal(historyMayChange(["agent-history", "3"], runs), true);
   assert.equal(historyMayChange(["agent-history", "1"], undefined), true);
