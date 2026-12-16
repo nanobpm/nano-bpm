@@ -45,6 +45,31 @@ fn keep_alive_value() -> HeaderValue {
         .unwrap_or_else(|_| HeaderValue::from_static("timeout=75"))
 }
 
+/// Whether `headers` carry the `Connection` token `token` (comma-separated,
+/// case-insensitive, RFC 9110 §7.6.1).
+fn has_connection_token(headers: &http::HeaderMap, token: &str) -> bool {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+}
+
+/// Whether the request asks for a persistent connection (RFC 9112 §9.3):
+/// HTTP/1.1 persists unless it sends `Connection: close`; HTTP/1.0 persists
+/// only with an explicit `Connection: keep-alive`; anything else never gets
+/// the hint.
+fn request_persists(version: Version, headers: &http::HeaderMap) -> bool {
+    if has_connection_token(headers, "close") {
+        return false;
+    }
+    match version {
+        Version::HTTP_11 => true,
+        Version::HTTP_10 => has_connection_token(headers, "keep-alive"),
+        _ => false,
+    }
+}
+
 /// Whether a response to a request of `version` should get the hint.
 fn wants_hint(version: Version, response: &Response) -> bool {
     if !matches!(version, Version::HTTP_11 | Version::HTTP_10) {
@@ -57,20 +82,16 @@ fn wants_hint(version: Version, response: &Response) -> bool {
     if headers.contains_key("keep-alive") {
         return false;
     }
-    let closing = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
-    !closing
+    !has_connection_token(headers, "close")
 }
 
 /// `Router::layer` middleware adding `Keep-Alive: timeout=N` to HTTP/1.x
 /// responses.
 pub(crate) async fn layer(req: Request, next: Next) -> Response {
     let version = req.version();
+    let persists = request_persists(version, req.headers());
     let mut response = next.run(req).await;
-    if wants_hint(version, &response) {
+    if persists && wants_hint(version, &response) {
         response.headers_mut().insert(
             http::HeaderName::from_static("keep-alive"),
             keep_alive_value(),
@@ -166,6 +187,53 @@ mod tests {
             .unwrap();
         let resp = read_response(&mut s).await.to_ascii_lowercase();
         assert!(!resp.contains("keep-alive:"), "{resp}");
+    }
+
+    /// One request on a fresh socket; returns the lowercased response.
+    async fn one_shot(req: &[u8]) -> String {
+        let addr = spawn(app()).await;
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(req).await.unwrap();
+        read_response(&mut s).await.to_ascii_lowercase()
+    }
+
+    /// A request that requires the connection to close (RFC 9112 §9.3) must
+    /// not be told the socket persists.
+    #[tokio::test]
+    async fn closing_requests_get_no_hint() {
+        for req in [
+            &b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"[..],
+            &b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: foo, Close\r\n\r\n"[..],
+            &b"GET /ok HTTP/1.0\r\nHost: localhost\r\n\r\n"[..],
+            &b"GET /ok HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive, close\r\n\r\n"[..],
+        ] {
+            let resp = one_shot(req).await;
+            assert!(resp.contains(" 200 "), "{resp}");
+            assert!(!resp.contains("keep-alive: timeout"), "{resp}");
+        }
+    }
+
+    #[tokio::test]
+    async fn http10_explicit_keep_alive_gets_the_hint() {
+        let resp =
+            one_shot(b"GET /ok HTTP/1.0\r\nHost: localhost\r\nConnection: Keep-Alive\r\n\r\n")
+                .await;
+        assert!(
+            resp.contains(&format!("keep-alive: timeout={KEEP_ALIVE_TIMEOUT_SECS}")),
+            "{resp}"
+        );
+    }
+
+    #[test]
+    fn request_persistence_follows_rfc9112() {
+        let mut h = http::HeaderMap::new();
+        assert!(request_persists(Version::HTTP_11, &h));
+        assert!(!request_persists(Version::HTTP_10, &h));
+        assert!(!request_persists(Version::HTTP_2, &h));
+        h.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        assert!(request_persists(Version::HTTP_10, &h));
+        h.insert(header::CONNECTION, HeaderValue::from_static("close"));
+        assert!(!request_persists(Version::HTTP_11, &h));
     }
 
     #[test]
