@@ -319,24 +319,55 @@ struct Work(
 /// Keeps `permit` and `deadline` attached to `resp`'s body: the body is
 /// streamed after the handler returns, so the permit drops only when the body
 /// finishes or is dropped, and a body still streaming at `deadline` is cut.
+///
+/// The deadline is enforced by a supervised producer task, independently of
+/// whether the client polls the response: the producer owns the source body
+/// and the permit, forwards chunks through a bounded channel, and at
+/// `deadline` drops both even if the receiver has stopped reading
+/// (backpressure). Outstanding blocking I/O keeps its own `Work` clone, so
+/// the permit returns only once that I/O has stopped too.
 fn bounded_body(resp: Response, permit: Work, deadline: tokio::time::Instant) -> Response {
     use futures_util::StreamExt;
     let (parts, body) = resp.into_parts();
-    let data = body.into_data_stream();
-    let stream = futures_util::stream::unfold(Some((data, permit)), move |st| async move {
-        let (mut data, permit) = st?;
-        match tokio::time::timeout_at(deadline, data.next()).await {
-            Ok(Some(Ok(chunk))) => Some((Ok(chunk), Some((data, permit)))),
-            Ok(Some(Err(e))) => Some((Err(std::io::Error::other(e)), None)),
-            Ok(None) => None,
-            Err(_) => Some((
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "nano-exporter request deadline",
-                )),
-                None,
-            )),
+    let mut data = body.into_data_stream();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(1);
+    tokio::spawn(async move {
+        let permit = permit;
+        let timed_out = || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "nano-exporter request deadline",
+            ))
+        };
+        loop {
+            let next = tokio::select! {
+                n = tokio::time::timeout_at(deadline, data.next()) => n,
+                // The client dropped the response: stop now, release the permit.
+                () = tx.closed() => return,
+            };
+            let item = match next {
+                Ok(Some(Ok(chunk))) => Ok(chunk),
+                Ok(Some(Err(e))) => Err(std::io::Error::other(e)),
+                Ok(None) => return,
+                Err(_) => {
+                    // Release before signalling, so a reader seeing the error
+                    // observes the permit already returned.
+                    drop(data);
+                    drop(permit);
+                    // Best effort: tell a reading client; never wait for it.
+                    let _ = tx.try_send(timed_out());
+                    return;
+                }
+            };
+            let last = item.is_err();
+            match tokio::time::timeout_at(deadline, tx.send(item)).await {
+                Ok(Ok(())) if !last => {}
+                _ => return,
+            }
         }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
     });
     Response::from_parts(parts, axum::body::Body::from_stream(stream))
 }
@@ -1474,7 +1505,13 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         drop(resp);
-        assert_eq!(gate.available_permits(), 1);
+        // The producer task notices the dropped receiver and releases the permit.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.acquire())
+                .await
+                .is_ok(),
+            "permit not released after the body was dropped"
+        );
 
         // Deadline: a body that never ends is cut at the request timeout.
         let gate = Arc::new(tokio::sync::Semaphore::new(1));
@@ -1490,6 +1527,23 @@ mod tests {
                 .is_err()
         );
         assert_eq!(gate.available_permits(), 1);
+
+        // Deadline without polling: an endless body the client never reads
+        // (backpressure) must still release the permit at the deadline.
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let endless = axum::body::Body::from_stream(futures_util::stream::repeat_with(|| {
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"x"))
+        }));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+        let permit = Work(Arc::new(gate.clone().try_acquire_owned().unwrap()));
+        let resp = bounded_body(Response::new(endless), permit, deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            gate.available_permits(),
+            1,
+            "an unconsumed response outlived its deadline"
+        );
+        drop(resp);
     }
 
     /// Without a readable archive directory the read endpoints say so (501),
