@@ -330,7 +330,11 @@ fn bounded_body(resp: Response, permit: Work, deadline: tokio::time::Instant) ->
     use futures_util::StreamExt;
     let (parts, body) = resp.into_parts();
     let mut data = body.into_data_stream();
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(1);
+    // `Ok(None)` is the explicit clean end. The receiver treats a channel that
+    // closes without it (or an error) as a cut body, so no early return of the
+    // producer can ever reach the client as a silent, truncated-but-complete EOF.
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<Result<Option<axum::body::Bytes>, std::io::Error>>(1);
     tokio::spawn(async move {
         let permit = permit;
         let timed_out = || {
@@ -346,9 +350,9 @@ fn bounded_body(resp: Response, permit: Work, deadline: tokio::time::Instant) ->
                 () = tx.closed() => return,
             };
             let item = match next {
-                Ok(Some(Ok(chunk))) => Ok(chunk),
+                Ok(Some(Ok(chunk))) => Ok(Some(chunk)),
                 Ok(Some(Err(e))) => Err(std::io::Error::other(e)),
-                Ok(None) => return,
+                Ok(None) => Ok(None),
                 Err(_) => {
                     // Release before signalling, so a reader seeing the error
                     // observes the permit already returned.
@@ -359,15 +363,28 @@ fn bounded_body(resp: Response, permit: Work, deadline: tokio::time::Instant) ->
                     return;
                 }
             };
-            let last = item.is_err();
+            let last = !matches!(item, Ok(Some(_)));
             match tokio::time::timeout_at(deadline, tx.send(item)).await {
                 Ok(Ok(())) if !last => {}
                 _ => return,
             }
         }
     });
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
+    let stream = futures_util::stream::unfold(Some(rx), |rx| async move {
+        let mut rx = rx?;
+        match rx.recv().await {
+            Some(Ok(Some(chunk))) => Some((Ok(chunk), Some(rx))),
+            Some(Ok(None)) => None,
+            Some(Err(e)) => Some((Err(e), None)),
+            // Closed without the end marker: the producer was cut (deadline).
+            None => Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "nano-exporter request deadline",
+                )),
+                None,
+            )),
+        }
     });
     Response::from_parts(parts, axum::body::Body::from_stream(stream))
 }
@@ -1544,6 +1561,42 @@ mod tests {
             "an unconsumed response outlived its deadline"
         );
         drop(resp);
+
+        // Deadline while blocked on a slow reader: the body must end in an
+        // error, never a clean (truncated-but-complete-looking) EOF.
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let endless = axum::body::Body::from_stream(futures_util::stream::repeat_with(|| {
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"x"))
+        }));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+        let permit = Work(Arc::new(gate.clone().try_acquire_owned().unwrap()));
+        let resp = bounded_body(Response::new(endless), permit, deadline);
+        use futures_util::StreamExt;
+        let mut body = resp.into_body().into_data_stream();
+        let mut saw_err = false;
+        while let Some(frame) = body.next().await {
+            if frame.is_err() {
+                saw_err = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(saw_err, "a body cut at the deadline ended as a clean EOF");
+        // A body that ends normally still ends cleanly.
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let permit = Work(Arc::new(gate.clone().try_acquire_owned().unwrap()));
+        let resp = bounded_body(
+            Response::new(axum::body::Body::from("ok")),
+            permit,
+            deadline,
+        );
+        assert_eq!(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()[..],
+            b"ok"
+        );
     }
 
     /// Without a readable archive directory the read endpoints say so (501),
