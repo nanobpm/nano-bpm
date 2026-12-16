@@ -42266,13 +42266,17 @@ async fn main() {
         // Marker so served documents advertise https to remote clients.
         // Added after the companion cloned `app`: it stays plaintext-only.
         let app = app.layer(axum::Extension(nano_server_net::NativeTlsListener));
+        // Outermost: exposes the connection's verified client certificate
+        // (#2630) to the gate's `client-cert` provider, and its peer address
+        // as the `ConnectInfo<PeerAddr>` every handler reads.
+        let app = nano_server_net::with_tls_peer(app);
         #[allow(
             clippy::expect_used,
             reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
         )]
         axum::serve(
             tls_listener,
-            app.into_make_service_with_connect_info::<PeerAddr>(),
+            app.into_make_service_with_connect_info::<nano_server_net::TlsPeer>(),
         )
         .with_graceful_shutdown(async move {
             shutdown_signal().await;

@@ -21,6 +21,7 @@
 //! module owns a constructor
 //! `from_config(section, &WatchedFileFactory) -> Result<Option<Arc<..>>, ConfigError>`
 //! ([`static_tokens::from_config`], [`oidc::from_config`], [`basic::from_config`],
+//! [`client_cert::from_config`],
 //! [`authorizer::from_config`], [`crate::secret::ClusterSecretSet::from_config`],
 //! [`crate::cluster_tls::from_config`]). The [`registry`], the gate and the
 //! config loader call those constructors unchanged; a feature is switched on by
@@ -31,6 +32,7 @@ pub mod authorizer_kernel;
 pub mod authz;
 pub mod basic;
 pub mod chain;
+pub mod client_cert;
 pub mod config;
 pub mod console_login;
 pub mod gate;
@@ -70,6 +72,9 @@ pub struct RequestParts<'a> {
     /// sets it via [`RequestParts::with_method`]). `None` fails closed for
     /// method-scoped exemptions such as the app-view agentic WebSocket.
     pub method: Option<&'a axum::http::Method>,
+    /// The DER leaf of the client certificate verified at this connection's
+    /// TLS handshake (#2630), `None` on plaintext or when none was presented.
+    pub client_cert: Option<&'a [u8]>,
 }
 
 impl<'a> RequestParts<'a> {
@@ -87,7 +92,14 @@ impl<'a> RequestParts<'a> {
             path,
             uri_authority,
             method: None,
+            client_cert: None,
         }
+    }
+
+    /// The same parts, carrying the connection's verified client certificate.
+    pub fn with_client_cert(mut self, der: &'a [u8]) -> Self {
+        self.client_cert = Some(der);
+        self
     }
 
     /// The same parts, carrying the request `method`.
