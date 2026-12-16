@@ -1568,7 +1568,7 @@ pub struct AdHocState {
     /// Execution-path seeds keyed by the tool's `#innerInstance` key (#2906):
     /// the activate-element variables a tool was started with, before its own
     /// input mappings. Reconstructed from `AdHocToolActivated::path_seed`; an
-    /// entry is swept once its inner instance is no longer active.
+    /// entry is dropped when its inner instance completes or terminates (#3082).
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "BTreeMap::is_empty")

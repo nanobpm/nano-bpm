@@ -92,6 +92,14 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                 instance.latched_activations.remove(element_instance_key);
                 instance.scopes.remove(element_instance_key);
                 instance.parked_joins.remove(element_instance_key);
+                // An ad-hoc tool's `#innerInstance` ending drops its path seed
+                // (#2906) at teardown: O(containers · log n) per teardown instead
+                // of re-sweeping every seed on each tool completion (#3082).
+                for adhoc in instance.adhoc_instances.values_mut() {
+                    if adhoc.path_seeds.remove(element_instance_key).is_some() {
+                        break;
+                    }
+                }
                 // Zeebe drops a scope's local variables (an activity's input
                 // mappings, a sub-process's or multi-instance child's locals) when
                 // the element completes. A no-op for elements that never opened a
@@ -706,11 +714,10 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                     .adhoc_instances
                     .get(container_key)
                     .and_then(|a| a.output_collection.clone());
-                let live = &instance.active;
                 if let Some(adhoc) = instance.adhoc_instances.get_mut(container_key) {
                     adhoc.active.remove(child_key);
-                    // Sweep path seeds whose inner instance has ended (#2906).
-                    adhoc.path_seeds.retain(|inner, _| live.contains_key(inner));
+                    // Path seeds are dropped when their inner instance ends
+                    // (`ElementCompleted`/`ElementTerminated`), not swept here (#3082).
                 }
                 if let (Some(name), Some(value)) = (name, output) {
                     if let Some(Value::List(list)) = instance
