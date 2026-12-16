@@ -18210,3 +18210,24 @@ mod install_fragment_identity_tests {
         }
     }
 }
+
+/// On-disk format pin (#111) for `current-snapshot.json`: the golden is the
+/// exact form the openraft 0.9.24 build writes, so an openraft upgrade that
+/// changes `LogId`/`StoredMembership` serialization fails here before a node
+/// reopens its snapshot pointer.
+#[cfg(test)]
+mod snapshot_ptr_format_compat_tests {
+    use super::*;
+
+    const PTR: &str = r#"{"file":"snap-3-2-77-0.bin","last_log_id":{"leader_id":{"term":3,"node_id":2},"index":77},"last_membership":{"log_id":{"leader_id":{"term":3,"node_id":2},"index":7},"membership":{"configs":[[1,2,3]],"nodes":{"1":{"addr":"a:1"},"2":{"addr":"b:2"},"3":{"addr":"c:3"}}}},"snapshot_id":"3-2-77-0"}"#;
+    const PTR_EMPTY: &str = r#"{"file":"snap-0.bin","last_log_id":null,"last_membership":{"log_id":null,"membership":{"configs":[],"nodes":{}}},"snapshot_id":"--0"}"#;
+
+    #[test]
+    fn snapshot_pointer_json_is_stable() {
+        for golden in [PTR, PTR_EMPTY] {
+            let decoded: PersistedSnapshotPtr = serde_json::from_str(golden)
+                .unwrap_or_else(|e| panic!("golden no longer decodes: {e}\n{golden}"));
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), golden);
+        }
+    }
+}
