@@ -23380,22 +23380,21 @@ impl ServerImpl {
             // has FINALIZED it (Zeebe's DELETE_COMPLETE): a re-delivered
             // copy is then a no-op, while one still draining there is
             // refused (409) and stays owed for a later pass.
-            if entry.tombstone {
-                if let Err((status, detail)) = self
+            if entry.tombstone
+                && let Err((status, detail)) = self
                     .apply_resource_deletion_copy_on(target, resource_key, copy, None)
                     .await
-                {
-                    if status != 409 {
-                        tracing::warn!(
-                            partition = target,
-                            resource_key,
-                            status,
-                            "owed resource deletion not yet confirmed; retrying: {detail}"
-                        );
-                        down.push(target);
-                    }
-                    continue;
+            {
+                if status != 409 {
+                    tracing::warn!(
+                        partition = target,
+                        resource_key,
+                        status,
+                        "owed resource deletion not yet confirmed; retrying: {detail}"
+                    );
+                    down.push(target);
                 }
+                continue;
             }
             let ack = Command::AckResourceDeletionRelease {
                 resource_key,
