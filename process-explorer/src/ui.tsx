@@ -381,18 +381,13 @@ export function Badge({
   );
 }
 
-/** The console's shared centered dialog: a backdrop that closes on click, a
- * raised panel that stops propagation, and a title over caller-supplied
- * content (including any footer buttons). Every simple confirmation/edit
- * dialog composes this so the markup has one implementation — the panels'
- * richer dialogs (header close button, scrollable body, fixed footer) are a
- * different shape and keep their own shells. */
+const attrEsc = (v: string) => v.replace(/["\\]/g, "\\$&");
+
 /** Return focus to the dialog's opener. When the opener has since unmounted
  *  (e.g. responsive controls re-rendered across a breakpoint), focus its
  *  mounted equivalent — same `data-focus-key` (or `aria-label`) — so focus
- *  never falls to <body>. */
-const attrEsc = (v: string) => v.replace(/["\\]/g, "\\$&");
-
+ *  never falls to <body>. The first match wins, so twins must carry a
+ *  unique key/label (the delete openers' labels include name + version). */
 export function restoreFocus(opener: HTMLElement | null): void {
   if (!opener || typeof document === "undefined") return;
   if (opener.isConnected) {
@@ -410,6 +405,12 @@ export function restoreFocus(opener: HTMLElement | null): void {
   twin?.focus?.();
 }
 
+/** The console's shared centered dialog: a backdrop that closes on click, a
+ * raised panel that stops propagation, and a title over caller-supplied
+ * content (including any footer buttons). Every simple confirmation/edit
+ * dialog composes this so the markup has one implementation — the panels'
+ * richer dialogs (header close button, scrollable body, fixed footer) are a
+ * different shape and keep their own shells. */
 export function Modal({
   title,
   children,
