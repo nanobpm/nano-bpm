@@ -33,7 +33,7 @@ pub struct AuditLogRow {
     pub actor_id: Option<String>,
     pub tenant_id: String,
     pub timestamp_ms: u64,
-    pub entity_key: Option<Key>,
+    pub entity_key: Option<super::Key>,
     pub facts: AuditFacts,
 }
 
@@ -199,22 +199,64 @@ fn note_insert(conn: &rusqlite::Connection, cap: i64) -> rusqlite::Result<()> {
 /// without this the entry would drop out of definition-filtered queries.
 /// Only fills absent values (`COALESCE`), never overwrites recorded ones.
 fn enrich_from_user_task(conn: &rusqlite::Connection, key: i64) -> rusqlite::Result<()> {
+    enrich_from_owner_rows(conn, OwnerTable::UserTask, "main", ENTRY_SELECTOR, key)
+}
+
+/// The owner row an entry inherits instance-scoped metadata from: a user task
+/// or a job, both of which carry the element instance and definition (#3080).
+#[derive(Clone, Copy)]
+enum OwnerTable {
+    UserTask,
+    Job,
+}
+
+impl OwnerTable {
+    /// The owner table and the audit column naming its key.
+    fn names(self) -> (&'static str, &'static str) {
+        match self {
+            OwnerTable::UserTask => ("user_tasks", "user_task_key"),
+            OwnerTable::Job => ("jobs", "job_key"),
+        }
+    }
+}
+
+/// Selects the one completed entry `?1`.
+const ENTRY_SELECTOR: &str = "key = ?1 AND remaining = 0";
+
+/// Fills absent instance, element-instance and definition metadata of the
+/// entries `selector` picks (`?1` bound to `arg`) from the `owner` row (in
+/// `schema`: `main`, or the attached `terminal_archive`) their owner key
+/// names. The one owner-enrichment implementation: an entry completed or
+/// rejected while the owner row exists ([`ENTRY_SELECTOR`]), a `FAIL` entry
+/// recorded before its owner was exported (backfilled on the owner's
+/// creation), and one whose owner is already archived all go through it
+/// (#3080). A recorded definition that disagrees with the owner's is kept,
+/// and nothing is filled then, so the key and id filters never disagree.
+fn enrich_from_owner_rows(
+    conn: &rusqlite::Connection,
+    owner: OwnerTable,
+    schema: &str,
+    selector: &str,
+    arg: i64,
+) -> rusqlite::Result<()> {
+    let (table, col) = owner.names();
+    let row = format!("FROM {schema}.{table} o WHERE o.key = main.audit_logs.{col}");
     conn.cexecute(
-        "UPDATE audit_logs SET \
-         process_instance_key = COALESCE(process_instance_key, \
-           (SELECT instance_key FROM user_tasks WHERE user_tasks.key = audit_logs.user_task_key)), \
-         element_instance_key = COALESCE(element_instance_key, \
-           (SELECT element_instance_key FROM user_tasks WHERE user_tasks.key = audit_logs.user_task_key)), \
-         process_definition_key = COALESCE(process_definition_key, \
-           (SELECT CAST(process_definition_key AS INTEGER) FROM user_tasks \
-            WHERE user_tasks.key = audit_logs.user_task_key)), \
-         process_definition_id = COALESCE(process_definition_id, \
-           (SELECT process_definition_id FROM user_tasks WHERE user_tasks.key = audit_logs.user_task_key)) \
-         WHERE key = ?1 AND remaining = 0 AND user_task_key IS NOT NULL \
-         AND (process_definition_key IS NULL OR process_definition_key = \
-           (SELECT CAST(process_definition_key AS INTEGER) FROM user_tasks \
-            WHERE user_tasks.key = audit_logs.user_task_key))",
-        params![key],
+        &format!(
+            "UPDATE main.audit_logs SET \
+             process_instance_key = COALESCE(process_instance_key, (SELECT o.instance_key {row})), \
+             element_instance_key = COALESCE(element_instance_key, \
+               (SELECT o.element_instance_key {row})), \
+             process_definition_key = COALESCE(process_definition_key, \
+               (SELECT CAST(o.process_definition_key AS INTEGER) {row})), \
+             process_definition_id = COALESCE(process_definition_id, \
+               (SELECT o.process_definition_id {row})) \
+             WHERE {selector} AND {col} IS NOT NULL \
+             AND EXISTS (SELECT 1 {row}) \
+             AND (process_definition_key IS NULL OR process_definition_key = \
+               (SELECT CAST(o.process_definition_key AS INTEGER) {row}))"
+        ),
+        params![arg],
     )?;
     Ok(())
 }
@@ -439,6 +481,25 @@ pub(super) fn project_audit(
     if let Event::ProcessInstanceCreated { instance_key, .. } = event {
         backfill_fail_entries_of_instance(tx, *instance_key)?;
     }
+    // Likewise a FAIL entry naming a user task or job not yet exported lacks
+    // its element instance and definition until the owner row exists (#3080).
+    let owner_created = match event {
+        Event::UserTaskCreated { user_task_key, .. } => {
+            Some((OwnerTable::UserTask, *user_task_key))
+        }
+        Event::JobCreated { job_key, .. } => Some((OwnerTable::Job, *job_key)),
+        _ => None,
+    };
+    if let Some((owner, owner_key)) = owner_created {
+        let (_, col) = owner.names();
+        enrich_from_owner_rows(
+            tx,
+            owner,
+            "main",
+            &format!("result = 'FAIL' AND {col} = ?1"),
+            owner_key as i64,
+        )?;
+    }
     if let Event::ProcessDeployed {
         process_definition_key,
         process,
@@ -509,6 +570,7 @@ pub(super) fn project_audit(
         ],
     )?;
     enrich_from_user_task(tx, key)?;
+    enrich_from_owner_rows(tx, OwnerTable::Job, "main", ENTRY_SELECTOR, key)?;
     enrich_from_process_instance(tx, key)?;
     Ok(())
 }
@@ -525,7 +587,7 @@ impl ReadStore {
         &self,
         command: &Command,
         caller: &CallerClaims,
-        owning_instance: Option<Key>,
+        owning_instance: Option<super::Key>,
         now_ms: u64,
     ) -> bool {
         self.record_audit_failure(
@@ -603,8 +665,9 @@ impl ReadStore {
         // An instance already pruned from the live store keeps its definition
         // only in the terminal archive (#2815), so a rejection naming an
         // instance attaches it (read-only use) to resolve the definition.
-        let archived = facts.process_instance_key.is_some()
-            && facts.process_definition_id.is_none()
+        let archived = (facts.process_instance_key.is_some() || facts.user_task_key.is_some())
+            && (facts.process_definition_id.is_none()
+                || (facts.user_task_key.is_some() && facts.element_instance_key.is_none()))
             && match self.archive_path.as_deref() {
                 Some(a) if a.exists() => super::attach_archive(&conn, a).is_ok(),
                 _ => false,
@@ -617,6 +680,18 @@ impl ReadStore {
             let next = AUDIT_FAIL_KEY_BASE.saturating_add((seq - 1) as u64);
             insert_entry(&conn, next, d, "FAIL", caller, now_ms, &facts, 0)?;
             enrich_from_user_task(&conn, next as i64)?;
+            enrich_from_owner_rows(&conn, OwnerTable::Job, "main", ENTRY_SELECTOR, next as i64)?;
+            if archived {
+                // A user task of an archived instance lives on only in the
+                // archive, with its element instance (#3080).
+                enrich_from_owner_rows(
+                    &conn,
+                    OwnerTable::UserTask,
+                    "terminal_archive",
+                    ENTRY_SELECTOR,
+                    next as i64,
+                )?;
+            }
             enrich_from_process_instance(&conn, next as i64)?;
             if archived {
                 enrich_from_instances_in(&conn, "terminal_archive", next as i64)?;
@@ -1122,6 +1197,235 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:#?}");
         assert_eq!(rows[0].facts.process_definition_key, Some(target));
         assert_eq!(rows[0].facts.process_definition_id.as_deref(), Some("q"));
+    }
+
+    /// Camunda's `searchAuditLogs` filters by exact key match: an entry is
+    /// found by `processDefinitionKey` / `elementInstanceKey` only when it
+    /// records them (#3080). The parity checks below select rows the way
+    /// those filters do.
+    fn filtered(
+        rows: &[super::AuditLogRow],
+        definition: Option<super::Key>,
+        element_instance: Option<super::Key>,
+    ) -> Vec<super::AuditLogRow> {
+        rows.iter()
+            .filter(|r| definition.is_none() || r.facts.process_definition_key == definition)
+            .filter(|r| {
+                element_instance.is_none() || r.facts.element_instance_key == element_instance
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn user_task_instance(
+        engine: &mut Engine,
+    ) -> (Vec<Event>, super::Key, super::Key, super::Key, super::Key) {
+        let def = ProcessBuilder::new("ut")
+            .start_event("s")
+            .user_task("t")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .unwrap();
+        let mut log = engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let created = engine
+            .apply_command(Command::create_instance("ut"))
+            .unwrap();
+        let (pik, utk, eik, pdk) = created
+            .iter()
+            .find_map(|e| match e {
+                Event::UserTaskCreated {
+                    user_task_key,
+                    instance_key,
+                    element_instance_key,
+                    ..
+                } => Some((*instance_key, *user_task_key, *element_instance_key)),
+                _ => None,
+            })
+            .map(|(p, u, e)| {
+                let pdk = created
+                    .iter()
+                    .find_map(|ev| match ev {
+                        Event::ProcessInstanceCreated {
+                            process_definition_key,
+                            ..
+                        } => Some(*process_definition_key),
+                        _ => None,
+                    })
+                    .unwrap();
+                (p, u, e, pdk)
+            })
+            .unwrap();
+        log.extend(created);
+        (log, pik, utk, eik, pdk)
+    }
+
+    fn remove_scratch(path: &std::path::Path) {
+        for ext in ["", "sqlite-wal", "sqlite-shm"] {
+            let f = if ext.is_empty() {
+                path.to_path_buf()
+            } else {
+                path.with_extension(ext)
+            };
+            std::fs::remove_file(f).ok();
+        }
+        std::fs::remove_file(ReadStore::terminal_archive_path(path)).ok();
+    }
+
+    /// #3080: a user-task command rejected after its instance was archived
+    /// still names the task's element instance and definition, so filtered
+    /// searches find it.
+    #[test]
+    fn a_rejected_user_task_command_of_an_archived_instance_keeps_its_metadata() {
+        let mut engine = Engine::new();
+        let (mut log, pik, utk, eik, pdk) = user_task_instance(&mut engine);
+        log.extend(engine.apply_command(Command::cancel_instance(pik)).unwrap());
+        let newer = engine
+            .apply_command(Command::create_instance("ut"))
+            .unwrap();
+        let newer_pik = newer.iter().find_map(|e| e.instance_key()).unwrap();
+        log.extend(newer);
+        log.extend(
+            engine
+                .apply_command(Command::cancel_instance(newer_pik))
+                .unwrap(),
+        );
+        let path = crate::store::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        export(&store, &log);
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
+        assert!(store.process_instance(pik).is_none(), "evicted");
+        let cmd = Command::complete_user_task(utk);
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), Some(pik), 9));
+        let rows = store.audit_logs();
+        drop(store);
+        remove_scratch(&path);
+        let fail = rows.iter().find(|r| r.result == "FAIL").unwrap();
+        assert_eq!(fail.facts.element_instance_key, Some(eik), "{fail:#?}");
+        assert_eq!(fail.facts.process_definition_key, Some(pdk), "{fail:#?}");
+        assert_eq!(fail.facts.process_definition_id.as_deref(), Some("ut"));
+        assert_eq!(filtered(&rows, Some(pdk), Some(eik)).len(), 1, "{rows:#?}");
+    }
+
+    /// #3080: a user-task command rejected before the task's creation was
+    /// exported (the read model trails the engine) gets its element instance
+    /// and definition once the creation arrives.
+    #[test]
+    fn a_rejected_user_task_command_is_backfilled_on_a_late_task_export() {
+        let mut engine = Engine::new();
+        let (log, pik, utk, eik, pdk) = user_task_instance(&mut engine);
+        let store = ReadStore::open(None).unwrap();
+        let cmd = Command::complete_user_task(utk);
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), Some(pik), 1));
+        assert!(store.audit_logs()[0].facts.element_instance_key.is_none());
+        export(&store, &log);
+        let rows = store.audit_logs();
+        assert_eq!(rows[0].facts.element_instance_key, Some(eik), "{rows:#?}");
+        assert_eq!(rows[0].facts.process_definition_key, Some(pdk));
+        assert_eq!(rows[0].facts.process_definition_id.as_deref(), Some("ut"));
+        assert_eq!(filtered(&rows, Some(pdk), Some(eik)).len(), 1);
+    }
+
+    /// #3080: a job command rejected before the job's creation was exported
+    /// gets the job's element instance and definition once it arrives, and
+    /// one rejected after it names them at once.
+    #[test]
+    fn a_rejected_job_command_names_the_job_element_instance() {
+        let (mut engine, mut log) = engine_with_task();
+        let created = engine.apply_command(Command::create_instance("p")).unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        let (job_key, eik) = created
+            .iter()
+            .find_map(|e| match e {
+                Event::JobCreated {
+                    job_key,
+                    element_instance_key,
+                    ..
+                } => Some((*job_key, *element_instance_key)),
+                _ => None,
+            })
+            .unwrap();
+        log.extend(created);
+        let store = ReadStore::open(None).unwrap();
+        let cmd = Command::update_job_retries(job_key, -1);
+        let caller = CallerClaims::user("u");
+        assert!(store.record_audit_rejection(&cmd, &caller, Some(pik), 1));
+        export(&store, &log);
+        assert!(store.record_audit_rejection(&cmd, &caller, Some(pik), 2));
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 2, "{rows:#?}");
+        for r in &rows {
+            assert_eq!(r.facts.element_instance_key, Some(eik), "{r:#?}");
+            assert_eq!(r.facts.process_definition_id.as_deref(), Some("p"));
+        }
+        assert_eq!(filtered(&rows, None, Some(eik)).len(), 2);
+    }
+
+    /// #3080 (from #2994): an identical redeployment returns the existing
+    /// definition and journals no `ProcessDeployed`; its `SUCCESS` entry
+    /// still names that definition.
+    #[test]
+    fn an_identical_redeployment_names_the_reused_definition() {
+        let (mut engine, log) = engine_with_task();
+        let pdk = log
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap();
+        let def = match engine.state().processes.get("p") {
+            Some(p) => p.definition.clone(),
+            None => panic!("deployed"),
+        };
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        let again = engine
+            .apply_command_attributed(
+                Command::DeployProcess(def),
+                Some(&CallerClaims::user("alice")),
+            )
+            .unwrap();
+        assert!(
+            !again
+                .iter()
+                .any(|e| matches!(e, Event::ProcessDeployed { .. }))
+        );
+        export(&store, &again);
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].result, "SUCCESS");
+        assert_eq!(rows[0].facts.process_definition_key, Some(pdk));
+        assert_eq!(rows[0].facts.process_definition_id.as_deref(), Some("p"));
+        assert_eq!(filtered(&rows, Some(pdk), None).len(), 1);
+    }
+
+    /// #3080: the owner backfill run on every job / user-task creation is
+    /// served by a partial index, not a scan of every retained entry.
+    #[test]
+    fn the_owner_backfills_use_their_partial_indexes() {
+        let store = ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
+        for (col, idx) in [
+            ("job_key", "idx_audit_logs_fail_job"),
+            ("user_task_key", "idx_audit_logs_fail_user_task"),
+        ] {
+            let plan: Vec<String> = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN UPDATE audit_logs SET element_instance_key = 1 \
+                     WHERE result = 'FAIL' AND {col} = ?1 AND {col} IS NOT NULL"
+                ))
+                .unwrap()
+                .query_map(rusqlite::params![1_i64], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(plan.iter().any(|d| d.contains(idx)), "{col}: {plan:?}");
+        }
     }
 
     #[test]

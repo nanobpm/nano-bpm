@@ -323,7 +323,17 @@ pub enum Event {
     /// [`Event::ProcessDeployed`] — is what keeps the spec's
     /// `DeploymentKey: LongKey` (pattern `^-?[0-9]+$`) contract satisfied. An
     /// empty deploymentKey trips `Long.parseLong` in every stock C8 client.
-    DeploymentCreated { deployment_key: Key },
+    DeploymentCreated {
+        deployment_key: Key,
+        /// The definition an identical redeployment returned (#3080): when
+        /// every submitted process is a duplicate of its latest version, no
+        /// [`Event::ProcessDeployed`] follows, so this names the first reused
+        /// definition and the audit entry answers definition filters, as
+        /// Camunda's does. `0` (omitted) otherwise, and on records written
+        /// before #3080. Additive.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_key"))]
+        reused_process_definition_key: Key,
+    },
 
     /// A process definition was registered as part of a deployment. The engine
     /// assigns the `deployment_key` (shared by every resource in the same
@@ -3827,7 +3837,7 @@ impl Event {
                 decision_evaluation_key,
                 ..
             } => m = m.max(*decision_evaluation_key),
-            Event::DeploymentCreated { deployment_key } => m = m.max(*deployment_key),
+            Event::DeploymentCreated { deployment_key, .. } => m = m.max(*deployment_key),
             Event::ElementActivating {
                 element_instance_key,
                 ..
@@ -4747,7 +4757,10 @@ mod event_decode_tests {
         let line = r#"{"DeploymentCreated":{"deployment_key":9}}"#;
         assert_eq!(
             decode_event_json(line).expect("valid record decodes"),
-            Event::DeploymentCreated { deployment_key: 9 }
+            Event::DeploymentCreated {
+                deployment_key: 9,
+                reused_process_definition_key: 0
+            }
         );
     }
 

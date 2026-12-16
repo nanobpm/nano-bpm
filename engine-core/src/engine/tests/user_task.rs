@@ -1191,7 +1191,7 @@ fn sole_deployment_key(events: &[Event]) -> Key {
     let keys: std::collections::BTreeSet<Key> = events
         .iter()
         .filter_map(|e| match e {
-            Event::DeploymentCreated { deployment_key }
+            Event::DeploymentCreated { deployment_key, .. }
             | Event::ProcessDeployed { deployment_key, .. }
             | Event::FormDeployed { deployment_key, .. }
             | Event::GenericResourceDeployed { deployment_key, .. }

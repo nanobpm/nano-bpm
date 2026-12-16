@@ -376,7 +376,31 @@ fn redeploying_an_identical_definition_is_idempotent() {
             matches!(events[0], Event::DeploymentCreated { .. }),
             "the sole event on an identical redeploy is DeploymentCreated",
         );
+        // #3080: it names the reused definition, so the audit entry answers
+        // definition filters.
+        assert!(
+            matches!(
+                events[0],
+                Event::DeploymentCreated { reused_process_definition_key, .. }
+                    if reused_process_definition_key == first_key
+            ),
+            "{events:?}"
+        );
     }
+    // A first deployment reuses nothing.
+    let fresh = engine
+        .apply_command(Command::DeployProcess(task_with_priority("fresh", "1")))
+        .unwrap();
+    assert!(
+        matches!(
+            fresh[0],
+            Event::DeploymentCreated {
+                reused_process_definition_key: 0,
+                ..
+            }
+        ),
+        "{fresh:?}"
+    );
 
     // State still holds exactly the original version and key.
     let current = engine.state().processes.get("order").unwrap();
