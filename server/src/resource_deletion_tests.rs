@@ -177,6 +177,21 @@ async fn deletion_drains_a_live_instance_on_another_partition_until_it_ends() {
     assert_eq!(server.finalize_drained_resource_deletions().await, 0);
     server.drain_resource_deletion_release_outbox().await;
     assert!(state_of(0).await.3, "owed until partition 1 finalizes");
+    // #3209 review: partition 0 is tombstoned while partition 1 still
+    // drains; a public repeat of the deletion is the idempotent success,
+    // not a 404.
+    assert_eq!(
+        server
+            .delete_resource_local(def, None, false)
+            .await
+            .expect("a repeat while another partition drains succeeds"),
+        nanobpmn_engine_core::DeletedResourceKind::Process
+    );
+    assert_eq!(
+        state_of(1).await,
+        (false, true, false, false),
+        "still drains"
+    );
 
     server
         .apply_partition_command_ref(
@@ -297,6 +312,76 @@ async fn deletion_funnels_fail_when_the_journal_write_is_not_durable() {
         )
         .await
         .expect_err("a non-durable deployment-partition write must not succeed");
+    assert_eq!(err.0, 503, "{err:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #3209 review: the idempotent success of a public repeat while a deletion
+/// drains reads engine state the journal may not have persisted (a deletion
+/// that timed out on a stalled writer). It is reported only behind a
+/// durability barrier: a dead writer answers a retryable 503, not a 200 a
+/// restart would lose.
+#[tokio::test]
+async fn draining_repeat_fails_retryably_when_the_drain_is_not_durable() {
+    let dir = std::env::temp_dir().join(format!(
+        "nanobpmn-3209-nondurable-drain-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://n0".into()],
+        num_partitions: 1,
+        replication_factor: 1,
+    };
+    let owned = topology.local_partitions();
+    let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+    let (writer, recovery) =
+        SharedWriter::open_segmented(&dir, &owned, 1, Some(&varstore)).unwrap();
+    let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+        recovery.engines.into_iter().collect();
+    let journals: Vec<Journal> = owned
+        .iter()
+        .map(|&p| {
+            let engine = engines
+                .remove(&p)
+                .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+            Journal::from_engine_shared(p, engine, true, &writer)
+        })
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    deploy(&server, model("drainrepeat", true, "e")).await;
+    let def = definition_key(&server, "drainrepeat", 1).await;
+    server
+        .apply_partition_command_ref(
+            nanobpmn_engine_core::compose_key(0, 0),
+            Command::CreateInstance {
+                process_id: String::new(),
+                variables: Default::default(),
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: Some(def),
+                version: None,
+            },
+            None,
+        )
+        .await
+        .map(|_| ())
+        .expect("a live instance on partition 0");
+    server
+        .delete_resource_local(def, None, false)
+        .await
+        .expect("the deletion drains");
+    server
+        .engine_handle_for(0)
+        .expect("single node hosts all")
+        .with(|j| j.kill_writer())
+        .await;
+    let err = server
+        .delete_resource_local(def, None, false)
+        .await
+        .expect_err("a non-durable drain must not report idempotent success");
     assert_eq!(err.0, 503, "{err:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

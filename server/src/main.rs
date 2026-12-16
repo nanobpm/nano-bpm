@@ -568,6 +568,25 @@ impl StoredClusterVariable {
 
 /// The engine kind for a REST kind (`JSON` when the request omits it — Camunda
 /// 8.10: "Defaults to JSON if not specified").
+/// The kind of `resource_key`'s deletion while it is unfinished anywhere in
+/// the cluster, read from the deployment partition's state (#3209 review):
+/// draining here, or tombstoned here as a process with a deletion copy still
+/// owed to another partition (acked only once that partition finalizes).
+fn draining_deletion_kind_in(
+    state: &nanobpmn_engine_core::State,
+    resource_key: Key,
+) -> Option<nanobpmn_engine_core::DeletedResourceKind> {
+    if let Some(d) = state.draining_resource_deletions.get(&resource_key) {
+        return Some(d.kind);
+    }
+    let kind = *state.deleted_resources.get(&resource_key)?;
+    let copy_owed = state
+        .deletion_release_outbox
+        .get(&resource_key)
+        .is_some_and(|targets| targets.values().any(|e| e.tombstone));
+    (kind == nanobpmn_engine_core::DeletedResourceKind::Process && copy_owed).then_some(kind)
+}
+
 fn cluster_variable_engine_kind(
     kind: Option<models::ClusterVariableKindEnum>,
 ) -> nanobpmn_engine_core::ClusterVariableKind {
@@ -22444,7 +22463,7 @@ impl ServerImpl {
             if !delete_history
                 && let Some(kind) = owner
                     .draining_deletion_kind_on_deploy_partition(resource_key)
-                    .await
+                    .await?
             {
                 return Ok(kind);
             }
@@ -30037,35 +30056,56 @@ impl ServerImpl {
         self.finalize_drained_resource_deletions().await;
     }
 
-    /// The kind of `resource_key`'s deletion when it is draining (decided,
-    /// not yet finalized) on the deployment partition (#3209), else `None`.
-    /// Read on the owner under the deploy pipeline, after the cluster
-    /// readiness check; `None` on an unreachable engine, so the caller falls
-    /// through to the logged begin, which refuses retryably.
+    /// The kind of `resource_key`'s deletion while it is still draining
+    /// somewhere in the cluster (#3209), else `Ok(None)`: decided and not yet
+    /// finalized on the deployment partition itself, or tombstoned there
+    /// with a process-deletion copy still owed to another partition in the
+    /// release outbox (that partition's finalize confirms it). Read together
+    /// with a journal barrier and reported only once that state is durable
+    /// (#3209 review): draining state enters the engine before its write is
+    /// acknowledged, so a deletion that timed out on a stalled writer must
+    /// not be reported as an idempotent success a restart would lose.
+    /// `Ok(None)` on an unreachable engine, so the caller falls through to
+    /// the logged begin, which refuses retryably; 503 when not durable.
     async fn draining_deletion_kind_on_deploy_partition(
         &self,
         resource_key: Key,
-    ) -> Option<nanobpmn_engine_core::DeletedResourceKind> {
+    ) -> Result<Option<nanobpmn_engine_core::DeletedResourceKind>, (u16, String)> {
         let handle = if self.deploys_through_raft() {
-            self.engine_handle_for(0)?
+            match self.engine_handle_for(0) {
+                Some(h) => h,
+                None => return Ok(None),
+            }
         } else {
             self.engine.deploy_partition().clone()
         };
-        tokio::time::timeout(
+        let read = tokio::time::timeout(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(move |journal| {
-                journal
-                    .engine()
-                    .state()
-                    .draining_resource_deletions
-                    .get(&resource_key)
-                    .map(|d| d.kind)
+                let state = journal.engine().state();
+                let kind = draining_deletion_kind_in(state, resource_key);
+                let barrier = kind.map(|_| journal.barrier());
+                (kind, barrier)
             }),
         )
         .await
         .ok()
-        .flatten()
-        .flatten()
+        .flatten();
+        let Some((Some(kind), Some(barrier))) = read else {
+            return Ok(None);
+        };
+        if matches!(
+            tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable()).await,
+            Ok(true)
+        ) {
+            Ok(Some(kind))
+        } else {
+            Err((
+                503,
+                "resource deletion unavailable: the draining deletion is not yet durable"
+                    .to_string(),
+            ))
+        }
     }
 
     /// Finalizes, on every partition this node leads, each draining resource

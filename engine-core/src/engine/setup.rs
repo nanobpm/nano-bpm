@@ -170,6 +170,35 @@ impl Engine {
                         && super::resource_deletion::decide_admitted(held, released, *attempt)))
                 .then_some(resource_key)
             }
+            // An unstamped (legacy) fence reads the count only when
+            // `fence_step` could reject on it: a tombstoned, stale or
+            // already-released attempt is a no-op whatever is live (#3209
+            // review).
+            Command::FenceResourceDeletion { attempt, drain, .. } => {
+                let held = self.state.deletion_fence_held_attempt(resource_key);
+                let released = self.state.deletion_fence_released_attempt(resource_key);
+                super::resource_deletion::fence_consults_live(
+                    tombstoned, held, released, *attempt, *drain,
+                )
+                .then_some(resource_key)
+            }
+            // An unstamped begin: an unknown or draining key is rejected
+            // before the count is read; otherwise as for a fence of the
+            // attempt it would mint.
+            Command::BeginResourceDeletion { drain, .. } => {
+                if !tombstoned
+                    && (draining || self.state.deployed_resource_kind(resource_key).is_none())
+                {
+                    return None;
+                }
+                let held = self.state.deletion_fence_held_attempt(resource_key);
+                let released = self.state.deletion_fence_released_attempt(resource_key);
+                let attempt = super::resource_deletion::next_attempt(held, released);
+                super::resource_deletion::fence_consults_live(
+                    tombstoned, held, released, attempt, *drain,
+                )
+                .then_some(resource_key)
+            }
             _ => Some(resource_key),
         }
     }

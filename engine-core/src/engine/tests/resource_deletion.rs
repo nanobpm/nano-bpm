@@ -207,6 +207,48 @@ fn finalize_command_completes_a_drained_deletion_only_when_nothing_is_live() {
     assert!(engine.apply_command(finalize).unwrap().is_empty());
 }
 
+/// #3209 review: an unstamped (legacy) fence or begin pages in a cold
+/// witness only when its decision could reject on the live count; a
+/// released (stale) fence, a stamped one, or a begin of an unknown key
+/// consults none, so an unreadable witness cannot reject a no-op.
+#[test]
+fn legacy_fence_and_begin_consult_the_live_count_only_when_they_could_reject() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let fence = |attempt, release, drain| Command::FenceResourceDeletion {
+        resource_key: v1,
+        release,
+        attempt,
+        drain,
+    };
+    let begin = |drain| Command::BeginResourceDeletion {
+        resource_key: v1,
+        drain,
+    };
+    assert_eq!(
+        engine.consulted_live_instance_gate(&fence(1, false, false)),
+        Some(v1)
+    );
+    assert_eq!(
+        engine.consulted_live_instance_gate(&fence(1, false, true)),
+        None
+    );
+    assert_eq!(engine.consulted_live_instance_gate(&begin(false)), Some(v1));
+    assert_eq!(engine.consulted_live_instance_gate(&begin(true)), None);
+    // Release attempt 1: its fence copy is now stale and reads nothing.
+    engine.apply_command(fence(1, true, false)).unwrap();
+    assert_eq!(
+        engine.consulted_live_instance_gate(&fence(1, false, false)),
+        None
+    );
+    // An unknown key's begin is rejected before any count is read.
+    let unknown = Command::BeginResourceDeletion {
+        resource_key: v1 + 1_000_000,
+        drain: false,
+    };
+    assert_eq!(engine.consulted_live_instance_gate(&unknown), None);
+}
+
 #[test]
 fn start_subscriptions_and_timers_of_the_deleted_version_are_retracted() {
     let def = ProcessBuilder::new("triggered")
