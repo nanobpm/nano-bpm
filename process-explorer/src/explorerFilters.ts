@@ -12,6 +12,9 @@
 //   - `process=<bpmnProcessId>`             (absent = every process)
 //   - `version=<n>`                         (absent = All versions; only read
 //                                            together with `process`)
+//   - `archive=1`                           (absent = hot read model only;
+//                                            present = include the history
+//                                            archive, `include=archive`)
 //   - `view=processes`                      (the process definitions list
 //                                            instead of the instance list)
 
@@ -70,7 +73,13 @@ export type ExplorerFilters = {
   processDefinitionId?: string;
   /** Version of {@link processDefinitionId} (absent = All versions). */
   processDefinitionVersion?: number;
+  /** When true, the list also reads the history archive (#1783). This widens
+   *  the result rather than constraining it, so it is not an "active filter". */
+  includeArchive?: boolean;
 };
+
+/** `?archive=1` includes archived (evicted) history in the list. */
+export const ARCHIVE_PARAM = "archive";
 
 /** The URL params of the definition filters (#2874). */
 export const PROCESS_FILTER_PARAM = "process";
@@ -108,6 +117,7 @@ export function parseExplorerFilters(params: URLSearchParams): ExplorerFilters {
     state: isStateFilter(stateParam) ? stateParam : undefined,
     hasIncident: params.get("incident") === "1",
   };
+  if (params.get(ARCHIVE_PARAM) === "1") filters.includeArchive = true;
   const process = params.get(PROCESS_FILTER_PARAM)?.trim();
   if (process) {
     filters.processDefinitionId = process;
@@ -138,6 +148,7 @@ export type InstanceQueryFilters = {
   hasIncident?: boolean;
   processDefinitionId?: string;
   processDefinitionVersion?: number;
+  include?: "archive";
 };
 
 /**
@@ -157,6 +168,7 @@ export function toInstanceQuery(
       query.processDefinitionVersion = filters.processDefinitionVersion;
     }
   }
+  if (filters.includeArchive) query.include = "archive";
   return query;
 }
 
@@ -168,12 +180,13 @@ export function toInstanceQuery(
  */
 export function filtersQueryKey(
   filters: ExplorerFilters,
-): [string | null, boolean, string | null, number | null] {
+): [string | null, boolean, string | null, number | null, boolean] {
   return [
     filters.state ?? null,
     filters.hasIncident,
     filters.processDefinitionId ?? null,
     filters.processDefinitionVersion ?? null,
+    filters.includeArchive === true,
   ];
 }
 
@@ -184,7 +197,8 @@ export type FilterChange =
   /** Select a process (or none). Always clears the version: versions belong
    *  to one process. Also leaves the process definitions view. */
   | { kind: "process"; processDefinitionId?: string }
-  | { kind: "version"; version?: number };
+  | { kind: "version"; version?: number }
+  | { kind: "includeArchive"; includeArchive: boolean };
 
 /**
  * Apply a filter change to the current search params, returning the next params
@@ -210,6 +224,9 @@ export function applyFilterChange(
     const id = change.processDefinitionId?.trim();
     if (id) next.set(PROCESS_FILTER_PARAM, id);
     else next.delete(PROCESS_FILTER_PARAM);
+  } else if (change.kind === "includeArchive") {
+    if (change.includeArchive) next.set(ARCHIVE_PARAM, "1");
+    else next.delete(ARCHIVE_PARAM);
   } else {
     if (change.version !== undefined && change.version > 0) {
       next.set(VERSION_FILTER_PARAM, String(change.version));
