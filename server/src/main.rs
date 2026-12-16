@@ -43801,30 +43801,68 @@ enum DecisionHistoryListing {
 /// instance matching `filter` (#3206 review) — the single predicate both the
 /// gateway's local listing and a peer's `ListDecisionEvaluations` answer use.
 ///
-/// Legacy history can share one evaluation key across process instances, and
-/// deleting a key deletes every owner of it. So a key is selected only when
-/// EVERY instance owning it has a matching row: an ambiguous key, where some
-/// owner does not match, is left alone (fail closed) rather than deleting
+/// Deleting a key `K` removes, in every instance owning it, the evaluations
+/// keyed `K` AND every evaluation whose root definition key is `K` (the
+/// legacy alias in `read-model`'s `retract_decision_evaluation`). So a key is
+/// selected only when EVERY evaluation (activation) in that expanded deletion
+/// scope has a matching row: an ambiguous key — a legacy key shared by a
+/// matched and an unmatched activation, or a root alias reaching an unmatched
+/// newer evaluation — is left alone (fail closed) rather than deleting
 /// unmatched history.
 fn matching_decision_evaluation_keys(
     filter: &models::DecisionInstanceFilter,
     rows: &[readstore::DecisionInstanceRow],
 ) -> Vec<u64> {
-    // key -> (owners, owners with a matching row)
-    type Owners = std::collections::BTreeSet<u64>;
-    let mut by_key: std::collections::BTreeMap<u64, (Owners, Owners)> =
-        std::collections::BTreeMap::new();
+    use std::collections::{BTreeMap, BTreeSet};
+    // (instance, evaluation key) -> activation (element instance) -> does
+    // any of its rows match the filter. Legacy history can share one key
+    // across activations of one instance, told apart only by element instance.
+    let mut evaluations: BTreeMap<(u64, u64), BTreeMap<u64, bool>> = BTreeMap::new();
+    // (instance, root definition key) -> evaluation keys in that instance
+    let mut by_root: BTreeMap<(u64, u64), BTreeSet<u64>> = BTreeMap::new();
+    // evaluation key -> owning instances
+    let mut owners: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     for row in rows {
-        let entry = by_key.entry(row.decision_evaluation_key).or_default();
-        entry.0.insert(row.instance_key);
-        if decision_instance_matches(filter, row) {
-            entry.1.insert(row.instance_key);
-        }
+        let unit = (row.instance_key, row.decision_evaluation_key);
+        let matched = evaluations
+            .entry(unit)
+            .or_default()
+            .entry(row.element_instance_key)
+            .or_insert(false);
+        *matched |= decision_instance_matches(filter, row);
+        by_root
+            .entry((row.instance_key, row.root_decision_key))
+            .or_default()
+            .insert(row.decision_evaluation_key);
+        owners
+            .entry(row.decision_evaluation_key)
+            .or_default()
+            .insert(row.instance_key);
     }
-    by_key
-        .into_iter()
-        .filter(|(_, (owners, matched))| !matched.is_empty() && owners == matched)
-        .map(|(key, _)| key)
+    // Every activation sharing the key in that instance must match.
+    let unit_matches = |unit: (u64, u64)| {
+        evaluations
+            .get(&unit)
+            .is_some_and(|acts| acts.values().all(|&m| m))
+    };
+    owners
+        .iter()
+        .filter(|(key, instances)| {
+            let mut any = false;
+            for &instance in instances.iter() {
+                if !unit_matches((instance, **key)) {
+                    return false;
+                }
+                any = true;
+                if let Some(aliased) = by_root.get(&(instance, **key))
+                    && aliased.iter().any(|&k| !unit_matches((instance, k)))
+                {
+                    return false;
+                }
+            }
+            any
+        })
+        .map(|(key, _)| *key)
         .collect()
 }
 

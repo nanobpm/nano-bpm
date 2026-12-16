@@ -90,3 +90,48 @@ fn deletion_keys_skip_shared_key_when_an_owner_does_not_match() {
         vec![40]
     );
 }
+
+fn before(ms: i64) -> models::DecisionInstanceFilter {
+    models::DecisionInstanceFilter {
+        evaluation_date: Some(models::DateTimeFilterProperty::AdvancedDateTimeFilter(
+            models::AdvancedDateTimeFilter {
+                dollar_lt: Some(cutoff(ms)),
+                ..models::AdvancedDateTimeFilter::new()
+            },
+        )),
+        ..models::DecisionInstanceFilter::new()
+    }
+}
+
+/// Two activations of one instance sharing a legacy key on opposite sides of
+/// the cutoff (#3206 review): deleting the key would erase the unmatched one.
+#[test]
+fn deletion_keys_skip_shared_legacy_key_within_one_instance() {
+    let mut a = row(50, 1_000);
+    a.instance_key = 5;
+    a.element_instance_key = 100;
+    let mut b = row(50, 9_000);
+    b.instance_key = 5;
+    b.element_instance_key = 101;
+    assert!(matching_decision_evaluation_keys(&before(3_000), &[a, b]).is_empty());
+}
+
+/// A legacy key equal to its root definition key also deletes, via the root
+/// alias, newer evaluations with distinct modern keys in that instance
+/// (#3206 review): a matching legacy key must not reach an unmatched one.
+#[test]
+fn deletion_keys_skip_legacy_key_whose_root_alias_reaches_unmatched() {
+    let rows = |modern_ms: u64| {
+        let mut legacy = row(1, 1_000); // key == root_decision_key (1)
+        legacy.instance_key = 5;
+        let mut modern = row(60, modern_ms);
+        modern.instance_key = 5;
+        [legacy, modern]
+    };
+    assert!(matching_decision_evaluation_keys(&before(3_000), &rows(9_000)).is_empty());
+    // Both before the cutoff: both are deletable.
+    assert_eq!(
+        matching_decision_evaluation_keys(&before(3_000), &rows(2_000)),
+        vec![1, 60]
+    );
+}
