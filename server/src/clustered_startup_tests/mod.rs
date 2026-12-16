@@ -18681,6 +18681,38 @@ async fn rf3_unchanged_retry_fails_closed_when_repair_cannot_run() {
     parity_shutdown(nodes, serve).await;
 }
 
+/// #3169 review: on the Raft path, identity growth is sized only after
+/// partition 0's read barrier proves the leader applied every committed
+/// identity change; a failed barrier fails closed (retryable 503) even
+/// when every peer supports revisions (so the stamp decision skips it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_identity_sync_admission_fails_closed_without_read_barrier() {
+    use std::sync::atomic::Ordering;
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 0).await;
+    assert!(n0.deploys_through_raft());
+    let create = || nanobpmn_engine_core::identity::IdentityCommand::CreateGroup {
+        group_id: "g".into(),
+        name: "G".into(),
+        description: String::new(),
+    };
+    n0.fail_reconcile_barrier_for_test
+        .store(true, Ordering::SeqCst);
+    let err = n0
+        .apply_identity_command_local(create())
+        .await
+        .expect_err("growth is not sized against possibly stale state");
+    assert_eq!(err.0, 503, "retryable: {err:?}");
+    n0.fail_reconcile_barrier_for_test
+        .store(false, Ordering::SeqCst);
+    n0.apply_identity_command_local(create())
+        .await
+        .expect("admitted once the barrier holds");
+    parity_shutdown(nodes, serve).await;
+}
+
 /// #2252 review: the barrier succeeds but one partition rejects the
 /// install mid fan-out (partition 1 takes it, partition 2 does not). The
 /// unchanged retry must fail closed with `pending` still set, and a retry
@@ -26147,7 +26179,12 @@ async fn identity_bootstrap_repair_refuses_non_durable_seed() {
 #[test]
 fn accumulated_identity_state_is_bounded_to_one_replicated_frame() {
     use nanobpmn_engine_core::identity::{IdentityCommand, IdentityState};
-    let limit = identity_sync_limit_bytes(4 * 1024 * 1024);
+    // The production derivation: a 4 MiB RPC cap with default batching
+    // (1 MiB fill, 16 entries per RPC) yields the command budget.
+    let command_limit =
+        crate::raft_net::replication_bounds_for_cap(4 * 1024 * 1024, 1024 * 1024, 16)
+            .command_limit_bytes;
+    let limit = identity_sync_limit_bytes(command_limit);
     assert!(limit < 4 * 1024 * 1024);
     let description = "d".repeat(8 * 1024);
     let mut state = IdentityState::default();
@@ -26158,17 +26195,13 @@ fn accumulated_identity_state_is_bounded_to_one_replicated_frame() {
             name: format!("Group {admitted}"),
             description: description.clone(),
         };
-        // The first 400 groups (~3.3 MiB) are known to fit: skip sizing
-        // them, so the test stays fast in debug builds.
-        if admitted >= 400
-            && let Err(message) = check_identity_sync_size(&state, &command, limit)
-        {
+        // Every candidate is checked, so the test hits the exact
+        // production rejection point.
+        if let Err(message) = check_identity_sync_size(&state, &command, limit) {
             break message;
         }
         state = state.project(&command, false).expect("accepted");
-        if admitted >= 400 {
-            assert!(identity_sync_event_bytes(&state) <= limit);
-        }
+        assert!(identity_sync_event_bytes(&state) <= limit);
         admitted += 1;
         assert!(admitted < 1_100, "the issue's oversized state was admitted");
     };

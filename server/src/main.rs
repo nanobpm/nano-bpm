@@ -22953,7 +22953,8 @@ impl ServerImpl {
     /// resulting whole-state sync ([`check_identity_sync_size`]) would not
     /// fit one replicated frame. An engine rejection is left to the apply
     /// (which reports it with its own class); an unreachable or wedged
-    /// partition 0 fails closed with a retryable 503. Call under
+    /// partition 0, or a failed Raft read barrier, fails closed with a
+    /// retryable 503. Call under
     /// `deploy_pipeline`, so no other identity change lands in between.
     async fn identity_sync_admission(
         &self,
@@ -22966,6 +22967,13 @@ impl ServerImpl {
                 None,
             )
         };
+        // A newly elected partition-0 leader may not yet have applied its
+        // predecessor's committed identity changes: sizing that stale state
+        // would admit growth past the bound. Prove every prior entry applied
+        // first (bounded), and fail closed when it cannot be proven.
+        if self.deploys_through_raft() && !self.partition0_read_barrier().await {
+            return Err(unavailable());
+        }
         let handle = self.engine_handle_for(0).ok_or_else(unavailable)?;
         let command = command.clone();
         let limit = identity_sync_limit_bytes(crate::raft::replicated_command_limit_bytes());
