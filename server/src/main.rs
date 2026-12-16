@@ -20,6 +20,8 @@ mod route_metrics;
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
 // that render the data stay feature-gated (issue #1294).
 mod consumers;
+#[cfg(test)]
+mod decision_instance_filter_date_tests;
 mod deploy_leader_probe;
 mod documents;
 mod error_parity;
@@ -44122,6 +44124,10 @@ fn decision_instance_matches(
                         // The business id snapshotted at evaluation (a standalone
                         // evaluation has none, so it matches as an absent value).
                         && query::match_string_opt(&f.business_id, row.business_id.as_deref())
+                        && query::match_date_time_ms(
+                            &f.evaluation_date,
+                            i64::try_from(row.evaluation_date_ms).ok(),
+                        )
 }
 
 /// The items of the `DELETE_DECISION_INSTANCE` batch of a `deleteHistory`
