@@ -2186,7 +2186,9 @@ jobs:
     # not skip it (a skipped required check counts as satisfied). The gate is
     # skipped only when `changes` SUCCEEDED and said no code changed — a failed
     # or cancelled `changes` still runs it (and it fails, members skipped).
-    if: ${{ always() && (needs.changes.result != 'success' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true') }}
+    # Also on a TLS-suite-only change (`consoletls`), so a failing console
+    # login TLS e2e fails this required check rather than skipping it.
+    if: ${{ always() && (needs.changes.result != 'success' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.consoletls == 'true') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2197,7 +2199,15 @@ jobs:
         # Self-tested by scripts/ci-needs-gate.test.mjs.
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test console-login-e2e
+          # Full member set unless this is a TLS-suite-only change, where
+          # server-clippy/server-test are skipped by design (`code` false).
+          FULL: ${{ needs.changes.result != 'success' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' }}
+        run: |
+          if [ "$FULL" = "true" ]; then
+            node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test console-login-e2e
+          else
+            node scripts/ci-needs-gate.mjs changes server-build console-login-e2e
+          fi
 
   console:
     name: console (typecheck + test)

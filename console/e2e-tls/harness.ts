@@ -259,44 +259,55 @@ export class Gateway {
 
   static async boot(toml: string, env: Record<string, string> = {}): Promise<Gateway> {
     const bin = required("NANO_GATEWAY_BIN");
+    // Startup can fail after the spawn (timeout, early exit, port never
+    // opens): this method owns the child and dir until it returns, so it
+    // cleans them up before rethrowing (no leak on a failed boot).
     const dir = mkdtempSync(join(tmpdir(), "nano-e2e-tls-gw-"));
-    const config = join(dir, "security.toml");
-    writeFileSync(config, toml);
-    const childEnv: Record<string, string | undefined> = { ...process.env };
-    for (const v of ["NANOBPM_API_TOKEN", "NANOBPM_CONFIG", "NANOBPMN_CLUSTER_SECRET", "NANOBPM_LISTEN", NANOBPM_TRUSTED_PROXIES]) {
-      delete childEnv[v];
-    }
-    const child = spawn(bin, [], {
-      stdio: ["ignore", "pipe", "inherit"],
-      env: {
-        ...childEnv,
-        NANOBPMN_JOURNAL: join(dir, "journal"),
-        NANOBPMN_DATA_DIR: dir,
-        NANOBPM_CONFIG: config,
-        PORT: "0",
-        ...env,
-      },
-    });
-    const port = await new Promise<number>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("gateway did not report LISTENING_PORT")), 60_000);
-      let buf = "";
-      child.stdout?.on("data", (d: Buffer) => {
-        buf += d.toString("utf8");
-        const m = /LISTENING_PORT=(\d+)/.exec(buf);
-        if (m) {
+    let child: ChildProcess | undefined;
+    try {
+      const config = join(dir, "security.toml");
+      writeFileSync(config, toml);
+      const childEnv: Record<string, string | undefined> = { ...process.env };
+      for (const v of ["NANOBPM_API_TOKEN", "NANOBPM_CONFIG", "NANOBPMN_CLUSTER_SECRET", "NANOBPM_LISTEN", NANOBPM_TRUSTED_PROXIES]) {
+        delete childEnv[v];
+      }
+      const proc = spawn(bin, [], {
+        stdio: ["ignore", "pipe", "inherit"],
+        env: {
+          ...childEnv,
+          NANOBPMN_JOURNAL: join(dir, "journal"),
+          NANOBPMN_DATA_DIR: dir,
+          NANOBPM_CONFIG: config,
+          PORT: "0",
+          ...env,
+        },
+      });
+      child = proc;
+      const port = await new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("gateway did not report LISTENING_PORT")), 60_000);
+        let buf = "";
+        proc.stdout?.on("data", (d: Buffer) => {
+          buf += d.toString("utf8");
+          const m = /LISTENING_PORT=(\d+)/.exec(buf);
+          if (m) {
+            clearTimeout(timer);
+            resolve(Number(m[1]));
+          }
+        });
+        proc.once("exit", (code) => {
           clearTimeout(timer);
-          resolve(Number(m[1]));
-        }
+          reject(new Error(`gateway exited (${code}) before listening`));
+        });
       });
-      child.once("exit", (code) => {
-        clearTimeout(timer);
-        reject(new Error(`gateway exited (${code}) before listening`));
-      });
-    });
-    // Keep draining stdout so the pipe never fills and blocks the gateway.
-    child.stdout?.resume();
-    await waitForPort(port, "gateway");
-    return new Gateway(child, port, dir);
+      // Keep draining stdout so the pipe never fills and blocks the gateway.
+      proc.stdout?.resume();
+      await waitForPort(port, "gateway");
+      return new Gateway(proc, port, dir);
+    } catch (e) {
+      if (child) await kill(child);
+      rmSync(dir, { recursive: true, force: true });
+      throw e;
+    }
   }
 
   async stop(): Promise<void> {
@@ -324,40 +335,50 @@ export class Proxy {
     const bin = required("CADDY_BIN", "caddy");
     const listen = port ?? (await freePort());
     const dir = mkdtempSync(join(tmpdir(), "nano-e2e-tls-caddy-"));
-    const caddyfile = join(dir, "Caddyfile");
-    // `local_certs` + `skip_install_trust`: Caddy's internal CA, never touching
-    // the host trust store (the browser context sets ignoreHTTPSErrors).
-    // `admin off`: no admin listener to collide between parallel proxies.
-    writeFileSync(
-      caddyfile,
-      [
-        "{",
-        "\tadmin off",
-        "\tlocal_certs",
-        "\tskip_install_trust",
-        "\tauto_https disable_redirects",
-        `\tstorage file_system ${join(dir, "data")}`,
-        "\tservers {",
-        "\t\tprotocols h1 h2",
-        "\t}",
-        "}",
-        `https://localhost:${listen} {`,
-        "\tbind 127.0.0.1",
-        "\ttls internal",
-        `\treverse_proxy 127.0.0.1:${upstreamPort}`,
-        "}",
-        "",
-      ].join("\n"),
-    );
-    const child = spawn(bin, ["run", "--config", caddyfile, "--adapter", "caddyfile"], {
-      stdio: ["ignore", "ignore", "ignore"],
-      env: { ...process.env, HOME: dir, XDG_DATA_HOME: join(dir, "xdg-data"), XDG_CONFIG_HOME: join(dir, "xdg-config") },
-    });
-    const exited = new Promise<never>((_, reject) =>
-      child.once("exit", (code) => reject(new Error(`caddy exited (${code}) before listening`))),
-    );
-    await Promise.race([waitForPort(listen, "caddy"), exited]);
-    return new Proxy(child, listen, dir);
+    let child: ChildProcess | undefined;
+    try {
+      const caddyfile = join(dir, "Caddyfile");
+      // `local_certs` + `skip_install_trust`: Caddy's internal CA, never touching
+      // the host trust store (the browser context sets ignoreHTTPSErrors).
+      // `admin off`: no admin listener to collide between parallel proxies.
+      writeFileSync(
+        caddyfile,
+        [
+          "{",
+          "\tadmin off",
+          "\tlocal_certs",
+          "\tskip_install_trust",
+          "\tauto_https disable_redirects",
+          `\tstorage file_system ${join(dir, "data")}`,
+          "\tservers {",
+          "\t\tprotocols h1 h2",
+          "\t}",
+          "}",
+          `https://localhost:${listen} {`,
+          "\tbind 127.0.0.1",
+          "\ttls internal",
+          `\treverse_proxy 127.0.0.1:${upstreamPort}`,
+          "}",
+          "",
+        ].join("\n"),
+      );
+      const proc = spawn(bin, ["run", "--config", caddyfile, "--adapter", "caddyfile"], {
+        stdio: ["ignore", "ignore", "ignore"],
+        env: { ...process.env, HOME: dir, XDG_DATA_HOME: join(dir, "xdg-data"), XDG_CONFIG_HOME: join(dir, "xdg-config") },
+      });
+      child = proc;
+      const exited = new Promise<never>((_, reject) =>
+        proc.once("exit", (code) => reject(new Error(`caddy exited (${code}) before listening`))),
+      );
+      await Promise.race([waitForPort(listen, "caddy"), exited]);
+      return new Proxy(proc, listen, dir);
+    } catch (e) {
+      // As in Gateway.boot: a failed readiness check would leave the child
+      // and dir unowned, so kill and remove them before rethrowing.
+      if (child) await kill(child);
+      rmSync(dir, { recursive: true, force: true });
+      throw e;
+    }
   }
 
   async stop(): Promise<void> {

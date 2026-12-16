@@ -1089,6 +1089,21 @@ export function playwrightTestDirs(text) {
     return pure;
   }
 }
+/**
+ * Browser e2e suites that drive a Rust binary rather than (only) their
+ * package's own app (#2855): the console login TLS suite runs the native
+ * gateway. A spec under `testDir` is attributed to `crate`'s whole Cargo
+ * path-dependency closure as well as its package's subject dirs, so a gateway
+ * change that breaks it is the change's own, never filed as intermittent.
+ */
+export const E2E_SUITE_CRATES = Object.freeze([{ testDir: "console/e2e-tls", crate: "nanobpm-gateway-rest-server" }]);
+
+/** The Rust crate a browser e2e spec drives (E2E_SUITE_CRATES), or undefined. */
+export function e2eSuiteCrate(srcPath) {
+  if (!srcPath) return undefined;
+  return E2E_SUITE_CRATES.find((s) => srcPath.startsWith(`${s.testDir}/`))?.crate;
+}
+
 export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   if (!srcPath) return [];
   const files = new Set(repoFiles ?? []);
@@ -1927,7 +1942,13 @@ export function suspectClassifier({ changed, ctxFor, repoFiles: listFiles, fileA
     const browser = t.framework === "junit" || t.framework === "playwright";
     const subjectDirs = !browser ? [] : e2eSubjectDirs(srcPath, repoFiles, cachedFileAt);
     const rust = (t.framework === "nextest" || t.framework === "cargo") && t.binary;
-    const crateDirs = rust ? closureOf(t.binary.split("::")[0]) : undefined;
+    const suiteCrate = browser ? e2eSuiteCrate(srcPath) : undefined;
+    let crateDirs = rust ? closureOf(t.binary.split("::")[0]) : undefined;
+    if (suiteCrate) {
+      crateDirs = closureOf(suiteCrate);
+      // Unknown closure: uncertain, so fail safe (a real red), never intermittent.
+      if (crateDirs === undefined) throw new Error(`cannot determine the Cargo closure of ${suiteCrate} for ${srcPath}: classification is uncertain`);
+    }
     return classify(t, changed, { ...ctx, repoFiles, subjectDirs, crateDirs, source: srcPath ? cachedFileAt(srcPath) : null });
   };
 }

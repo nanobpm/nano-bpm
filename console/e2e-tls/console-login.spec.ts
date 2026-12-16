@@ -110,6 +110,10 @@ test.describe("console login behind a TLS-terminating proxy", () => {
       }, logoutUrl),
     ]);
     expect(r.status()).toBe(403);
+    // The 403 alone does not prove the browser withheld the cookie: assert
+    // the cross-site logout request Chromium actually sent had no session.
+    const sent = (await r.request().allHeaders())["cookie"] ?? "";
+    expect(sent.split(";").map((c) => c.trim().split("=")[0])).not.toContain(SESSION);
     // Let the attacker's navigation finish, and keep its page open: closing it
     // while the cross-site navigation was still committing left the next
     // context.cookies() call hanging until the test timed out.
