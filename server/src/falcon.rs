@@ -985,7 +985,7 @@ async fn cluster_ws_handler(
         .load(std::sync::atomic::Ordering::Relaxed);
     let worker = params.worker.unwrap_or_default();
     // Bound peer frames (#2302): never buffer an unbounded message from a peer.
-    let ws_cap = nano_server_raft::raft_net::max_cluster_ws_message_bytes();
+    let ws_cap = state.server.cluster_ws_cap();
     let ws = ws.max_message_size(ws_cap).max_frame_size(ws_cap);
     let mut response =
         ws.on_upgrade(move |socket| handle_socket(socket, state, worker, None, None));
@@ -1494,6 +1494,7 @@ async fn handle_client_frame(
         ClientFrame::Deploy { .. } => "deploy",
         ClientFrame::InstallDeployment { .. } => "install_deployment",
         ClientFrame::InstallDeploymentIntoPartition { .. } => "install_deployment_into_partition",
+        ClientFrame::InstallDeploymentSlice { .. } => "install_deployment_slice",
         ClientFrame::PublishMessage { .. } => "publish_message",
         ClientFrame::BroadcastSignal { .. } => "broadcast_signal",
         ClientFrame::CancelInstance { .. } => "cancel_instance",
@@ -2438,6 +2439,31 @@ async fn handle_client_frame(
             // #2447 review: a fenced or non-durable install is a non-2xx.
             let (status, body) = match server
                 .install_replicated_deployment(events, operation_reference)
+                .await
+            {
+                Ok(()) => (200, None),
+                Err((status, detail)) => (status, Some(Value::from(detail))),
+            };
+            conn.send(ServerFrame::CommandResult { corr, status, body });
+        }
+        ClientFrame::InstallDeploymentSlice {
+            corr,
+            transfer,
+            seq,
+            bytes,
+            last,
+            operation_reference,
+        } => {
+            // #3166: an install too large for one frame, reassembled here and
+            // installed atomically on its last slice.
+            let (status, body) = match server
+                .install_replicated_deployment_slice(
+                    transfer,
+                    seq,
+                    &bytes,
+                    last,
+                    operation_reference,
+                )
                 .await
             {
                 Ok(()) => (200, None),

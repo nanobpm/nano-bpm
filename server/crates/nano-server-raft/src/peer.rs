@@ -186,6 +186,19 @@ pub struct PeerResult {
     pub body: Option<Value>,
 }
 
+/// A fresh id for one sliced install transfer (#3166): unique per process
+/// (a counter) and, with the wall clock and pid mixed in, across restarts,
+/// so a receiver never appends a new attempt to a stale one.
+fn next_install_transfer_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let count = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or_default();
+    nanos ^ (u64::from(std::process::id()) << 40) ^ count.rotate_left(17)
+}
+
 /// Outstanding forwarded requests awaiting a `CommandResult`, keyed by `corr`.
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<PeerResult>>>>;
 
@@ -1174,6 +1187,79 @@ impl PeerLink {
             operation_reference,
         })
         .await
+    }
+
+    /// [`install_deployment`](Self::install_deployment) for an install of
+    /// any size (#3166): one `InstallDeployment` frame when it fits `cap`
+    /// (the receiver's cluster WebSocket message cap), else the event
+    /// vector's JSON in ordered `InstallDeploymentSlice` frames that the peer
+    /// reassembles and installs atomically on the last one. A peer that does
+    /// not advertise
+    /// [`FEATURE_INSTALL_DEPLOYMENT_TRANSFER`](nano_falcon_protocol::cluster_join::FEATURE_INSTALL_DEPLOYMENT_TRANSFER)
+    /// would reject the oversized frame, so it is answered here with a 413
+    /// and nothing is sent. A non-2xx slice reply ends the transfer with that
+    /// reply; the caller's retry starts a fresh transfer.
+    pub async fn install_deployment_sized(
+        &self,
+        events: Vec<nanobpmn_engine_core::Event>,
+        operation_reference: Option<i64>,
+        cap: usize,
+    ) -> Result<PeerResult, PeerError> {
+        use nano_falcon_protocol::install_transfer::{SLICE_ENVELOPE_BYTES, slice_json};
+        let whole = ClientFrame::InstallDeployment {
+            corr: u64::MAX,
+            events,
+            operation_reference,
+        };
+        let frame_len = serde_json::to_vec(&whole)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        let ClientFrame::InstallDeployment { events, .. } = whole else {
+            return Err(PeerError::NotSent);
+        };
+        if frame_len <= cap {
+            return self.install_deployment(events, operation_reference).await;
+        }
+        let too_large = |why: &str| PeerResult {
+            status: 413,
+            body: Some(Value::from(format!(
+                "deployment install of {frame_len} bytes exceeds the {cap}-byte cluster frame \
+                 cap and {why}"
+            ))),
+        };
+        if !self.supports(nano_falcon_protocol::cluster_join::FEATURE_INSTALL_DEPLOYMENT_TRANSFER) {
+            return Ok(too_large(
+                "the peer lacks install-deployment-transfer-v1; upgrade every peer",
+            ));
+        }
+        let Ok(json) = serde_json::to_string(&events) else {
+            return Ok(too_large("does not serialize"));
+        };
+        let Some(slices) = slice_json(&json, cap.saturating_sub(SLICE_ENVELOPE_BYTES)) else {
+            return Ok(too_large("the cap leaves no room for a slice"));
+        };
+        let transfer = next_install_transfer_id();
+        let last_seq = slices.len().saturating_sub(1);
+        let mut reply = PeerResult {
+            status: 200,
+            body: None,
+        };
+        for (seq, bytes) in slices.into_iter().enumerate() {
+            reply = self
+                .request(|corr| ClientFrame::InstallDeploymentSlice {
+                    corr,
+                    transfer,
+                    seq: seq as u64,
+                    bytes: bytes.to_string(),
+                    last: seq == last_seq,
+                    operation_reference,
+                })
+                .await?;
+            if !(200..300).contains(&reply.status) {
+                return Ok(reply);
+            }
+        }
+        Ok(reply)
     }
 
     /// Asks this peer, the leader of `partition`, to propose `events` into
