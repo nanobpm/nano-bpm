@@ -52,9 +52,16 @@ export function InstanceRow({
             </span>
           )}
         </span>
-        <Badge tone={stateTone(inst.state, inst.has_incident)}>
-          {inst.has_incident ? "Incident" : inst.state}
-        </Badge>
+        <span className="flex items-center gap-1.5">
+          {inst.archived && (
+            <Badge tone="neutral" className="uppercase tracking-wide">
+              Archived
+            </Badge>
+          )}
+          <Badge tone={stateTone(inst.state, inst.has_incident)}>
+            {inst.has_incident ? "Incident" : inst.state}
+          </Badge>
+        </span>
       </div>
       <div className="flex items-center justify-between gap-2 font-mono text-xs text-fg-faint">
         <span>

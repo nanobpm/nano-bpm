@@ -48,7 +48,13 @@ test("parseExplorerFilters reads the Suspended state and round-trips it to the q
   const filters = parseExplorerFilters(new URLSearchParams("state=Suspended"));
   assert.deepEqual(filters, { state: "Suspended", hasIncident: false });
   assert.deepEqual(toInstanceQuery(filters), { state: "Suspended" });
-  assert.deepEqual(filtersQueryKey(filters), ["Suspended", false, null, null]);
+  assert.deepEqual(filtersQueryKey(filters), [
+    "Suspended",
+    false,
+    null,
+    null,
+    false,
+  ]);
 });
 
 test("parseExplorerFilters treats any incident value other than '1' as unchecked", () => {
@@ -91,12 +97,14 @@ test("filtersQueryKey is stable and distinguishes combinations", () => {
     false,
     null,
     null,
+    false,
   ]);
   assert.deepEqual(filtersQueryKey({ state: "Active", hasIncident: true }), [
     "Active",
     true,
     null,
     null,
+    false,
   ]);
   assert.deepEqual(
     filtersQueryKey({
@@ -104,7 +112,7 @@ test("filtersQueryKey is stable and distinguishes combinations", () => {
       processDefinitionId: "order",
       processDefinitionVersion: 3,
     }),
-    [null, false, "order", 3],
+    [null, false, "order", 3, false],
   );
 });
 
@@ -308,4 +316,31 @@ test("unsupportedFilters names the definition filters a source cannot honour", (
     ),
     [],
   );
+});
+
+test("archive=1 includes the history archive on the wire and in the cache key", () => {
+  const filters = parseExplorerFilters(new URLSearchParams("archive=1"));
+  assert.equal(filters.includeArchive, true);
+  assert.deepEqual(toInstanceQuery(filters), { include: "archive" });
+  assert.equal(filtersQueryKey(filters)[4], true);
+  // Widening, not constraining: the empty-state copy stays "no instances yet".
+  assert.equal(hasActiveFilters(filters), false);
+  // Any other value is hot-only, and hot-only never sends `include`.
+  const hot = parseExplorerFilters(new URLSearchParams("archive=true"));
+  assert.equal(hot.includeArchive, undefined);
+  assert.deepEqual(toInstanceQuery(hot), {});
+});
+
+test("applyFilterChange toggles the archive param and keeps the others", () => {
+  const on = applyFilterChange(new URLSearchParams("instance=7"), {
+    kind: "includeArchive",
+    includeArchive: true,
+  });
+  assert.equal(on.get("archive"), "1");
+  assert.equal(on.get("instance"), "7");
+  const off = applyFilterChange(on, {
+    kind: "includeArchive",
+    includeArchive: false,
+  });
+  assert.equal(off.has("archive"), false);
 });
