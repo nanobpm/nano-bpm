@@ -1437,6 +1437,9 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     // `EventGatewayRaceIndex::owners` (moved out of mod.rs, #2265); not
     // serialized, listed so the map-field coverage guard stays a superset.
     include_str!("../../src/engine/timers_catch.rs"),
+    // `StrandedWatch::release_parents` (#3216), leader-local hint; not
+    // serialized, listed so the map-field coverage guard stays a superset.
+    include_str!("../../src/engine/stranded_watch.rs"),
     include_str!("../../src/cluster_vars.rs"),
     include_str!("../../src/identity/mod.rs"),
     include_str!("../../src/identity/permissions.rs"),

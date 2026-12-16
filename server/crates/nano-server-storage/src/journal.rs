@@ -6020,26 +6020,43 @@ impl Journal {
         {
             return None;
         }
+        let first_sweep = self.stranded_sweep_at.is_none();
         self.stranded_sweep_at = Some(now);
         if self.cold.is_some() {
-            let parents: BTreeSet<Key> = self
-                .engine
-                .state()
-                .instances
-                .values()
-                .filter(|i| {
-                    matches!(
-                        i.state,
-                        ProcessInstanceState::Active
+            // #3216: only the first (startup) sweep walks every resident
+            // instance — that is where a pre-pin binary's legacy shapes
+            // surface. Later sweeps page in the parents of the stranded
+            // suspects only, so a sweep costs O(stranded work), not
+            // O(backlog); a legacy child paged in later by the cold cursor
+            // below brings its ancestors with it (`rehydrate_cold`).
+            let suspects = (!first_sweep).then(|| self.engine.stranded_suspects());
+            let state = self.engine.state();
+            let parents: BTreeSet<Key> = suspects
+                .as_ref()
+                .map(|keys| {
+                    keys.iter()
+                        .filter_map(|k| state.instances.get(k))
+                        .filter_map(|i| i.parent_process_instance_key)
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    state
+                        .instances
+                        .values()
+                        .filter(|i| {
+                            matches!(
+                                i.state,
+                                ProcessInstanceState::Active
                             | ProcessInstanceState::Suspended
                             | ProcessInstanceState::Terminating
                             // #2087 review: a completed child with a cold
                             // parent is the legacy lost-release shape.
                             | ProcessInstanceState::Completed
-                    )
-                })
-                .filter_map(|i| i.parent_process_instance_key)
-                .collect();
+                            )
+                        })
+                        .filter_map(|i| i.parent_process_instance_key)
+                        .collect()
+                });
             // Walk each chain through any residency mix (#2104): a resident
             // parent may sit under a cold grandparent the cascade reaches.
             for parent in parents {
@@ -6068,7 +6085,7 @@ impl Journal {
                 let _ = self.rehydrate_cold(child);
             }
         }
-        let command = self.engine.stranded_completion_command();
+        let command = self.engine.stranded_completion_command_indexed();
         if let Some(command) = &command {
             tracing::warn!(
                 ?command,
