@@ -30,6 +30,10 @@ if [[ ! -x "$VERUS" ]]; then
     "https://github.com/verus-lang/verus/releases/download/release/$VERUS_VERSION/verus-$VERUS_VERSION-$PLATFORM.zip"
   unzip -qo "$zip" -d "$VERUS_HOME/$VERUS_VERSION"
   rm -f "$zip"
+fi
+# Checked on every run, independent of the binary cache: an interrupted
+# toolchain install after the unpack must be repaired, not skipped.
+if ! rustup run "$VERUS_RUST" rustc --version >/dev/null 2>&1; then
   rustup toolchain install "$VERUS_RUST" --profile minimal
 fi
 
