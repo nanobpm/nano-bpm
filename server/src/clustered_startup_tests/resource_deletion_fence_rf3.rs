@@ -92,12 +92,14 @@ fn fence(definition: Key, attempt: u64) -> Command {
         resource_key: definition,
         release: false,
         attempt,
+        drain: true,
     }
 }
 
 fn begin(definition: Key) -> Command {
     Command::BeginResourceDeletion {
         resource_key: definition,
+        drain: true,
     }
 }
 
@@ -107,6 +109,7 @@ fn decide(definition: Key) -> Command {
         distributed: None,
         attempt: 0,
         delete_history: false,
+        drain: true,
     }
 }
 
@@ -528,6 +531,7 @@ async fn rf3_fence_survives_leader_failover_until_its_release() {
         resource_key: held,
         release: true,
         attempt,
+        drain: true,
     };
     assert!(
         propose_at(new_leader, 1, release(3), FAR_FUTURE)
@@ -659,6 +663,7 @@ async fn rf3_owner_killed_after_fence_commit_fence_survives_until_logged_abort()
         distributed: None,
         attempt,
         delete_history: false,
+        drain: true,
     };
     assert!(
         propose_at(p0, 0, decide_attempt, FAR_FUTURE)
@@ -858,6 +863,7 @@ async fn rf3_decision_committed_on_new_leader_is_never_released_by_a_late_abort(
         distributed: None,
         attempt,
         delete_history: false,
+        drain: true,
     };
     assert_eq!(
         propose_at(p0, 0, decide_attempt, FAR_FUTURE).await,
@@ -881,6 +887,7 @@ async fn rf3_decision_committed_on_new_leader_is_never_released_by_a_late_abort(
         resource_key: held,
         release: true,
         attempt,
+        drain: true,
     };
     assert_eq!(
         propose_at(leader_node(nodes, 0), 0, abort, FAR_FUTURE).await,
@@ -1021,12 +1028,14 @@ async fn leader_lost_after_decision_before_delivery(outcome: Outcome) {
             resource_key: held,
             release: true,
             attempt,
+            drain: true,
         },
         Outcome::Completed => Command::DeleteResource {
             resource_key: held,
             distributed: None,
             attempt,
             delete_history: false,
+            drain: true,
         },
     };
     assert_eq!(propose_at(owner, 0, decision, 1).await, None, "{outcome:?}");
@@ -1142,4 +1151,42 @@ async fn rf3_leader_lost_after_abort_before_release_new_leader_rolls_back() {
 #[ignore = "nightly: RF=3 cluster, too heavy for the PR runner"]
 async fn rf3_leader_lost_after_decision_before_tombstone_new_leader_completes() {
     leader_lost_after_decision_before_delivery(Outcome::Completed).await;
+}
+
+/// #3209 review: a public repeat of a draining deletion answers success
+/// only after a quorum read on partition 0 (a new leader's local draining
+/// state may be stale). When the read barrier fails the repeat is a
+/// retryable 503, never a 200; once it succeeds the repeat is idempotent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_draining_repeat_requires_a_quorum_read() {
+    use std::sync::atomic::Ordering;
+    let (n0, n1, n2, handles) = boot().await;
+    let nodes = [&n0, &n1, &n2];
+    let held = definition_key(&n0, "fence-held").await;
+    let owner = leader_node(nodes, 0);
+    assert!(propose_at(owner, 0, create(held), 1).await.is_none());
+    applied_barrier(&nodes).await;
+    owner
+        .delete_resource_local(held, None, false)
+        .await
+        .expect("the deletion drains behind the live instance");
+    owner
+        .fail_reconcile_barrier_for_test
+        .store(true, Ordering::SeqCst);
+    let err = owner
+        .delete_resource_local(held, None, false)
+        .await
+        .expect_err("an unconfirmed draining repeat must not succeed");
+    assert_eq!(err.0, 503, "retryable: {err:?}");
+    owner
+        .fail_reconcile_barrier_for_test
+        .store(false, Ordering::SeqCst);
+    assert_eq!(
+        owner
+            .delete_resource_local(held, None, false)
+            .await
+            .expect("the confirmed repeat is idempotent"),
+        nanobpmn_engine_core::DeletedResourceKind::Process
+    );
+    shutdown(nodes, handles).await;
 }

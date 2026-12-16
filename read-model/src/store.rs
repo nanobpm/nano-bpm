@@ -13356,7 +13356,10 @@ fn project_event(
         | Event::ResourceDeletionFenceChanged { .. }
         | Event::ResourceDeletionFenceReleasedThrough { .. }
         | Event::ResourceDeletionReleaseQueued { .. }
-        | Event::ResourceDeletionReleaseAcked { .. } => {}
+        | Event::ResourceDeletionReleaseAcked { .. }
+        // #3209: the drain is engine-internal; the deletion projects via the
+        // finalizing `ResourceDeleted`.
+        | Event::ResourceDeletionDraining { .. } => {}
     }
     Ok(delta)
 }
@@ -15727,6 +15730,7 @@ mod definition_xml_tests {
                 distributed: None,
                 attempt: 0,
                 delete_history: false,
+                drain: true,
             })
             .unwrap();
         assert!(engine.state().processes.is_empty());
@@ -15783,6 +15787,7 @@ mod definition_xml_tests {
                     distributed: None,
                     attempt: 0,
                     delete_history: false,
+                    drain: true,
                 })
                 .unwrap();
             store.export(&evs.iter().collect::<Vec<_>>()).unwrap();

@@ -1626,6 +1626,7 @@ impl PeerLink {
         resource_key: u64,
         kind: nanobpmn_engine_core::DeletedResourceKind,
         operation_reference: Option<i64>,
+        drain: bool,
     ) -> Result<PeerResult, PeerError> {
         self.request_within(fast_forward_timeout(), |corr| {
             ClientFrame::ApplyResourceDeletion {
@@ -1634,6 +1635,7 @@ impl PeerLink {
                 resource_key,
                 kind,
                 operation_reference,
+                drain,
             }
         })
         .await
@@ -1649,6 +1651,7 @@ impl PeerLink {
         release: bool,
         attempt: u64,
         operation_reference: Option<i64>,
+        drain: bool,
     ) -> Result<PeerResult, PeerError> {
         self.request_within(fast_forward_timeout(), |corr| {
             ClientFrame::ApplyResourceDeletionFence {
@@ -1658,6 +1661,7 @@ impl PeerLink {
                 release,
                 operation_reference,
                 attempt,
+                drain,
             }
         })
         .await
@@ -1902,6 +1906,27 @@ impl PeerSet {
             .await
             .get(&peer)
             .is_some_and(|link| link.supports(feature))
+    }
+
+    /// Whether some peer's CURRENT cached link is known NOT to advertise
+    /// `feature` (#3209). Never dials: a peer without a link is unknown and
+    /// does not count, unlike [`all_peers_support`](Self::all_peers_support),
+    /// which counts it as unsupported.
+    pub async fn some_linked_peer_lacks(&self, feature: &str) -> bool {
+        if self
+            .links
+            .lock()
+            .await
+            .values()
+            .any(|link| !link.supports(feature))
+        {
+            return true;
+        }
+        self.retired_raft
+            .lock()
+            .await
+            .values()
+            .any(|link| !link.supports(feature))
     }
 
     /// Whether [`require_feature`](Self::require_feature) recorded `feature`.

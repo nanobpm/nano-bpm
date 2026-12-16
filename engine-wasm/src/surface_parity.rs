@@ -263,6 +263,11 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
                  through each partition's Raft log; the in-browser test engine has one partition and no \
                  resource deletion driver",
         },
+        Command::FinalizeResourceDeletion { .. } => Surface::NotSurfaced {
+            reason: "finalizing a drained resource deletion is an internal step of the server's resource \
+                 deletion (#3209), proposed on each partition's Raft log; the in-browser test engine has no \
+                 resource deletion driver",
+        },
         Command::AckResourceDeletionRelease { .. } => Surface::NotSurfaced {
             reason: "release-outbox acknowledgements are an internal step of the server's resource deletion \
                  (#2447), proposed on the deployment partition's Raft log; the in-browser test engine has no \

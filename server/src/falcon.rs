@@ -2883,9 +2883,16 @@ async fn handle_client_frame(
             resource_key,
             kind,
             operation_reference,
+            drain,
         } => {
             let reply = match server
-                .apply_resource_deletion_local(partition, resource_key, kind, operation_reference)
+                .apply_resource_deletion_local(
+                    partition,
+                    resource_key,
+                    kind,
+                    operation_reference,
+                    drain,
+                )
                 .await
             {
                 Ok(()) => ServerFrame::CommandResult {
@@ -2908,6 +2915,7 @@ async fn handle_client_frame(
             release,
             operation_reference,
             attempt,
+            drain,
         } => {
             let reply = match server
                 .apply_resource_deletion_fence_local(
@@ -2916,6 +2924,7 @@ async fn handle_client_frame(
                     release,
                     attempt,
                     operation_reference,
+                    drain,
                 )
                 .await
             {

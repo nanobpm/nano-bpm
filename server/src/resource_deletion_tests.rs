@@ -96,17 +96,16 @@ async fn bounded_deletion_copy_times_out_a_stalled_local_proposal() {
     );
 }
 
-/// #2279: the cluster-wide live check must not depend on the read model,
-/// which is not synchronized with creates on other partitions. An
-/// instance committed on partition 1 is invisible to the read-model
-/// preflight here (the owner path is called directly), yet the deletion
-/// is still rejected 409, because the owner first fences partition 1
-/// through its own log, and that fence counts partition 1's live
-/// instances at its log position. The rejection lifts every fence, so
-/// the definition stays startable everywhere; a later deletion of a
-/// definition with no live instance completes and leaves no fence behind.
+/// #3209 (Camunda 8.10): a deletion is accepted (200) while instances of
+/// the definition are live on another partition, even one the read model
+/// has not seen (the owner path is called directly). Partition 1 drains:
+/// it refuses new instances, keeps the running one, and the deployment
+/// partition's release outbox keeps the copy owed until partition 1
+/// FINALIZES. Once the last instance ends, the reconciler finalizes it
+/// there, the outbox confirms and acknowledges it, and no fence or drain
+/// is left behind anywhere.
 #[tokio::test]
-async fn deletion_fence_rejects_live_instance_on_another_partition() {
+async fn deletion_drains_a_live_instance_on_another_partition_until_it_ends() {
     let topology = cluster::Topology {
         node_id: 0,
         peers: vec!["http://n0".into()],
@@ -130,36 +129,86 @@ async fn deletion_fence_rejects_live_instance_on_another_partition() {
         version: None,
     };
     let p1 = nanobpmn_engine_core::compose_key(1, 0);
-    server
+    let events = server
         .apply_partition_command_ref(p1, create_on_p1(), None)
         .await
-        .map(|_| ())
         .expect("a live instance on partition 1");
+    let instance_key = events
+        .0
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+            _ => None,
+        })
+        .expect("created");
 
-    let err = server
+    let kind = server
         .delete_resource_local(def, None, false)
         .await
-        .expect_err("a live instance on partition 1 rejects the deletion");
-    assert_eq!(err.0, 409, "{err:?}");
-    let fences = || async {
-        let mut fenced = Vec::new();
-        for p in 0..4u64 {
-            let handle = server.engine_handle_for(p).expect("single node hosts all");
-            if handle
-                .with(move |j| j.engine().state().deletion_fenced_resources.contains(&def))
+        .expect("a live instance on partition 1 no longer rejects the deletion");
+    assert_eq!(kind, nanobpmn_engine_core::DeletedResourceKind::Process);
+    let state_of = |p: u64| {
+        let handle = server.engine_handle_for(p).expect("single node hosts all");
+        async move {
+            handle
+                .with(move |j| {
+                    let s = j.engine().state();
+                    (
+                        s.deletion_fenced_resources.contains(&def),
+                        s.draining_resource_deletions.contains_key(&def),
+                        s.deleted_resources.contains_key(&def),
+                        s.deletion_release_outbox.contains_key(&def),
+                    )
+                })
                 .await
-            {
-                fenced.push(p);
-            }
         }
-        fenced
     };
-    assert!(fences().await.is_empty(), "the rejection lifts every fence");
+    assert_eq!(state_of(1).await, (false, true, false, false), "p1 drains");
+    for p in [0, 2, 3] {
+        let (fenced, draining, deleted, _) = state_of(p).await;
+        assert!(!fenced && !draining && deleted, "partition {p}");
+    }
     server
         .apply_partition_command_ref(p1, create_on_p1(), None)
         .await
         .map(|_| ())
-        .expect("the definition stays startable on partition 1");
+        .expect_err("a draining definition starts no new instance");
+    // Still draining: the owed copy is never acknowledged.
+    assert_eq!(server.finalize_drained_resource_deletions().await, 0);
+    server.drain_resource_deletion_release_outbox().await;
+    assert!(state_of(0).await.3, "owed until partition 1 finalizes");
+    // #3209 review: partition 0 is tombstoned while partition 1 still
+    // drains; a public repeat of the deletion is the idempotent success,
+    // not a 404.
+    assert_eq!(
+        server
+            .delete_resource_local(def, None, false)
+            .await
+            .expect("a repeat while another partition drains succeeds"),
+        nanobpmn_engine_core::DeletedResourceKind::Process
+    );
+    assert_eq!(
+        state_of(1).await,
+        (false, true, false, false),
+        "still drains"
+    );
+
+    server
+        .apply_partition_command_ref(
+            p1,
+            Command::CancelInstance {
+                instance_key,
+                terminate_suspended: false,
+            },
+            None,
+        )
+        .await
+        .map(|_| ())
+        .expect("the running instance ends");
+    assert_eq!(server.finalize_drained_resource_deletions().await, 1);
+    assert_eq!(state_of(1).await, (false, false, true, false), "p1 final");
+    server.drain_resource_deletion_release_outbox().await;
+    assert!(!state_of(0).await.3, "the finalize is acknowledged");
 
     // A definition with no live instance deletes and leaves no fence.
     deploy(&server, model("unfenced", false, "e")).await;
@@ -233,12 +282,12 @@ async fn deletion_funnels_fail_when_the_journal_write_is_not_durable() {
             .await;
     }
     let err = server
-        .apply_resource_deletion_fence_local(1, def, false, 1, None)
+        .apply_resource_deletion_fence_local(1, def, false, 1, None, true)
         .await
         .expect_err("a non-durable fence must not succeed");
     assert_eq!(err.0, 503, "{err:?}");
     let err = server
-        .apply_resource_deletion_fence_local(1, def, true, 1, None)
+        .apply_resource_deletion_fence_local(1, def, true, 1, None, false)
         .await
         .expect_err("a non-durable release must not be acknowledged");
     assert_eq!(err.0, 503, "{err:?}");
@@ -248,14 +297,91 @@ async fn deletion_funnels_fail_when_the_journal_write_is_not_durable() {
             def,
             nanobpmn_engine_core::DeletedResourceKind::Process,
             None,
+            true,
         )
         .await
         .expect_err("a non-durable delete copy must not succeed");
     assert_eq!(err.0, 503, "{err:?}");
     let err = server
-        .apply_on_deploy_partition(Command::BeginResourceDeletion { resource_key: def }, None)
+        .apply_on_deploy_partition(
+            Command::BeginResourceDeletion {
+                resource_key: def,
+                drain: true,
+            },
+            None,
+        )
         .await
         .expect_err("a non-durable deployment-partition write must not succeed");
+    assert_eq!(err.0, 503, "{err:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #3209 review: the idempotent success of a public repeat while a deletion
+/// drains reads engine state the journal may not have persisted (a deletion
+/// that timed out on a stalled writer). It is reported only behind a
+/// durability barrier: a dead writer answers a retryable 503, not a 200 a
+/// restart would lose.
+#[tokio::test]
+async fn draining_repeat_fails_retryably_when_the_drain_is_not_durable() {
+    let dir = std::env::temp_dir().join(format!(
+        "nanobpmn-3209-nondurable-drain-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://n0".into()],
+        num_partitions: 1,
+        replication_factor: 1,
+    };
+    let owned = topology.local_partitions();
+    let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+    let (writer, recovery) =
+        SharedWriter::open_segmented(&dir, &owned, 1, Some(&varstore)).unwrap();
+    let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+        recovery.engines.into_iter().collect();
+    let journals: Vec<Journal> = owned
+        .iter()
+        .map(|&p| {
+            let engine = engines
+                .remove(&p)
+                .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+            Journal::from_engine_shared(p, engine, true, &writer)
+        })
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    deploy(&server, model("drainrepeat", true, "e")).await;
+    let def = definition_key(&server, "drainrepeat", 1).await;
+    server
+        .apply_partition_command_ref(
+            nanobpmn_engine_core::compose_key(0, 0),
+            Command::CreateInstance {
+                process_id: String::new(),
+                variables: Default::default(),
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: Some(def),
+                version: None,
+            },
+            None,
+        )
+        .await
+        .map(|_| ())
+        .expect("a live instance on partition 0");
+    server
+        .delete_resource_local(def, None, false)
+        .await
+        .expect("the deletion drains");
+    server
+        .engine_handle_for(0)
+        .expect("single node hosts all")
+        .with(|j| j.kill_writer())
+        .await;
+    let err = server
+        .delete_resource_local(def, None, false)
+        .await
+        .expect_err("a non-durable drain must not report idempotent success");
     assert_eq!(err.0, 503, "{err:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -364,12 +490,13 @@ async fn resource_deletion_stamps_operation_reference() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A definition with a live instance is rejected 409 and stays deployed;
-/// once the instance ended it is deleted (200, no batch), the read model
-/// drops it, no new instance can be created from it, and a second
-/// deletion is 404. A malformed key is 400.
+/// #3209 (Camunda 8.10): a definition with a live instance is accepted
+/// (200, no batch) and drains: no new instance can be created from it while
+/// the running one continues; once that ends the drain finalizes, the read
+/// model drops the definition, and a second deletion is 404. A malformed
+/// key is 400.
 #[tokio::test]
-async fn rejects_live_definition_then_deletes_it() {
+async fn accepts_live_definition_and_deletes_it_once_drained() {
     let server = ServerImpl::default();
     deploy(&server, model("waiting", true, "e")).await;
     let def = definition_key(&server, "waiting", 1).await;
@@ -379,15 +506,36 @@ async fn rejects_live_definition_then_deletes_it() {
     })
     .await;
 
-    let live = delete(&server, &def.to_string(), false).await;
+    match delete(&server, &def.to_string(), false).await {
+        Resp::Status200_TheResourceIsDeleted(r) => {
+            assert_eq!(r.resource_key.0, def.to_string());
+            assert_eq!(r.batch_operation, types::Nullable::Null);
+        }
+        other => panic!("a live definition is accepted (200), got {other:?}"),
+    }
     assert!(
-        matches!(
-            live,
-            Resp::Status409_TheProcessDefinitionStillHasRunningInstances(_)
-        ),
-        "live definition must be 409, got {live:?}"
+        server
+            .create_for_stream(Some("waiting".into()), None, Default::default())
+            .await
+            .is_err(),
+        "a draining definition cannot start instances"
     );
     assert!(server.store.process_definition_by_key(def).is_some());
+    // spec/deployments.yaml: repeating the request while it drains
+    // succeeds without effect; only a repeat with history deletion conflicts.
+    let again = delete(&server, &def.to_string(), false).await;
+    assert!(
+        matches!(again, Resp::Status200_TheResourceIsDeleted(_)),
+        "a repeated deletion while draining is idempotent (200), got {again:?}"
+    );
+    let with_history = delete(&server, &def.to_string(), true).await;
+    assert!(
+        matches!(
+            with_history,
+            Resp::Status409_TheProcessDefinitionStillHasRunningInstances(_)
+        ),
+        "a repeated deletion with history while draining conflicts, got {with_history:?}"
+    );
 
     assert!(matches!(
         server.cancel_instance_core(key, None).await,
@@ -401,13 +549,8 @@ async fn rejects_live_definition_then_deletes_it() {
     })
     .await;
 
-    match delete(&server, &def.to_string(), false).await {
-        Resp::Status200_TheResourceIsDeleted(r) => {
-            assert_eq!(r.resource_key.0, def.to_string());
-            assert_eq!(r.batch_operation, types::Nullable::Null);
-        }
-        other => panic!("expected 200, got {other:?}"),
-    }
+    // The reconciler finalizes the drained deletion.
+    assert_eq!(server.finalize_drained_resource_deletions().await, 1);
     eventually("definition leaves the read model", || {
         server.store.process_definition_by_key(def).is_none()
     })
@@ -432,6 +575,57 @@ async fn rejects_live_definition_then_deletes_it() {
         matches!(bad, Resp::Status400_TheProvidedDataIsNotValid(_)),
         "got {bad:?}"
     );
+}
+
+/// #3209 review: a `deleteHistory` deletion never drains. Its history batch
+/// covers only instances already ended, so draining would leave the history
+/// of every instance that ends later behind. While an instance is live it
+/// is refused (409) with nothing changed; once none is, it deletes and mints
+/// the batch.
+#[tokio::test]
+async fn delete_history_is_refused_while_instances_are_live() {
+    let server = ServerImpl::default();
+    deploy(&server, model("historic", true, "e")).await;
+    let def = definition_key(&server, "historic", 1).await;
+    let key = create(&server, "historic").await;
+    eventually("instance projects", || {
+        server.store.process_instance(key).is_some()
+    })
+    .await;
+
+    match delete(&server, &def.to_string(), true).await {
+        Resp::Status409_TheProcessDefinitionStillHasRunningInstances(p) => {
+            let detail = p.detail;
+            assert!(detail.contains("deleteHistory"), "{detail}");
+        }
+        other => panic!("deleteHistory with a live instance is 409, got {other:?}"),
+    }
+    // Nothing drains: the definition still starts instances.
+    assert!(server.store.process_definition_by_key(def).is_some());
+    let second = create(&server, "historic").await;
+
+    for instance in [key, second] {
+        assert!(matches!(
+            server.cancel_instance_core(instance, None).await,
+            CancelInstanceOutcome::Canceled
+        ));
+        eventually("instance terminates", || {
+            server
+                .store
+                .process_instance(instance)
+                .is_some_and(|r| r.state == ProcessInstanceState::Terminated)
+        })
+        .await;
+    }
+    match delete(&server, &def.to_string(), true).await {
+        Resp::Status200_TheResourceIsDeleted(r) => {
+            assert!(
+                !matches!(r.batch_operation, types::Nullable::Null),
+                "deleteHistory mints a batch"
+            );
+        }
+        other => panic!("deleteHistory once nothing is live is 200, got {other:?}"),
+    }
 }
 
 /// Deleting the latest version re-resolves `latest` to the previous one:
@@ -1008,16 +1202,6 @@ async fn explorer_deletes_one_version_with_history_and_keeps_the_other() {
     })
     .await;
 
-    let refused = delete(&server, &v2.to_string(), true).await;
-    assert!(
-        matches!(
-            refused,
-            Resp::Status409_TheProcessDefinitionStillHasRunningInstances(_)
-        ),
-        "a version with a running instance must be refused, got {refused:?}"
-    );
-    assert!(server.store.process_definition_by_key(v2).is_some());
-
     match delete(&server, &v1.to_string(), true).await {
         Resp::Status200_TheResourceIsDeleted(r) => {
             assert_eq!(r.resource_key.0, v1.to_string());
@@ -1102,7 +1286,12 @@ async fn recovery_releases_a_fence_on_a_partition_the_deployment_leader_does_not
     // fenced on the remote partition, no decision or abort.
     n0.engine_handle_for(0)
         .expect("hosted")
-        .with(move |j| j.apply_synced(Command::BeginResourceDeletion { resource_key: key }))
+        .with(move |j| {
+            j.apply_synced(Command::BeginResourceDeletion {
+                resource_key: key,
+                drain: true,
+            })
+        })
         .await
         .expect("begin applies");
     n1.engine_handle_for(remote)
@@ -1112,6 +1301,7 @@ async fn recovery_releases_a_fence_on_a_partition_the_deployment_leader_does_not
                 resource_key: key,
                 release: false,
                 attempt: 1,
+                drain: true,
             })
         })
         .await

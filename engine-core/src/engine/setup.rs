@@ -100,6 +100,7 @@ impl Engine {
             remote_buffered_delivery: true,
             remote_backlog_scan_pending: false,
             defer_gate_follow_ons: false,
+            inline_drain_finalize: true,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
             activations_this_run: BTreeMap::new(),
@@ -132,8 +133,8 @@ impl Engine {
 
     /// The resource whose live instances this command's decision actually
     /// reads at this log position (#2447 review), or `None` when it reads
-    /// none. Refines [`Command::live_instance_gate`]: a stale or tombstoned
-    /// fence (or begin) is a no-op whatever is live, and an inadmissible
+    /// none. Refines [`Command::live_instance_gate`]: a tombstoned or
+    /// draining copy or finalize never reads it, and an inadmissible
     /// deciding `DeleteResource` is rejected before reading it, so the storage layer
     /// must not page in a cold witness for it, or an unreadable witness row
     /// would reject (and, under Raft apply, halt the replica on) a command
@@ -141,37 +142,82 @@ impl Engine {
     pub fn consulted_live_instance_gate(&self, command: &Command) -> Option<Key> {
         let resource_key = command.live_instance_gate()?;
         let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
-        let held = self.state.deletion_fence_held_attempt(resource_key);
-        let released = self.state.deletion_fence_released_attempt(resource_key);
-        let attempt = match command {
-            Command::FenceResourceDeletion { attempt, .. } => *attempt,
-            Command::BeginResourceDeletion { .. } => {
-                // An unknown, untombstoned key is rejected with
-                // `ResourceNotFound` before the count is read (#2447 review).
-                if !tombstoned && self.state.deployed_resource_kind(resource_key).is_none() {
+        let draining = self
+            .state
+            .draining_resource_deletions
+            .contains_key(&resource_key);
+        match command {
+            // A finalize reads the count only while the deletion drains here
+            // (#3209).
+            Command::FinalizeResourceDeletion { .. } => {
+                super::resource_deletion::finalize_consults_live(tombstoned, draining)
+                    .then_some(resource_key)
+            }
+            // A copy reads it only on an untombstoned, not-yet-draining
+            // partition (#3209).
+            Command::DeleteResource {
+                distributed: Some(_),
+                ..
+            } => (!tombstoned && !draining).then_some(resource_key),
+            // An inadmissible or already-draining deciding entry is rejected
+            // before the live count is read, so it consults no witness
+            // either (#2447 review, #3209).
+            Command::DeleteResource { attempt, .. } => {
+                let held = self.state.deletion_fence_held_attempt(resource_key);
+                let released = self.state.deletion_fence_released_attempt(resource_key);
+                (tombstoned
+                    || (!draining
+                        && super::resource_deletion::decide_admitted(held, released, *attempt)))
+                .then_some(resource_key)
+            }
+            // An unstamped (legacy) fence reads the count only when
+            // `fence_step` could reject on it: a tombstoned, stale or
+            // already-released attempt is a no-op whatever is live (#3209
+            // review).
+            Command::FenceResourceDeletion { attempt, drain, .. } => {
+                let held = self.state.deletion_fence_held_attempt(resource_key);
+                let released = self.state.deletion_fence_released_attempt(resource_key);
+                super::resource_deletion::fence_consults_live(
+                    tombstoned, held, released, *attempt, *drain,
+                )
+                .then_some(resource_key)
+            }
+            // An unstamped begin: an unknown or draining key is rejected
+            // before the count is read; otherwise as for a fence of the
+            // attempt it would mint.
+            Command::BeginResourceDeletion { drain, .. } => {
+                if !tombstoned
+                    && (draining || self.state.deployed_resource_kind(resource_key).is_none())
+                {
                     return None;
                 }
-                super::resource_deletion::next_attempt(held, released)
+                let held = self.state.deletion_fence_held_attempt(resource_key);
+                let released = self.state.deletion_fence_released_attempt(resource_key);
+                let attempt = super::resource_deletion::next_attempt(held, released);
+                super::resource_deletion::fence_consults_live(
+                    tombstoned, held, released, attempt, *drain,
+                )
+                .then_some(resource_key)
             }
-            // An inadmissible deciding entry (its attempt aborted or never
-            // fenced here) is rejected before the live count is read, so it
-            // consults no witness either (#2447 review).
-            Command::DeleteResource { attempt, .. } => {
-                return if tombstoned
-                    || super::resource_deletion::decide_admitted(held, released, *attempt)
-                {
-                    Some(resource_key)
-                } else {
-                    None
-                };
-            }
-            _ => return Some(resource_key),
-        };
-        if super::resource_deletion::fence_consults_live(tombstoned, held, released, attempt) {
-            Some(resource_key)
-        } else {
-            None
+            _ => Some(resource_key),
         }
+    }
+
+    /// Turns the inline finalize of a draining deletion on or off (#3209; see
+    /// the field docs). A host that spills instances out of memory turns it
+    /// off and proposes [`Command::FinalizeResourceDeletion`] instead.
+    pub fn set_inline_drain_finalize(&mut self, enabled: bool) {
+        self.inline_drain_finalize = enabled;
+    }
+
+    /// The draining deletions on this partition (#3209), for a host that
+    /// proposes [`Command::FinalizeResourceDeletion`] for each.
+    pub fn draining_resource_deletions(&self) -> Vec<Key> {
+        self.state
+            .draining_resource_deletions
+            .keys()
+            .copied()
+            .collect()
     }
 
     /// Read-only access to the full engine state (useful for queries and tests).
@@ -670,6 +716,26 @@ impl Engine {
         self.state.resource_deletion_fence_used
     }
 
+    /// The refusal of a new instance of `key` held back by its deletion: a
+    /// definition still draining (#3209) is refused for good (409, its
+    /// deletion is decided), one fenced by an undecided attempt (#2279)
+    /// retryably.
+    pub(crate) fn creation_refusal(&self, key: Key) -> super::EngineError {
+        if self.state.draining_resource_deletions.contains_key(&key) {
+            super::EngineError::ResourceDeletionDraining { resource_key: key }
+        } else {
+            super::EngineError::ResourceDeletionInProgress { resource_key: key }
+        }
+    }
+
+    /// Whether this partition has EVER drained a resource deletion (#3209).
+    /// One-way (latched by `ResourceDeletionDraining`) and survives snapshot
+    /// recovery, so the server re-derives the `resource-deletion-drain-v1`
+    /// peer requirement after a restart.
+    pub fn resource_deletion_drain_ever_used(&self) -> bool {
+        self.state.resource_deletion_drain_used
+    }
+
     /// Whether this partition has EVER recorded a `deleteHistory` cleanup
     /// intent on a resource deletion (#2280). One-way (the intent set is
     /// sticky) and survives snapshot recovery, so the server re-derives the
@@ -792,6 +858,7 @@ impl Engine {
             remote_buffered_delivery: true,
             remote_backlog_scan_pending: false,
             defer_gate_follow_ons: false,
+            inline_drain_finalize: true,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
             activations_this_run: BTreeMap::new(),
