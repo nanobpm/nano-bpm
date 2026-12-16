@@ -126,6 +126,15 @@ const SUBSCRIPTION_BUSINESS_ID_SCHEMA_VERSION: i64 = 38;
 /// the cursor was already applied, so a surviving row followed each of them.
 /// Archived rows keep `0` (unknown) and fall back to the in-batch look-ahead.
 const DECISION_EVENT_POSITION_SCHEMA_VERSION: i64 = 40;
+/// v39 added `sequence_flows_taken` (#3206). A store migrated across it
+/// starts with no taken-flow history while its warm cursor keeps the
+/// already-projected `SequenceFlowTaken` events below it, so the migration
+/// flags a backfill from the surviving journal ([`SEQUENCE_FLOWS_BACKFILL_KEY`],
+/// #3241).
+const SEQUENCE_FLOWS_SCHEMA_VERSION: i64 = 39;
+/// `meta` key flagging that the taken-flow tables await a backfill from the
+/// surviving journal at boot (see [`ReadStore::backfill_sequence_flows`]).
+const SEQUENCE_FLOWS_BACKFILL_KEY: &str = "sequence_flows_backfill_pending";
 /// `meta` key flagging that this store's DRG/decision version tables await an
 /// additive backfill from the boot engine snapshot before it resumes
 /// projecting (an upgrade boundary, #1954: see
@@ -231,6 +240,7 @@ const PROCESS_INSTANCE_HISTORY_TABLES: &[(&str, &str)] = &[
     ("paced_message_correlations", "instance_key"),
     ("message_correlation_definitions", "instance_key"),
     ("sequence_flows_taken", "instance_key"),
+    ("sequence_flow_ids_taken", "instance_key"),
     ("agent_history", "process_instance_key"),
     ("agent_instances", "process_instance_key"),
     ("audit_logs", "process_instance_key"),
@@ -652,6 +662,15 @@ CREATE TABLE sequence_flows_taken (
     source_element_id TEXT NOT NULL,
     target_element_id TEXT NOT NULL,
     PRIMARY KEY (instance_key, source_element_id, target_element_id)
+);
+-- Sequence flows an instance took, by BPMN flow id (#3241): projected from a
+-- `SequenceFlowTaken` that carries its `flow_id`, so two flows sharing
+-- endpoints stay distinct and the id is the one in force when the flow was
+-- taken. `sequence_flows_taken` keeps only legacy events without an id.
+CREATE TABLE sequence_flow_ids_taken (
+    instance_key INTEGER NOT NULL,
+    flow_id      TEXT NOT NULL,
+    PRIMARY KEY (instance_key, flow_id)
 );
 CREATE TABLE forms (
     form_key      INTEGER PRIMARY KEY,
@@ -1181,14 +1200,16 @@ fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
 ///
 /// `sequence_flows_taken` (#3206): taken-flow history is an immutable fact
 /// the engine state does not carry, so a below-floor reseed must restore it
-/// from the archive like the other history tables.
-const TERMINAL_ARCHIVE_DEP_TABLES: [&str; 6] = [
+/// from the archive like the other history tables; `sequence_flow_ids_taken`
+/// (#3241) likewise.
+const TERMINAL_ARCHIVE_DEP_TABLES: [&str; 7] = [
     "user_tasks",
     "variables",
     "decision_instances",
     "message_correlation_definitions",
     "correlated_message_subscriptions",
     "sequence_flows_taken",
+    "sequence_flow_ids_taken",
 ];
 
 /// Opaque resume point of the archived-correlation orphan GC scan (#2291),
@@ -1498,8 +1519,9 @@ fn archive_correlation_upsert(cols: &str, select: &str, source: &str) -> String 
 /// instances. v1: #831 (`process_instances` + 3 deps); v2: #2144
 /// (`message_correlation_definitions`); v3: #2147
 /// (`correlated_message_subscriptions`, every row — see
-/// [`TERMINAL_ARCHIVE_DEP_TABLES`]); v4: #3206 (`sequence_flows_taken`).
-const TERMINAL_ARCHIVE_BACKFILL_VERSION: i64 = 4;
+/// [`TERMINAL_ARCHIVE_DEP_TABLES`]); v4: #3206 (`sequence_flows_taken`);
+/// v5: #3241 (`sequence_flow_ids_taken`).
+const TERMINAL_ARCHIVE_BACKFILL_VERSION: i64 = 5;
 
 /// Ends a `BEGIN IMMEDIATE` transaction: COMMIT on `Ok`, ROLLBACK on any
 /// error — including a failed COMMIT (e.g. `SQLITE_BUSY`/IO on an attached
@@ -2600,6 +2622,12 @@ fn rebuild_schema_preserving_retractions(
             } else {
                 Vec::new()
             };
+        let flow_ids =
+            if keep == RebuildKeep::ReseedState && table_exists(conn, "sequence_flow_ids_taken")? {
+                taken_sequence_flow_ids(conn)?
+            } else {
+                Vec::new()
+            };
         let retained_xml =
             if keep == RebuildKeep::ReseedState && table_exists(conn, "retained_definition_xml")? {
                 retained_definition_xml(conn)?
@@ -2646,6 +2674,13 @@ fn rebuild_schema_preserving_retractions(
                 "INSERT OR IGNORE INTO sequence_flows_taken \
                  (instance_key, source_element_id, target_element_id) VALUES (?1, ?2, ?3)",
                 params![instance_key, source, target],
+            )?;
+        }
+        for (instance_key, flow_id) in &flow_ids {
+            conn.execute(
+                "INSERT OR IGNORE INTO sequence_flow_ids_taken (instance_key, flow_id) \
+                 VALUES (?1, ?2)",
+                params![instance_key, flow_id],
             )?;
         }
         for key in &tombstones {
@@ -2705,6 +2740,39 @@ fn taken_sequence_flows(conn: &Connection) -> rusqlite::Result<Vec<(i64, String,
     )?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     rows.collect()
+}
+
+/// Every taken flow-id row on `conn` (#3241), read so a reseed can carry them.
+fn taken_sequence_flow_ids(conn: &Connection) -> rusqlite::Result<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare("SELECT instance_key, flow_id FROM sequence_flow_ids_taken")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.collect()
+}
+
+/// Projects one `SequenceFlowTaken` (#3206, #3241): the single canonical
+/// write shared by the live projection, the below-floor restore and the
+/// upgrade backfill. A flow with an id is recorded by id; a legacy event
+/// without one by its `(source, target)` pair. Idempotent.
+fn project_taken_flow(
+    conn: &Connection,
+    instance_key: Key,
+    from: &str,
+    to: &str,
+    flow_id: Option<&str>,
+) -> rusqlite::Result<()> {
+    match flow_id {
+        Some(id) => conn.cexecute(
+            "INSERT OR IGNORE INTO sequence_flow_ids_taken (instance_key, flow_id) \
+             VALUES (?1, ?2)",
+            params![instance_key as i64, id],
+        )?,
+        None => conn.cexecute(
+            "INSERT OR IGNORE INTO sequence_flows_taken \
+             (instance_key, source_element_id, target_element_id) VALUES (?1, ?2, ?3)",
+            params![instance_key as i64, from, to],
+        )?,
+    };
+    Ok(())
 }
 
 /// Every persisted deletion tombstone on `conn` (#2278), read so a schema
@@ -5236,6 +5304,15 @@ impl ReadStore {
                 [],
             )?;
         }
+        // #3241: a store from before `sequence_flows_taken` already projected
+        // its `SequenceFlowTaken` events below the warm cursor without the
+        // table, so flag a backfill from the surviving journal at boot.
+        if stored_version.is_none_or(|v| v < SEQUENCE_FLOWS_SCHEMA_VERSION) {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
+                params![SEQUENCE_FLOWS_BACKFILL_KEY],
+            )?;
+        }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
         conn.execute(
             "INSERT INTO meta (k, v) VALUES ('schema_version', ?1) \
@@ -5720,19 +5797,71 @@ impl ReadStore {
                     instance_key,
                     from,
                     to,
+                    flow_id,
                 } = event
                 {
-                    conn.execute(
-                        "INSERT OR IGNORE INTO sequence_flows_taken \
-                         (instance_key, source_element_id, target_element_id) \
-                         VALUES (?1, ?2, ?3)",
-                        params![*instance_key as i64, from, to],
-                    )?;
+                    project_taken_flow(&conn, *instance_key, from, to, flow_id.as_deref())?;
                 }
             }
             Ok(())
         })();
         commit_or_rollback(&conn, body)
+    }
+
+    /// Backfills the taken-flow tables of a store migrated from before
+    /// [`SEQUENCE_FLOWS_SCHEMA_VERSION`] (#3241) from `events`, the surviving
+    /// journal, when [`SEQUENCE_FLOWS_BACKFILL_KEY`] is set; clears the flag.
+    /// Only instances still in this store and never history-deleted are
+    /// backfilled, so a deleted instance's flows are not resurrected. Flows
+    /// below the compaction floor are gone from the journal and stay
+    /// unknown. Idempotent; returns whether a backfill ran.
+    pub fn backfill_sequence_flows<'a>(
+        &self,
+        events: impl IntoIterator<Item = &'a Event>,
+    ) -> rusqlite::Result<bool> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = conn
+            .query_row(
+                "SELECT 1 FROM meta WHERE k = ?1",
+                params![SEQUENCE_FLOWS_BACKFILL_KEY],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if !pending {
+            return Ok(false);
+        }
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let body = (|| -> rusqlite::Result<()> {
+            for event in events {
+                let Event::SequenceFlowTaken {
+                    instance_key,
+                    from,
+                    to,
+                    flow_id,
+                } = event
+                else {
+                    continue;
+                };
+                let live: bool = conn.cquery_row(
+                    "SELECT EXISTS (SELECT 1 FROM process_instances WHERE key = ?1) \
+                     AND NOT EXISTS (SELECT 1 FROM deleted_process_instances WHERE key = ?1)",
+                    params![*instance_key as i64],
+                    |r| r.get(0),
+                )?;
+                if live {
+                    project_taken_flow(&conn, *instance_key, from, to, flow_id.as_deref())?;
+                }
+            }
+            conn.execute(
+                "DELETE FROM meta WHERE k = ?1",
+                params![SEQUENCE_FLOWS_BACKFILL_KEY],
+            )?;
+            Ok(())
+        })();
+        commit_or_rollback(&conn, body)?;
+        Ok(true)
     }
 
     /// Replays the durable terminal-audit archive (issue #831) into this shard,
@@ -7394,8 +7523,25 @@ impl ReadStore {
         rows.filter_map(Result::ok).collect()
     }
 
+    /// The BPMN ids of the sequence flows instance `instance_key` took (#3241),
+    /// in id order.
+    pub fn sequence_flow_ids_taken(&self, instance_key: Key) -> Vec<String> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT flow_id FROM sequence_flow_ids_taken \
+                 WHERE instance_key = ?1 ORDER BY flow_id",
+            )
+            .or_corrupt("prepare sequence_flow_ids_taken");
+        let rows = stmt
+            .query_map(params![instance_key as i64], |r| r.get::<_, String>(0))
+            .or_corrupt("query sequence_flow_ids_taken");
+        rows.filter_map(Result::ok).collect()
+    }
+
     /// The distinct `(source, target)` element-id pairs of the sequence flows
-    /// instance `instance_key` took (#3206), in `(source, target)` order.
+    /// instance `instance_key` took by a legacy event without a flow id
+    /// (#3206), in `(source, target)` order.
     pub fn sequence_flows_taken(&self, instance_key: Key) -> Vec<(String, String)> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
@@ -12982,13 +13128,10 @@ fn project_event(
             instance_key,
             from,
             to,
+            flow_id,
         } => {
             // `getProcessInstanceSequenceFlows` (#3206): the distinct flows taken.
-            tx.cexecute(
-                "INSERT OR IGNORE INTO sequence_flows_taken \
-                 (instance_key, source_element_id, target_element_id) VALUES (?1, ?2, ?3)",
-                params![*instance_key as i64, from, to],
-            )?;
+            project_taken_flow(tx, *instance_key, from, to, flow_id.as_deref())?;
         }
         Event::IncidentResolved {
             incident_key,
@@ -15428,6 +15571,7 @@ mod definition_xml_tests {
     fn surviving_sequence_flows_are_restored_idempotently() {
         let store = ReadStore::open(None).unwrap();
         let flow = |instance_key| Event::SequenceFlowTaken {
+            flow_id: None,
             instance_key,
             from: "start".to_string(),
             to: "end".to_string(),
@@ -30375,6 +30519,7 @@ mod history_deletion_tests {
             instance_key,
             from: from.to_string(),
             to: to.to_string(),
+            flow_id: None,
         };
         store
             .export(&[
@@ -30396,6 +30541,100 @@ mod history_deletion_tests {
             vec![("start".to_string(), "other".to_string())]
         );
         assert!(store.sequence_flows_taken(3).is_empty());
+    }
+
+    /// #3241: a flow carrying its BPMN id is projected by id, so two flows
+    /// with the same endpoints stay distinct; a legacy event without an id
+    /// keeps the `(source, target)` pair.
+    #[test]
+    fn sequence_flow_taken_with_an_id_projects_the_id() {
+        let store = ReadStore::open(None).unwrap();
+        let flow = |from: &str, to: &str, id: Option<&str>| Event::SequenceFlowTaken {
+            instance_key: 1,
+            from: from.to_string(),
+            to: to.to_string(),
+            flow_id: id.map(str::to_string),
+        };
+        store
+            .export(&[
+                &flow("fork", "join", Some("upper")),
+                &flow("fork", "join", Some("lower")),
+                &flow("fork", "join", Some("upper")),
+                &flow("s", "fork", None),
+            ])
+            .unwrap();
+        assert_eq!(
+            store.sequence_flow_ids_taken(1),
+            vec!["lower".to_string(), "upper".to_string()]
+        );
+        assert_eq!(
+            store.sequence_flows_taken(1),
+            vec![("s".to_string(), "fork".to_string())]
+        );
+    }
+
+    /// #3241: a store upgraded from v38 (before `sequence_flows_taken`) is
+    /// flagged for a taken-flow backfill, which projects the surviving
+    /// journal's flows of the instances it still holds, skips a
+    /// history-deleted one, and runs once.
+    #[test]
+    fn v38_store_backfills_sequence_flows_from_the_journal() {
+        let path =
+            std::env::temp_dir().join(format!("nanobpm-3241-flows-{}.sqlite", std::process::id()));
+        let cleanup = |p: &std::path::Path| {
+            for ext in ["sqlite", "sqlite-wal", "sqlite-shm"] {
+                let _ = std::fs::remove_file(p.with_extension(ext));
+            }
+        };
+        cleanup(&path);
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "DROP TABLE sequence_flows_taken; DROP TABLE sequence_flow_ids_taken; \
+                 UPDATE meta SET v = 38 WHERE k = 'schema_version'; \
+                 INSERT INTO process_instances \
+                 (key, process_id, process_definition_id, process_definition_key, \
+                  version, state, start_date_ms, has_incident, tags, business_id) \
+                 VALUES (5, 'p', 'p', '1', 1, 0, 0, 0, '[]', NULL), \
+                        (6, 'p', 'p', '1', 1, 0, 0, 0, '[]', NULL); \
+                 INSERT INTO deleted_process_instances (key, deleted_at_ms) VALUES (6, 1);",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let flow = |instance_key, id: Option<&str>| Event::SequenceFlowTaken {
+            instance_key,
+            from: "s".to_string(),
+            to: "e".to_string(),
+            flow_id: id.map(str::to_string),
+        };
+        let journal = [flow(5, Some("f1")), flow(5, None), flow(6, Some("f1")), flow(9, Some("f1"))];
+        assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
+        assert_eq!(store.sequence_flow_ids_taken(5), vec!["f1".to_string()]);
+        assert_eq!(
+            store.sequence_flows_taken(5),
+            vec![("s".to_string(), "e".to_string())]
+        );
+        assert!(store.sequence_flow_ids_taken(6).is_empty());
+        assert!(store.sequence_flow_ids_taken(9).is_empty());
+        assert!(!store.backfill_sequence_flows(journal.iter()).unwrap());
+        drop(store);
+        cleanup(&path);
+    }
+
+    /// A store created at the current schema has nothing to backfill.
+    #[test]
+    fn fresh_store_skips_the_sequence_flow_backfill() {
+        let store = ReadStore::open(None).unwrap();
+        let e = Event::SequenceFlowTaken {
+            instance_key: 1,
+            from: "s".to_string(),
+            to: "e".to_string(),
+            flow_id: Some("f".to_string()),
+        };
+        assert!(!store.backfill_sequence_flows([&e]).unwrap());
+        assert!(store.sequence_flow_ids_taken(1).is_empty());
     }
 
     /// #3206 review: the per-instance wait readers select only that
@@ -30431,19 +30670,30 @@ mod history_deletion_tests {
     fn active_instance_sequence_flows_survive_reseed() {
         let store = ReadStore::open(None).unwrap();
         store
-            .export(&[&Event::SequenceFlowTaken {
-                instance_key: 7,
-                from: "start".to_string(),
-                to: "task".to_string(),
-            }])
+            .export(&[
+                &Event::SequenceFlowTaken {
+                    instance_key: 7,
+                    from: "start".to_string(),
+                    to: "task".to_string(),
+                    flow_id: None,
+                },
+                &Event::SequenceFlowTaken {
+                    instance_key: 7,
+                    from: "task".to_string(),
+                    to: "end".to_string(),
+                    flow_id: Some("f_end".to_string()),
+                },
+            ])
             .unwrap();
         store.reset_for_reseed().unwrap();
         assert_eq!(
             store.sequence_flows_taken(7),
             vec![("start".to_string(), "task".to_string())]
         );
+        assert_eq!(store.sequence_flow_ids_taken(7), vec!["f_end".to_string()]);
         store.reset().unwrap();
         assert!(store.sequence_flows_taken(7).is_empty());
+        assert!(store.sequence_flow_ids_taken(7).is_empty());
     }
 
     /// #3206 review: taken-flow history of a completed instance survives a
@@ -30476,6 +30726,11 @@ mod history_deletion_tests {
             )
             .unwrap();
             conn.execute(
+                "INSERT INTO sequence_flow_ids_taken VALUES (78, 'f_end')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
                 "UPDATE meta SET v = 3 WHERE k = 'terminal_archive_backfilled'",
                 [],
             )
@@ -30490,6 +30745,7 @@ mod history_deletion_tests {
             store.sequence_flows_taken(78),
             vec![("start".to_string(), "end".to_string())]
         );
+        assert_eq!(store.sequence_flow_ids_taken(78), vec!["f_end".to_string()]);
         drop(store);
         cleanup(&path);
         if let Some(a) = archive {
