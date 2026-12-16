@@ -195,10 +195,7 @@ impl RemoteFiles {
         if let Some(dir) = &self.staging {
             return Ok(dir.clone());
         }
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("nanobpm-cold-{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        let dir = create_private_staging_dir(&std::env::temp_dir())?;
         self.staging = Some(dir.clone());
         Ok(dir)
     }
@@ -218,10 +215,45 @@ impl RemoteFiles {
             )));
         }
         let path = self.staging()?.join(name);
-        let mut file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+        // The staging dir is private (0700, created exclusively), but never
+        // follow a pre-existing entry: remove it, then create the file new.
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let created = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let mut file = std::io::BufWriter::new(created);
         let whole = self.get(self.url(Some(name)), cap, deadline, |c| file.write_all(c))?;
         file.flush()?;
         Ok((path, whole))
+    }
+}
+
+/// Creates a fresh staging directory under `base`, exclusively (never reusing
+/// an existing path, which another local user could have planted with
+/// symlinks) and, on unix, with mode 0700. Retries a bounded number of names.
+fn create_private_staging_dir(base: &std::path::Path) -> io::Result<PathBuf> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut attempts = 0u32;
+    loop {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = base.join(format!("nanobpm-cold-{}-{seq}", std::process::id()));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 64 => {
+                attempts = attempts.saturating_add(1);
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -284,6 +316,50 @@ pub fn list_archive_dir(dir: &Path) -> io::Result<Vec<ListedFile>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn staging_dir_never_reuses_a_preexisting_path() {
+        let base = std::env::temp_dir().join(format!("nanobpm-stage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).unwrap();
+        // Plant every name the next few attempts could pick.
+        let first = super::create_private_staging_dir(&base).unwrap();
+        let next_seq: u64 = first
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .rsplit('-')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let planted: Vec<_> = (1..=8)
+            .map(|i| {
+                base.join(format!(
+                    "nanobpm-cold-{}-{}",
+                    std::process::id(),
+                    next_seq + i
+                ))
+            })
+            .collect();
+        for p in &planted {
+            std::fs::create_dir(p).unwrap();
+        }
+        let dir = super::create_private_staging_dir(&base).unwrap();
+        assert!(
+            !planted.contains(&dir),
+            "reused a pre-existing staging path"
+        );
+        assert_ne!(dir, first);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     use super::*;
 
     #[test]
