@@ -33590,7 +33590,11 @@ impl ServerImpl {
             .store
             .element_instances()
             .into_iter()
-            .filter(|row| instances.contains(&row.instance_key))
+            // A migrated instance keeps its ended source-definition element
+            // rows under the source key: count only this definition's rows.
+            .filter(|row| {
+                instances.contains(&row.instance_key) && row.process_definition_key == *raw
+            })
             .collect();
         Ok(Resp::Status200_TheProcessDefinitionStatisticsResult(
             models::ProcessDefinitionElementStatisticsQueryResult::new(element_statistics(&rows)),
@@ -43806,9 +43810,9 @@ enum DecisionHistoryListing {
 /// legacy alias in `read-model`'s `retract_decision_evaluation`). So a key is
 /// selected only when EVERY evaluation (activation) in that expanded deletion
 /// scope has a matching row: an ambiguous key — a legacy key shared by a
-/// matched and an unmatched activation, or a root alias reaching an unmatched
-/// newer evaluation — is left alone (fail closed) rather than deleting
-/// unmatched history.
+/// matched and an unmatched activation — is left alone (fail closed) rather
+/// than deleting unmatched history. A key that is a root-definition alias is
+/// never selected: its wildcard scope can grow before the batch executes.
 fn matching_decision_evaluation_keys(
     filter: &models::DecisionInstanceFilter,
     rows: &[readstore::DecisionInstanceRow],
@@ -43854,9 +43858,13 @@ fn matching_decision_evaluation_keys(
                     return false;
                 }
                 any = true;
-                if let Some(aliased) = by_root.get(&(instance, **key))
-                    && aliased.iter().any(|&k| !unit_matches((instance, k)))
-                {
+                // A key that is a root-definition alias in this instance is
+                // deleted with `retract_decision_evaluation`'s root-key
+                // wildcard, whose scope can GROW between selection and the
+                // batch item's later (possibly suspended) execution: a new
+                // evaluation of that root would be deleted though it was
+                // never matched. Fail closed: never select an alias key.
+                if by_root.contains_key(&(instance, **key)) {
                     return false;
                 }
             }

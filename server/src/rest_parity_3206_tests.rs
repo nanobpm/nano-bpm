@@ -304,6 +304,66 @@ async fn definition_statistics_exclude_ended_instances() {
     assert_eq!((t[0].active, t[0].completed), (1, 0), "{:?}", r.items);
 }
 
+/// #3206 review: a migrated instance keeps its ended source-definition
+/// element rows under the source key, so the target definition's statistics
+/// must not count them (element ids can be reused across definitions).
+#[tokio::test]
+async fn definition_statistics_exclude_migrated_source_rows() {
+    use apis::process_definition::GetProcessDefinitionStatisticsResponse as Resp;
+    let server = ServerImpl::default();
+    let shard = &server.store.shards()[0].1;
+    let process = parse_bpmn(XML).unwrap().remove(0);
+    shard
+        .export(&[
+            &Event::ProcessDeployed {
+                deployment_key: 1,
+                process_definition_key: 10,
+                version: 1,
+                process: process.clone(),
+            },
+            &Event::ProcessDeployed {
+                deployment_key: 2,
+                process_definition_key: 11,
+                version: 2,
+                process,
+            },
+            &created(20),
+            &activated(20, 201),
+            &Event::ElementCompleted {
+                instance_key: 20,
+                element_instance_key: 201,
+                element_id: "t".to_string(),
+            },
+            &Event::ProcessInstanceMigrated {
+                instance_key: 20,
+                target_process_id: "p".to_string(),
+                target_process_definition_key: 11,
+                element_mappings: Vec::new(),
+                migrated_flow_scopes: Vec::new(),
+                subscriptions: Vec::new(),
+                child_instances: Vec::new(),
+                join_scoped: false,
+                compensation_subscriptions: Vec::new(),
+                compensation_migrated: false,
+            },
+            &activated(20, 202),
+        ])
+        .unwrap();
+    let path = models::GetProcessDefinitionStatisticsPathParams {
+        process_definition_key: "11".to_string(),
+    };
+    let r = match server
+        .get_process_definition_statistics_impl(&path, &None)
+        .await
+    {
+        Ok(Resp::Status200_TheProcessDefinitionStatisticsResult(r)) => r,
+        other => panic!("expected 200, got {other:?}"),
+    };
+    let t: Vec<_> = r.items.iter().filter(|i| i.element_id == "t").collect();
+    assert_eq!(t.len(), 1, "{:?}", r.items);
+    assert_eq!((t[0].active, t[0].completed), (1, 0), "{:?}", r.items);
+}
+
 /// #3206 review: the owner-side statistics read answers a known instance
 /// and 404s an unknown one, so the gateway can tell "no such instance on
 /// the owner" from a failed read.

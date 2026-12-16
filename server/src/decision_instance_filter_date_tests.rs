@@ -129,9 +129,21 @@ fn deletion_keys_skip_legacy_key_whose_root_alias_reaches_unmatched() {
         [legacy, modern]
     };
     assert!(matching_decision_evaluation_keys(&before(3_000), &rows(9_000)).is_empty());
-    // Both before the cutoff: both are deletable.
+    // Both before the cutoff: the modern key is deletable, but the alias key
+    // never is — its wildcard scope can grow before the batch runs.
     assert_eq!(
         matching_decision_evaluation_keys(&before(3_000), &rows(2_000)),
-        vec![1, 60]
+        vec![60]
     );
+}
+
+/// An evaluation arriving between selection and the (possibly suspended)
+/// batch execution must not fall into a selected key's deletion scope
+/// (#3206 review): a lone legacy alias key is never selected, because
+/// `retract_decision_evaluation`'s root wildcard would reach it.
+#[test]
+fn deletion_keys_never_select_root_alias_key() {
+    let mut legacy = row(1, 1_000); // key == root_decision_key (1)
+    legacy.instance_key = 5;
+    assert!(matching_decision_evaluation_keys(&before(3_000), &[legacy]).is_empty());
 }
