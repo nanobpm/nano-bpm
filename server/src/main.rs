@@ -6117,14 +6117,9 @@ fn problem(title: &str, status: u16, detail: String) -> models::ProblemDetail {
 /// `falcon::job_command_reply` — so the arms cannot drift back to the
 /// fail-open `Commit::wait` (which resolves when the writer vanishes unacked).
 async fn await_job_command_durable(commit: Commit) -> Result<(), models::ProblemDetail> {
-    if commit.wait_durable().await {
-        Ok(())
-    } else {
-        Err(rejection(
-            ProblemKind::Unavailable,
-            crate::falcon::JOB_COMMAND_NOT_DURABLE.to_string(),
-        ))
-    }
+    crate::falcon::await_job_ack(commit, crate::falcon::job_ack_timeout())
+        .await
+        .map_err(|detail| rejection(ProblemKind::Unavailable, detail.to_string()))
 }
 
 #[cfg(test)]
@@ -6156,6 +6151,19 @@ mod await_job_command_durable_tests {
             assert_eq!(problem.status, 503);
             assert_eq!(problem.detail, crate::falcon::JOB_COMMAND_NOT_DURABLE);
         }
+    }
+
+    /// #3270: a REST job command whose write is never answered (a wedged
+    /// writer) is answered with a retryable 503 within the bound instead of
+    /// hanging its request forever.
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_write_is_a_bounded_503() {
+        let (_held_tx, rx) = oneshot::channel::<()>();
+        let problem = await_job_command_durable(Commit::from_ack(rx))
+            .await
+            .unwrap_err();
+        assert_eq!(problem.status, 503);
+        assert_eq!(problem.detail, crate::falcon::JOB_COMMAND_ACK_TIMED_OUT);
     }
 
     /// Structural guard: no REST job-command handler (complete / fail /

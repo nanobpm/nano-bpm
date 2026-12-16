@@ -51,7 +51,7 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc;
 
 use crate::ServerImpl;
-use crate::journal::Commit;
+use crate::journal::{Commit, DurableWait};
 use crate::settles_a_job;
 
 /// Per-connection submission-credit window (creates the client may have in flight
@@ -3413,13 +3413,61 @@ pub(crate) const JOB_COMMAND_NOT_DURABLE: &str =
 /// at-least-once retry of an applied command is answered by the idempotent
 /// settlement replay, #1181).
 pub(crate) async fn job_command_reply(commit: Commit) -> (u16, Option<Value>) {
-    if commit.wait_durable().await {
-        (200, None)
-    } else {
-        (
-            503,
-            Some(Value::String(JOB_COMMAND_NOT_DURABLE.to_string())),
-        )
+    match await_job_ack(commit, job_ack_timeout()).await {
+        Ok(()) => (200, None),
+        Err(detail) => (503, Some(Value::String(detail.to_string()))),
+    }
+}
+
+/// Detail of the `503` a job command gets when its write was not confirmed
+/// within [`job_ack_timeout`] (#3270).
+pub(crate) const JOB_COMMAND_ACK_TIMED_OUT: &str =
+    "The command was applied but its journal write was not confirmed in time; retry it.";
+
+/// Default bound on a job command's durability wait (#3270).
+const DEFAULT_JOB_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Floor for `NANOBPMN_JOB_ACK_TIMEOUT_MS`: the wait is always bounded, and a
+/// tiny value must not turn ordinary fsync latency into spurious 503s.
+const MIN_JOB_ACK_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The bound on every job command's durability wait (#3270), from
+/// `NANOBPMN_JOB_ACK_TIMEOUT_MS` (default 30 s, floored at 1 s). There is no
+/// "unbounded" setting: an ack waiter must never be stranded.
+pub(crate) fn job_ack_timeout() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        parse_job_ack_timeout(std::env::var("NANOBPMN_JOB_ACK_TIMEOUT_MS").ok().as_deref())
+    })
+}
+
+fn parse_job_ack_timeout(raw: Option<&str>) -> Duration {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_JOB_ACK_TIMEOUT)
+        .max(MIN_JOB_ACK_TIMEOUT)
+}
+
+/// THE single durability wait behind every job-command success reply, stream
+/// and REST alike (#3189, #3270): `Ok` only when the write became durable,
+/// otherwise the retryable `503` detail. Bounded by `limit`, so a writer that
+/// stops answering yields a visible WARN (naming the writer's stage) and a
+/// retryable error instead of a waiter that hangs forever.
+pub(crate) async fn await_job_ack(commit: Commit, limit: Duration) -> Result<(), &'static str> {
+    match commit.wait_durable_within(limit).await {
+        DurableWait::Durable => Ok(()),
+        DurableWait::NotDurable => Err(JOB_COMMAND_NOT_DURABLE),
+        DurableWait::TimedOut => {
+            let (stage, for_) = crate::journal::writer_stage();
+            crate::metrics::record_job_ack_timeout();
+            tracing::warn!(
+                limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+                writer_stage = ?stage,
+                writer_stage_ms = u64::try_from(for_.as_millis()).unwrap_or(u64::MAX),
+                "job command durability ack timed out; answering 503 (retryable) (#3270)"
+            );
+            Err(JOB_COMMAND_ACK_TIMED_OUT)
+        }
     }
 }
 
@@ -7877,5 +7925,55 @@ mod job_command_reply_tests {
         );
         assert_eq!(job_command_reply(Commit::from_ack(rx)).await, expected);
         assert_eq!(job_command_reply(Commit::failed()).await, expected);
+    }
+
+    /// #3270 defect class: a write the writer never answers (neither acked nor
+    /// dropped — a wedged writer) must not strand its ack waiter. On v0.23.0
+    /// this wait never resolved; it must now end in a retryable 503 within the
+    /// bound, and be counted.
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_write_times_out_to_a_retryable_503() {
+        let (_held_tx, rx) = oneshot::channel::<()>();
+        let before = crate::metrics::job_ack_timeouts();
+        let limit = std::time::Duration::from_secs(30);
+        let result = super::await_job_ack(Commit::from_ack(rx), limit).await;
+        assert_eq!(result, Err(super::JOB_COMMAND_ACK_TIMED_OUT));
+        assert!(crate::metrics::job_ack_timeouts() > before);
+    }
+
+    /// The stream reply path itself is bounded (it must use the bounded wait,
+    /// not an unbounded one): a never-answered write ends in a 503.
+    #[tokio::test(start_paused = true)]
+    async fn stream_reply_for_an_unanswered_write_is_bounded() {
+        let (_held_tx, rx) = oneshot::channel::<()>();
+        let (status, body) = job_command_reply(Commit::from_ack(rx)).await;
+        assert_eq!(status, 503);
+        assert_eq!(
+            body,
+            Some(Value::String(super::JOB_COMMAND_ACK_TIMED_OUT.to_string()))
+        );
+    }
+
+    #[test]
+    fn ack_timeout_is_always_bounded() {
+        use std::time::Duration;
+        assert_eq!(super::parse_job_ack_timeout(None), Duration::from_secs(30));
+        assert_eq!(
+            super::parse_job_ack_timeout(Some("garbage")),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            super::parse_job_ack_timeout(Some("5000")),
+            Duration::from_secs(5)
+        );
+        // No value disables the bound: 0 and tiny values clamp to the floor.
+        assert_eq!(
+            super::parse_job_ack_timeout(Some("0")),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            super::parse_job_ack_timeout(Some("10")),
+            Duration::from_secs(1)
+        );
     }
 }

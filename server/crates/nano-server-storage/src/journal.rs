@@ -369,6 +369,99 @@ impl Commit {
     }
 }
 
+/// The outcome of a **bounded** durability wait
+/// ([`Commit::wait_durable_within`], #3270).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurableWait {
+    /// The writer acknowledged the write's durability point (or it was
+    /// already durable).
+    Durable,
+    /// The writer went away without acknowledging it, or it never reached the
+    /// writer: never durable.
+    NotDurable,
+    /// No answer within the limit. The write may still become durable later;
+    /// the caller must answer with a retryable error, never a success, and
+    /// never wait unboundedly (a stranded ack waiter is the #3270 class).
+    TimedOut,
+}
+
+impl Commit {
+    /// [`wait_durable`](Self::wait_durable) bounded by `limit` (#3270): an ack
+    /// waiter is never stranded behind a writer that stopped answering. The
+    /// write itself is unaffected by a timeout — it stays queued and still
+    /// becomes durable if the writer resumes — so a retried command is
+    /// answered by the idempotent settlement replay (#1181).
+    pub async fn wait_durable_within(self, limit: Duration) -> DurableWait {
+        match tokio::time::timeout(limit, self.wait_durable()).await {
+            Ok(true) => DurableWait::Durable,
+            Ok(false) => DurableWait::NotDurable,
+            Err(_) => DurableWait::TimedOut,
+        }
+    }
+}
+
+/// What the durable journal writer is doing right now (#3270): the stage it is
+/// in and for how long. A bounded ack wait that times out logs it, so a writer
+/// wedged in a syscall (write, fsync, segment seal) is visible in the log and
+/// distinguishable from an idle writer that simply received nothing.
+///
+/// Process-global: with several writer threads it reports the most recent
+/// stage transition of any of them, which is enough to name a stall (a wedged
+/// writer stops transitioning while it is stuck).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriterStage {
+    /// Waiting for the next request (no write in progress).
+    Idle,
+    /// Appending a group-commit batch.
+    Write,
+    /// Forcing a durability barrier (`fsync`).
+    Fsync,
+    /// Acknowledging the batch's writers and forwarding to the exporter.
+    Ack,
+    /// Sealing (rotating) the active segment.
+    Seal,
+}
+
+impl WriterStage {
+    fn code(self) -> u8 {
+        match self {
+            WriterStage::Idle => 0,
+            WriterStage::Write => 1,
+            WriterStage::Fsync => 2,
+            WriterStage::Ack => 3,
+            WriterStage::Seal => 4,
+        }
+    }
+
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => WriterStage::Write,
+            2 => WriterStage::Fsync,
+            3 => WriterStage::Ack,
+            4 => WriterStage::Seal,
+            _ => WriterStage::Idle,
+        }
+    }
+}
+
+static WRITER_EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+static WRITER_STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static WRITER_STAGE_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn enter_writer_stage(stage: WriterStage) {
+    let now = u64::try_from(WRITER_EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX);
+    WRITER_STAGE_SINCE_MS.store(now, Ordering::Relaxed);
+    WRITER_STAGE.store(stage.code(), Ordering::Relaxed);
+}
+
+/// The writer's current stage and how long it has been in it (#3270).
+pub fn writer_stage() -> (WriterStage, Duration) {
+    let stage = WriterStage::from_code(WRITER_STAGE.load(Ordering::Relaxed));
+    let since = WRITER_STAGE_SINCE_MS.load(Ordering::Relaxed);
+    let now = u64::try_from(WRITER_EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX);
+    (stage, Duration::from_millis(now.saturating_sub(since)))
+}
+
 thread_local! {
     // Set inside `Commit::detaching`: pending commits dropped there are detached.
     static DETACH_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1125,7 +1218,9 @@ fn writer_loop(
 ) {
     loop {
         let idle_start = Instant::now();
+        enter_writer_stage(WriterStage::Idle);
         let Ok(first) = rx.recv() else { break };
+        enter_writer_stage(WriterStage::Write);
         let idle = idle_start.elapsed();
         let busy_start = Instant::now();
 
@@ -1189,7 +1284,11 @@ fn writer_loop(
             }
 
             let fsync_start = Instant::now();
-            if let Err(e) = seg.write_all(&buf, events).and_then(|()| seg.fsync()) {
+            enter_writer_stage(WriterStage::Write);
+            if let Err(e) = seg.write_all(&buf, events).and_then(|()| {
+                enter_writer_stage(WriterStage::Fsync);
+                seg.fsync()
+            }) {
                 tracing::error!(
                     "journal write failed: {e}; aborting to avoid serving non-durable state"
                 );
@@ -1205,6 +1304,7 @@ fn writer_loop(
             crate::metrics::inflight_sub(batch.len());
             crate::metrics::journal_inflight_sub(buf.len());
 
+            enter_writer_stage(WriterStage::Ack);
             for req in batch {
                 // The receiver is gone for fire-and-forget writes (the background
                 // tick and startup seeding never await their commit); that's fine.
@@ -1221,6 +1321,7 @@ fn writer_loop(
 
             // Size-based segment seal (no-op in the legacy single-file path,
             // whose threshold is infinite).
+            enter_writer_stage(WriterStage::Seal);
             if let Err(e) = seg.maybe_seal() {
                 tracing::error!("journal segment seal failed: {e}; aborting");
                 std::process::abort();
@@ -1230,6 +1331,7 @@ fn writer_loop(
         // A rotate seals the active segment at the exact boundary AFTER the
         // preceding writes are durable, then reports it to the snapshot caller.
         if let Some(reply) = pending_rotate {
+            enter_writer_stage(WriterStage::Seal);
             match seg.seal() {
                 Ok(info) => {
                     let _ = reply.send(info);
@@ -1278,6 +1380,7 @@ fn writer_loop_async(
             return;
         }
         let fsync_start = Instant::now();
+        enter_writer_stage(WriterStage::Fsync);
         if let Err(e) = seg.fsync() {
             tracing::error!(
                 "journal fsync failed: {e}; aborting to avoid serving non-durable state"
@@ -1295,6 +1398,7 @@ fn writer_loop_async(
         // bound the wait so a quiet producer can't leave it unflushed past the
         // configured interval.
         let idle_start = Instant::now();
+        enter_writer_stage(WriterStage::Idle);
         let first = if unsynced_bytes > 0 {
             let budget = flush
                 .interval
@@ -1373,6 +1477,7 @@ fn writer_loop_async(
                     deltas[req.partition as usize] += req.events as u64;
                 }
             }
+            enter_writer_stage(WriterStage::Write);
             if let Err(e) = seg.write_all(&buf, events) {
                 tracing::error!(
                     "journal write failed: {e}; aborting to avoid serving non-durable state"
@@ -1391,6 +1496,7 @@ fn writer_loop_async(
             // power-loss-durable.
             crate::metrics::inflight_sub(batch.len());
             crate::metrics::journal_inflight_sub(buf.len());
+            enter_writer_stage(WriterStage::Ack);
             for req in batch {
                 let _ = req.ack.send(());
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
@@ -1409,6 +1515,7 @@ fn writer_loop_async(
 
             // A size-based seal flushes the segment it closes (seal fsyncs), so
             // the unsynced tail is now durable; reset the window.
+            enter_writer_stage(WriterStage::Seal);
             match seg.maybe_seal() {
                 Ok(Some(_)) => {
                     unsynced_bytes = 0;
@@ -1427,6 +1534,7 @@ fn writer_loop_async(
         // fsyncs the closed segment, so the unsynced tail (now in that segment)
         // is durable; reset the window.
         if let Some(reply) = pending_rotate {
+            enter_writer_stage(WriterStage::Seal);
             match seg.seal() {
                 Ok(info) => {
                     unsynced_bytes = 0;
@@ -8161,6 +8269,52 @@ mod tests {
             .connect("work", "end")
             .build()
             .expect("valid demo process")
+    }
+
+    /// #3270: the bounded durability wait reports each outcome, and a write
+    /// the writer never answers (a wedged writer) resolves as `TimedOut`
+    /// instead of stranding the waiter.
+    #[tokio::test]
+    async fn bounded_durable_wait_never_strands_the_waiter() {
+        let limit = Duration::from_millis(50);
+        let (tx, rx) = oneshot::channel();
+        tx.send(()).unwrap();
+        assert_eq!(
+            Commit::from_ack(rx).wait_durable_within(limit).await,
+            DurableWait::Durable
+        );
+        assert_eq!(
+            Commit::ready().wait_durable_within(limit).await,
+            DurableWait::Durable
+        );
+        let (tx, rx) = oneshot::channel::<()>();
+        drop(tx);
+        assert_eq!(
+            Commit::from_ack(rx).wait_durable_within(limit).await,
+            DurableWait::NotDurable
+        );
+        assert_eq!(
+            Commit::failed().wait_durable_within(limit).await,
+            DurableWait::NotDurable
+        );
+        let (_held, rx) = oneshot::channel::<()>();
+        assert_eq!(
+            Commit::from_ack(rx).wait_durable_within(limit).await,
+            DurableWait::TimedOut
+        );
+    }
+
+    #[test]
+    fn writer_stage_round_trips_every_stage() {
+        for stage in [
+            WriterStage::Idle,
+            WriterStage::Write,
+            WriterStage::Fsync,
+            WriterStage::Ack,
+            WriterStage::Seal,
+        ] {
+            assert_eq!(WriterStage::from_code(stage.code()), stage);
+        }
     }
 
     /// Epic #1357 failure-injection guard: a poisoned shared-exporter-cell
