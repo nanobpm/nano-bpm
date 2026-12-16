@@ -14,6 +14,29 @@ use nanobpmn_engine_core::identity::{IdentityCommand, IdentityInitialization, Id
 
 use super::*;
 
+/// #3133 review: `propose` returns an engine rejection as an empty event
+/// list, so a setup step that the engine refused (e.g. bob never created)
+/// would let the stale-delivery assertions pass vacuously. Every proposal in
+/// this module goes through `propose_ok`, which fails on any engine error.
+trait ProposeOk {
+    async fn propose_ok(&self, command: Command, now: u64) -> anyhow::Result<Vec<Event>>;
+}
+
+impl ProposeOk for RaftPartition {
+    async fn propose_ok(&self, command: Command, now: u64) -> anyhow::Result<Vec<Event>> {
+        let item = self
+            .propose_result(command, now)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        match item.error {
+            Some((status, message)) => {
+                anyhow::bail!("engine rejected the proposal: {status} {message}")
+            }
+            None => Ok(item.events),
+        }
+    }
+}
+
 /// Boots `voters` in-process members of `partition` over `cluster`, with
 /// node ids `first..first + voters`, and elects node `first`.
 async fn boot_group(
@@ -133,7 +156,7 @@ async fn mixed_version_partition_zero_failover_never_rewinds_identity() {
     // Old-binary leader (node 0): a peer predates revisions, so it commits
     // unstamped changes, and distributes them to partition 1.
     let init = p0[0]
-        .propose(
+        .propose_ok(
             identity(
                 IdentityCommand::Initialize(IdentityInitialization::default()),
                 false,
@@ -143,16 +166,16 @@ async fn mixed_version_partition_zero_failover_never_rewinds_identity() {
         .await
         .expect("initialize");
     let bob = p0[0]
-        .propose(identity(create_user("bob"), false), 1_001)
+        .propose_ok(identity(create_user("bob"), false), 1_001)
         .await
         .expect("create bob");
     assert!(
         revisions(&bob).iter().all(|r| *r == 0),
         "unstamped: {bob:?}"
     );
-    p1[0].propose(install(init), 1_002).await.expect("copy");
+    p1[0].propose_ok(install(init), 1_002).await.expect("copy");
     p1[0]
-        .propose(install(bob.clone()), 1_003)
+        .propose_ok(install(bob.clone()), 1_003)
         .await
         .expect("copy");
     // The old leader captured a seed (revision 0, holding bob) it will
@@ -180,13 +203,13 @@ async fn mixed_version_partition_zero_failover_never_rewinds_identity() {
 
     // The upgraded leader stamps every change from now on.
     let carol = leader
-        .propose(identity(create_user("carol"), true), 2_000)
+        .propose_ok(identity(create_user("carol"), true), 2_000)
         .await
         .expect("create carol");
     assert!(revisions(&carol).iter().all(|r| *r > 0), "{carol:?}");
     let stamped_seed = seed_of(leader_engine).await;
     let deleted = leader
-        .propose(
+        .propose_ok(
             identity(
                 IdentityCommand::DeleteUser {
                     username: "bob".into(),
@@ -203,16 +226,22 @@ async fn mixed_version_partition_zero_failover_never_rewinds_identity() {
         "revisions keep rising across the failover: {before:?} then {after:?}"
     );
     p1[0]
-        .propose(install(carol.clone()), 2_002)
+        .propose_ok(install(carol.clone()), 2_002)
         .await
         .expect("copy");
-    p1[0].propose(install(deleted), 2_003).await.expect("copy");
+    p1[0]
+        .propose_ok(install(deleted), 2_003)
+        .await
+        .expect("copy");
 
     // Delayed deliveries from the deposed leader and retried seeds, in the
     // worst order: each must be admitted as stale (or idempotent), never
     // restore bob.
     for stale in [unstamped_seed, bob, stamped_seed, carol] {
-        p1[0].propose(install(stale), 3_000).await.expect("deliver");
+        p1[0]
+            .propose_ok(install(stale), 3_000)
+            .await
+            .expect("deliver");
     }
     settle(&p1[0], &[&p1[0], &p1[1], &p1[2]]).await;
     settle(leader, &[&p0[1], &p0[2]]).await;
@@ -254,11 +283,11 @@ async fn snapshot_only_recovery_keeps_identity_admission() {
     .enumerate()
     {
         let events = owner
-            .propose(identity(command, true), 1_000 + n as u64)
+            .propose_ok(identity(command, true), 1_000 + n as u64)
             .await
             .expect("identity");
         target
-            .propose(install(events.clone()), 1_100 + n as u64)
+            .propose_ok(install(events.clone()), 1_100 + n as u64)
             .await
             .expect("copy");
         copies.push(events);
@@ -266,7 +295,7 @@ async fn snapshot_only_recovery_keeps_identity_admission() {
     let bob = copies.pop().expect("bob");
     let stale_seed = seed_of(&p0_engines[0]).await;
     let deleted = owner
-        .propose(
+        .propose_ok(
             identity(
                 IdentityCommand::DeleteUser {
                     username: "bob".into(),
@@ -277,7 +306,10 @@ async fn snapshot_only_recovery_keeps_identity_admission() {
         )
         .await
         .expect("delete bob");
-    target.propose(install(deleted), 1_201).await.expect("copy");
+    target
+        .propose_ok(install(deleted), 1_201)
+        .await
+        .expect("copy");
 
     // Compact partition 1 so the identity log is gone: a new replica can
     // only learn identity (and its revision watermark) from the snapshot.
@@ -317,11 +349,11 @@ async fn snapshot_only_recovery_keeps_identity_admission() {
     // The stale seed and the delayed creation now reach the group: the
     // snapshot-recovered replica must reject them exactly as the leader does.
     target
-        .propose(install(stale_seed), 2_000)
+        .propose_ok(install(stale_seed), 2_000)
         .await
         .expect("stale seed");
     target
-        .propose(install(bob), 2_001)
+        .propose_ok(install(bob), 2_001)
         .await
         .expect("stale delta");
     settle(target, &[target, &fresh]).await;
