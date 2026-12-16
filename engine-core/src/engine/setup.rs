@@ -119,6 +119,7 @@ impl Engine {
             start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
+            drain_watch: Default::default(),
             raft_applied: None,
         }
     }
@@ -877,6 +878,7 @@ impl Engine {
             start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
+            drain_watch: Default::default(),
             raft_applied,
         }
     }
