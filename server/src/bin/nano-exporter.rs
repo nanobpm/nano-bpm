@@ -803,6 +803,36 @@ async fn archive_files(
     }
 }
 
+/// Open an archive file for serving without following symlinks, and only if
+/// it is a regular file (#2678): a name passing the allow-list must not let a
+/// symlink (or a FIFO/device) inside the archive directory expose anything
+/// else. A refused entry reports `NotFound`, like an absent one.
+fn open_archive_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let refused =
+        || std::io::Error::new(std::io::ErrorKind::NotFound, "not a regular archive file");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(refused());
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(refused()),
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.file_type().is_file() {
+        return Err(refused());
+    }
+    Ok(file)
+}
+
 /// `GET /archive/files/{name}` (behind [`admit`]): one manifest or segment
 /// file, streamed. Only bare archive file names are served (#2678).
 async fn archive_file(
@@ -823,7 +853,7 @@ async fn archive_file(
     let open_work = work.clone();
     let opened = tokio::task::spawn_blocking(move || {
         let _work = open_work;
-        std::fs::File::open(path)
+        open_archive_file(&path)
     })
     .await;
     let file = match opened {
@@ -1127,6 +1157,30 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         Config::from_lookup(|k| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
+    }
+
+    /// An allowed archive name that is a symlink to a file outside the
+    /// archive directory is refused, not followed (#2678).
+    #[cfg(unix)]
+    #[test]
+    fn archive_file_open_refuses_symlinks_and_non_regular_files() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("private");
+        std::fs::write(&secret, b"secret").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("manifest-p3.ndjson");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let err = open_archive_file(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        let sub = dir.path().join("manifest-p4.ndjson");
+        std::fs::create_dir(&sub).unwrap();
+        assert_eq!(
+            open_archive_file(&sub).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let real = dir.path().join("manifest-p5.ndjson");
+        std::fs::write(&real, b"ok").unwrap();
+        assert!(open_archive_file(&real).is_ok());
     }
 
     /// Without NANO_EXPORTER_BIND the service binds loopback only.
