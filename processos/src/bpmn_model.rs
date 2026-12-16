@@ -4729,6 +4729,7 @@ fn apply_edit_op(
             // into it. So: after -> NEW -> (original targets, conditions preserved).
             let moved: Vec<SequenceFlow> = std::mem::take(&mut anchor.outgoing);
             anchor.outgoing.push(SequenceFlow {
+                id: None,
                 to: id.to_string(),
                 condition: None,
                 is_default: false,
@@ -4802,6 +4803,7 @@ fn apply_edit_op(
                     },
                     name: None,
                     outgoing: vec![SequenceFlow {
+                        id: None,
                         to: target.to_string(),
                         condition: None,
                         is_default: false,
@@ -4865,6 +4867,7 @@ fn apply_edit_op(
                     if flow.to == id {
                         for succ in &successors {
                             rewired.push(SequenceFlow {
+                                id: None,
                                 to: succ.to.clone(),
                                 condition: flow.condition.clone(),
                                 is_default: flow.is_default,
@@ -4936,6 +4939,7 @@ fn apply_edit_op(
                     ));
                 }
                 outgoing.push(SequenceFlow {
+                    id: None,
                     to: to.to_string(),
                     condition: condition_from(b.get("condition").and_then(|v| v.as_str())),
                     is_default: false,
@@ -4950,6 +4954,7 @@ fn apply_edit_op(
                 .ok_or_else(|| format!("add_exclusive_gateway: no node '{after}'"))?;
             let original: Vec<SequenceFlow> = std::mem::take(&mut anchor.outgoing);
             anchor.outgoing.push(SequenceFlow {
+                id: None,
                 to: id.to_string(),
                 condition: None,
                 is_default: false,
@@ -4962,6 +4967,7 @@ fn apply_edit_op(
                 // gateway validation will reject — the anchor is spliced on its single outgoing edge,
                 // so in practice there is exactly one preserved path.
                 outgoing.push(SequenceFlow {
+                    id: None,
                     to: f.to,
                     condition: None,
                     is_default: i == 0,
@@ -5585,6 +5591,10 @@ mod tests {
             let mut m = els.clone();
             for el in m.values_mut() {
                 el.name = None;
+                // Flow ids are synthesized by the serializer too (#3241).
+                for f in &mut el.outgoing {
+                    f.id = None;
+                }
             }
             m
         };
@@ -5683,7 +5693,11 @@ mod tests {
             assert!(xml.contains(&format!("agentType=\"{}\"", marker.as_str())));
             assert!(xml.contains("<bpmn:serviceTask id=\"Agent\""));
             let mut parsed = parse_bpmn(&xml).unwrap();
-            parsed[0].elements.get_mut("Agent").unwrap().name = None;
+            let agent = parsed[0].elements.get_mut("Agent").unwrap();
+            agent.name = None;
+            for f in &mut agent.outgoing {
+                f.id = None;
+            }
             assert_eq!(parsed[0].elements["Agent"], def.elements["Agent"]);
         }
     }

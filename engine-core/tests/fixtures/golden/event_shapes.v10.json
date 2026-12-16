@@ -608,6 +608,7 @@
   "ScriptTask.expression",
   "ScriptTask.result_variable",
   "SequenceFlowTaken",
+  "SequenceFlowTaken.flow_id",
   "SequenceFlowTaken.from",
   "SequenceFlowTaken.instance_key",
   "SequenceFlowTaken.to",

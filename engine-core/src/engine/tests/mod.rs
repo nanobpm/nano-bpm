@@ -62,6 +62,7 @@ mod replica_agreement;
 mod resource_deletion;
 mod retry_phases;
 mod scoped_conditions;
+mod sequence_flow_ids;
 mod secret_provenance;
 mod spill_index;
 mod start_admission;

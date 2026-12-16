@@ -288,6 +288,7 @@ fn def_with_flow_into_esp() -> crate::model::ProcessDefinition {
         .unwrap()
         .outgoing
         .push(crate::model::SequenceFlow {
+            id: None,
             to: "esp".into(),
             condition: None,
             is_default: false,

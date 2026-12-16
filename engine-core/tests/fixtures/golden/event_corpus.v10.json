@@ -4946,6 +4946,7 @@
             "outgoing": [
               {
                 "condition": null,
+                "id": "ef1",
                 "is_default": false,
                 "to": "esp_end"
               }
@@ -4970,6 +4971,7 @@
             "outgoing": [
               {
                 "condition": null,
+                "id": "f1",
                 "is_default": false,
                 "to": "work"
               }
@@ -4998,6 +5000,7 @@
             "outgoing": [
               {
                 "condition": null,
+                "id": "f2",
                 "is_default": false,
                 "to": "e"
               }
@@ -5086,6 +5089,7 @@
   },
   {
     "SequenceFlowTaken": {
+      "flow_id": "f1",
       "from": "s",
       "instance_key": 129,
       "to": "work"
