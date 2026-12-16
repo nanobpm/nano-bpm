@@ -25,9 +25,6 @@ use std::time::Instant;
 /// Most bytes accepted for the `GET …/files` listing.
 const MAX_LISTING_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Most bytes read from a non-success response body (for the error text).
-const MAX_ERROR_BODY_BYTES: usize = 1024;
-
 /// `{endpoint}/files[/{name}]`, appended to the URL *path* (any query string,
 /// e.g. a credential, is kept as the query).
 fn files_url(endpoint: &str, name: Option<&str>) -> io::Result<String> {
@@ -155,25 +152,10 @@ impl RemoteFiles {
                     .map_err(|e| io::Error::other(e.without_url()))?;
                 let status = resp.status();
                 if !status.is_success() {
-                    // Read at most MAX_ERROR_BODY_BYTES: never buffer a whole
-                    // (possibly huge) error body.
-                    let mut raw = Vec::new();
-                    while raw.len() < MAX_ERROR_BODY_BYTES {
-                        match resp.chunk().await {
-                            Ok(Some(c)) => {
-                                let room = MAX_ERROR_BODY_BYTES.saturating_sub(raw.len());
-                                raw.extend_from_slice(
-                                    c.get(..room.min(c.len())).unwrap_or_default(),
-                                );
-                            }
-                            _ => break,
-                        }
-                    }
-                    let body: String = String::from_utf8_lossy(&raw).chars().take(200).collect();
-                    return Err(io::Error::other(format!(
-                        "nano-exporter archive read returned {status}: {}",
-                        body.trim()
-                    )));
+                    // Report only the status: an exporter or proxy error body
+                    // may echo the URL or the secret header, and callers log
+                    // and surface this error.
+                    return Err(error_for_status(status));
                 }
                 let mut got = 0u64;
                 while let Some(chunk) = resp
@@ -441,5 +423,23 @@ mod tests {
         let shown = format!("{s:?}");
         assert!(!shown.contains("s3cret") && !shown.contains("pw") && !shown.contains("token"));
         assert_eq!(redacted_url(&s.endpoint), "https://exporter:9700/archive");
+    }
+}
+
+/// The error for a non-success archive read: the status only, never the body
+/// (it may echo request credentials).
+fn error_for_status(status: reqwest::StatusCode) -> io::Error {
+    io::Error::other(format!("nano-exporter archive read returned {status}"))
+}
+
+#[cfg(test)]
+mod error_status_tests {
+    #[test]
+    fn non_success_error_carries_only_the_status() {
+        let e = super::error_for_status(reqwest::StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            e.to_string(),
+            "nano-exporter archive read returned 401 Unauthorized"
+        );
     }
 }

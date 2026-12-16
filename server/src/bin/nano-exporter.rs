@@ -488,35 +488,55 @@ async fn archive_files(
 /// file, streamed. Only bare archive file names are served (#2678).
 async fn archive_file(
     State(state): State<AppState>,
+    work: Option<axum::Extension<Work>>,
     axum::extract::Path(name): axum::extract::Path<String>,
 ) -> Response {
-    use tokio::io::AsyncReadExt;
     let Some(dir) = state.archive_dir.clone() else {
         return no_readable_archive();
     };
     if !nano_server_storage::history_cold_remote::servable_name(&name) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let file = match tokio::fs::File::open(dir.dir.join(&name)).await {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+    // Every filesystem call runs in a blocking task that owns a `Work` clone,
+    // so the admission permit is held until the I/O itself ends, even when
+    // the request or body is dropped first.
+    let path = dir.dir.join(&name);
+    let open_work = work.clone();
+    let opened = tokio::task::spawn_blocking(move || {
+        let _work = open_work;
+        std::fs::File::open(path)
+    })
+    .await;
+    let file = match opened {
+        Ok(Ok(f)) => f,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             return StatusCode::NOT_FOUND.into_response();
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             tracing::warn!("nano-exporter: archive file {name} unreadable: {e}");
             return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let chunks = futures_util::stream::unfold(Some(file), |file| async move {
-        let mut file = file?;
-        let mut buf = vec![0u8; 64 * 1024];
-        match file.read(&mut buf).await {
-            Ok(0) => None,
-            Ok(n) => {
+    let chunks = futures_util::stream::unfold(Some(file), move |file| {
+        let work = work.clone();
+        async move {
+            let mut file = file?;
+            let read = tokio::task::spawn_blocking(move || {
+                use std::io::Read;
+                let _work = work;
+                let mut buf = vec![0u8; 64 * 1024];
+                let n = file.read(&mut buf)?;
                 buf.truncate(n);
-                Some((Ok(axum::body::Bytes::from(buf)), Some(file)))
+                Ok::<_, std::io::Error>((buf, file))
+            })
+            .await;
+            match read {
+                Ok(Ok((buf, _))) if buf.is_empty() => None,
+                Ok(Ok((buf, file))) => Some((Ok(axum::body::Bytes::from(buf)), Some(file))),
+                Ok(Err(e)) => Some((Err(e), None)),
+                Err(e) => Some((Err(std::io::Error::other(e)), None)),
             }
-            Err(e) => Some((Err(e), None)),
         }
     });
     Response::new(axum::body::Body::from_stream(chunks))
