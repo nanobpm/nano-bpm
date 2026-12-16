@@ -1,0 +1,80 @@
+// The completeness notice for an instance list that included the history
+// archive (#1783, #2675). Pure, so it is unit-tested without a DOM.
+//
+// The rule: a page is presented as complete only when the server says
+// `complete: true`. A truncated, unavailable or degraded archive read always
+// yields a warning that says what was not covered.
+import type { ArchiveCompleteness } from "./gen";
+
+export type ArchiveNotice = {
+  /** `ok` only for a complete archive read; otherwise `warn`. */
+  tone: "ok" | "warn";
+  /** One-line headline. */
+  title: string;
+  /** What was (and was not) covered, one line each. */
+  details: string[];
+};
+
+const TRUNCATED_BY: Record<string, string> = {
+  segments: "the segment budget",
+  bytes: "the byte budget",
+  records: "the record budget",
+  timeout: "the time budget",
+  manifest: "the manifest budget",
+  busy: "too many archive reads in flight (nothing was read)",
+};
+
+function range(from: string | null, to: string | null): string {
+  if (from == null && to == null) return "no archive time covered";
+  return `${from ?? "?"} – ${to ?? "?"}`;
+}
+
+/**
+ * Describe what the archive part of an `include=archive` query covered, or
+ * `null` when the page carries no archive notice (a hot-only query).
+ */
+export function archiveNotice(
+  archive: ArchiveCompleteness | undefined,
+): ArchiveNotice | null {
+  if (archive == null) return null;
+  const details: string[] = [];
+  if (!archive.available) {
+    details.push(
+      `Archive not available${archive.reason ? `: ${archive.reason}` : ""}.`,
+    );
+  }
+  if (archive.truncated) {
+    const by = archive.truncatedBy
+      ? (TRUNCATED_BY[archive.truncatedBy] ?? archive.truncatedBy)
+      : "a read budget";
+    details.push(`Archive read stopped early by ${by}.`);
+  }
+  for (const p of archive.partitions) {
+    details.push(
+      `Partition ${p.partition}: ${p.segmentsScanned} of ${p.segmentsTotal} segment(s) read (${range(p.from, p.to)}).`,
+    );
+  }
+  for (const u of archive.unavailable) {
+    details.push(`Could not read ${u.file}: ${u.reason}.`);
+  }
+  if (archive.corruptRecords > 0) {
+    details.push(
+      `${archive.corruptRecords} archived record(s) skipped as corrupt or of an unknown format.`,
+    );
+  }
+  // Fail closed: anything short of an explicit, consistent "complete" warns.
+  const complete =
+    archive.complete &&
+    archive.available &&
+    !archive.truncated &&
+    archive.unavailable.length === 0 &&
+    archive.corruptRecords === 0 &&
+    archive.partitions.every((p) => p.segmentsScanned >= p.segmentsTotal);
+  return complete
+    ? { tone: "ok", title: "Archive included: complete.", details }
+    : {
+        tone: "warn",
+        title: "Archive included: results may be incomplete.",
+        details,
+      };
+}

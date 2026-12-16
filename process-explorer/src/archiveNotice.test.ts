@@ -1,0 +1,94 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import type { ArchiveCompleteness } from "./gen/types.gen.ts";
+import { archiveNotice } from "./archiveNotice.ts";
+
+const complete: ArchiveCompleteness = {
+  complete: true,
+  available: true,
+  reason: null,
+  truncated: false,
+  truncatedBy: null,
+  partitions: [
+    {
+      partition: 1,
+      segmentsTotal: 2,
+      segmentsScanned: 2,
+      from: "2026-01-01T00:00:00Z",
+      to: "2026-02-01T00:00:00Z",
+    },
+  ],
+  unavailable: [],
+  corruptRecords: 0,
+};
+
+test("a hot-only page has no notice", () => {
+  assert.equal(archiveNotice(undefined), null);
+});
+
+test("a complete archive read reads as complete with its coverage", () => {
+  const n = archiveNotice(complete)!;
+  assert.equal(n.tone, "ok");
+  assert.match(n.title, /complete/);
+  assert.ok(n.details[0]!.includes("2 of 2"));
+  assert.ok(n.details[0]!.includes("2026-01-01T00:00:00Z"));
+});
+
+test("truncated reads warn and name the budget", () => {
+  const n = archiveNotice({
+    ...complete,
+    complete: false,
+    truncated: true,
+    truncatedBy: "bytes",
+  })!;
+  assert.equal(n.tone, "warn");
+  assert.ok(n.details.some((d) => d.includes("byte budget")));
+});
+
+test("unavailable archive warns with the reason", () => {
+  const n = archiveNotice({
+    ...complete,
+    complete: false,
+    available: false,
+    reason: "no archive configured",
+    partitions: [],
+  })!;
+  assert.equal(n.tone, "warn");
+  assert.ok(n.details[0]!.includes("no archive configured"));
+});
+
+test("unreadable segments and corrupt records are listed", () => {
+  const n = archiveNotice({
+    ...complete,
+    complete: false,
+    unavailable: [{ file: "seg-1.jsonl", reason: "permission denied" }],
+    corruptRecords: 3,
+  })!;
+  assert.equal(n.tone, "warn");
+  assert.ok(n.details.some((d) => d.includes("seg-1.jsonl")));
+  assert.ok(n.details.some((d) => d.startsWith("3 archived record")));
+});
+
+test("never presents a degraded read as complete even if complete is set", () => {
+  // Defence in depth: each degraded signal alone forces a warning.
+  const degraded: Partial<ArchiveCompleteness>[] = [
+    { truncated: true },
+    { available: false },
+    { corruptRecords: 1 },
+    { unavailable: [{ file: "m", reason: "x" }] },
+    {
+      partitions: [
+        {
+          partition: 1,
+          segmentsTotal: 3,
+          segmentsScanned: 2,
+          from: null,
+          to: null,
+        },
+      ],
+    },
+  ];
+  for (const d of degraded) {
+    assert.equal(archiveNotice({ ...complete, ...d })!.tone, "warn");
+  }
+});

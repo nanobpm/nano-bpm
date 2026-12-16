@@ -362,9 +362,12 @@ export default function InstanceDetail({
   const jobEls = jobs
     .filter((j) => j.state === "Created" || j.state === "Activated")
     .map((j) => j.element_id);
-  const activeEls = Array.from(
-    new Set([...jobEls, ...active_elements.map((e) => e.element_id)]),
-  );
+  // An archived (evicted) instance has no live tokens or jobs (#1783).
+  const activeEls = instance.archived
+    ? []
+    : Array.from(
+        new Set([...jobEls, ...active_elements.map((e) => e.element_id)]),
+      );
   const incidentEls = incidents
     .filter((i) => i.state === "Active")
     .map((i) => i.element_id);
@@ -376,6 +379,11 @@ export default function InstanceDetail({
           {instance.process_id}
         </h1>
         <Badge tone="neutral">{instance.state}</Badge>
+        {instance.archived && (
+          <Badge tone="neutral" className="uppercase tracking-wide">
+            Archived
+          </Badge>
+        )}
         {instance.has_incident && <Badge tone="danger">Incident</Badge>}
         <div className="ml-auto flex shrink-0 items-center gap-2">
           {source.suspendInstance && isSuspendable(instance.state) && (
@@ -422,6 +430,14 @@ export default function InstanceDetail({
           suspendedDate={instance.suspendedDate}
         />
       </div>
+      {instance.archived && (
+        <p role="status" className="mt-2 text-xs text-fg-muted">
+          Read from the history archive (segment{" "}
+          <span className="font-mono">{instance.archived.segment}</span>,
+          archived {instance.archived.archivedAt}). It has been evicted from the
+          live read model: no live tokens or jobs.
+        </p>
+      )}
     </header>
   );
 
