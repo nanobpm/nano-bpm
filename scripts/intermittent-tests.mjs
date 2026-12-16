@@ -900,6 +900,7 @@ export function playwrightTestDirs(text) {
     // nested N deep) is expanded once, not 2^N times. Cycle detection stays in
     // `enter`, which runs before a result is cached.
     const effectiveMemo = new Map();
+    const withDevice = new Set(); // effective maps that spread a device descriptor: an absent key is not provably absent
     const effective = (obj) => {
       if (effectiveMemo.has(obj)) return effectiveMemo.get(obj);
       const r = effectiveUncached(obj);
@@ -912,11 +913,17 @@ export function playwrightTestDirs(text) {
         const out = new Map();
         for (const p of obj.properties) {
           if (ts.isSpreadAssignment(p)) {
-            if (isDevicesEntry(p.expression)) continue; // device descriptors carry no testDir/projects
+            if (isDevicesEntry(p.expression)) {
+              withDevice.add(out); // device descriptors carry no testDir/projects (refs checked unmutated below)
+              continue;
+            }
             for (const [k, v] of effective(toObject(p.expression))) out.set(k, v);
             continue;
           }
           const name = propName(p);
+          // `__proto__: x` sets the prototype: inherited getters/keys (`testDir`,
+          // `projects`, …) are invisible to an own-property reading (#3076).
+          if (name === "__proto__") fail();
           if (ts.isPropertyAssignment(p)) out.set(name, p.initializer);
           else if (ts.isShorthandPropertyAssignment(p)) out.set(name, p.name);
           else if (ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p)) fail(); // any accessor runs code on spread/read (`this.testDir = …`)
@@ -949,6 +956,19 @@ export function playwrightTestDirs(text) {
     // read-only position on the followed path.
     const checkFollowed = () => {
       for (const name of followed) for (const r of refsOf.get(name) ?? []) if (!readOnlyRef(r)) fail();
+      // A device descriptor is trusted to carry no testDir/projects only while
+      // nothing can mutate it: every reference to a trusted `devices` must be
+      // `devices[…]` spread directly into an object literal (#3076).
+      for (const [local, orig] of trusted) {
+        if (orig !== "devices") continue;
+        for (const r of refsOf.get(local) ?? []) {
+          const q = r.parent;
+          if (!q || !ts.isElementAccessExpression(q) || q.expression !== r) fail();
+          let cur = q;
+          while (cur.parent && (ts.isParenthesizedExpression(cur.parent) || ts.isAsExpression(cur.parent) || ts.isSatisfiesExpression(cur.parent) || ts.isNonNullExpression(cur.parent))) cur = cur.parent;
+          if (!cur.parent || !ts.isSpreadAssignment(cur.parent)) fail();
+        }
+      }
     };
     const top = effective(toObject(exported));
     const topDir = top.has("testDir") ? str(top.get("testDir")) : ".";
@@ -974,6 +994,9 @@ export function playwrightTestDirs(text) {
       pv = pv.expression.expression;
     }
     const elements = toElements(pv);
+    // An empty project list selects no spec at all; reading it as a known
+    // non-match could tie an unrelated failure to the change (#3076).
+    if (elements.length === 0) fail();
     const dirs = projectDirs(elements);
     if (predicate) {
       // A filter keeps an unknown subset — possibly none, in which case no
@@ -984,7 +1007,10 @@ export function playwrightTestDirs(text) {
       // https://github.com/nanobpm/nano-bpm/pull/3062).
       if (dirs.size !== 1) fail();
       let survivor = false;
-      for (const el of elements) if (predicateTruth(predicate, effective(toObject(el)), str) === true) survivor = true;
+      for (const el of elements) {
+        const p = effective(toObject(el));
+        if (predicateTruth(predicate, p, str, withDevice.has(p)) === true) survivor = true;
+      }
       if (!survivor) fail();
     }
     checkFollowed();
@@ -1018,7 +1044,7 @@ export function playwrightTestDirs(text) {
    * `===`/`!==`/`==`/`!=` and `&&`/`||` are understood; anything else (free
    * identifiers such as env flags, calls) is unknown.
    */
-  function predicateTruth(f, project, str) {
+  function predicateTruth(f, project, str, opaque) {
     if (f.parameters.length !== 1 || !ts.isIdentifier(f.parameters[0].name)) return undefined;
     const param = f.parameters[0].name.text;
     let body = f.body;
@@ -1034,7 +1060,7 @@ export function playwrightTestDirs(text) {
       if (e.kind === ts.SyntaxKind.FalseKeyword) return false;
       if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === param) {
         const k = e.name.text;
-        if (!project.has(k)) return undefined; // provably absent on a literal project
+        if (!project.has(k)) return opaque ? UNKNOWN : undefined; // provably absent on a literal project (not when a device descriptor may supply it)
         const v = project.get(k);
         if (v === null) return UNKNOWN;
         try {

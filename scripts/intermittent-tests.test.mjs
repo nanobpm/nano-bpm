@@ -1411,6 +1411,20 @@ export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
     `export default { ...{ get metadata() { this.testDir = "./e2e"; return {}; }, testDir: "./src" } };`,
     `export default { projects: [{ get name() { this.testDir = "./e2e"; return "x"; }, testDir: "./src" }].filter((p) => p.name) };`,
     `export default { set metadata(v) {}, testDir: "./src" };`,
+    // #3076: prototype getters, mutated device descriptors, empty project lists.
+    `export default { __proto__: { get testDir() { return "./e2e"; } }, name: "x" };`,
+    `const proto = { projects: [{ testDir: "./e2e" }] };\nexport default { __proto__: proto };`,
+    `export default { projects: [{ __proto__: { testDir: "./e2e" } }] };`,
+    `export default { ["__proto__"]: { testDir: "./e2e" } };`,
+    `import { devices } from "@playwright/test";\ndevices["Desktop Chrome"].testDir = "./e2e";\nexport default { ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nObject.assign(devices["Desktop Chrome"], { testDir: "./e2e" });\nexport default { ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nconst d = devices;\nd["Desktop Chrome"].projects = [{ testDir: "./e2e" }];\nexport default { ...devices["Desktop Chrome"], testDir: "./src" };`,
+    `import { devices as dv } from "@playwright/test";\nmutate(dv);\nexport default { projects: [{ ...dv["Pixel 5"], testDir: "./src" }] };`,
+    `import { devices } from "@playwright/test";\nexport default { testDir: "./src", projects: [{ ...devices["Pixel 5"] }].filter((p) => !p.isMobile) };`, // descriptor may supply the key
+    `export default { testDir: "./src", projects: [] };`,
+    `const ps = [];\nexport default { testDir: "./src", projects: ps };`,
+    `export default { testDir: "./src", projects: [].filter((p) => p.name) };`,
+    `export default { testDir: "./src", projects: [...[]] };`,
   ];
   for (const c of unknown) {
     assert.equal(playwrightTestDirs(c), null, c);
