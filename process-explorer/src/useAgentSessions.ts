@@ -1,7 +1,12 @@
-import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useExplorerData } from "./dataSource.tsx";
-import { AGENT_HISTORY_KEY, orderHistory } from "./agentHistory.ts";
+import {
+  AGENT_HISTORY_KEY,
+  needsFinalRefresh,
+  orderHistory,
+} from "./agentHistory.ts";
+import type { AgentInstanceStatusEnum } from "./gen-c8/types.gen";
 import {
   appendChunks,
   createTranscriptFolder,
@@ -29,8 +34,36 @@ export function useAgentInstances(processInstanceKey: string | undefined) {
 /// The turn log of one AgentInstance, in engine order: COMMITTED items plus the
 /// PENDING ones a running job has written so far (nano-bpm#1686). DISCARDED
 /// ones (a failed attempt's) are left out by the data source.
-export function useAgentHistory(agentInstanceKey: string | undefined) {
+///
+/// `status` is the run's latest status. Live edges skip a final run's history
+/// (`historyMayChange`), so when the status turns final the history is
+/// refetched once, cancelling any older in-flight fetch whose snapshot could
+/// predate completion (nano-bpm#3255).
+export function useAgentHistory(
+  agentInstanceKey: string | undefined,
+  status?: AgentInstanceStatusEnum,
+) {
   const agents = useExplorerData().agents;
+  const qc = useQueryClient();
+  const seen = useRef<{
+    key: string | undefined;
+    status?: AgentInstanceStatusEnum;
+  }>({ key: agentInstanceKey, status });
+  useEffect(() => {
+    const prev =
+      seen.current.key === agentInstanceKey ? seen.current.status : undefined;
+    seen.current = { key: agentInstanceKey, status };
+    if (
+      agentInstanceKey !== undefined &&
+      status !== undefined &&
+      needsFinalRefresh(prev, status)
+    ) {
+      void qc.invalidateQueries(
+        { queryKey: [AGENT_HISTORY_KEY, agentInstanceKey], exact: true },
+        { cancelRefetch: true },
+      );
+    }
+  }, [qc, agentInstanceKey, status]);
   return useQuery({
     queryKey: [AGENT_HISTORY_KEY, agentInstanceKey],
     enabled: agentInstanceKey !== undefined && agents !== undefined,

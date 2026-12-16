@@ -13,6 +13,7 @@ import {
   isPendingItem,
   isAgentActive,
   historyMayChange,
+  needsFinalRefresh,
   onHistoryChanged,
   orderHistory,
   scrub,
@@ -454,4 +455,16 @@ test("historyMayChange: only a known final run's history is skipped (nano-bpm#32
   assert.equal(historyMayChange(["agent-history", "3"], runs), true);
   assert.equal(historyMayChange(["agent-history", "1"], undefined), true);
   assert.equal(historyMayChange(["instance", "1"], runs), true);
+});
+
+test("needsFinalRefresh: refetch once when a run's status turns final (nano-bpm#3255)", () => {
+  // The cached history may predate the completion edge that live edges now skip.
+  assert.equal(needsFinalRefresh("THINKING", "COMPLETED"), true);
+  assert.equal(needsFinalRefresh("IDLE", "COMPLETED"), true);
+  assert.equal(needsFinalRefresh("IDLE", "UNKNOWN"), true);
+  // Already final, or not final: nothing to seal.
+  assert.equal(needsFinalRefresh("COMPLETED", "COMPLETED"), false);
+  assert.equal(needsFinalRefresh("THINKING", "IDLE"), false);
+  // First observation: the history's first fetch already follows this status.
+  assert.equal(needsFinalRefresh(undefined, "COMPLETED"), false);
 });

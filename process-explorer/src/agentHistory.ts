@@ -368,6 +368,27 @@ const HISTORY_FINAL: ReadonlySet<AgentInstanceStatusEnum> = new Set([
   "UNKNOWN",
 ]);
 
+/** Whether `status` is final for history (`COMPLETED`/`UNKNOWN`). */
+export function isHistoryFinal(status: AgentInstanceStatusEnum): boolean {
+  return HISTORY_FINAL.has(status);
+}
+
+/** Whether a run's history must be refetched once because its status just
+ *  became final (nano-bpm#3255). History and status are fetched independently,
+ *  so the cached history may predate the completion edge that the live-edge
+ *  filter (`historyMayChange`) will now skip: one refresh after observing the
+ *  final status, started after it and cancelling any older in-flight fetch,
+ *  seals the history at its final snapshot. `prev` is `undefined` when the
+ *  panel first observes the run (its first fetch already follows the status). */
+export function needsFinalRefresh(
+  prev: AgentInstanceStatusEnum | undefined,
+  next: AgentInstanceStatusEnum,
+): boolean {
+  return (
+    prev !== undefined && !HISTORY_FINAL.has(prev) && HISTORY_FINAL.has(next)
+  );
+}
+
 /** React Query key prefix of one run's history (`[AGENT_HISTORY_KEY, key]`). */
 export const AGENT_HISTORY_KEY = "agent-history";
 
