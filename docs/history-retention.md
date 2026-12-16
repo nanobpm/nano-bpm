@@ -94,6 +94,18 @@ At most `NANOBPMN_HISTORY_COLD_READS_MAX` archive reads run at once (default
 limit is answered without archive rows and marked `busy` in its archive
 completeness, so concurrent archive reads cannot saturate the blocking pool.
 
+Cold reads work for a directory archive and for a nano-exporter archive whose
+exporter keeps a readable copy (`NANO_EXPORTER_ARCHIVE_DIR`, see
+[below](#archive-to-nano-exporter)). For nano-exporter, the node fetches the
+manifests and the segments it needs from `GET <archive endpoint>/files` and
+`GET <archive endpoint>/files/<name>` with the shared exporter secret, under
+the same per-read limits (segments, bytes, records, wall time); a fetched file
+is staged in a temporary directory removed when the read ends. If the exporter
+keeps no readable copy (`501`), refuses the secret or cannot be reached, the
+archive is reported unavailable in the completeness notice and a hot miss on
+get-by-key answers `503`, never a definitive `404`. An S3 archive is not
+readable yet and is reported the same way.
+
 ## Archive format (local or mounted directory)
 
 Set `NANOBPMN_HISTORY_ARCHIVE_DIR` to a local or mounted (for example NAS)
@@ -215,6 +227,15 @@ target instead of a directory. If both are set, the directory wins.
   history is never pruned (it is kept, not lost; the failures are counted in
   `nanobpm_history_archive_failures_total`). A single record larger than the
   exporter limit can never be archived; raise the exporter limit.
+- With `NANO_EXPORTER_ARCHIVE_DIR` set, nano-exporter also writes every batch
+  to that directory in the directory archive format above (one writer per
+  partition; give each exporter its own directory) and answers `204` only once
+  it is `fsync`ed there and, with Elasticsearch, indexed too. Without
+  Elasticsearch the directory alone is the durable target. The directory is
+  served read-only behind the secret: `GET /archive/files` lists its manifest
+  and segment files as `[{"name","bytes"}]`, and `GET /archive/files/<name>`
+  returns one. Nodes use these for cold reads. Without the directory both
+  answer `501`.
 - The timeout and stall behaviour below applies unchanged.
 
 The remote read-model exporter (`NANOBPMN_READ_EXPORTER=remote`) is

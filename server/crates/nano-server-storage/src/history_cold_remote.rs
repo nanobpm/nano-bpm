@@ -1,0 +1,322 @@
+//! Remote archive files for bounded cold reads (#2678).
+//!
+//! When the history archive target is nano-exporter
+//! (`NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`), the exporter keeps the archive in the
+//! same directory format a node writes locally (`NANO_EXPORTER_ARCHIVE_DIR`:
+//! per-partition manifests and gzip NDJSON segments) and serves it read-only:
+//!
+//! * `GET {endpoint}/files` — a JSON array `[{"name", "bytes"}, …]` of every
+//!   manifest and segment file;
+//! * `GET {endpoint}/files/{name}` — one file's bytes.
+//!
+//! Both need the shared `x-nano-exporter-secret`. This module fetches those
+//! files for [`crate::history_cold`], which reads them exactly as it reads a
+//! local archive directory: one reader, one [`crate::history_cold::ColdBudget`]
+//! (segments, bytes, records, wall time), one completeness report. A fetched
+//! file is staged under a private temporary directory that is removed when the
+//! read ends; nothing is cached across reads, so a read always sees the
+//! exporter's current archive.
+
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// Most bytes accepted for the `GET …/files` listing.
+const MAX_LISTING_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Where a node reads an exporter-held archive: the archive endpoint the node
+/// writes to (`NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`) and the shared secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ExporterSource {
+    /// The archive URL, e.g. `https://exporter:9700/archive`.
+    pub endpoint: String,
+    /// The shared `x-nano-exporter-secret`.
+    pub secret: Option<String>,
+}
+
+// Never print the secret (coverage and sources are logged with `?`).
+impl std::fmt::Debug for ExporterSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExporterSource")
+            .field("endpoint", &redacted_url(&self.endpoint))
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// `url` without userinfo, query or fragment: safe to show and log.
+pub fn redacted_url(url: &str) -> String {
+    match reqwest::Url::parse(url) {
+        Ok(mut u) => {
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.set_query(None);
+            u.set_fragment(None);
+            u.to_string()
+        }
+        Err(_) => "<invalid archive endpoint URL>".to_string(),
+    }
+}
+
+/// A file name the exporter may serve: a bare manifest or segment name.
+pub fn servable_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(['/', '\\'])
+        && !name.starts_with('.')
+        && (name.starts_with("manifest-p") && name.ends_with(".ndjson")
+            || name.starts_with("history-p") && name.ends_with(".ndjson.gz"))
+}
+
+/// One cold read's view of an exporter-held archive: the listing (fetched
+/// once) and the staging directory for fetched files.
+pub(crate) struct RemoteFiles {
+    source: ExporterSource,
+    client: reqwest::Client,
+    rt: tokio::runtime::Runtime,
+    listing: Option<BTreeMap<String, u64>>,
+    staging: Option<PathBuf>,
+}
+
+impl RemoteFiles {
+    pub(crate) fn new(source: &ExporterSource) -> io::Result<Self> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let client = {
+            let _guard = rt.enter();
+            crate::remote_sink::build_exporter_client().map_err(io::Error::other)?
+        };
+        Ok(Self {
+            source: source.clone(),
+            client,
+            rt,
+            listing: None,
+            staging: None,
+        })
+    }
+
+    /// What the completeness notice names: the endpoint, without credentials.
+    pub(crate) fn label(&self) -> String {
+        redacted_url(&self.source.endpoint)
+    }
+
+    fn url(&self, name: Option<&str>) -> String {
+        let base = self.source.endpoint.trim_end_matches('/');
+        match name {
+            None => format!("{base}/files"),
+            Some(n) => format!("{base}/files/{n}"),
+        }
+    }
+
+    /// GETs `url` before `deadline`, handing each body chunk to `sink`; at most
+    /// `cap` bytes are accepted (`Ok(false)` when the body was longer: what
+    /// fit was delivered, the rest is never read).
+    fn get(
+        &self,
+        url: String,
+        cap: u64,
+        deadline: Instant,
+        mut sink: impl FnMut(&[u8]) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "cold read deadline",
+            ));
+        }
+        let mut req = self.client.get(url).timeout(left);
+        if let Some(secret) = &self.source.secret {
+            req = req.header(crate::remote_sink::EXPORTER_SECRET_HEADER, secret.as_str());
+        }
+        self.rt.block_on(async move {
+            let fetch = async {
+                // Strip the URL: it may carry credentials, and callers log errors.
+                let mut resp = req
+                    .send()
+                    .await
+                    .map_err(|e| io::Error::other(e.without_url()))?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    let body: String = body.chars().take(200).collect();
+                    return Err(io::Error::other(format!(
+                        "nano-exporter archive read returned {status}: {}",
+                        body.trim()
+                    )));
+                }
+                let mut got = 0u64;
+                while let Some(chunk) = resp
+                    .chunk()
+                    .await
+                    .map_err(|e| io::Error::other(e.without_url()))?
+                {
+                    let n = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                    if got.saturating_add(n) > cap {
+                        let keep = usize::try_from(cap.saturating_sub(got)).unwrap_or(0);
+                        sink(chunk.get(..keep).unwrap_or_default())?;
+                        return Ok(false);
+                    }
+                    got = got.saturating_add(n);
+                    sink(&chunk)?;
+                }
+                Ok(true)
+            };
+            match tokio::time::timeout(left, fetch).await {
+                Ok(r) => r,
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "cold read deadline",
+                )),
+            }
+        })
+    }
+
+    /// The archive's files and their sizes (fetched once per read).
+    pub(crate) fn list(&mut self, deadline: Instant) -> io::Result<&BTreeMap<String, u64>> {
+        if self.listing.is_none() {
+            let mut body = Vec::new();
+            let whole = self.get(self.url(None), MAX_LISTING_BYTES, deadline, |c| {
+                body.extend_from_slice(c);
+                Ok(())
+            })?;
+            if !whole {
+                return Err(io::Error::other(format!(
+                    "archive listing exceeds {MAX_LISTING_BYTES} bytes"
+                )));
+            }
+            self.listing = Some(parse_listing(&body)?);
+        }
+        Ok(self.listing.get_or_insert_with(BTreeMap::new))
+    }
+
+    fn staging(&mut self) -> io::Result<PathBuf> {
+        if let Some(dir) = &self.staging {
+            return Ok(dir.clone());
+        }
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("nanobpm-cold-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        self.staging = Some(dir.clone());
+        Ok(dir)
+    }
+
+    /// Fetches `name` (a listed file) into the staging directory, accepting at
+    /// most `cap` bytes; returns its local path. A body longer than `cap` is
+    /// cut there: `Ok((path, false))`.
+    pub(crate) fn fetch(
+        &mut self,
+        name: &str,
+        cap: u64,
+        deadline: Instant,
+    ) -> io::Result<(PathBuf, bool)> {
+        if !servable_name(name) {
+            return Err(io::Error::other(format!(
+                "not an archive file name: {name}"
+            )));
+        }
+        let path = self.staging()?.join(name);
+        let mut file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+        let whole = self.get(self.url(Some(name)), cap, deadline, |c| file.write_all(c))?;
+        file.flush()?;
+        Ok((path, whole))
+    }
+}
+
+impl Drop for RemoteFiles {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.staging {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Parses the `GET …/files` body. Names that are not bare archive file names
+/// are rejected: a listing must never point outside the archive.
+fn parse_listing(body: &[u8]) -> io::Result<BTreeMap<String, u64>> {
+    let entries: Vec<ListedFile> = serde_json::from_slice(body)
+        .map_err(|e| io::Error::other(format!("archive listing unreadable: {e}")))?;
+    let mut out = BTreeMap::new();
+    for e in entries {
+        if !servable_name(&e.name) {
+            return Err(io::Error::other(format!(
+                "archive listing names a non-archive file: {}",
+                e.name
+            )));
+        }
+        out.insert(e.name, e.bytes);
+    }
+    Ok(out)
+}
+
+/// One entry of the `GET …/files` listing.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ListedFile {
+    /// Bare file name.
+    pub name: String,
+    /// Size in bytes.
+    pub bytes: u64,
+}
+
+/// Lists the servable archive files in `dir` (the exporter side of
+/// `GET …/files`), sorted by name.
+pub fn list_archive_dir(dir: &Path) -> io::Result<Vec<ListedFile>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !servable_name(&name) {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        if meta.is_file() {
+            out.push(ListedFile {
+                name,
+                bytes: meta.len(),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_bare_archive_names_are_servable() {
+        assert!(servable_name("manifest-p1.ndjson"));
+        assert!(servable_name("history-p1-20260101-0.ndjson.gz"));
+        for bad in [
+            "",
+            "../manifest-p1.ndjson",
+            "a/history-p1-1-0.ndjson.gz",
+            ".lock-p1",
+            "history-p1-1-0.ndjson.gz.sealed",
+            "secret.txt",
+        ] {
+            assert!(!servable_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_listing_naming_a_foreign_file_is_rejected() {
+        assert!(parse_listing(br#"[{"name":"manifest-p1.ndjson","bytes":3}]"#).is_ok());
+        assert!(parse_listing(br#"[{"name":"../etc/passwd","bytes":3}]"#).is_err());
+        assert!(parse_listing(b"not json").is_err());
+    }
+
+    #[test]
+    fn debug_and_label_never_show_credentials() {
+        let s = ExporterSource {
+            endpoint: "https://user:pw@exporter:9700/archive?token=t".into(),
+            secret: Some("s3cret".into()),
+        };
+        let shown = format!("{s:?}");
+        assert!(!shown.contains("s3cret") && !shown.contains("pw") && !shown.contains("token"));
+        assert_eq!(redacted_url(&s.endpoint), "https://exporter:9700/archive");
+    }
+}

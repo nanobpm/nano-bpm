@@ -16,17 +16,27 @@ fn archive_reads_stay_on_when_retention_is_off() {
     // …but what was archived before stays readable.
     let target = resolve_archive_target(Some("/arch"), None);
     assert_eq!(
-        cold_source(target.as_ref(), true),
+        cold_source(target.as_ref(), true, no_secret),
         ColdSource::Dir(PathBuf::from("/arch"))
     );
-    assert_eq!(cold_source(None, true), ColdSource::Off);
-    assert!(matches!(
+    assert_eq!(cold_source(None, true, no_secret), ColdSource::Off);
+    // An exporter-held archive is read through nano-exporter (#2678), with
+    // the secret resolved for that endpoint.
+    assert_eq!(
         cold_source(
-            resolve_archive_target(None, Some("http://x")).as_ref(),
-            true
+            resolve_archive_target(None, Some("http://x/archive")).as_ref(),
+            true,
+            |ep| Some(format!("secret-for-{ep}"))
         ),
-        ColdSource::Unreadable(_)
-    ));
+        ColdSource::Exporter(nano_server_storage::history_cold::ExporterSource {
+            endpoint: "http://x/archive".to_string(),
+            secret: Some("secret-for-http://x/archive".to_string()),
+        })
+    );
+}
+
+fn no_secret(_: &str) -> Option<String> {
+    None
 }
 
 #[test]
@@ -43,7 +53,7 @@ fn cold_reads_are_off_by_default() {
     ] {
         assert!(!parse_cold_reads(v), "{v:?} must not enable cold reads");
         assert_eq!(
-            cold_source(target.as_ref(), parse_cold_reads(v)),
+            cold_source(target.as_ref(), parse_cold_reads(v), no_secret),
             ColdSource::Disabled
         );
     }
@@ -51,7 +61,8 @@ fn cold_reads_are_off_by_default() {
     assert_eq!(
         cold_source(
             resolve_archive_target(None, Some("http://x")).as_ref(),
-            false
+            false,
+            no_secret
         ),
         ColdSource::Disabled
     );

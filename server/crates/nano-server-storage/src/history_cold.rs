@@ -28,6 +28,74 @@ use std::time::{Duration, Instant};
 use nanobpmn_read_model::ArchivedInstance;
 
 use crate::history_archive::{MAX_RECORD_BYTES, Tick};
+pub use crate::history_cold_remote::ExporterSource;
+use crate::history_cold_remote::RemoteFiles;
+
+/// A readable history archive: what a cold read opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColdArchive {
+    /// A local or mounted archive directory.
+    Dir(std::path::PathBuf),
+    /// An archive served by nano-exporter (#2678).
+    Exporter(ExporterSource),
+}
+
+impl ColdSource {
+    /// The archive a cold read opens; `None` when there is none to read.
+    pub fn archive(&self) -> Option<ColdArchive> {
+        match self {
+            ColdSource::Dir(d) => Some(ColdArchive::Dir(d.clone())),
+            ColdSource::Exporter(e) => Some(ColdArchive::Exporter(e.clone())),
+            ColdSource::Off | ColdSource::Unreadable(_) | ColdSource::Disabled => None,
+        }
+    }
+}
+
+/// The files of one cold read: a directory, or an exporter's archive fetched
+/// on demand. Every reader below goes through this, so both sources share one
+/// implementation and one budget.
+enum Files<'a> {
+    Dir(&'a Path),
+    Remote(RemoteFiles),
+}
+
+impl Files<'_> {
+    fn open(archive: &ColdArchive) -> io::Result<Files<'_>> {
+        Ok(match archive {
+            ColdArchive::Dir(d) => Files::Dir(d),
+            ColdArchive::Exporter(e) => Files::Remote(RemoteFiles::new(e)?),
+        })
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Files::Dir(d) => d.display().to_string(),
+            Files::Remote(r) => r.label(),
+        }
+    }
+
+    /// Size of segment `name`, as the directory or the listing reports it.
+    fn segment_len(&mut self, name: &str, deadline: Instant) -> io::Result<u64> {
+        match self {
+            Files::Dir(d) => std::fs::metadata(d.join(name)).map(|m| m.len()),
+            Files::Remote(r) => r
+                .list(deadline)?
+                .get(name)
+                .copied()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "segment not listed")),
+        }
+    }
+
+    /// A local path holding (at most `len` bytes of) file `name`.
+    fn local(&mut self, name: &str, len: u64, deadline: Instant) -> io::Result<std::path::PathBuf> {
+        match self {
+            Files::Dir(d) => Ok(d.join(name)),
+            // A file that grew since the listing is read up to its listed
+            // size: the manifest fetched with it describes no more.
+            Files::Remote(r) => r.fetch(name, len, deadline).map(|(p, _)| p),
+        }
+    }
+}
 
 /// Whether this node can read the history archive itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -37,6 +105,9 @@ pub enum ColdSource {
     Off,
     /// A local or mounted archive directory (`NANOBPMN_HISTORY_ARCHIVE_DIR`).
     Dir(std::path::PathBuf),
+    /// An archive held by nano-exporter (`NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`),
+    /// read through its read-only file endpoints (#2678).
+    Exporter(ExporterSource),
     /// An archive exists but this node cannot read it (e.g. it is held by
     /// nano-exporter); the string says where it is, for the notice.
     Unreadable(String),
@@ -350,33 +421,55 @@ fn read_bounded_line(
 /// `coverage.unavailable`, never treated as "empty"; a budget stop is reported
 /// in `coverage.truncated`.
 fn load_segments(
-    dir: &Path,
+    files: &mut Files<'_>,
     budget: &ColdBudget,
     started: Instant,
     coverage: &mut Coverage,
 ) -> Vec<Segment> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) => {
-            coverage.unavailable.push(Unavailable {
-                file: dir.display().to_string(),
-                reason: format!("archive directory unreadable: {e}"),
-            });
-            return Vec::new();
-        }
+    let deadline = started.checked_add(budget.timeout).unwrap_or(started);
+    let names: Vec<io::Result<String>> = match files {
+        Files::Dir(dir) => match std::fs::read_dir(*dir) {
+            Ok(entries) => {
+                let mut names = Vec::new();
+                for entry in entries {
+                    if started.elapsed() >= budget.timeout {
+                        coverage.truncated = Some(Truncation::Timeout);
+                        return Vec::new();
+                    }
+                    names.push(entry.map(|e| e.file_name().to_string_lossy().into_owned()));
+                }
+                names
+            }
+            Err(e) => {
+                coverage.unavailable.push(Unavailable {
+                    file: dir.display().to_string(),
+                    reason: format!("archive directory unreadable: {e}"),
+                });
+                return Vec::new();
+            }
+        },
+        Files::Remote(r) => match r.list(deadline) {
+            Ok(listing) => listing.keys().cloned().map(Ok).collect(),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                coverage.truncated = Some(Truncation::Timeout);
+                return Vec::new();
+            }
+            Err(e) => {
+                coverage.unavailable.push(Unavailable {
+                    file: r.label(),
+                    reason: format!("archive listing unavailable: {e}"),
+                });
+                return Vec::new();
+            }
+        },
     };
     let mut manifests: Vec<(u64, String)> = Vec::new();
     // Partitions that hold segment files: each needs its manifest, else its
     // acknowledged segments would silently read as an empty archive.
     let mut segment_partitions: BTreeSet<u64> = BTreeSet::new();
-    for entry in entries {
-        if started.elapsed() >= budget.timeout {
-            coverage.truncated = Some(Truncation::Timeout);
-            return Vec::new();
-        }
-        match entry {
-            Ok(entry) => {
-                let name = entry.file_name().to_string_lossy().into_owned();
+    for name in names {
+        match name {
+            Ok(name) => {
                 if let Some(p) = manifest_partition(&name) {
                     manifests.push((p, name));
                 } else if let Some(p) = segment_partition(&name) {
@@ -384,7 +477,7 @@ fn load_segments(
                 }
             }
             Err(e) => coverage.unavailable.push(Unavailable {
-                file: dir.display().to_string(),
+                file: files.label(),
                 reason: format!("archive directory listing failed: {e}"),
             }),
         }
@@ -402,9 +495,21 @@ fn load_segments(
     let mut segments: BTreeMap<String, Segment> = BTreeMap::new();
     let mut entries_read = 0usize;
     let mut buf = Vec::new();
+    // A fetched manifest is capped where indexing would stop anyway: past
+    // `max_manifest_entries + 1` maximal lines the budget has truncated.
+    let manifest_cap = u64::try_from(budget.max_manifest_entries.saturating_add(1))
+        .unwrap_or(u64::MAX)
+        .saturating_mul(u64::try_from(MAX_MANIFEST_LINE + 1).unwrap_or(u64::MAX));
     'manifests: for (partition, name) in manifests {
-        let file = match std::fs::File::open(dir.join(&name)) {
+        let opened = files
+            .local(&name, manifest_cap, deadline)
+            .and_then(std::fs::File::open);
+        let file = match opened {
             Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                coverage.truncated = Some(Truncation::Timeout);
+                break 'manifests;
+            }
             Err(e) => {
                 coverage.unavailable.push(Unavailable {
                     file: name,
@@ -535,7 +640,7 @@ fn parse_manifest_line(line: &str) -> Option<(String, Batch)> {
 /// `on_record` returns `Break` to stop (found, or caller satisfied) — that is
 /// not a truncation. The deadline runs from `started`.
 fn read_segments(
-    dir: &Path,
+    files: &mut Files<'_>,
     segments: &[Segment],
     budget: &ColdBudget,
     started: Instant,
@@ -571,9 +676,9 @@ fn read_segments(
             coverage.truncated = Some(Truncation::Segments);
             break;
         }
-        let path = dir.join(&seg.file);
-        let len = match std::fs::metadata(&path) {
-            Ok(m) => m.len(),
+        let deadline = started.checked_add(budget.timeout).unwrap_or(started);
+        let len = match files.segment_len(&seg.file, deadline) {
+            Ok(len) => len,
             Err(e) => {
                 coverage.unavailable.push(Unavailable {
                     file: seg.file.clone(),
@@ -588,6 +693,20 @@ fn read_segments(
         }
         opened += 1;
         bytes = bytes.saturating_add(len);
+        let path = match files.local(&seg.file, len, deadline) {
+            Ok(path) => path,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                coverage.truncated = Some(Truncation::Timeout);
+                break;
+            }
+            Err(e) => {
+                coverage.unavailable.push(Unavailable {
+                    file: seg.file.clone(),
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+        };
         let mut stop: Option<Truncation> = None;
         let base = scanned;
         let mut index = 0u64;
@@ -846,6 +965,49 @@ pub fn archive_generation(dir: &Path) -> Option<Vec<(String, u64)>> {
     Some(out)
 }
 
+/// [`archive_generation`] for any readable archive: for an exporter-held one,
+/// the manifests' names and sizes as its listing reports them, fetched within
+/// `timeout`. `None` when that cannot be read.
+pub fn archive_generation_in(
+    archive: &ColdArchive,
+    timeout: Duration,
+) -> Option<Vec<(String, u64)>> {
+    match archive {
+        ColdArchive::Dir(dir) => archive_generation(dir),
+        ColdArchive::Exporter(source) => {
+            let deadline = Instant::now().checked_add(timeout)?;
+            let mut remote = RemoteFiles::new(source).ok()?;
+            let listing = remote.list(deadline).ok()?;
+            Some(
+                listing
+                    .iter()
+                    .filter(|(name, _)| manifest_partition(name).is_some())
+                    .map(|(name, len)| (name.clone(), *len))
+                    .collect(),
+            )
+        }
+    }
+}
+
+/// Opens `archive` for one read, or reports why it cannot be.
+fn open_files<'a>(archive: &'a ColdArchive, coverage: &mut Coverage) -> Option<Files<'a>> {
+    match Files::open(archive) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            coverage.unavailable.push(Unavailable {
+                file: match archive {
+                    ColdArchive::Dir(d) => d.display().to_string(),
+                    ColdArchive::Exporter(s) => {
+                        crate::history_cold_remote::redacted_url(&s.endpoint)
+                    }
+                },
+                reason: format!("archive reader could not start: {e}"),
+            });
+            None
+        }
+    }
+}
+
 /// Get by key: finds `key` in the archive under `dir` through the manifests'
 /// key ranges. `Some` carries the newest archived copy and where it was
 /// archived; the [`Coverage`] says whether the answer — a miss *or* a hit —
@@ -860,9 +1022,23 @@ pub fn find_instance(
     key: u64,
     budget: &ColdBudget,
 ) -> (Option<(ArchivedInstance, ArchivedAt)>, Coverage) {
+    find_instance_in(&ColdArchive::Dir(dir.to_path_buf()), owned, key, budget)
+}
+
+/// [`find_instance`] over any readable archive (a directory, or one held by
+/// nano-exporter, #2678), under the same budget and coverage rules.
+pub fn find_instance_in(
+    archive: &ColdArchive,
+    owned: &dyn Fn(u64) -> bool,
+    key: u64,
+    budget: &ColdBudget,
+) -> (Option<(ArchivedInstance, ArchivedAt)>, Coverage) {
     let started = Instant::now();
     let mut coverage = Coverage::default();
-    let candidates: Vec<Segment> = load_segments(dir, budget, started, &mut coverage)
+    let Some(mut files) = open_files(archive, &mut coverage) else {
+        return (None, coverage);
+    };
+    let candidates: Vec<Segment> = load_segments(&mut files, budget, started, &mut coverage)
         .into_iter()
         .filter(|s| s.covers(key))
         .collect();
@@ -870,7 +1046,7 @@ pub fn find_instance(
     let mut found = None;
     if coverage.truncated.is_none() {
         read_segments(
-            dir,
+            &mut files,
             &candidates,
             budget,
             started,
@@ -894,18 +1070,37 @@ pub fn scan(
     dir: &Path,
     owned: &dyn Fn(u64) -> bool,
     budget: &ColdBudget,
+    on_record: impl FnMut(ArchivedInstance, ArchivedAt) -> ControlFlow<()>,
+) -> Coverage {
+    scan_in(
+        &ColdArchive::Dir(dir.to_path_buf()),
+        owned,
+        budget,
+        on_record,
+    )
+}
+
+/// [`scan`] over any readable archive (a directory, or one held by
+/// nano-exporter, #2678), under the same budget and coverage rules.
+pub fn scan_in(
+    archive: &ColdArchive,
+    owned: &dyn Fn(u64) -> bool,
+    budget: &ColdBudget,
     mut on_record: impl FnMut(ArchivedInstance, ArchivedAt) -> ControlFlow<()>,
 ) -> Coverage {
     let started = Instant::now();
     let mut coverage = Coverage::default();
-    let segments = load_segments(dir, budget, started, &mut coverage);
+    let Some(mut files) = open_files(archive, &mut coverage) else {
+        return coverage;
+    };
+    let segments = load_segments(&mut files, budget, started, &mut coverage);
     if coverage.truncated.is_some() {
         return coverage;
     }
     let segments = restrict_to_owned(segments, owned, &mut coverage);
     let mut seen: BTreeSet<u64> = BTreeSet::new();
     read_segments(
-        dir,
+        &mut files,
         &segments,
         budget,
         started,
@@ -939,7 +1134,7 @@ pub fn retained_key_ranges(dir: &Path) -> Option<Vec<(u64, u64)>> {
         ..ColdBudget::default()
     };
     let mut coverage = Coverage::default();
-    let segments = load_segments(dir, &budget, Instant::now(), &mut coverage);
+    let segments = load_segments(&mut Files::Dir(dir), &budget, Instant::now(), &mut coverage);
     if coverage.truncated.is_some() || !coverage.unavailable.is_empty() {
         return None;
     }
@@ -2636,5 +2831,150 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A minimal stand-in for nano-exporter's read-only archive endpoints
+    /// (`GET /archive/files`, `GET /archive/files/{name}`) over `dir`,
+    /// requiring `secret`. Serves until the test process exits.
+    fn serve_archive(dir: &Path, secret: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = dir.to_path_buf();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut req = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => req.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let req = String::from_utf8_lossy(&req).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                let authed = req.lines().any(|l| {
+                    l.to_ascii_lowercase()
+                        .starts_with(crate::remote_sink::EXPORTER_SECRET_HEADER)
+                        && l.ends_with(secret)
+                });
+                let (status, body) = if !authed {
+                    ("401 Unauthorized", b"bad secret".to_vec())
+                } else if path == "/archive/files" {
+                    let listing = crate::history_cold_remote::list_archive_dir(&dir).unwrap();
+                    ("200 OK", serde_json::to_vec(&listing).unwrap())
+                } else if let Some(name) = path.strip_prefix("/archive/files/") {
+                    match std::fs::read(dir.join(name)) {
+                        Ok(b) => ("200 OK", b),
+                        Err(_) => ("404 Not Found", Vec::new()),
+                    }
+                } else {
+                    ("404 Not Found", Vec::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&body);
+            }
+        });
+        format!("http://{addr}/archive")
+    }
+
+    fn exporter(endpoint: String, secret: &str) -> ColdArchive {
+        ColdArchive::Exporter(ExporterSource {
+            endpoint,
+            secret: Some(secret.to_string()),
+        })
+    }
+
+    /// #2678: an exporter-held archive answers get-by-key, scan and the
+    /// generation exactly as the same archive read from a directory.
+    #[test]
+    fn an_exporter_archive_reads_like_the_same_directory() {
+        let d = tmp();
+        seeded(d.path());
+        let remote = exporter(serve_archive(d.path(), "s3cret"), "s3cret");
+        let b = ColdBudget::default();
+        for key in [10, 21, 30, 99] {
+            let local = find_instance(d.path(), &all, key, &b);
+            let got = find_instance_in(&remote, &all, key, &b);
+            assert_eq!(
+                got.0.as_ref().map(|(r, at)| (r.instance_key, at.clone())),
+                local.0.as_ref().map(|(r, at)| (r.instance_key, at.clone())),
+                "key {key}"
+            );
+            assert_eq!(got.1, local.1, "key {key}");
+            assert!(got.1.complete(), "{:?}", got.1);
+        }
+        let keys = |a: &ColdArchive| {
+            let mut v = Vec::new();
+            let cov = scan_in(a, &all, &b, |r, _| {
+                v.push(r.instance_key);
+                ControlFlow::Continue(())
+            });
+            (v, cov)
+        };
+        assert_eq!(
+            keys(&remote),
+            keys(&ColdArchive::Dir(d.path().to_path_buf()))
+        );
+        assert_eq!(
+            archive_generation_in(&remote, Duration::from_secs(5)),
+            archive_generation(d.path())
+        );
+    }
+
+    /// The same budget bounds a remote read: a segment that would exceed
+    /// `max_bytes` is never fetched, and the read says so.
+    #[test]
+    fn an_exporter_archive_read_honours_the_budget() {
+        let d = tmp();
+        seeded(d.path());
+        let remote = exporter(serve_archive(d.path(), "s3cret"), "s3cret");
+        let b = ColdBudget {
+            max_bytes: 1,
+            ..ColdBudget::default()
+        };
+        let (found, cov) = find_instance_in(&remote, &all, 10, &b);
+        assert!(found.is_none());
+        assert_eq!(cov.truncated, Some(Truncation::Bytes), "{cov:?}");
+        let b = ColdBudget {
+            max_segments: 1,
+            ..ColdBudget::default()
+        };
+        let cov = scan_in(&remote, &all, &b, |_, _| ControlFlow::Continue(()));
+        assert_eq!(cov.truncated, Some(Truncation::Segments), "{cov:?}");
+    }
+
+    /// An exporter that refuses the read (wrong secret, no readable archive)
+    /// or cannot be reached is reported unavailable, never an empty archive.
+    #[test]
+    fn an_unreadable_exporter_archive_is_reported_not_empty() {
+        let d = tmp();
+        seeded(d.path());
+        let wrong = exporter(serve_archive(d.path(), "s3cret"), "nope");
+        let (found, cov) = find_instance_in(&wrong, &all, 10, &ColdBudget::default());
+        assert!(found.is_none());
+        assert!(!cov.complete());
+        assert!(
+            cov.unavailable.iter().any(|u| u.reason.contains("401")),
+            "{cov:?}"
+        );
+        assert_eq!(archive_generation_in(&wrong, Duration::from_secs(5)), None);
+        // Nothing listens on a just-closed port.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let gone = exporter(format!("http://127.0.0.1:{port}/archive"), "s3cret");
+        let cov = scan_in(&gone, &all, &ColdBudget::default(), |_, _| {
+            ControlFlow::Continue(())
+        });
+        assert!(!cov.complete(), "{cov:?}");
+        assert!(!cov.unavailable.is_empty(), "{cov:?}");
     }
 }

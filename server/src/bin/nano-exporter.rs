@@ -36,6 +36,17 @@
 //! while differing snapshots of one instance become separate documents, so
 //! readers must pick the latest per `instanceKey`.
 //!
+//! Readable archive (issue #2678): with `NANO_EXPORTER_ARCHIVE_DIR` set, every
+//! archive batch is also written to that directory in the node's own archive
+//! format (per-partition manifests and gzip NDJSON segments), and acknowledged
+//! only once it is `fsync`ed there (and, when a durable target is configured,
+//! accepted by it too). The directory is served read-only, behind the same
+//! secret and admission, so nodes can serve cold reads from it:
+//! `GET /archive/files` lists the manifest and segment files (`[{"name",
+//! "bytes"}]`) and `GET /archive/files/{name}` returns one. Without the
+//! directory both answer 501: Elasticsearch documents are not a readable
+//! archive.
+//!
 //! Targets are pluggable behind [`RemoteTarget`]:
 //! * [`ElasticsearchTarget`] — bulk-appends to an ES index via `_bulk`.
 //! * [`StdoutTarget`] — logs batch summaries (and rejects `/archive`: it is not
@@ -71,6 +82,8 @@ const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 #[derive(Clone)]
 struct AppState {
     target: Arc<dyn RemoteTarget>,
+    /// The readable archive directory (`NANO_EXPORTER_ARCHIVE_DIR`, #2678).
+    archive_dir: Option<Arc<ArchiveDir>>,
     secret: Arc<[u8]>,
     gate: Arc<tokio::sync::Semaphore>,
     request_timeout: std::time::Duration,
@@ -86,6 +99,14 @@ fn app(state: AppState, max_body: usize) -> Router {
         .route(
             "/archive",
             post(archive).route_layer(middleware::from_fn_with_state(state.clone(), admit)),
+        )
+        .route(
+            "/archive/files",
+            get(archive_files).route_layer(middleware::from_fn_with_state(state.clone(), admit)),
+        )
+        .route(
+            "/archive/files/{name}",
+            get(archive_file).route_layer(middleware::from_fn_with_state(state.clone(), admit)),
         )
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(max_body))
@@ -105,6 +126,7 @@ struct Config {
     secret: String,
     max_concurrency: usize,
     max_body: usize,
+    archive_dir: Option<std::path::PathBuf>,
 }
 
 impl Config {
@@ -130,6 +152,9 @@ impl Config {
             max_concurrency: positive("NANO_EXPORTER_MAX_CONCURRENCY")
                 .unwrap_or(DEFAULT_MAX_CONCURRENCY),
             max_body: positive("NANO_EXPORTER_MAX_BODY_BYTES").unwrap_or(64 * 1024 * 1024),
+            archive_dir: lookup("NANO_EXPORTER_ARCHIVE_DIR")
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from),
         })
     }
 }
@@ -153,13 +178,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         secret,
         max_concurrency,
         max_body,
+        archive_dir,
     } = Config::from_lookup(|k| std::env::var(k).ok())?;
     let target = build_target();
     tracing::info!("nano-exporter: target = {}", target.name());
+    let archive_dir = match archive_dir {
+        Some(dir) => {
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                format!(
+                    "nano-exporter: NANO_EXPORTER_ARCHIVE_DIR {} unusable: {e}",
+                    dir.display()
+                )
+            })?;
+            tracing::info!("nano-exporter: readable archive in {}", dir.display());
+            Some(Arc::new(ArchiveDir::new(dir)))
+        }
+        None => None,
+    };
 
     let app = app(
         AppState {
             target,
+            archive_dir,
             secret: Arc::from(secret.into_bytes()),
             gate: Arc::new(tokio::sync::Semaphore::new(max_concurrency)),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -290,6 +330,32 @@ async fn archive(
             return StatusCode::BAD_REQUEST;
         }
     };
+    if let Some(dir) = &state.archive_dir {
+        if partition == u64::MAX {
+            tracing::warn!("nano-exporter: archive batch without a valid {PARTITION_HEADER}");
+            return StatusCode::BAD_REQUEST;
+        }
+        let lines: Vec<String> = records.iter().map(Value::to_string).collect();
+        let dir = dir.clone();
+        let written = tokio::task::spawn_blocking(move || dir.append(partition, &lines)).await;
+        match written {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    "nano-exporter: partition {partition} archive directory write failed: {e}"
+                );
+                return StatusCode::SERVICE_UNAVAILABLE;
+            }
+            Err(e) => {
+                tracing::warn!("nano-exporter: partition {partition} archive write task: {e}");
+                return StatusCode::SERVICE_UNAVAILABLE;
+            }
+        }
+        // The directory is the durable copy; a non-durable target adds nothing.
+        if !state.target.keeps_archive() {
+            return StatusCode::NO_CONTENT;
+        }
+    }
     match state.target.write_archive(partition, &records).await {
         Ok(()) => StatusCode::NO_CONTENT,
         Err(e) => {
@@ -300,6 +366,110 @@ async fn archive(
             StatusCode::SERVICE_UNAVAILABLE
         }
     }
+}
+
+/// The readable archive directory (#2678): one [`DirArchive`] writer per
+/// partition, opened on its first batch and kept (it holds the partition's
+/// writer lock, so two exporters cannot share a directory).
+struct ArchiveDir {
+    dir: std::path::PathBuf,
+    writers: std::sync::Mutex<
+        std::collections::BTreeMap<u64, nano_server_storage::history_archive::DirArchive>,
+    >,
+}
+
+impl ArchiveDir {
+    fn new(dir: std::path::PathBuf) -> Self {
+        Self {
+            dir,
+            writers: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    /// Appends one batch to `partition`'s archive; `Ok` once it is `fsync`ed.
+    fn append(&self, partition: u64, lines: &[String]) -> std::io::Result<()> {
+        use nano_server_storage::history_archive::{DEFAULT_SEGMENT_BYTES, DirArchive};
+        let mut writers = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        let writer = match writers.entry(partition) {
+            std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::btree_map::Entry::Vacant(v) => v.insert(DirArchive::open(
+                &self.dir,
+                partition,
+                DEFAULT_SEGMENT_BYTES,
+            )?),
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        writer.append(lines, now_ms)
+    }
+}
+
+/// Answer for a read when no readable archive is kept.
+fn no_readable_archive() -> Response {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        "this nano-exporter keeps no readable archive (set NANO_EXPORTER_ARCHIVE_DIR)",
+    )
+        .into_response()
+}
+
+/// `GET /archive/files` (behind [`admit`]): the readable archive's manifest
+/// and segment files with their sizes (#2678).
+async fn archive_files(State(state): State<AppState>) -> Response {
+    let Some(dir) = state.archive_dir.clone() else {
+        return no_readable_archive();
+    };
+    let listed = tokio::task::spawn_blocking(move || {
+        nano_server_storage::history_cold_remote::list_archive_dir(&dir.dir)
+    })
+    .await;
+    match listed {
+        Ok(Ok(files)) => axum::Json(files).into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!("nano-exporter: archive listing failed: {e}");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+/// `GET /archive/files/{name}` (behind [`admit`]): one manifest or segment
+/// file, streamed. Only bare archive file names are served (#2678).
+async fn archive_file(
+    State(state): State<AppState>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Response {
+    use tokio::io::AsyncReadExt;
+    let Some(dir) = state.archive_dir.clone() else {
+        return no_readable_archive();
+    };
+    if !nano_server_storage::history_cold_remote::servable_name(&name) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let file = match tokio::fs::File::open(dir.dir.join(&name)).await {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(e) => {
+            tracing::warn!("nano-exporter: archive file {name} unreadable: {e}");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+    let chunks = futures_util::stream::unfold(Some(file), |file| async move {
+        let mut file = file?;
+        let mut buf = vec![0u8; 64 * 1024];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(axum::body::Bytes::from(buf)), Some(file)))
+            }
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+    Response::new(axum::body::Body::from_stream(chunks))
 }
 
 /// Parses an NDJSON archive body: every non-blank line must be a JSON object
@@ -333,6 +503,10 @@ trait RemoteTarget: Send + Sync {
     /// acknowledgement the node deletes on, so it MUST mean every record was
     /// accepted. Records may be redelivered and should be stored idempotently.
     async fn write_archive(&self, partition: u64, records: &[Value]) -> anyhow::Result<()>;
+    /// Whether [`Self::write_archive`] can durably keep an archive at all.
+    fn keeps_archive(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str;
 }
 
@@ -532,6 +706,9 @@ impl RemoteTarget for StdoutTarget {
         )
     }
 
+    fn keeps_archive(&self) -> bool {
+        false
+    }
     fn name(&self) -> &'static str {
         "stdout"
     }
@@ -548,6 +725,7 @@ mod tests {
     fn state(permits: usize) -> AppState {
         AppState {
             target: Arc::new(StdoutTarget),
+            archive_dir: None,
             secret: Arc::from(b"s3cret".to_vec()),
             gate: Arc::new(tokio::sync::Semaphore::new(permits)),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -601,6 +779,16 @@ mod tests {
         assert_eq!(c.bind, "10.0.0.1:1");
         assert_eq!(c.max_concurrency, DEFAULT_MAX_CONCURRENCY);
         assert_eq!(c.max_body, 7);
+        assert_eq!(c.archive_dir, None);
+        let c = cfg(&[
+            ("NANO_EXPORTER_SECRET", "s3cret"),
+            ("NANO_EXPORTER_ARCHIVE_DIR", "/var/lib/nano-archive"),
+        ])
+        .unwrap();
+        assert_eq!(
+            c.archive_dir.as_deref(),
+            Some(std::path::Path::new("/var/lib/nano-archive"))
+        );
     }
 
     /// A target that never completes, standing in for a hung Elasticsearch.
@@ -630,6 +818,7 @@ mod tests {
         let gate = Arc::new(tokio::sync::Semaphore::new(1));
         let st = AppState {
             target: Arc::new(StallTarget),
+            archive_dir: None,
             secret: Arc::from(b"s3cret".to_vec()),
             gate: gate.clone(),
             request_timeout: std::time::Duration::from_millis(50),
@@ -887,5 +1076,150 @@ mod tests {
     async fn stdout_target_never_acknowledges_an_archive() {
         let records = parse_archive_records(ARCHIVE_BODY.as_bytes()).unwrap();
         assert!(StdoutTarget.write_archive(3, &records).await.is_err());
+    }
+
+    const READABLE_BODY: &str = concat!(
+        "{\"format\":1,\"instanceKey\":11,\"tables\":{\"process_instances\":[{\"key\":11,\"state\":1}]}}\n",
+        "{\"format\":1,\"instanceKey\":12,\"tables\":{\"process_instances\":[{\"key\":12,\"state\":1}]}}\n",
+    );
+
+    fn readable_state(dir: &std::path::Path) -> AppState {
+        AppState {
+            archive_dir: Some(Arc::new(ArchiveDir::new(dir.to_path_buf()))),
+            ..state(4)
+        }
+    }
+
+    async fn send(st: AppState, req: Request<Body>) -> (StatusCode, Vec<u8>) {
+        let resp = app(st, 1 << 20).oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, body)
+    }
+
+    fn get(path: &str, secret: Option<&str>) -> Request<Body> {
+        let mut req = Request::get(path);
+        if let Some(s) = secret {
+            req = req.header(EXPORTER_SECRET_HEADER, s);
+        }
+        req.body(Body::empty()).unwrap()
+    }
+
+    /// #2678: with a readable archive directory, an archive batch is kept
+    /// in the node's archive format and served back read-only (even with the
+    /// non-durable stdout target, the directory being the durable copy).
+    #[tokio::test]
+    async fn a_readable_archive_is_written_and_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = readable_state(dir.path());
+        let post = Request::post("/archive")
+            .header("x-nano-partition", "3")
+            .header(EXPORTER_SECRET_HEADER, "s3cret")
+            .body(Body::from(READABLE_BODY))
+            .unwrap();
+        assert_eq!(send(st.clone(), post).await.0, StatusCode::NO_CONTENT);
+        let (status, body) = send(st.clone(), get("/archive/files", Some("s3cret"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let files: Vec<nano_server_storage::history_cold_remote::ListedFile> =
+            serde_json::from_slice(&body).unwrap();
+        assert!(
+            files.iter().any(|f| f.name == "manifest-p3.ndjson"),
+            "{files:?}"
+        );
+        let seg = files
+            .iter()
+            .find(|f| f.name.starts_with("history-p3-"))
+            .unwrap();
+        let (status, bytes) = send(
+            st.clone(),
+            get(&format!("/archive/files/{}", seg.name), Some("s3cret")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, std::fs::read(dir.path().join(&seg.name)).unwrap());
+        // Reads need the secret, and only archive files are ever served.
+        assert_eq!(
+            send(st.clone(), get("/archive/files", None)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        std::fs::write(dir.path().join("other.txt"), b"x").unwrap();
+        for name in ["other.txt", "..%2Fother.txt", ".lock-p3"] {
+            assert_eq!(
+                send(
+                    st.clone(),
+                    get(&format!("/archive/files/{name}"), Some("s3cret"))
+                )
+                .await
+                .0,
+                StatusCode::NOT_FOUND,
+                "{name}"
+            );
+        }
+        // A batch for no partition cannot be filed.
+        let post = Request::post("/archive")
+            .header(EXPORTER_SECRET_HEADER, "s3cret")
+            .body(Body::from(READABLE_BODY))
+            .unwrap();
+        assert_eq!(send(st, post).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    /// Without a readable archive directory the read endpoints say so (501),
+    /// which a node reports as an unavailable archive.
+    #[tokio::test]
+    async fn without_a_readable_archive_reads_are_not_implemented() {
+        assert_eq!(
+            send(state(4), get("/archive/files", Some("s3cret")))
+                .await
+                .0,
+            StatusCode::NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            send(
+                state(4),
+                get("/archive/files/manifest-p3.ndjson", Some("s3cret"))
+            )
+            .await
+            .0,
+            StatusCode::NOT_IMPLEMENTED
+        );
+    }
+
+    /// End to end (#2678): a node's bounded cold read finds an instance
+    /// archived through this service, over HTTP.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_cold_read_finds_an_instance_archived_through_the_exporter() {
+        use nano_server_storage::history_cold::{
+            ColdArchive, ColdBudget, ExporterSource, find_instance_in,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let st = readable_state(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, app(st, 1 << 20)).into_future());
+        let mut archive = nano_server_storage::history_archive::ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            Some("s3cret".to_string()),
+            3,
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let source = ColdArchive::Exporter(ExporterSource {
+            endpoint: format!("http://{addr}/archive"),
+            secret: Some("s3cret".to_string()),
+        });
+        let (found, coverage) = tokio::task::spawn_blocking(move || {
+            let lines: Vec<String> = READABLE_BODY.lines().map(str::to_string).collect();
+            archive.append(&lines).unwrap();
+            find_instance_in(&source, &|_| true, 12, &ColdBudget::default())
+        })
+        .await
+        .unwrap();
+        assert!(coverage.complete(), "{coverage:?}");
+        let (rec, at) = found.unwrap();
+        assert_eq!(rec.instance_key, 12);
+        assert!(at.segment.starts_with("history-p3-"));
     }
 }

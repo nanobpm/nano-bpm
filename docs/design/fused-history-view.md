@@ -132,7 +132,7 @@ normally, and the pre-upgrade ones age out with archive retention.
 - Console badge and completeness notice: https://github.com/nanobpm/nano-bpm/issues/2675
 - ProcessOS over archived history: https://github.com/nanobpm/nano-bpm/issues/2676
 - Sealed SQLite/Parquet segment format: https://github.com/nanobpm/nano-bpm/issues/2677 (done: SQLite sidecars, see above)
-- Cold reads for exporter-backed archives: https://github.com/nanobpm/nano-bpm/issues/2678
+- Cold reads for exporter-backed archives: https://github.com/nanobpm/nano-bpm/issues/2678 (done: nano-exporter keeps a readable directory archive, `NANO_EXPORTER_ARCHIVE_DIR`, and serves its manifests and segments; the node reads them with the same reader and `ColdBudget`, see `history_cold_remote.rs`)
 - Keep tombstones until in-flight archive appends finish: https://github.com/nanobpm/nano-bpm/issues/2716
 - Restrict cold reads to owned partitions: https://github.com/nanobpm/nano-bpm/issues/2717
 - Hot/cold merge-order tests and a cold-read concurrency limit: https://github.com/nanobpm/nano-bpm/issues/2734

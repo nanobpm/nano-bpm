@@ -4979,7 +4979,13 @@ fn build_server(
     // pruner below must keep (with `RETENTION=drop` it is `None` even when an
     // archive is configured), so it must not be shadowed here.
     let cold_target = archive_target_from_env();
-    server.history_cold = cold_source(cold_target.as_ref(), cold_reads_from_env());
+    server.history_cold = cold_source(cold_target.as_ref(), cold_reads_from_env(), |endpoint| {
+        ReadExporterCfg::transport_secret(
+            endpoint,
+            "history cold reads",
+            "NANOBPMN_HISTORY_ARCHIVE_ENDPOINT",
+        )
+    });
     // How many archive reads may run at once on the blocking pool (#2734).
     #[cfg(feature = "console")]
     nano_server_console::set_max_cold_reads(nano_server_console::parse_max_cold_reads(
@@ -8177,19 +8183,23 @@ fn parse_cold_reads(v: Option<&str>) -> bool {
 
 /// Where this node reads archived history (#1783): derived from the archive
 /// target and the experimental cold-read flag, never from the retention mode.
+/// An exporter-held archive is read through nano-exporter's read endpoints
+/// (#2678) with the secret `exporter_secret` resolves for its endpoint.
 fn cold_source(
     target: Option<&ArchiveTarget>,
     cold_reads: bool,
+    exporter_secret: impl FnOnce(&str) -> Option<String>,
 ) -> nano_server_storage::history_cold::ColdSource {
-    use nano_server_storage::history_cold::ColdSource;
+    use nano_server_storage::history_cold::{ColdSource, ExporterSource};
     match target {
         None => ColdSource::Off,
         // Off: hot-only for every target, so a hot miss is a plain 404.
         Some(_) if !cold_reads => ColdSource::Disabled,
         Some(ArchiveTarget::Dir(dir)) => ColdSource::Dir(dir.clone()),
-        Some(target @ ArchiveTarget::Exporter(_)) => ColdSource::Unreadable(format!(
-            "the history archive is held by nano-exporter ({target}); this node cannot read it"
-        )),
+        Some(ArchiveTarget::Exporter(endpoint)) => ColdSource::Exporter(ExporterSource {
+            endpoint: endpoint.clone(),
+            secret: exporter_secret(endpoint),
+        }),
         Some(target @ ArchiveTarget::S3(_)) => ColdSource::Unreadable(format!(
             "the history archive is in S3 object storage ({target}); this node cannot read it"
         )),
