@@ -338,14 +338,40 @@ export function totals(items: readonly HistoryItem[], upTo: number): Totals {
 
 // --- Agent instances on the diagram -------------------------------------------------
 
-/** Statuses after which no more turns will arrive. */
+/** Statuses in which no turn is being produced (nano-bpm#3255).
+ *
+ *  `COMPLETED` is terminal, but the engine (like Camunda) only completes an
+ *  AgentInstance when its process instance is cleaned up, so a finished run
+ *  inside a still-running process rests at the worker-reported `IDLE` status
+ *  indefinitely (e.g. every earlier round of a convergence loop). `IDLE` means
+ *  "no job is working on this agent": nothing is in flight, so the explorer
+ *  shows it as settled and does not refetch its history on live edges. If a new
+ *  job resumes the agent, the worker moves it out of `IDLE` (THINKING, …); the
+ *  agent-instances query is still live, so the run turns active again. */
 const SETTLED: ReadonlySet<AgentInstanceStatusEnum> = new Set([
   "COMPLETED",
   "UNKNOWN",
+  "IDLE",
 ]);
 
 export function isAgentActive(status: AgentInstanceStatusEnum): boolean {
   return !SETTLED.has(status);
+}
+
+/** React Query key prefix of one run's history (`[AGENT_HISTORY_KEY, key]`). */
+export const AGENT_HISTORY_KEY = "agent-history";
+
+/** Live-edge filter (nano-bpm#3255): whether the query under `queryKey` may
+ *  change. Only an agent-history query (`[AGENT_HISTORY_KEY, agentInstanceKey]`)
+ *  of a known, settled run is excluded; every other query, and the history of
+ *  a run not (yet) in `instances`, may change. */
+export function historyMayChange(
+  queryKey: readonly unknown[],
+  instances: readonly AgentInstanceResult[] | undefined,
+): boolean {
+  if (queryKey[0] !== AGENT_HISTORY_KEY) return true;
+  const run = instances?.find((i) => i.agentInstanceKey === queryKey[1]);
+  return run === undefined || isAgentActive(run.status);
 }
 
 export interface ElementAgents {

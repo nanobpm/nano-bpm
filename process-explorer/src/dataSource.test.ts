@@ -5,11 +5,13 @@ import { renderToString } from "react-dom/server";
 import {
   QueryClient,
   QueryClientProvider,
+  QueryObserver,
   useQueryClient,
 } from "@tanstack/react-query";
 import {
   ExplorerDataProvider,
   createSourceQueryClient,
+  invalidateOnLiveEdge,
   type ExplorerDataSource,
 } from "./dataSource.tsx";
 
@@ -62,4 +64,56 @@ test("a source's cache inherits the host's default query options", () => {
   const c = createSourceQueryClient(outer);
   assert.equal(c.getDefaultOptions().queries?.retry, 1);
   assert.equal(c.getDefaultOptions().queries?.refetchOnWindowFocus, false);
+});
+
+// nano-bpm#3255: live edges arriving faster than a fetch resolves must not
+// cancel and restart it (the agent history sat on "Loading…" forever).
+test("live edges faster than the fetch do not livelock the query", async () => {
+  const qc = new QueryClient();
+  let calls = 0;
+  const fetchMs = 30;
+  const p = qc.fetchQuery({
+    queryKey: ["agent-history", "1"],
+    queryFn: async () => {
+      calls++;
+      await new Promise((r) => setTimeout(r, fetchMs));
+      return ["item"];
+    },
+  });
+  // Invalidation refetches active queries only, so mount an observer (the
+  // open panel).
+  const obs = new QueryObserver(qc, {
+    queryKey: ["agent-history", "1"],
+    queryFn: async () => {
+      calls++;
+      await new Promise((r) => setTimeout(r, fetchMs));
+      return ["item"];
+    },
+  });
+  const unsub = obs.subscribe(() => {});
+  for (let i = 0; i < 10; i++) {
+    invalidateOnLiveEdge(qc, ["agent-history"]);
+    await new Promise((r) => setTimeout(r, fetchMs / 3));
+  }
+  await p;
+  assert.deepEqual(qc.getQueryData(["agent-history", "1"]), ["item"]);
+  assert.ok(calls <= 5, `fetch restarted ${calls} times`);
+  unsub();
+  qc.clear();
+});
+
+test("a filtered-out query is not invalidated on a live edge", () => {
+  const qc = new QueryClient();
+  qc.setQueryData(["agent-history", "settled"], ["a"]);
+  qc.setQueryData(["agent-history", "live"], ["b"]);
+  invalidateOnLiveEdge(qc, ["agent-history"], (k) => k[1] !== "settled");
+  assert.equal(
+    qc.getQueryState(["agent-history", "settled"])!.isInvalidated,
+    false,
+  );
+  assert.equal(
+    qc.getQueryState(["agent-history", "live"])!.isInvalidated,
+    true,
+  );
+  qc.clear();
 });

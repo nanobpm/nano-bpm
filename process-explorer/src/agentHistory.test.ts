@@ -12,6 +12,7 @@ import {
   initialPlayhead,
   isPendingItem,
   isAgentActive,
+  historyMayChange,
   onHistoryChanged,
   orderHistory,
   scrub,
@@ -370,11 +371,13 @@ test("overlapping runs: badge status comes from the newest active run, not a new
   assert.equal(settled.get("review")!.status, "UNKNOWN");
 });
 
-test("only COMPLETED and UNKNOWN are settled", () => {
+test("COMPLETED, UNKNOWN and IDLE (a finished run at rest) are settled", () => {
   assert.equal(isAgentActive("COMPLETED"), false);
   assert.equal(isAgentActive("UNKNOWN"), false);
+  // nano-bpm#3255: a run whose job completed rests at IDLE until the process
+  // instance ends; it must not read (and refetch) as live.
+  assert.equal(isAgentActive("IDLE"), false);
   for (const s of [
-    "IDLE",
     "INITIALIZING",
     "THINKING",
     "TOOL_CALLING",
@@ -433,4 +436,13 @@ test("time window spans model starts to last item; open spans reach now only whi
 test("a single instant still yields a non-zero window", () => {
   const w = timeWindow([item("1", 1, "USER", 0)], [], false, 0)!;
   assert.ok(w.endMs > w.startMs);
+});
+
+test("historyMayChange: only a known settled run's history is skipped (nano-bpm#3255)", () => {
+  const runs = [agent("1", "e", "IDLE", 1), agent("2", "e", "THINKING", 2)];
+  assert.equal(historyMayChange(["agent-history", "1"], runs), false);
+  assert.equal(historyMayChange(["agent-history", "2"], runs), true);
+  assert.equal(historyMayChange(["agent-history", "3"], runs), true);
+  assert.equal(historyMayChange(["agent-history", "1"], undefined), true);
+  assert.equal(historyMayChange(["instance", "1"], runs), true);
 });

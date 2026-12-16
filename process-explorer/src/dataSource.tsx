@@ -14,6 +14,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   type ReactNode,
 } from "react";
 import {
@@ -191,19 +192,53 @@ export function useExplorerData(): ExplorerDataSource {
   return source;
 }
 
+/** Decides whether a cached query (its full key) may change on a live edge;
+ *  `false` leaves it alone (e.g. a settled agent run's immutable history). */
+export type LiveQueryFilter = (queryKey: readonly unknown[]) => boolean;
+
+/**
+ * Handles one live edge: invalidates every cached query under the given key
+ * prefixes that `mayChange` admits (nano-bpm#3255).
+ *
+ * Never cancels an in-flight fetch (`cancelRefetch: false`). The live stream is
+ * engine-global and can fire faster than a slow fetch resolves; cancelling and
+ * restarting on each edge would livelock the query in loading forever. A
+ * running fetch finishes, and the query is marked stale so the next edge (or
+ * mount) refetches it.
+ */
+export function invalidateOnLiveEdge(
+  queryClient: QueryClient,
+  queryKeys: readonly string[],
+  mayChange?: LiveQueryFilter,
+): void {
+  for (const key of queryKeys) {
+    void queryClient.invalidateQueries(
+      {
+        queryKey: [key],
+        predicate: mayChange ? (q) => mayChange(q.queryKey) : undefined,
+      },
+      { cancelRefetch: false },
+    );
+  }
+}
+
 /**
  * Invalidates the given React Query key prefixes whenever the data source
- * reports a change. A no-op for a source without `subscribe`.
+ * reports a change. A no-op for a source without `subscribe`. `mayChange` is
+ * read through a ref, so it may close over render state.
  */
-export function useLiveInvalidation(queryKeys: string[]) {
+export function useLiveInvalidation(
+  queryKeys: string[],
+  mayChange?: LiveQueryFilter,
+) {
   const queryClient = useQueryClient();
   const source = useExplorerData();
+  const filterRef = useRef(mayChange);
+  filterRef.current = mayChange;
   useEffect(() => {
     if (!source.subscribe) return;
     return source.subscribe(() => {
-      for (const key of queryKeys) {
-        queryClient.invalidateQueries({ queryKey: [key] });
-      }
+      invalidateOnLiveEdge(queryClient, queryKeys, filterRef.current);
     });
     // queryKeys is a stable literal at the call sites; intentionally not a dep.
     // eslint-disable-next-line react-hooks/exhaustive-deps

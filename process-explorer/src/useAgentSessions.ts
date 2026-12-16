@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useExplorerData } from "./dataSource.tsx";
-import { orderHistory } from "./agentHistory.ts";
+import { AGENT_HISTORY_KEY, orderHistory } from "./agentHistory.ts";
 import {
   appendChunks,
   createTranscriptFolder,
@@ -13,7 +13,7 @@ import {
 /// advanced, which includes a newly committed AgentHistory item) refetches
 /// them: "live at turn".
 export const AGENT_INSTANCES_KEY = "agent-instances";
-export const AGENT_HISTORY_KEY = "agent-history";
+export { AGENT_HISTORY_KEY };
 
 /// Every AgentInstance run inside one process instance (any BPMN element).
 /// Empty when the data source runs no agents.
