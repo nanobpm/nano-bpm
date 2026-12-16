@@ -907,6 +907,12 @@ export function playwrightTestDirs(text) {
       effectiveMemo.set(obj, r);
       return r;
     };
+    // A device descriptor may overwrite any earlier key except testDir/projects
+    // (which it never carries): an earlier literal value is no longer known, so
+    // drop it and let the opacity flag make it UNKNOWN (#3076).
+    const forgetDeviceOverwritable = (out) => {
+      for (const k of [...out.keys()]) if (k !== "testDir" && k !== "projects") out.delete(k);
+    };
     const effectiveUncached = (obj) =>
       enter(obj, () => {
         visited.add(obj);
@@ -915,10 +921,14 @@ export function playwrightTestDirs(text) {
           if (ts.isSpreadAssignment(p)) {
             if (isDevicesEntry(p.expression)) {
               withDevice.add(out); // device descriptors carry no testDir/projects (refs checked unmutated below)
+              forgetDeviceOverwritable(out);
               continue;
             }
             const inner = effective(toObject(p.expression));
-            if (withDevice.has(inner)) withDevice.add(out); // opacity survives nested/indirect spreads
+            if (withDevice.has(inner)) {
+              withDevice.add(out); // opacity survives nested/indirect spreads
+              forgetDeviceOverwritable(out); // the nested descriptor may overwrite earlier keys too
+            }
             for (const [k, v] of inner) out.set(k, v);
             continue;
           }

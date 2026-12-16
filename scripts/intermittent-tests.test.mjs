@@ -1353,6 +1353,9 @@ export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
     // A device descriptor reached through a nested spread stays opaque (#3076).
     `import { devices } from "@playwright/test";\nconst base = { ...devices["Pixel 5"] };\nexport default { testDir: "./src", projects: [{ ...base }].filter((p) => !p.isMobile) };`,
     `import { devices } from "@playwright/test";\nexport default { testDir: "./src", projects: [{ ...{ ...devices["Pixel 5"] } }].filter((p) => !p.isMobile) };`,
+    // An earlier literal is overwritten by a later device spread (direct and nested) (#3076).
+    `import { devices } from "@playwright/test";\nexport default { testDir: "./src", projects: [{ isMobile: "", ...devices["Pixel 5"] }].filter((p) => !p.isMobile) };`,
+    `import { devices } from "@playwright/test";\nconst base = { ...devices["Pixel 5"] };\nexport default { testDir: "./src", projects: [{ isMobile: "", ...base }].filter((p) => !p.isMobile) };`,
     // Review of PR 2920: a literal testDir overridden by a later imported spread.
     `import { defineConfig } from "@playwright/test";\nimport shared from "./shared.config";\nexport default defineConfig({ testDir: "./e2e", ...shared });`,
     `import { base } from "./base";\nexport default { ...base, testDir: "./e2e" };`, // base may carry projects[].testDir
