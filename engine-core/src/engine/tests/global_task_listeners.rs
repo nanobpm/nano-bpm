@@ -11,7 +11,13 @@ use crate::global_listeners::{
 };
 use crate::model::{TaskListener, TaskListenerEventType as T};
 
-fn global(id: &str, job_type: &str, events: &[G], priority: i32, after: bool) -> GlobalTaskListener {
+fn global(
+    id: &str,
+    job_type: &str,
+    events: &[G],
+    priority: i32,
+    after: bool,
+) -> GlobalTaskListener {
     GlobalTaskListener {
         id: id.to_string(),
         job_type: job_type.to_string(),
@@ -148,18 +154,30 @@ fn crud_validates_ids_and_preserves_source() {
         })
         .unwrap()
         .is_empty());
-    assert!(engine.global_task_listeners_ever_used(), "sticky after delete");
+    assert!(
+        engine.global_task_listeners_ever_used(),
+        "sticky after delete"
+    );
 }
 
 #[test]
 fn chain_runs_before_globals_by_priority_then_model_then_after_globals() {
     let mut engine = Engine::new();
     deploy_user_task(&mut engine, true);
-    create(&mut engine, global("a-low", "before-low", &[G::Creating], 1, false));
+    create(
+        &mut engine,
+        global("a-low", "before-low", &[G::Creating], 1, false),
+    );
     create(&mut engine, global("b-after", "after", &[G::All], 0, true));
-    create(&mut engine, global("c-high", "before-high", &[G::All], 9, false));
+    create(
+        &mut engine,
+        global("c-high", "before-high", &[G::All], 9, false),
+    );
     // Not subscribed to `creating`: never part of this chain.
-    create(&mut engine, global("d-other", "other", &[G::Completing], 99, false));
+    create(
+        &mut engine,
+        global("d-other", "other", &[G::Completing], 99, false),
+    );
     let created = engine.apply_command(Command::create_instance("p")).unwrap();
     let (_, _, retries) = listener_job(&created).expect("first listener job");
     assert_eq!(retries, 4, "global listener retries are honoured");
@@ -171,7 +189,10 @@ fn chain_runs_before_globals_by_priority_then_model_then_after_globals() {
 fn global_listener_fires_on_user_tasks_without_model_listeners() {
     let mut engine = Engine::new();
     deploy_user_task(&mut engine, false);
-    create(&mut engine, global("c", "on-complete", &[G::Completing], 0, false));
+    create(
+        &mut engine,
+        global("c", "on-complete", &[G::Completing], 0, false),
+    );
     let created = engine.apply_command(Command::create_instance("p")).unwrap();
     assert!(listener_job(&created).is_none(), "no creating listener");
     let ut = user_task_key(&created);
@@ -200,7 +221,10 @@ fn global_listeners_never_fire_on_service_tasks() {
     engine
         .apply_command(Command::DeployProcess(linear_with_task()))
         .unwrap();
-    create(&mut engine, global("all", "everything", &[G::All], 0, false));
+    create(
+        &mut engine,
+        global("all", "everything", &[G::All], 0, false),
+    );
     let created = engine
         .apply_command(Command::create_instance(linear_with_task().id.clone()))
         .unwrap();
@@ -239,7 +263,10 @@ fn in_flight_chain_is_pinned_against_concurrent_crud() {
 #[test]
 fn global_listeners_survive_snapshot_restore() {
     let mut engine = Engine::new();
-    create(&mut engine, global("a", "job", &[G::Assigning, G::Updating], -2, true));
+    create(
+        &mut engine,
+        global("a", "job", &[G::Assigning, G::Updating], -2, true),
+    );
     let json = serde_json::to_string(&engine.snapshot_control_only()).unwrap();
     let restored = Engine::from_snapshot(serde_json::from_str::<EngineSnapshot>(&json).unwrap());
     assert_eq!(

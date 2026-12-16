@@ -33,7 +33,10 @@ fn zeebe_order_before_model_after_by_priority() {
 
 #[test]
 fn no_globals_is_the_model_chain() {
-    assert_eq!(order_chain(3, &[], &[]), vec![Slot::Model(0), Slot::Model(1), Slot::Model(2)]);
+    assert_eq!(
+        order_chain(3, &[], &[]),
+        vec![Slot::Model(0), Slot::Model(1), Slot::Model(2)]
+    );
 }
 
 #[test]
