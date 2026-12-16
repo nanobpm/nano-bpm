@@ -1483,6 +1483,16 @@ async fn handle_client_frame(
     // Recorded here, around the whole body, so every exit path — including the
     // early `return`s of inline creates and rejections — is timed (#3155).
     crate::metrics::record_stream_frame_processing(start.elapsed());
+    #[cfg(test)]
+    FRAMES_TIMED.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Per-thread count of frames [`handle_client_frame`] timed. The process-wide
+    /// histogram is shared by concurrently running tests, so tests assert the
+    /// exact delta on this instead (a `#[tokio::test]` runs on its own thread).
+    static FRAMES_TIMED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// The frame dispatch behind [`handle_client_frame`]. It may `return` from any
@@ -7663,10 +7673,6 @@ mod subscription_caller_tests {
             .collect()
     }
 
-    /// #2619: a `createInstance` frame carrying the REST-only create fields
-    /// applies them exactly as REST `createProcessInstance` does — same
-    /// created event (business id, tags, pinned version) and the same
-    /// rejections — instead of silently dropping them.
     /// #3155: an inline create (here non-Raft, carrying REST-only fields)
     /// returns early from the frame dispatch; its processing time must still
     /// land in `nanobpm_stream_frame_processing_seconds`.
@@ -7689,18 +7695,23 @@ mod subscription_caller_tests {
                 ..Default::default()
             },
         };
-        let before = crate::metrics::snapshot().frame_processing_count;
+        let before = super::FRAMES_TIMED.with(std::cell::Cell::get);
         handle_client_frame(&server, &registry, &conn, "w", frame, Channel::Client).await;
         assert!(matches!(
             rx.try_recv(),
             Ok(ServerFrame::CommandResult { corr: 1, .. })
         ));
-        assert!(
-            crate::metrics::snapshot().frame_processing_count > before,
-            "inline create must record frame processing time"
+        assert_eq!(
+            super::FRAMES_TIMED.with(std::cell::Cell::get),
+            before + 1,
+            "inline create must record frame processing time exactly once"
         );
     }
 
+    /// #2619: a `createInstance` frame carrying the REST-only create fields
+    /// applies them exactly as REST `createProcessInstance` does — same
+    /// created event (business id, tags, pinned version) and the same
+    /// rejections — instead of silently dropping them.
     #[tokio::test]
     async fn create_instance_frame_applies_rest_fields_like_rest() {
         let dir = tempfile::tempdir().expect("tempdir");
