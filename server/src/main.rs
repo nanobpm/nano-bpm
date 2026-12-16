@@ -3986,6 +3986,12 @@ fn identity_sync_reply_outcome(status: u16) -> Result<(), String> {
     }
 }
 
+/// Classifies a startup-seed batch reply (#3166 review): the same rule as
+/// the identity sync, so a transient sliced-install refusal is retried.
+fn seed_batch_reply_outcome(status: u16) -> Result<(), String> {
+    identity_sync_reply_outcome(status)
+}
+
 #[cfg(test)]
 mod identity_sync_reply_tests {
     use super::*;
@@ -3995,6 +4001,14 @@ mod identity_sync_reply_tests {
         assert!(identity_sync_reply_outcome(200).is_ok());
         for status in [400, 409, 500, 503] {
             assert!(identity_sync_reply_outcome(status).is_err(), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_seed_batch_is_acknowledged_only_by_200() {
+        assert!(seed_batch_reply_outcome(200).is_ok());
+        for status in [400, 409, 413, 500, 503] {
+            assert!(seed_batch_reply_outcome(status).is_err(), "{status}");
         }
     }
 
@@ -25678,9 +25692,11 @@ impl ServerImpl {
                             )
                             .await
                         {
-                            // Oversized for a peer that cannot reassemble it:
-                            // retried until the peer is upgraded.
-                            Ok(reply) if reply.status == 413 => {
+                            // Only a 200 acknowledges a batch: a 413 (a peer
+                            // that cannot reassemble), a 409 (its reassembly
+                            // evicted or lost this transfer) or any other
+                            // refusal is retried, never counted as delivered.
+                            Ok(reply) if seed_batch_reply_outcome(reply.status).is_err() => {
                                 tracing::warn!(
                                     "seed broadcast to node {node} refused ({}): {:?}; retrying",
                                     reply.status,
