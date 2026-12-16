@@ -61,7 +61,8 @@ pub fn build_chain(
     let oidc = oidc::from_config(&cfg.oidc, files)?;
     let basic = basic::from_config(&cfg.basic, files, &inputs.loopback.allowed_origins)?;
 
-    let client_cert = client_cert::from_config(&cfg.client_cert, files)?;
+    let client_cert =
+        client_cert::from_config(&cfg.client_cert, files, &inputs.loopback.allowed_origins)?;
 
     let order = cfg.provider_order();
     for (name, configured) in [

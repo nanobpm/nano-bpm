@@ -32,9 +32,15 @@ pub const NAME: &str = "client-cert";
 pub const NAMESPACE: &str = "cert";
 
 /// Maps a verified client certificate to a principal.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClientCertProvider {
     pub identity: CertIdentitySource,
+    /// Explicitly trusted browser origins (the CORS allow-list). A browser can
+    /// present a selected client certificate automatically on a cross-origin
+    /// request (a WebSocket upgrade, which CORS does not protect), so a
+    /// certificate is only accepted under the same browser-provenance rule as
+    /// Basic ([`super::basic::browser_origin_permitted`]).
+    pub allowed_origins: Vec<String>,
 }
 
 /// The plug-in seam. Always constructible (there is no file to load); the
@@ -43,9 +49,11 @@ pub struct ClientCertProvider {
 pub fn from_config(
     section: &ClientCertSection,
     _files: &WatchedFileFactory,
+    allowed_origins: &[String],
 ) -> Result<Option<Arc<ClientCertProvider>>, ConfigError> {
     Ok(Some(Arc::new(ClientCertProvider {
         identity: section.identity.unwrap_or_default(),
+        allowed_origins: allowed_origins.to_vec(),
     })))
 }
 
@@ -121,6 +129,12 @@ impl AuthProvider for ClientCertProvider {
 
     fn authenticate(&self, req: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
         let der = req.client_cert?;
+        if !super::basic::browser_origin_permitted(req, &self.allowed_origins) {
+            return Some(Err(AuthError::new(
+                NAME,
+                AuthFailureReason::InvalidCredential,
+            )));
+        }
         Some(match leaf_identity(der, self.identity) {
             Ok(id) => Ok(Principal::new(id, PrincipalKind::Client, NAME).with_namespace(NAMESPACE)),
             Err(e) => {
@@ -182,14 +196,70 @@ mod tests {
             (CertIdentitySource::SanDns, "worker.corp"),
             (CertIdentitySource::Cn, "worker-cn"),
         ] {
-            let p = auth(&ClientCertProvider { identity: src }, Some(&der))
-                .unwrap()
-                .unwrap();
+            let p = auth(
+                &ClientCertProvider {
+                    identity: src,
+                    ..Default::default()
+                },
+                Some(&der),
+            )
+            .unwrap()
+            .unwrap();
             assert_eq!(p.id, want);
             assert_eq!(p.qualified_id(), format!("cert:{want}"));
             assert_eq!(p.kind, PrincipalKind::Client);
             assert_eq!(p.provider, NAME);
         }
+    }
+
+    #[test]
+    fn cross_origin_browser_certificate_is_rejected() {
+        let der = cert(None, vec![uri("spiffe://corp/worker")]);
+        let p = ClientCertProvider {
+            allowed_origins: vec!["https://app.example".into()],
+            ..Default::default()
+        };
+        let run = |hs: &[(&'static str, &'static str)]| {
+            let mut headers = HeaderMap::new();
+            for (k, v) in hs {
+                headers.insert(*k, v.parse().unwrap());
+            }
+            let req = RequestParts::new(&headers, None, "/falcon", None).with_client_cert(&der);
+            p.authenticate(&req).unwrap()
+        };
+        let host = ("host", "engine.example:8080");
+        // Untrusted cross-site origin: refused, never a fall-through.
+        assert!(
+            run(&[
+                host,
+                ("origin", "https://evil.example"),
+                ("sec-fetch-site", "cross-site")
+            ])
+            .is_err()
+        );
+        assert!(run(&[host, ("origin", "https://evil.example")]).is_err());
+        assert!(run(&[host, ("sec-fetch-site", "cross-site")]).is_err());
+        // Allow-listed origin, same origin, and non-browser callers pass.
+        assert!(
+            run(&[
+                host,
+                ("origin", "https://app.example"),
+                ("sec-fetch-site", "cross-site")
+            ])
+            .is_ok()
+        );
+        assert!(run(&[host, ("origin", "https://engine.example:8080")]).is_ok());
+        assert!(run(&[host]).is_ok());
+        // `*` is no trust grant.
+        let any = ClientCertProvider {
+            allowed_origins: vec!["*".into()],
+            ..Default::default()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "engine.example:8080".parse().unwrap());
+        headers.insert("origin", "https://evil.example".parse().unwrap());
+        let req = RequestParts::new(&headers, None, "/falcon", None).with_client_cert(&der);
+        assert!(any.authenticate(&req).unwrap().is_err());
     }
 
     #[test]
@@ -210,6 +280,7 @@ mod tests {
         assert_eq!(e.reason, AuthFailureReason::Malformed);
         let cn = ClientCertProvider {
             identity: CertIdentitySource::Cn,
+            ..Default::default()
         };
         let e = auth(&cn, Some(&cert(None, vec![]))).unwrap().unwrap_err();
         assert_eq!(e.reason, AuthFailureReason::InvalidCredential);
@@ -220,6 +291,7 @@ mod tests {
         let der = cert(Some("loopback"), vec![]);
         let chain = super::super::ProviderChain::new(vec![Arc::new(ClientCertProvider {
             identity: CertIdentitySource::Cn,
+            ..Default::default()
         })]);
         let headers = HeaderMap::new();
         let req = RequestParts::new(&headers, None, "/", None).with_client_cert(&der);
