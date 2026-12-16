@@ -446,8 +446,55 @@ impl ArchiveCompleteness {
             }
         }
         self.corrupt_records = self.corrupt_records.max(other.corrupt_records);
-        if self.partitions.is_empty() {
-            self.partitions = other.partitions;
+        self.merge_partitions(other.partitions);
+    }
+
+    /// Merge per-partition coverage conservatively: a partition seen on any page is
+    /// kept, and its coverage is what *every* page covered — the most segments any
+    /// page saw, the fewest any page scanned, and the narrowest `from..to` window
+    /// (an unknown bound on any page makes the bound unknown). A partition present
+    /// on one page but missing from another means the pages disagree about what
+    /// the archive holds, so the read is not complete.
+    fn merge_partitions(&mut self, other: Vec<ArchivePartition>) {
+        let mut disagree = self.partitions.len() != other.len();
+        let mut matched = vec![false; self.partitions.len()];
+        for o in other {
+            match self
+                .partitions
+                .iter()
+                .position(|p| p.partition == o.partition)
+            {
+                Some(i) => {
+                    if let Some(m) = matched.get_mut(i) {
+                        *m = true;
+                    }
+                    if let Some(p) = self.partitions.get_mut(i) {
+                        p.segments_total = p.segments_total.max(o.segments_total);
+                        p.segments_scanned = p.segments_scanned.min(o.segments_scanned);
+                        p.from = match (p.from.take(), o.from) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            _ => None,
+                        };
+                        p.to = match (p.to.take(), o.to) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            _ => None,
+                        };
+                    }
+                }
+                None => {
+                    disagree = true;
+                    self.partitions.push(o);
+                }
+            }
+        }
+        if matched.iter().any(|m| !m) {
+            disagree = true;
+        }
+        if disagree {
+            self.complete = false;
+            if self.reason.is_none() {
+                self.reason = Some("archive partition coverage changed between pages".into());
+            }
         }
     }
 }
@@ -783,6 +830,52 @@ mod tests {
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
+    }
+
+    fn notice_with(parts: serde_json::Value) -> ArchiveCompleteness {
+        let mut v = complete();
+        v["partitions"] = parts;
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn merge_keeps_partitions_only_later_pages_report() {
+        let mut a = notice_with(serde_json::json!([{"partition": 1, "segmentsTotal": 2,
+            "segmentsScanned": 2, "from": "2024-01-01", "to": "2024-01-02"}]));
+        a.merge(notice_with(serde_json::json!([
+            {"partition": 1, "segmentsTotal": 2, "segmentsScanned": 2,
+             "from": "2024-01-01", "to": "2024-01-02"},
+            {"partition": 2, "segmentsTotal": 1, "segmentsScanned": 1,
+             "from": "2024-01-01", "to": "2024-01-02"}])));
+        assert_eq!(a.partitions.len(), 2);
+        assert!(!a.complete);
+        assert!(a.reason.is_some());
+    }
+
+    #[test]
+    fn merge_flags_partitions_missing_from_a_later_page() {
+        let mut a = notice_with(serde_json::json!([
+            {"partition": 1, "segmentsTotal": 1, "segmentsScanned": 1},
+            {"partition": 2, "segmentsTotal": 1, "segmentsScanned": 1}]));
+        a.merge(notice_with(serde_json::json!([
+            {"partition": 1, "segmentsTotal": 1, "segmentsScanned": 1}])));
+        assert_eq!(a.partitions.len(), 2);
+        assert!(!a.complete);
+    }
+
+    #[test]
+    fn merge_takes_the_coverage_every_page_had() {
+        let mut a = notice_with(serde_json::json!([{"partition": 1, "segmentsTotal": 2,
+            "segmentsScanned": 2, "from": "2024-01-01", "to": "2024-01-05"}]));
+        a.merge(notice_with(
+            serde_json::json!([{"partition": 1, "segmentsTotal": 3,
+            "segmentsScanned": 1, "from": "2024-01-02", "to": null}]),
+        ));
+        let p = &a.partitions[0];
+        assert_eq!((p.segments_total, p.segments_scanned), (3, 1));
+        assert_eq!(p.from.as_deref(), Some("2024-01-02"));
+        assert_eq!(p.to, None);
+        assert!(a.complete, "same partition set is not a disagreement");
     }
 
     #[test]
