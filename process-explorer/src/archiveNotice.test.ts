@@ -109,3 +109,15 @@ test("placeholder data never claims coverage for the current query", () => {
   // Turning archive off while old archive data is shown: no notice.
   assert.equal(archiveNotice(false, complete, true), null);
 });
+
+test("an available read with a reason shows it and is not complete", () => {
+  for (const c of [true, false]) {
+    const n = archiveNotice(true, {
+      ...complete,
+      complete: c,
+      reason: "retention moved instances during the read",
+    })!;
+    assert.equal(n.tone, "warn");
+    assert.ok(n.details.some((d) => d.includes("retention moved instances")));
+  }
+});

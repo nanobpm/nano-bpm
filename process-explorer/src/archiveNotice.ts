@@ -66,6 +66,10 @@ export function archiveNotice(
     details.push(
       `Archive not available${archive.reason ? `: ${archive.reason}` : ""}.`,
     );
+  } else if (archive.reason) {
+    // The server also explains an available-but-incomplete read (retention
+    // moved instances mid-read, inconclusive deletion checks): show it.
+    details.push(`Archive read caveat: ${archive.reason}.`);
   }
   if (archive.truncated) {
     const by = archive.truncatedBy
@@ -90,6 +94,7 @@ export function archiveNotice(
   const complete =
     archive.complete &&
     archive.available &&
+    !archive.reason &&
     !archive.truncated &&
     archive.unavailable.length === 0 &&
     archive.corruptRecords === 0 &&
