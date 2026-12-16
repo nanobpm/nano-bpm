@@ -698,3 +698,30 @@ fn drain_opened_conditional_subscriptions_are_not_revisited() {
         "conditional candidate visits must be linear in recipients: {visits}"
     );
 }
+
+/// #3102: a small byte budget splits a broadcast into one command per
+/// recipient. The conditional index must not be rebuilt from every open
+/// subscription on each continuation, or N continuations over N waiting
+/// conditional subscriptions cost N^2 index-build visits.
+#[test]
+fn small_budget_continuations_do_not_rebuild_conditional_index() {
+    const N: usize = 300;
+    let mut engine = engine_with(&signal_and_waiting_conditional(), N, 1);
+    let payload: BTreeMap<String, Value> = [("ping".to_string(), Value::Int(1))].into();
+    crate::engine::resolve::reset_conditional_index_build_visits();
+    crate::engine::resolve::reset_conditional_candidate_visits();
+    let commands = drive(&mut engine, &payload);
+    let builds = crate::engine::resolve::conditional_index_build_visits();
+    let visits = crate::engine::resolve::conditional_candidate_visits();
+    assert_eq!(commands.len(), N, "one recipient per command");
+    let fired: usize = commands.iter().map(|c| correlated(c)).sum();
+    assert_eq!(fired, N, "every recipient is delivered");
+    assert!(
+        builds <= 4 * N as u64,
+        "conditional index build visits must be linear in recipients: {builds}"
+    );
+    assert!(
+        visits <= 4 * N as u64,
+        "conditional candidate visits must be linear in recipients: {visits}"
+    );
+}

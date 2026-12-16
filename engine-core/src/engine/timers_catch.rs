@@ -1789,6 +1789,8 @@ impl ConditionalIndex {
     pub(super) fn build(subs: &BTreeMap<Key, state::ConditionalSubscription>) -> Self {
         let mut by_instance: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
         for (key, sub) in subs {
+            #[cfg(test)]
+            super::resolve::note_conditional_index_build_visit();
             if sub.state == state::MessageSubscriptionState::Open {
                 by_instance.entry(sub.instance_key).or_default().push(*key);
             }

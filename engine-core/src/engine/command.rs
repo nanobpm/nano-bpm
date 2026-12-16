@@ -152,6 +152,10 @@ impl Engine {
                     self.finish_drained_command(&mut log);
                     log
                 });
+        if result.is_err() {
+            // A rejected command keeps nothing it may have absorbed (#3102).
+            self.conditional_index = None;
+        }
         self.clear_command_scratch();
         result
     }
@@ -322,7 +326,17 @@ impl Engine {
         self.gateway_trigger_payloads.clear();
         self.pending_timer_fires.clear();
         self.pending_signal_delivery = None;
-        self.conditional_index = None;
+        // The conditional index is an over-approximation of the open
+        // subscriptions per instance (keys are minted monotonically and an
+        // instance key never changes; settled/removed entries are filtered by
+        // the caller's state re-check), so it stays valid across a
+        // broadcast's `ContinueFanout` chain. Keeping it there makes a
+        // small-budget broadcast build it once instead of once per
+        // continuation, which was O(recipients x subscriptions) (#3102). Any
+        // other command drops it, bounding the stale entries to one chain.
+        if !matches!(command, Command::ContinueFanout { .. }) {
+            self.conditional_index = None;
+        }
         self.buffer_scan_from = 0;
         self.pending_lock_releases.clear();
         self.buffer_requeue.clear();
