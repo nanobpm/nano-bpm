@@ -64,7 +64,7 @@ export default function AgentSessionPanel({
     data: history,
     isLoading,
     error,
-  } = useAgentHistory(instance.agentInstanceKey);
+  } = useAgentHistory(instance.agentInstanceKey, instance.status);
   const items = useMemo(() => history ?? [], [history]);
   // While the run is in flight, a streaming data source shows what it's doing now.
   const live = useLiveTranscript(instance.agentInstanceKey, active);
