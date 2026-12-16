@@ -129,26 +129,86 @@ impl Engine {
             .unwrap_or(false)
     }
 
-    /// The task listeners of `event_type` declared on the user-task `element_id`
-    /// in the given instance's process, in declaration order (ADR 0037 §6).
-    /// Empty for non-user-task elements and user tasks without listeners of that
-    /// event type, so the listener-free path is untouched.
+    /// The task-listener chain of `event_type` for the user-task `element_id`
+    /// in the given instance's process: the global task listeners (#3277)
+    /// merged with the listeners declared on the task, in Zeebe order (the
+    /// pure kernel [`super::listener_order::order_chain`]). Empty for
+    /// non-user-task elements and user tasks with no listener of that event
+    /// type, so the listener-free path is untouched.
     pub(crate) fn task_listeners_of(
         &self,
         instance_key: Key,
         element_id: &str,
         event_type: crate::model::TaskListenerEventType,
     ) -> Vec<crate::model::TaskListener> {
-        self.process_of_instance(instance_key)
+        let Some(element) = self
+            .process_of_instance(instance_key)
             .and_then(|p| p.element(element_id))
-            .map(|e| {
-                e.task_listeners
-                    .iter()
-                    .filter(|l| l.event_type == event_type)
-                    .cloned()
-                    .collect()
+        else {
+            return Vec::new();
+        };
+        // Global listeners fire on user tasks only (Zeebe parity).
+        if !matches!(element.kind, crate::model::ElementKind::UserTask(_)) {
+            return Vec::new();
+        }
+        let model: Vec<&crate::model::TaskListener> = element
+            .task_listeners
+            .iter()
+            .filter(|l| l.event_type == event_type)
+            .collect();
+        let globals: Vec<&crate::global_listeners::GlobalTaskListener> = self
+            .state
+            .global_task_listeners
+            .iter()
+            .filter(|g| g.fires_on(event_type))
+            .collect();
+        if globals.is_empty() {
+            return model.into_iter().cloned().collect();
+        }
+        let priorities: Vec<i32> = globals.iter().map(|g| g.priority).collect();
+        let after: Vec<bool> = globals.iter().map(|g| g.after_non_global).collect();
+        super::listener_order::order_chain(model.len(), &priorities, &after)
+            .into_iter()
+            .filter_map(|slot| match slot {
+                super::listener_order::Slot::Global(i) => {
+                    globals.get(i).map(|g| g.to_task_listener(event_type))
+                }
+                super::listener_order::Slot::Model(i) => model.get(i).map(|l| (*l).clone()),
             })
-            .unwrap_or_default()
+            .collect()
+    }
+
+    /// Whether any global task listener fires on `event_type` (#3277): the
+    /// chain then depends on mutable configuration and is pinned on the
+    /// pending transition when it starts.
+    pub(crate) fn has_global_task_listeners_for(
+        &self,
+        event_type: crate::model::TaskListenerEventType,
+    ) -> bool {
+        self.state
+            .global_task_listeners
+            .iter()
+            .any(|g| g.fires_on(event_type))
+    }
+
+    /// The listener chain of the in-flight `event_type` transition of
+    /// `user_task_key` (#3277): the chain pinned on its pending record when
+    /// it started, or — when nothing was pinned (a model-only chain, or a
+    /// record written before #3277) — the live chain.
+    pub(crate) fn in_flight_task_listeners(
+        &self,
+        user_task_key: Key,
+        event_type: crate::model::TaskListenerEventType,
+    ) -> Vec<crate::model::TaskListener> {
+        let Some(task) = self.state.user_tasks.get(&user_task_key) else {
+            return Vec::new();
+        };
+        if let Some(pending) = task.pending.as_ref() {
+            if pending.event_type == event_type && !pending.chain.is_empty() {
+                return pending.chain.clone();
+            }
+        }
+        self.task_listeners_of(task.instance_key, &task.element_id, event_type)
     }
 
     /// The trusted secret-reference roots for an evaluation against `vars`

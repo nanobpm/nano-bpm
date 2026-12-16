@@ -267,6 +267,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("settled_jobs", FieldRule::EntityMap),
     ("routed_deliveries", FieldRule::Exact),
     ("cluster_variables", FieldRule::Exact),
+    ("global_task_listeners", FieldRule::Exact),
     ("identity", FieldRule::Exact),
     ("user_tasks", FieldRule::EntityMap),
     ("incidents", FieldRule::EntityMap),
@@ -1472,6 +1473,7 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     // serialized, listed so the map-field coverage guard stays a superset.
     include_str!("../../src/engine/stranded_watch.rs"),
     include_str!("../../src/cluster_vars.rs"),
+    include_str!("../../src/global_listeners.rs"),
     include_str!("../../src/identity/mod.rs"),
     include_str!("../../src/identity/permissions.rs"),
     // `AuthorizationIndex::by_owner` (initialization's duplicate index,

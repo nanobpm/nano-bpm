@@ -75,6 +75,7 @@ mod cluster_vars;
 mod command;
 mod engine;
 mod event;
+mod global_listeners;
 pub mod identity;
 mod json;
 mod model;
@@ -115,6 +116,10 @@ pub use cluster_vars::{
     ClusterVariable, ClusterVariableKind, ClusterVariableState, DEFAULT_TENANT,
 };
 pub use command::JobActivationOptions;
+pub use global_listeners::{
+    GlobalListenerSource, GlobalTaskListener, GlobalTaskListenerEventType,
+    GlobalTaskListenerState, DEFAULT_GLOBAL_LISTENER_RETRIES,
+};
 pub use command::JobAttribution;
 #[cfg(feature = "serde")]
 pub use command::{form_id_of, form_version_tag_of};

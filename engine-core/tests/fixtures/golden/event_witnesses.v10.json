@@ -719,6 +719,42 @@
     }
   },
   {
+    "GlobalTaskListenerCreated": {
+      "listener": {
+        "afterNonGlobal": true,
+        "eventTypes": [
+          "creating",
+          "completing"
+        ],
+        "id": "audit",
+        "jobType": "audit-job",
+        "priority": 7,
+        "retries": 5,
+        "source": "CONFIGURATION"
+      }
+    }
+  },
+  {
+    "GlobalTaskListenerUpdated": {
+      "listener": {
+        "afterNonGlobal": true,
+        "eventTypes": [
+          "all"
+        ],
+        "id": "audit",
+        "jobType": "audit-job-2",
+        "priority": -3,
+        "retries": 1,
+        "source": "API"
+      }
+    }
+  },
+  {
+    "GlobalTaskListenerDeleted": {
+      "id": "audit"
+    }
+  },
+  {
     "ResourceDeletionReleaseQueued": {
       "partition": 1,
       "resource_key": 28,

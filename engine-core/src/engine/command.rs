@@ -659,6 +659,38 @@ impl Engine {
                 // else: an idempotent fan-out copy, already absent here.
             }
 
+            Command::CreateGlobalTaskListener {
+                listener,
+                distributed,
+            } => {
+                // Zeebe `GlobalListenerCreateProcessor`: a duplicate id is
+                // rejected on the authoritative partition; a distributed copy
+                // upserts the already-validated record.
+                if !distributed && self.state.global_task_listeners.get(&listener.id).is_some() {
+                    return Err(EngineError::GlobalTaskListenerAlreadyExists { id: listener.id });
+                }
+                self.emit(&mut log, Event::GlobalTaskListenerCreated { listener });
+            }
+
+            Command::UpdateGlobalTaskListener { mut listener } => {
+                // The source is fixed at creation; captured in the committing
+                // turn so the event carries the complete post-update record.
+                let Some(existing) = self.state.global_task_listeners.get(&listener.id) else {
+                    return Err(EngineError::GlobalTaskListenerNotFound { id: listener.id });
+                };
+                listener.source = existing.source;
+                self.emit(&mut log, Event::GlobalTaskListenerUpdated { listener });
+            }
+
+            Command::DeleteGlobalTaskListener { id, distributed } => {
+                if self.state.global_task_listeners.get(&id).is_some() {
+                    self.emit(&mut log, Event::GlobalTaskListenerDeleted { id });
+                } else if !distributed {
+                    return Err(EngineError::GlobalTaskListenerNotFound { id });
+                }
+                // else: an idempotent fan-out copy, already absent here.
+            }
+
             Command::EvaluateDecision {
                 decision,
                 variables,
@@ -1133,6 +1165,7 @@ impl Engine {
                         update: None,
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
+                        chain: Vec::new(),
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -1187,6 +1220,7 @@ impl Engine {
                         update: None,
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
+                        chain: Vec::new(),
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -1259,6 +1293,7 @@ impl Engine {
                         }),
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
+                        chain: Vec::new(),
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -1326,6 +1361,7 @@ impl Engine {
                         update: None,
                         variables,
                         corrections: crate::model::UserTaskCorrections::default(),
+                        chain: Vec::new(),
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -7026,7 +7062,7 @@ impl Engine {
                 let instance_key = task.instance_key;
                 let element_instance_key = task.element_instance_key;
                 let element_id = task.element_id.clone();
-                let listeners = self.task_listeners_of(instance_key, &element_id, event_type);
+                let listeners = self.in_flight_task_listeners(user_task_key, event_type);
                 match listeners.get(index).cloned() {
                     Some(listener) => (
                         vec![self.mint_task_listener_job(

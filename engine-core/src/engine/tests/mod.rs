@@ -43,6 +43,7 @@ mod job_single_delivery;
 mod jobs;
 mod join_scopes;
 mod lifecycle;
+mod global_task_listeners;
 mod listeners;
 mod message_buffering;
 mod message_cardinality;

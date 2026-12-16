@@ -1,0 +1,249 @@
+//! Global user-task listeners (#3277): replicated configuration merged into
+//! every user task's listener chain, Zeebe parity.
+//!
+//! Defect class pinned here: CRUD that reports success with no effect. Each
+//! test drives a real user task and asserts the listener JOBS the engine
+//! mints — order (priority, `afterNonGlobal`), event-type matching, `retries`
+//! — and that an in-flight chain is pinned against concurrent CRUD.
+use super::*;
+use crate::global_listeners::{
+    GlobalListenerSource, GlobalTaskListener, GlobalTaskListenerEventType as G,
+};
+use crate::model::{TaskListener, TaskListenerEventType as T};
+
+fn global(id: &str, job_type: &str, events: &[G], priority: i32, after: bool) -> GlobalTaskListener {
+    GlobalTaskListener {
+        id: id.to_string(),
+        job_type: job_type.to_string(),
+        event_types: events.to_vec(),
+        retries: 4,
+        after_non_global: after,
+        priority,
+        source: GlobalListenerSource::Api,
+    }
+}
+
+fn create(engine: &mut Engine, l: GlobalTaskListener) -> Vec<Event> {
+    engine
+        .apply_command(Command::CreateGlobalTaskListener {
+            listener: l,
+            distributed: false,
+        })
+        .unwrap()
+}
+
+/// `s -> ut -> e`, with one model-level `creating` listener `model-job`.
+fn deploy_user_task(engine: &mut Engine, model_listener: bool) {
+    let listeners = if model_listener {
+        vec![TaskListener {
+            event_type: T::Creating,
+            job_type: "model-job".to_string(),
+            retries: None,
+        }]
+    } else {
+        Vec::new()
+    };
+    let def = ProcessBuilder::new("p")
+        .start_event("s")
+        .user_task("ut")
+        .end_event("e")
+        .connect("s", "ut")
+        .connect("ut", "e")
+        .with_task_listeners("ut", listeners)
+        .build()
+        .unwrap();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+}
+
+/// The `(job_key, job_type, retries)` of the listener job in `events`.
+fn listener_job(events: &[Event]) -> Option<(Key, String, i32)> {
+    events.iter().find_map(|e| match e {
+        Event::TaskListenerJobCreated {
+            job_key,
+            job_type,
+            retries,
+            ..
+        } => Some((*job_key, job_type.clone(), *retries)),
+        _ => None,
+    })
+}
+
+/// Completes listener jobs until the chain drains, returning their types.
+fn drain(engine: &mut Engine, first: Vec<Event>) -> (Vec<String>, Vec<Event>) {
+    let mut types = Vec::new();
+    let mut events = first;
+    while let Some((_, job_type, _)) = listener_job(&events) {
+        events = complete_one(engine, &job_type);
+        types.push(job_type);
+        assert!(types.len() < 16, "chain does not drain");
+    }
+    (types, events)
+}
+
+fn user_task_key(events: &[Event]) -> Key {
+    events
+        .iter()
+        .find_map(|e| match e {
+            Event::UserTaskCreated { user_task_key, .. } => Some(*user_task_key),
+            _ => None,
+        })
+        .expect("user task created")
+}
+
+#[test]
+fn crud_validates_ids_and_preserves_source() {
+    let mut engine = Engine::new();
+    let mut l = global("a", "job", &[G::All], 0, false);
+    l.source = GlobalListenerSource::Configuration;
+    create(&mut engine, l.clone());
+    assert!(matches!(
+        engine.apply_command(Command::CreateGlobalTaskListener {
+            listener: l.clone(),
+            distributed: false,
+        }),
+        Err(EngineError::GlobalTaskListenerAlreadyExists { .. })
+    ));
+    // A distributed copy upserts (idempotent re-delivery).
+    engine
+        .apply_command(Command::CreateGlobalTaskListener {
+            listener: l.clone(),
+            distributed: true,
+        })
+        .unwrap();
+    let mut updated = global("a", "job-2", &[G::Completing], 3, true);
+    updated.source = GlobalListenerSource::Api;
+    let events = engine
+        .apply_command(Command::UpdateGlobalTaskListener { listener: updated })
+        .unwrap();
+    let Some(Event::GlobalTaskListenerUpdated { listener }) = events.first() else {
+        panic!("updated event: {events:?}");
+    };
+    assert_eq!(listener.source, GlobalListenerSource::Configuration);
+    assert_eq!(engine.global_task_listeners().get("a"), Some(listener));
+    assert!(matches!(
+        engine.apply_command(Command::UpdateGlobalTaskListener {
+            listener: global("missing", "j", &[G::All], 0, false),
+        }),
+        Err(EngineError::GlobalTaskListenerNotFound { .. })
+    ));
+    engine
+        .apply_command(Command::DeleteGlobalTaskListener {
+            id: "a".into(),
+            distributed: false,
+        })
+        .unwrap();
+    assert!(engine.global_task_listeners().get("a").is_none());
+    assert!(matches!(
+        engine.apply_command(Command::DeleteGlobalTaskListener {
+            id: "a".into(),
+            distributed: false,
+        }),
+        Err(EngineError::GlobalTaskListenerNotFound { .. })
+    ));
+    // A distributed delete of an absent listener is an idempotent no-op.
+    assert!(engine
+        .apply_command(Command::DeleteGlobalTaskListener {
+            id: "a".into(),
+            distributed: true,
+        })
+        .unwrap()
+        .is_empty());
+    assert!(engine.global_task_listeners_ever_used(), "sticky after delete");
+}
+
+#[test]
+fn chain_runs_before_globals_by_priority_then_model_then_after_globals() {
+    let mut engine = Engine::new();
+    deploy_user_task(&mut engine, true);
+    create(&mut engine, global("a-low", "before-low", &[G::Creating], 1, false));
+    create(&mut engine, global("b-after", "after", &[G::All], 0, true));
+    create(&mut engine, global("c-high", "before-high", &[G::All], 9, false));
+    // Not subscribed to `creating`: never part of this chain.
+    create(&mut engine, global("d-other", "other", &[G::Completing], 99, false));
+    let created = engine.apply_command(Command::create_instance("p")).unwrap();
+    let (_, _, retries) = listener_job(&created).expect("first listener job");
+    assert_eq!(retries, 4, "global listener retries are honoured");
+    let (types, _) = drain(&mut engine, created);
+    assert_eq!(types, ["before-high", "before-low", "model-job", "after"]);
+}
+
+#[test]
+fn global_listener_fires_on_user_tasks_without_model_listeners() {
+    let mut engine = Engine::new();
+    deploy_user_task(&mut engine, false);
+    create(&mut engine, global("c", "on-complete", &[G::Completing], 0, false));
+    let created = engine.apply_command(Command::create_instance("p")).unwrap();
+    assert!(listener_job(&created).is_none(), "no creating listener");
+    let ut = user_task_key(&created);
+    let completing = engine
+        .apply_command(Command::CompleteUserTask {
+            user_task_key: ut,
+            variables: Default::default(),
+        })
+        .unwrap();
+    assert_eq!(
+        engine.state().user_tasks[&ut].state,
+        crate::state::UserTaskState::Created,
+        "completion deferred behind the global listener"
+    );
+    let (types, _) = drain(&mut engine, completing);
+    assert_eq!(types, ["on-complete"]);
+    assert_eq!(
+        engine.state().user_tasks[&ut].state,
+        crate::state::UserTaskState::Completed
+    );
+}
+
+#[test]
+fn global_listeners_never_fire_on_service_tasks() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(linear_with_task()))
+        .unwrap();
+    create(&mut engine, global("all", "everything", &[G::All], 0, false));
+    let created = engine
+        .apply_command(Command::create_instance(linear_with_task().id.clone()))
+        .unwrap();
+    assert!(listener_job(&created).is_none());
+}
+
+#[test]
+fn in_flight_chain_is_pinned_against_concurrent_crud() {
+    let mut engine = Engine::new();
+    deploy_user_task(&mut engine, true);
+    create(&mut engine, global("a", "first", &[G::Creating], 5, false));
+    create(&mut engine, global("b", "second", &[G::Creating], 1, false));
+    let created = engine.apply_command(Command::create_instance("p")).unwrap();
+    let (_, job_type, _) = listener_job(&created).unwrap();
+    assert_eq!(job_type, "first");
+    // Mid-chain: delete the next global and add a new higher-priority one.
+    // Without pinning, index 1 would now name `model-job` (skipping
+    // `second`) or the new listener.
+    engine
+        .apply_command(Command::DeleteGlobalTaskListener {
+            id: "b".into(),
+            distributed: false,
+        })
+        .unwrap();
+    create(&mut engine, global("z", "late", &[G::Creating], 99, false));
+    let next = complete_one(&mut engine, "first");
+    let (types, _) = drain(&mut engine, next);
+    assert_eq!(types, ["second", "model-job"]);
+    // The NEXT user task reads the updated configuration.
+    let created = engine.apply_command(Command::create_instance("p")).unwrap();
+    let (types, _) = drain(&mut engine, created);
+    assert_eq!(types, ["late", "first", "model-job"]);
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn global_listeners_survive_snapshot_restore() {
+    let mut engine = Engine::new();
+    create(&mut engine, global("a", "job", &[G::Assigning, G::Updating], -2, true));
+    let json = serde_json::to_string(&engine.snapshot_control_only()).unwrap();
+    let restored = Engine::from_snapshot(serde_json::from_str::<EngineSnapshot>(&json).unwrap());
+    assert_eq!(
+        restored.global_task_listeners(),
+        engine.global_task_listeners()
+    );
+}
