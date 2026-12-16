@@ -1506,6 +1506,7 @@ async fn handle_client_frame(
         ClientFrame::ListDecisionRequirementsEvaluations { .. } => {
             "list_decision_requirements_evaluations"
         }
+        ClientFrame::ListDecisionEvaluations { .. } => "list_decision_evaluations",
         ClientFrame::DeleteResource { .. } => "delete_resource",
         ClientFrame::MigrateInstance { .. } => "migrate_instance",
         ClientFrame::ModifyInstance { .. } => "modify_instance",
@@ -2297,6 +2298,24 @@ async fn handle_client_frame(
                 .local_decision_requirements_history_keys(decision_requirements_key)
                 .await
             {
+                Ok(keys) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(Value::from(keys)),
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            conn.send(frame);
+        }
+        ClientFrame::ListDecisionEvaluations { corr, filter } => {
+            // A gateway collecting a filtered decision-deletion batch (#3206
+            // review): this node's matching evaluations, live and archived,
+            // behind its own Raft fence — or a non-200, never a partial list.
+            let frame = match server.local_decision_evaluation_keys_json(filter).await {
                 Ok(keys) => ServerFrame::CommandResult {
                     corr,
                     status: 200,

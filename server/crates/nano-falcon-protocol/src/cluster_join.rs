@@ -339,6 +339,17 @@ pub const FEATURE_FENCED_DEFINITION_HISTORY_LISTING: &str = "definition-history-
 pub const FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING: &str =
     "decision-requirements-history-listing-v1";
 
+/// REST parity owner reads (#3206 review): this binary answers
+/// `GetByKey { kind: ProcessInstanceElementStatistics }` with the per-element
+/// statistics of a process instance it owns, and `ListDecisionEvaluations`
+/// with every decision evaluation key its read model holds (live store and
+/// terminal archive) whose decision instances match a `DecisionInstanceFilter`,
+/// behind the owned-partition Raft fence. An older binary decodes neither, so
+/// a gateway forwards the statistics read, and collects a filtered
+/// `DELETE_DECISION_INSTANCE` batch, only while the peer advertises this;
+/// otherwise it fails closed rather than answering empty or partial.
+pub const FEATURE_REST_PARITY_READS: &str = "rest-parity-reads-v1";
+
 /// Failure variables on `FailJob` (#2614): this binary decodes and applies
 /// the `variables` of `Command::FailJob` and of a forwarded FALCON `FailJob`
 /// frame. An older binary ignores the field, so its replica would diverge and
@@ -420,6 +431,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_DEFINITION_HISTORY_LISTING,
     FEATURE_FENCED_DEFINITION_HISTORY_LISTING,
     FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING,
+    FEATURE_REST_PARITY_READS,
     FEATURE_START_DISPATCH_ACK,
     FEATURE_STORED_VALUE_BOUNDS,
     FEATURE_STORED_VALUE_BOUNDS_V2,

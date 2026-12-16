@@ -1147,6 +1147,18 @@ impl PeerLink {
         .await
     }
 
+    /// Asks this peer for the decision evaluation keys whose decision
+    /// instances match `filter` (a REST `DecisionInstanceFilter` as JSON) in
+    /// its read model, live and archived, behind its Raft fence (#3206
+    /// review). A 200 reply carries the keys as a JSON array.
+    pub async fn list_decision_evaluations(
+        &self,
+        filter: serde_json::Value,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::ListDecisionEvaluations { corr, filter })
+            .await
+    }
+
     /// Broadcasts an already-minted deployment's `ProcessDeployed` events to this
     /// peer so it durably installs the definition(s) on its owned partitions.
     /// `operation_reference` is the deploying request's `operationReference`

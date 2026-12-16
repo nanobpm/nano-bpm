@@ -488,6 +488,30 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #3206 review: the filtered decision evaluation listing round-trips its
+    /// exact wire shape and stays intra-cluster; the statistics read kind
+    /// has a stable camelCase tag.
+    #[test]
+    fn list_decision_evaluations_wire_shape() {
+        let wire = serde_json::json!({
+            "type": "listDecisionEvaluations", "corr": 5,
+            "filter": {"decisionDefinitionId": "d"}
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            &frame,
+            ClientFrame::ListDecisionEvaluations { corr: 5, filter }
+                if filter["decisionDefinitionId"] == "d"
+        ));
+        assert_eq!(frame.corr(), 5);
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        assert_eq!(
+            serde_json::to_value(ReadKind::ProcessInstanceElementStatistics).unwrap(),
+            "processInstanceElementStatistics"
+        );
+    }
+
     /// #1600 (#1556 step 4): `PublishMessage`, `RouteSubscription` and
     /// `InstallDeployment` gained an additive `operationReference`. A frame
     /// from an older node (no `operationReference`) still decodes — as `None`,
@@ -1357,6 +1381,21 @@ pub enum ClientFrame {
         corr: u64,
         decision_requirements_key: u64,
     },
+    /// **Intra-cluster only.** A gateway collecting a filtered
+    /// `DELETE_DECISION_INSTANCE` batch (#3206 review) asks each peer for the
+    /// decision evaluation keys whose decision instances match `filter` (a
+    /// REST `DecisionInstanceFilter` as JSON) in its read model — live store
+    /// AND terminal archive — after its owned-partition Raft fence and
+    /// projection barrier, answering a non-200 rather than a partial list.
+    /// Answered by a `CommandResult`: 200 with a JSON array of evaluation
+    /// keys. Only sent to a peer advertising `FEATURE_REST_PARITY_READS`
+    /// (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    ListDecisionEvaluations {
+        corr: u64,
+        #[schemars(with = "serde_json::Map<String, Value>")]
+        filter: Value,
+    },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a resource deletion (#1954) to its owner, which
     /// applies `Command::DeleteResource` like a deployment and fans the
@@ -1979,6 +2018,7 @@ impl ClientFrame {
             Self::SetProcessDefinitionSuspension { corr, .. } => *corr,
             Self::ListDefinitionInstances { corr, .. } => *corr,
             Self::ListDecisionRequirementsEvaluations { corr, .. } => *corr,
+            Self::ListDecisionEvaluations { corr, .. } => *corr,
             Self::DeleteResource { corr, .. } => *corr,
             Self::ResumeInstance { corr, .. } => *corr,
             Self::MigrateInstance { corr, .. } => *corr,
@@ -2136,6 +2176,13 @@ pub enum ReadKind {
     /// `FEATURE_PROCESS_INSTANCE_HISTORY_DELETION`, so an older peer never
     /// receives a variant it cannot decode.
     ProcessInstanceHistory,
+    /// Per-element statistics over one owned process instance's element
+    /// instances (#3206 review), answered as a
+    /// `ProcessInstanceElementStatisticsQueryResult`; 404 when the owner holds
+    /// no such instance. Only sent to a peer advertising
+    /// `FEATURE_REST_PARITY_READS`, so an older peer never receives a variant
+    /// it cannot decode.
+    ProcessInstanceElementStatistics,
 }
 
 /// The user-task mutation a [`ClientFrame::ForwardUserTask`] carries.

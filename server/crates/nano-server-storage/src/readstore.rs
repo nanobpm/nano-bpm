@@ -992,6 +992,18 @@ impl ReadModel {
         Ok(out)
     }
 
+    /// Archive-aware [`Self::decision_instances`] across shards (#3206
+    /// review); any shard's archive-read failure fails the call.
+    pub fn try_decision_instances_with_archive(
+        &self,
+    ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
+        let mut out = Vec::new();
+        for s in &self.shards {
+            out.extend(s.try_decision_instances_with_archive()?);
+        }
+        Ok(out)
+    }
+
     /// Archive-aware [`Self::decision_evaluation_keys_by_requirements`]
     /// across shards (#2478 review), ascending; fails closed on any shard's
     /// archive-read error.
