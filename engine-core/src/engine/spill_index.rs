@@ -88,6 +88,12 @@ impl SpillIndex {
         self.tokens.remove(&key);
     }
 
+    /// Drops an unattributed token that left state without an event (a cold
+    /// lift, #3237), so lifted tokens never accumulate in `new_tokens`.
+    pub(crate) fn forget_token(&mut self, token: Key) {
+        self.new_tokens.remove(&token);
+    }
+
     /// Bounds pending work by the resident set: when more mutations are
     /// pending than a rebuild would visit, fall back to a rebuild, so the
     /// pending sets cannot grow with historical throughput while no host
