@@ -43970,8 +43970,6 @@ fn offset_page<T>(
     (response, page.items)
 }
 
-/// Java's `String.hashCode` over UTF-16 code units — the `errorHashCode`
-/// Camunda reports for an incident error message (#3206).
 /// Group `(errorMessage, processInstanceKey)` pairs by the message's
 /// [`java_string_hash`] — the `errorHashCode` the contract groups on
 /// (`spec/incidents.yaml`), so colliding messages (`"Aa"` / `"BB"`) form one
@@ -44019,6 +44017,8 @@ mod incident_error_hash_grouping_tests {
     }
 }
 
+/// Java's `String.hashCode` over UTF-16 code units — the `errorHashCode`
+/// Camunda reports for an incident error message (#3206).
 fn java_string_hash(s: &str) -> i32 {
     s.encode_utf16()
         .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(c)))
