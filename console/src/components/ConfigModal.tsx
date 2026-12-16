@@ -11,9 +11,15 @@ export const REDACTED_ENV_VALUE = "***";
 
 /** Whether a loaded env value is (fully or partially) redacted, e.g. `***` or
  * `https://***@gw.test/x`. Such a value only round-trips if both its key and
- * its text stay untouched, so the editor locks the row until Replace. */
+ * its text stay untouched, so the editor locks the row until Replace.
+ *
+ * Recognised by the exact placeholder token or a placeholder in a position the
+ * server's redaction rewrites (URL userinfo, a query value) — never by a
+ * substring, so a literal value such as `left***right` stays editable (#3128). */
 export const isRedactedEnvValue = (value: string): boolean =>
-  value.includes(REDACTED_ENV_VALUE);
+  value === REDACTED_ENV_VALUE ||
+  /:\/\/\*\*\*@/.test(value) ||
+  /[?&][^=&#]+=\*\*\*(?=[&#,]|$)/.test(value);
 
 /// "Configure project" modal (extracted from ProjectWorkspace so the
 /// configuration-save gate is directly testable — issue #1350). The caller

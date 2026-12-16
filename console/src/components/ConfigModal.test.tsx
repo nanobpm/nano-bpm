@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ConfigModal } from "./ConfigModal.tsx";
+import { ConfigModal, isRedactedEnvValue } from "./ConfigModal.tsx";
 import type { ProjectConfig } from "../gen";
 
 // Issue #1350: the configuration-save gate. While the app runs, the Configure
@@ -156,4 +156,35 @@ test("a partially redacted env value is locked until Replace", () => {
   );
   const keyInput = html.match(/<input[^>]*value="GW"[^>]*>/)?.[0] ?? "";
   assert.ok(keyInput.includes("readonly"), html);
+});
+
+// Issue #3128: a literal value containing `***` is not a redacted echo; it
+// stays an ordinary editable value.
+test("a literal env value containing *** stays editable", () => {
+  const html = renderToStaticMarkup(
+    <ConfigModal
+      config={{
+        ...baseConfig,
+        env: { BANNER: "left***right", DOC: "https://gw.test/a***b" },
+      }}
+      appRunning={false}
+      onClose={noop}
+      onSaved={noop}
+      onSave={neverCalled}
+    />,
+  );
+  assert.ok(!html.includes("hidden)"), html);
+  assert.ok(html.includes('value="left***right"'), html);
+  assert.ok(html.includes('value="https://gw.test/a***b"'), html);
+});
+
+test("isRedactedEnvValue matches placeholders, not substrings", () => {
+  for (const v of [
+    "***",
+    "https://***@gw.test/x",
+    "https://gw.test/?token=***",
+  ])
+    assert.ok(isRedactedEnvValue(v), v);
+  for (const v of ["left***right", "a***", "https://gw.test/a***b", "x=***y"])
+    assert.ok(!isRedactedEnvValue(v), v);
 });
