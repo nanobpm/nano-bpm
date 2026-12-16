@@ -99,3 +99,13 @@ test("never presents a degraded read as complete even if complete is set", () =>
     assert.equal(archiveNotice(true, { ...complete, ...d })!.tone, "warn");
   }
 });
+
+test("placeholder data never claims coverage for the current query", () => {
+  const n = archiveNotice(true, complete, true);
+  assert.equal(n?.tone, "pending");
+  assert.doesNotMatch(n?.title ?? "", /complete\./);
+  // A stale page without the field is not mislabelled hot-only either.
+  assert.equal(archiveNotice(true, undefined, true)?.tone, "pending");
+  // Turning archive off while old archive data is shown: no notice.
+  assert.equal(archiveNotice(false, complete, true), null);
+});

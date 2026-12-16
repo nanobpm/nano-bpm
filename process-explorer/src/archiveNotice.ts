@@ -8,7 +8,7 @@ import type { ArchiveCompleteness } from "./gen";
 
 export type ArchiveNotice = {
   /** `ok` only for a complete archive read; otherwise `warn`. */
-  tone: "ok" | "warn";
+  tone: "ok" | "warn" | "pending";
   /** One-line headline. */
   title: string;
   /** What was (and was not) covered, one line each. */
@@ -39,8 +39,19 @@ function range(from: string | null, to: string | null): string {
 export function archiveNotice(
   requested: boolean,
   archive: ArchiveCompleteness | undefined,
+  stale = false,
 ): ArchiveNotice | null {
   if (!requested) return null;
+  // `stale`: the page on screen is a previous query's placeholder while the
+  // current one loads. Its archive metadata describes another query, so no
+  // coverage claim (complete or hot-only) is made for it.
+  if (stale) {
+    return {
+      tone: "pending",
+      title: "Loading archive coverage for the current filters…",
+      details: ["Showing previous results until the new page arrives."],
+    };
+  }
   if (archive == null) {
     return {
       tone: "warn",

@@ -208,7 +208,11 @@ export default function Explorer({
   const notice =
     data == null
       ? null
-      : archiveNotice(filters.includeArchive === true, data.archive);
+      : archiveNotice(
+          filters.includeArchive === true,
+          data.archive,
+          isPlaceholderData,
+        );
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const rangeStart = total === 0 ? 0 : page * PAGE_SIZE + 1;
   const rangeEnd = Math.min(
@@ -424,6 +428,7 @@ export default function Explorer({
         {notice && (
           <div
             role={notice.tone === "warn" ? "alert" : "status"}
+            aria-busy={notice.tone === "pending" || undefined}
             className={`mx-3 mt-3 rounded-md border px-3 py-2 text-xs ${
               notice.tone === "warn"
                 ? "border-warn/40 bg-warn/10 text-fg"
