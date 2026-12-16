@@ -33,14 +33,24 @@ if [[ ! -x "$VERUS" ]]; then
   rustup toolchain install "$VERUS_RUST" --profile minimal
 fi
 
-run() { # file -> prints the verification summary, returns verus' exit code
+run() { # file -> prints diagnostics, returns 0 verified, 1 a proof obligation failed, 2 other error
   local log
   log="$(mktemp)"
   local rc=0
   "$VERUS" --crate-type=lib "$1" >"$log" 2>&1 || rc=$?
-  grep -E '^(error|verification results)' "$log" || true
-  rm -f "$log"
-  return "$rc"
+  if [[ "$rc" -eq 0 ]]; then
+    grep -E '^verification results' "$log" || true
+    rm -f "$log"; return 0
+  fi
+  # A rejection only counts when Verus reached proof checking and reported at
+  # least one failed obligation; compile errors or crashes are not rejections.
+  if grep -Eq '^verification results:: [0-9]+ verified, [1-9][0-9]* errors' "$log"; then
+    grep -E '^(error|verification results)' "$log" || true
+    rm -f "$log"; return 1
+  fi
+  echo "verus failed without a verification summary (rc=$rc):" >&2
+  cat "$log" >&2
+  rm -f "$log"; return 2
 }
 
 echo "== proof: logstore_refinement.rs"
@@ -65,10 +75,11 @@ for c in "${controls[@]}"; do
   if cmp -s "$HERE/logstore_refinement.rs" "$scratch/m.rs"; then
     echo "control did not apply (stale sed): $c" >&2; failed=1; continue
   fi
-  if run "$scratch/m.rs" >/dev/null; then
-    echo "NEGATIVE CONTROL ACCEPTED (proof is vacuous): $c" >&2; failed=1
-  else
-    echo "rejected as expected: $c"
-  fi
+  rc=0; run "$scratch/m.rs" >/dev/null || rc=$?
+  case "$rc" in
+    0) echo "NEGATIVE CONTROL ACCEPTED (proof is vacuous): $c" >&2; failed=1 ;;
+    1) echo "rejected as expected: $c" ;;
+    *) echo "NEGATIVE CONTROL ERRORED (not a proof failure): $c" >&2; failed=1 ;;
+  esac
 done
 exit "$failed"

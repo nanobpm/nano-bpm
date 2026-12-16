@@ -41,9 +41,14 @@ pub ghost struct AbsLog {
     pub terms: Seq<nat>,
 }
 
-/// openraft's vote order (term, then committed over uncommitted).
+/// openraft 0.9.24's vote order with `leader_id_adv` (the configured
+/// default): lexicographic on `(term, node_id, committed)`, false < true
+/// (`vote/leader_id/leader_id_adv.rs` derives `Ord` on `(term, node_id)`,
+/// `vote/vote.rs` then compares `committed`).
 pub open spec fn vote_le(a: Vote, b: Vote) -> bool {
-    a.term < b.term || (a.term == b.term && (!a.committed || b.committed))
+    a.term < b.term
+        || (a.term == b.term && a.node < b.node)
+        || (a.term == b.term && a.node == b.node && (!a.committed || b.committed))
 }
 
 pub open spec fn clamp(x: int, len: int) -> int {
