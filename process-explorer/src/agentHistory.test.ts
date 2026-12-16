@@ -472,7 +472,7 @@ test("needsFinalRefresh: refetch once when a run's status turns final (nano-bpm#
 });
 
 test("refreshFinalHistory: a pending first fetch is cancelled, not reused, when the run turns final (nano-bpm#3255)", async () => {
-  const { QueryClient, QueryObserver } = await import("@tanstack/query-core");
+  const { QueryClient, QueryObserver } = await import("@tanstack/react-query");
   const qc = new QueryClient();
   const queryKey = [AGENT_HISTORY_KEY, "a1"];
   const resolvers: Array<(v: string) => void> = [];
