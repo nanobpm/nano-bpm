@@ -498,6 +498,14 @@ impl ReadModel {
             .unwrap_or_default()
     }
 
+    /// The distinct `(source, target)` element-id pairs of the sequence flows
+    /// one process instance took (#3206), routed to its owning shard.
+    pub fn sequence_flows_taken(&self, instance_key: Key) -> Vec<(String, String)> {
+        self.shard_for(instance_key)
+            .map(|s| s.sequence_flows_taken(instance_key))
+            .unwrap_or_default()
+    }
+
     /// The `Active` element instances for one process instance, routed to the
     /// instance's owning shard and selected by the `instance_key` index.
     pub fn active_element_instances(&self, instance_key: Key) -> Vec<ElementInstanceRow> {
@@ -539,6 +547,15 @@ impl ReadModel {
             }
         }
         None
+    }
+
+    /// The XML of definition `key` for resolving retained instance history:
+    /// live, else retained at its deletion (#3206 review). Fans out like
+    /// [`Self::process_definition_xml`].
+    pub fn history_definition_xml(&self, key: Key) -> Option<String> {
+        self.shards
+            .iter()
+            .find_map(|s| s.history_definition_xml(key))
     }
 
     pub fn process_definition_start_form_id(&self, key: Key) -> Option<Option<String>> {
@@ -791,6 +808,45 @@ impl ReadModel {
     /// (TIMER / SIGNAL / CONDITION wait states).
     pub fn event_waits(&self) -> Vec<EventWaitRow> {
         self.shards.iter().flat_map(|s| s.event_waits()).collect()
+    }
+
+    /// The JOB / USER_TASK / MESSAGE / event wait sources and element
+    /// instances of ONE process instance (#3206 review), each selected by its
+    /// `instance_key` index on every shard — so per-instance wait polling
+    /// costs O(that instance's rows), not O(all retained history).
+    pub fn jobs_of_instance(&self, key: Key) -> Vec<JobRow> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.jobs_of_instance(key))
+            .collect()
+    }
+
+    pub fn user_tasks_of_instance(&self, key: Key) -> Vec<UserTaskRow> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.user_tasks_of_instance(key))
+            .collect()
+    }
+
+    pub fn element_instances_of_instance(&self, key: Key) -> Vec<ElementInstanceRow> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.element_instances_of_instance(key))
+            .collect()
+    }
+
+    pub fn message_subscriptions_of_instance(&self, key: Key) -> Vec<MessageSubscriptionRow> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.message_subscriptions_of_instance(key))
+            .collect()
+    }
+
+    pub fn event_waits_of_instance(&self, key: Key) -> Vec<EventWaitRow> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.event_waits_of_instance(key))
+            .collect()
     }
 
     /// Every correlated (historical) message subscription across all shards.

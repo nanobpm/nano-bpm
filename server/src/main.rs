@@ -17413,30 +17413,44 @@ impl ServerImpl {
         ))
     }
 
-    /// Searches element-instance wait states: element instances currently parked
-    /// waiting on an external interaction. Three sources feed it — active jobs
-    /// (`JOB`, waiting for a worker) from the jobs read model, open message
-    /// subscriptions (`MESSAGE`, waiting for a correlated message) from the
-    /// message-subscription read model, and open native user tasks (`USER_TASK`,
-    /// waiting for a human) from the user-task read model. A concrete
-    /// `waitStateType` filter skips the sources it excludes (see `wants` below).
-    /// `rootProcessInstanceKey` resolves to the
-    /// top-level ancestor by walking the `parentProcessInstanceKey` chain (issue
-    /// #977) — a top-level instance roots to its own key, a call-activity child
-    /// (issue #808) to the true top-level instance; see `element_instance_result`.
-    /// Local read-model scan, matching the other
-    /// `search*` endpoints.
-    async fn search_element_instance_wait_states_impl(
+    /// `listSecrets` (#3206): every secret name the configured store holds,
+    /// as `camunda.secrets.<name>` references. Names a reference cannot carry
+    /// (see [`secrets::listable_secret_reference`]) are omitted. No configured
+    /// store has no secrets, so it lists none.
+    pub(crate) async fn list_secrets_impl(&self) -> Result<apis::secret::ListSecretsResponse, ()> {
+        let references = self
+            .secret_store
+            .as_ref()
+            .map(|store| store.names())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|name| secrets::listable_secret_reference(name))
+            .collect();
+        Ok(
+            apis::secret::ListSecretsResponse::Status200_TheReferencesTheCallerIsAuthorizedToSee(
+                models::SecretListResult { references },
+            ),
+        )
+    }
+
+    /// Every open wait state in the read model whose type `wants` accepts —
+    /// the single collector behind `searchElementInstanceWaitStates` and
+    /// `getProcessInstanceWaitStateStatistics` (#3206). It scans every job,
+    /// subscription, user task and timer across all instances, or — with
+    /// `instance` set — only that process instance's rows, read through the
+    /// `instance_key` indexes so a per-instance poll never loads the retained
+    /// history of every other instance.
+    fn collect_wait_states(
         &self,
-        body: &Option<models::ElementInstanceWaitStateQuery>,
-    ) -> Result<apis::element_instance::SearchElementInstanceWaitStatesResponse, ()> {
-        use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
-
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-
+        wants: &dyn Fn(models::WaitStateTypeEnum) -> bool,
+        instance: Option<u64>,
+    ) -> Vec<WaitState> {
         // `elementType` and `tenantId` are resolved from the element-instance
         // read model (the jobs/subscriptions rows do not carry them).
-        let element_instances = self.store.element_instances();
+        let element_instances = match instance {
+            Some(k) => self.store.element_instances_of_instance(k),
+            None => self.store.element_instances(),
+        };
         let ei_by_key: std::collections::HashMap<u64, &readstore::ElementInstanceRow> =
             element_instances
                 .iter()
@@ -17461,42 +17475,15 @@ impl ServerImpl {
             }
         };
 
-        struct WaitState {
-            element_instance_key: u64,
-            /// The key of the wait's own source (job / subscription / user task /
-            /// timer), all from one engine key space. An element instance can
-            /// hold several waits (a job plus its boundary timer), so the
-            /// tiebreak and the pagination cursor are `(element_instance_key,
-            /// source_key)` — unique per row, as `query::paginate` requires.
-            source_key: u64,
-            process_instance_key: u64,
-            element_id: String,
-            element_type: String,
-            tenant_id: String,
-            /// The discriminated wait-state details; the wait-state type is
-            /// derived from it (`wait_state_type_of`), never stored alongside.
-            details: models::WaitStateDetails,
-        }
-
         let mut states: Vec<WaitState> = Vec::new();
-
-        // Whether a wait-state source can contribute any row under the current
-        // `waitStateType` filter. This endpoint is polled, and each source below
-        // performs a full cross-shard read-model scan, so a concrete
-        // `waitStateType` (e.g. `MESSAGE`) would otherwise still scan the jobs and
-        // user-task stores only to discard every row post-collection. The guard
-        // reuses `match_wait_state_type` — the same predicate the post-collection
-        // filter applies — so type matching stays a single source of truth (no
-        // duplicated enum logic to drift), and it short-circuits every source
-        // uniformly rather than special-casing one.
-        let wants = |t: models::WaitStateTypeEnum| {
-            filter.is_none_or(|f| query::match_wait_state_type(&f.wait_state_type, &t.to_string()))
-        };
 
         // JOB wait states: an element instance parked on an activatable/locked
         // job (`Created`/`Activated`). Failed/terminal jobs are not wait states.
         let jobs = if wants(models::WaitStateTypeEnum::Job) {
-            self.store.jobs()
+            match instance {
+                Some(k) => self.store.jobs_of_instance(k),
+                None => self.store.jobs(),
+            }
         } else {
             Vec::new()
         };
@@ -17536,7 +17523,10 @@ impl ServerImpl {
         // subscription. Correlation key is null for start events (never tracked
         // here) so an empty stored key projects as null.
         let message_subscriptions = if wants(models::WaitStateTypeEnum::Message) {
-            self.store.message_subscriptions()
+            match instance {
+                Some(k) => self.store.message_subscriptions_of_instance(k),
+                None => self.store.message_subscriptions(),
+            }
         } else {
             Vec::new()
         };
@@ -17576,7 +17566,10 @@ impl ServerImpl {
         // `elementId`/`elementType: USER_TASK`, plus `taskKey` (and `dueDate` when
         // the task declared one).
         let user_tasks = if wants(models::WaitStateTypeEnum::UserTask) {
-            self.store.user_tasks()
+            match instance {
+                Some(k) => self.store.user_tasks_of_instance(k),
+                None => self.store.user_tasks(),
+            }
         } else {
             Vec::new()
         };
@@ -17617,7 +17610,10 @@ impl ServerImpl {
             || wants(models::WaitStateTypeEnum::Signal)
             || wants(models::WaitStateTypeEnum::Condition)
         {
-            self.store.event_waits()
+            match instance {
+                Some(k) => self.store.event_waits_of_instance(k),
+                None => self.store.event_waits(),
+            }
         } else {
             Vec::new()
         };
@@ -17649,6 +17645,133 @@ impl ServerImpl {
                 details,
             });
         }
+        states
+    }
+
+    /// `getProcessInstanceWaitStateStatistics` (#3206): the open wait states
+    /// of one process instance, counted per element id (sorted by element id).
+    /// Reuses [`Self::collect_wait_states`], the collector behind
+    /// `searchElementInstanceWaitStates`, so both report the same waits. An
+    /// unknown instance has no waits, so it yields an empty list.
+    pub(crate) async fn get_process_instance_wait_state_statistics_impl(
+        &self,
+        path_params: &models::GetProcessInstanceWaitStateStatisticsPathParams,
+    ) -> Result<apis::process_instance::GetProcessInstanceWaitStateStatisticsResponse, ()> {
+        use apis::process_instance::GetProcessInstanceWaitStateStatisticsResponse as Resp;
+        let Ok(key) = path_params.process_instance_key.parse::<u64>() else {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                format!(
+                    "Process instance key '{}' is not a valid key.",
+                    path_params.process_instance_key
+                ),
+            )));
+        };
+        // Scoped to this instance through the `instance_key` indexes; the
+        // filter below is a belt-and-braces guard on the scoped read.
+        let states = self.collect_wait_states(&|_| true, Some(key));
+        let items = wait_state_statistics(
+            states
+                .iter()
+                .filter(|w| w.process_instance_key == key)
+                .map(|w| (w.element_instance_key, w.element_id.as_str())),
+        );
+        Ok(Resp::Status200_TheProcessInstanceWaitStateStatisticsResult(
+            models::ProcessInstanceWaitStateStatisticsQueryResult { items },
+        ))
+    }
+
+    /// `getProcessInstanceSequenceFlows` (#3206): the sequence flows the
+    /// instance took, projected from `SequenceFlowTaken` as `(source, target)`
+    /// pairs and resolved to flow ids from the definition XML
+    /// ([`sequence_flow_ids`]). An unknown instance yields an empty list.
+    pub(crate) async fn get_process_instance_sequence_flows_impl(
+        &self,
+        path_params: &models::GetProcessInstanceSequenceFlowsPathParams,
+    ) -> Result<apis::process_instance::GetProcessInstanceSequenceFlowsResponse, ()> {
+        use apis::process_instance::GetProcessInstanceSequenceFlowsResponse as Resp;
+        let Ok(key) = path_params.process_instance_key.parse::<u64>() else {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                format!(
+                    "Process instance key '{}' is not a valid key.",
+                    path_params.process_instance_key
+                ),
+            )));
+        };
+        let Some(instance) = self.store.process_instance(key) else {
+            return Ok(Resp::Status200_TheProcessInstanceSequenceFlowsResult(
+                models::ProcessInstanceSequenceFlowsQueryResult { items: Vec::new() },
+            ));
+        };
+        let taken = self.store.sequence_flows_taken(key);
+        let xml = instance
+            .process_definition_key
+            .parse::<u64>()
+            .ok()
+            // A deleted definition whose history was kept still resolves.
+            .and_then(|k| self.store.history_definition_xml(k))
+            .unwrap_or_default();
+        let root =
+            readstore::RootResolver::new(|k| self.store.process_instance(k)).root_of_row(&instance);
+        let items = sequence_flow_ids(&xml, &taken)
+            .into_iter()
+            .map(|flow_id| models::ProcessInstanceSequenceFlowResult {
+                sequence_flow_id: flow_id.clone(),
+                process_instance_key: models::ProcessInstanceKey(key.to_string()),
+                root_process_instance_key: types::Nullable::Present(models::ProcessInstanceKey(
+                    root.to_string(),
+                )),
+                process_definition_key: types::Nullable::Present(models::ProcessDefinitionKey(
+                    instance.process_definition_key.clone(),
+                )),
+                process_definition_id: types::Nullable::Present(
+                    instance.process_definition_id.clone(),
+                ),
+                element_id: flow_id,
+                tenant_id: "<default>".to_string(),
+            })
+            .collect();
+        Ok(Resp::Status200_TheProcessInstanceSequenceFlowsResult(
+            models::ProcessInstanceSequenceFlowsQueryResult { items },
+        ))
+    }
+
+    /// Searches element-instance wait states: element instances currently parked
+    /// waiting on an external interaction. Three sources feed it — active jobs
+    /// (`JOB`, waiting for a worker) from the jobs read model, open message
+    /// subscriptions (`MESSAGE`, waiting for a correlated message) from the
+    /// message-subscription read model, and open native user tasks (`USER_TASK`,
+    /// waiting for a human) from the user-task read model. A concrete
+    /// `waitStateType` filter skips the sources it excludes (see `wants` below).
+    /// `rootProcessInstanceKey` resolves to the
+    /// top-level ancestor by walking the `parentProcessInstanceKey` chain (issue
+    /// #977) — a top-level instance roots to its own key, a call-activity child
+    /// (issue #808) to the true top-level instance; see `element_instance_result`.
+    /// Local read-model scan, matching the other
+    /// `search*` endpoints.
+    async fn search_element_instance_wait_states_impl(
+        &self,
+        body: &Option<models::ElementInstanceWaitStateQuery>,
+    ) -> Result<apis::element_instance::SearchElementInstanceWaitStatesResponse, ()> {
+        use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+
+        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+
+        // Whether a wait-state source can contribute any row under the current
+        // `waitStateType` filter. This endpoint is polled, and each source below
+        // performs a full cross-shard read-model scan, so a concrete
+        // `waitStateType` (e.g. `MESSAGE`) would otherwise still scan the jobs and
+        // user-task stores only to discard every row post-collection. The guard
+        // reuses `match_wait_state_type` — the same predicate the post-collection
+        // filter applies — so type matching stays a single source of truth (no
+        // duplicated enum logic to drift), and it short-circuits every source
+        // uniformly rather than special-casing one.
+        let wants = |t: models::WaitStateTypeEnum| {
+            filter.is_none_or(|f| query::match_wait_state_type(&f.wait_state_type, &t.to_string()))
+        };
+
+        let states = self.collect_wait_states(&wants, None);
 
         // One memoised root resolver for both the filter and projection passes,
         // so a wait state's root chain is walked once even though the two passes
@@ -42814,11 +42937,94 @@ mod shared_shutdown_tests {
 #[cfg(test)]
 #[path = "audit_log_tests.rs"]
 mod audit_log_tests;
+#[cfg(test)]
+#[path = "rest_parity_3206_tests.rs"]
+mod rest_parity_3206_tests;
 
 /// Evaluation key -> every node that listed it (`None` = this node) for a DRD
 /// `deleteHistory` (#2478 review).
 type DecisionHistoryHolders =
     std::collections::BTreeMap<u64, std::collections::BTreeSet<Option<u32>>>;
+
+/// Counts waiting element instances per element id, sorted by element id
+/// (`getProcessInstanceWaitStateStatistics`, #3206). Takes one
+/// `(element_instance_key, element_id)` per wait source; an element instance
+/// with several waits (a job plus its boundary timer) counts once, while
+/// distinct instances of one element (multi-instance executions) each count.
+fn wait_state_statistics<'a>(
+    waits: impl Iterator<Item = (u64, &'a str)>,
+) -> Vec<models::ProcessInstanceWaitStateStatisticsResult> {
+    let distinct: std::collections::BTreeSet<(u64, &str)> = waits.collect();
+    let mut counts: std::collections::BTreeMap<&str, i64> = std::collections::BTreeMap::new();
+    for (_, id) in distinct {
+        *counts.entry(id).or_insert(0) += 1;
+    }
+    counts
+        .into_iter()
+        .map(
+            |(element_id, waiting_count)| models::ProcessInstanceWaitStateStatisticsResult {
+                element_id: element_id.to_string(),
+                waiting_count,
+            },
+        )
+        .collect()
+}
+
+/// The ids of the `sequenceFlow`s in `xml` whose `(sourceRef, targetRef)` is
+/// one of `taken`, in document order, each once (#3206). The engine journals a
+/// taken flow as its `(source, target)` element ids, so the flow id is
+/// resolved from the definition here. Unparseable XML yields no ids.
+fn sequence_flow_ids(xml: &str, taken: &[(String, String)]) -> Vec<String> {
+    use nanobpmn_engine_core::xml;
+    let Ok(tokens) = xml::tokenize(xml) else {
+        return Vec::new();
+    };
+    let taken: std::collections::HashSet<(&str, &str)> = taken
+        .iter()
+        .map(|(s, t)| (s.as_str(), t.as_str()))
+        .collect();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut ids: Vec<String> = Vec::new();
+    for token in &tokens {
+        let xml::Token::Start { name, attrs, .. } = token else {
+            continue;
+        };
+        if xml::local_name(name) != "sequenceFlow" {
+            continue;
+        }
+        let (Some(id), Some(source), Some(target)) = (
+            xml::attr(attrs, "id"),
+            xml::attr(attrs, "sourceRef"),
+            xml::attr(attrs, "targetRef"),
+        ) else {
+            continue;
+        };
+        if taken.contains(&(source, target)) && seen.insert(id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
+}
+
+/// One element-instance wait state (job, message, user task, timer, signal
+/// or condition), as `searchElementInstanceWaitStates` and
+/// `getProcessInstanceWaitStateStatistics` (#3206) both read it.
+struct WaitState {
+    element_instance_key: u64,
+    /// The key of the wait's own source (job / subscription / user task /
+    /// timer), all from one engine key space. An element instance can
+    /// hold several waits (a job plus its boundary timer), so the
+    /// tiebreak and the pagination cursor are `(element_instance_key,
+    /// source_key)` — unique per row, as `query::paginate` requires.
+    source_key: u64,
+    process_instance_key: u64,
+    element_id: String,
+    element_type: String,
+    tenant_id: String,
+    /// The discriminated wait-state details; the wait-state type is
+    /// derived from it (`wait_state_type_of`), never stored alongside.
+    details: models::WaitStateDetails,
+}
 
 /// The items of the `DELETE_DECISION_INSTANCE` batch of a `deleteHistory`
 /// deletion of a decision requirements definition (#2306): one item per

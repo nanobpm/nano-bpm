@@ -4538,6 +4538,10 @@ fn reseed_from_engine_state(
 ) -> rusqlite::Result<()> {
     shard.reset_for_reseed()?;
     shard.seed_from_engine_state(state)?;
+    // #3206 review: the snapshot carries no traversal history, so the
+    // surviving tail's taken flows are projected here, before the tail's
+    // history deletions are retracted below.
+    shard.restore_surviving_sequence_flows(surviving.iter().copied())?;
     // Replay the durable terminal-audit archive on top of the live snapshot
     // (issue #831): the snapshot only carries live instances. #1948: the
     // cursor is planted past the surviving tail WITHOUT exporting it, so every
