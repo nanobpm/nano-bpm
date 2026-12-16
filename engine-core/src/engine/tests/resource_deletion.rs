@@ -38,6 +38,7 @@ fn delete_attempt(engine: &mut Engine, key: Key, attempt: u64) -> Result<Vec<Eve
         distributed: None,
         attempt,
         delete_history: false,
+        drain: true,
     })
 }
 
@@ -358,6 +359,7 @@ fn distributed_copy_applies_in_log_order_and_is_idempotent() {
         distributed: Some(DeletedResourceKind::Process),
         attempt: 0,
         delete_history: false,
+        drain: true,
     };
     assert_eq!(
         engine.apply_command(copy()).unwrap(),
@@ -382,6 +384,7 @@ fn distributed_copy_applies_in_log_order_and_is_idempotent() {
         distributed: Some(DeletedResourceKind::Process),
         attempt: 0,
         delete_history: false,
+        drain: true,
     };
     assert!(matches!(
         engine.apply_command(copy2()).unwrap().as_slice(),
@@ -406,6 +409,7 @@ fn distributed_copy_applies_in_log_order_and_is_idempotent() {
         distributed: Some(DeletedResourceKind::Form),
         attempt: 0,
         delete_history: false,
+        drain: true,
     };
     assert_eq!(engine.apply_command(copy_form).unwrap().len(), 1);
     assert!(engine.state().deleted_resources.contains_key(&777));
@@ -1066,6 +1070,7 @@ fn fence_attempt(
         resource_key: key,
         release,
         attempt,
+        drain: true,
     })
 }
 
@@ -1090,7 +1095,10 @@ fn fenced_attempt(events: &[Event]) -> Option<u64> {
 fn aborted_attempt_refuses_its_deciding_entry_and_a_new_attempt_proceeds() {
     let mut engine = Engine::new();
     let v1 = deploy(&mut engine, orders("a"));
-    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let begin = Command::BeginResourceDeletion {
+        resource_key: v1,
+        drain: true,
+    };
     let first = fenced_attempt(&engine.apply_command(begin.clone()).unwrap()).unwrap();
     assert_eq!(first, 1);
     assert_eq!(
@@ -1264,6 +1272,7 @@ fn deletion_copy_clears_the_fence_and_a_late_fence_is_a_no_op() {
             distributed: Some(DeletedResourceKind::Process),
             attempt: 0,
             delete_history: false,
+            drain: true,
         })
         .unwrap();
     assert!(engine.state().deletion_fenced_resources.is_empty());
@@ -1491,7 +1500,10 @@ fn unscoped_evaluation_never_starts_a_fenced_definition_on_reevaluation() {
 fn delayed_deciding_entry_of_an_aborted_attempt_is_refused_under_a_newer_attempt() {
     let mut engine = Engine::new();
     let v1 = deploy(&mut engine, orders("a"));
-    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let begin = Command::BeginResourceDeletion {
+        resource_key: v1,
+        drain: true,
+    };
     let first = fenced_attempt(&engine.apply_command(begin.clone()).unwrap()).unwrap();
     fence_attempt(&mut engine, v1, true, first).unwrap();
     let second = fenced_attempt(&engine.apply_command(begin).unwrap()).unwrap();
@@ -1518,6 +1530,7 @@ fn begin_deletion_of_unknown_key_is_rejected_without_fence_state() {
     let err = engine
         .apply_command(Command::BeginResourceDeletion {
             resource_key: 999_999,
+            drain: true,
         })
         .unwrap_err();
     assert_eq!(
@@ -1547,6 +1560,7 @@ fn delete_history_intent_is_recorded_with_the_deletion() {
             distributed: None,
             attempt: 0,
             delete_history: true,
+            drain: true,
         })
         .unwrap();
     assert_eq!(
@@ -1698,7 +1712,10 @@ fn abort_queues_a_durable_release_for_every_target_and_acks_drain_it() {
     let mut engine = Engine::new();
     engine.set_num_partitions(3);
     let v1 = deploy(&mut engine, orders("a"));
-    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let begin = Command::BeginResourceDeletion {
+        resource_key: v1,
+        drain: true,
+    };
     let first = fenced_attempt(&engine.apply_command(begin).unwrap()).unwrap();
     let abort = fence_attempt(&mut engine, v1, true, first).unwrap();
     assert_eq!(queued(&abort), vec![(1, first, false), (2, first, false)]);
@@ -1717,7 +1734,10 @@ fn abort_queues_a_durable_release_for_every_target_and_acks_drain_it() {
     assert!(owed(&engine, 2).is_some(), "target 2 is still owed");
 
     // A second attempt's abort raises target 2's owed watermark.
-    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let begin = Command::BeginResourceDeletion {
+        resource_key: v1,
+        drain: true,
+    };
     let second = fenced_attempt(&engine.apply_command(begin).unwrap()).unwrap();
     fence_attempt(&mut engine, v1, true, second).unwrap();
     assert_eq!(owed(&engine, 2).map(|e| e.through), Some(second));
@@ -1739,7 +1759,10 @@ fn deciding_deletion_queues_tombstones_that_only_a_tombstone_ack_drains() {
     let mut engine = Engine::new();
     engine.set_num_partitions(2);
     let v1 = deploy(&mut engine, orders("a"));
-    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let begin = Command::BeginResourceDeletion {
+        resource_key: v1,
+        drain: true,
+    };
     let attempt = fenced_attempt(&engine.apply_command(begin).unwrap()).unwrap();
     let decided = delete_attempt(&mut engine, v1, attempt).unwrap();
     assert_eq!(queued(&decided), vec![(1, attempt, true)]);
@@ -1766,7 +1789,10 @@ fn legacy_and_single_partition_decisions_queue_nothing() {
 
     let mut single = Engine::new();
     let v2 = deploy(&mut single, orders("a"));
-    let begin = Command::BeginResourceDeletion { resource_key: v2 };
+    let begin = Command::BeginResourceDeletion {
+        resource_key: v2,
+        drain: true,
+    };
     let a = fenced_attempt(&single.apply_command(begin).unwrap()).unwrap();
     assert!(queued(&fence_attempt(&mut single, v2, true, a).unwrap()).is_empty());
 }
@@ -1817,6 +1843,7 @@ fn release_through_lifts_older_fences_and_never_a_newer_one() {
             distributed: Some(DeletedResourceKind::Resource),
             attempt: 0,
             delete_history: false,
+            drain: true,
         })
         .unwrap();
     assert!(through(&mut target, 9).is_empty());
@@ -1848,7 +1875,10 @@ fn release_outbox_replays_byte_identically() {
             })
             .unwrap()
     };
-    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let begin = Command::BeginResourceDeletion {
+        resource_key: v1,
+        drain: true,
+    };
     let a1 = fenced_attempt(&run(&mut engine, begin.clone())).unwrap();
     run(
         &mut engine,
@@ -1856,6 +1886,7 @@ fn release_outbox_replays_byte_identically() {
             resource_key: v1,
             release: true,
             attempt: a1,
+            drain: true,
         },
     );
     run(
@@ -1875,6 +1906,7 @@ fn release_outbox_replays_byte_identically() {
             distributed: None,
             attempt: a2,
             delete_history: false,
+            drain: true,
         },
     );
     let mut replica = Engine::replay(journal.clone());
@@ -1907,11 +1939,11 @@ fn fence_frame_release_lifts_legacy_and_attempt_fences() {
         target.set_num_partitions(2);
         let key = 78;
         target
-            .apply_command(crate::fence_frame_command(key, false, attempt))
+            .apply_command(crate::fence_frame_command(key, false, attempt, true))
             .unwrap();
         assert!(target.state().deletion_fence_held_attempt(key).is_some());
         target
-            .apply_command(crate::fence_frame_command(key, true, attempt))
+            .apply_command(crate::fence_frame_command(key, true, attempt, true))
             .unwrap();
         assert!(
             target.state().deletion_fence_held_attempt(key).is_none(),
@@ -1937,6 +1969,7 @@ fn delete_history_intent_through_the_command_for_every_kind() {
                 distributed: None,
                 attempt: 0,
                 delete_history: true,
+                drain: true,
             })
             .unwrap()
             .as_slice(),
@@ -1961,6 +1994,7 @@ fn delete_history_intent_through_the_command_for_every_kind() {
                 distributed: None,
                 attempt: 0,
                 delete_history: true,
+                drain: true,
             })
             .unwrap();
         let expected = matches!(kind, DeletedResourceKind::DecisionRequirements);
@@ -1985,7 +2019,10 @@ fn abort_ordered_after_a_committed_decision_releases_nothing() {
     let mut engine = Engine::new();
     engine.set_num_partitions(3);
     let v1 = deploy(&mut engine, orders("a"));
-    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let begin = Command::BeginResourceDeletion {
+        resource_key: v1,
+        drain: true,
+    };
     let attempt = fenced_attempt(&engine.apply_command(begin).unwrap()).unwrap();
     let decided = delete_attempt(&mut engine, v1, attempt).unwrap();
     assert_eq!(
@@ -2125,4 +2162,223 @@ fn unscoped_conditional_evaluation_skips_a_draining_definition() {
             process_definition_key: Some(draining),
         })
         .is_err());
+}
+
+/// #3209 (mixed-version replay): an UNSTAMPED (`drain: false`, pre-#3209)
+/// deletion entry keeps the legacy semantics a pre-#3209 replica applies:
+/// the begin, an installing fence and the deciding command each reject live
+/// instances, and nothing drains. A stamped one drains. So an old leader's
+/// entries and a retained pre-upgrade log decide identically on every
+/// version.
+#[test]
+fn unstamped_deletion_entries_keep_the_legacy_live_instance_rejection() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let pi = instance_key(&create(&mut engine, Some(v1)).unwrap());
+    let rejected = EngineError::ResourceHasLiveInstances {
+        resource_key: v1,
+        live_instances: 1,
+    };
+    assert_eq!(
+        engine
+            .apply_command(Command::BeginResourceDeletion {
+                resource_key: v1,
+                drain: false,
+            })
+            .unwrap_err(),
+        rejected
+    );
+    assert_eq!(
+        engine
+            .apply_command(Command::FenceResourceDeletion {
+                resource_key: v1,
+                release: false,
+                attempt: 0,
+                drain: false,
+            })
+            .unwrap_err(),
+        rejected
+    );
+    assert_eq!(
+        engine
+            .apply_command(Command::DeleteResource {
+                resource_key: v1,
+                distributed: None,
+                attempt: 0,
+                delete_history: false,
+                drain: false,
+            })
+            .unwrap_err(),
+        rejected
+    );
+    assert!(engine.state().draining_resource_deletions.is_empty());
+    assert!(engine.state().deletion_fenced_resources.is_empty());
+    assert!(!engine.resource_deletion_drain_ever_used());
+    // The instance and its definition are untouched; creation still works.
+    assert!(engine.state().instances.contains_key(&pi));
+    create(&mut engine, Some(v1)).unwrap();
+    // The live-instance gate (cold-witness routing) covers exactly the
+    // commands that read the live count: unstamped begin/fence do, stamped
+    // ones do not; a stamped process copy does, an unstamped one does not.
+    for (command, gated) in [
+        (
+            Command::BeginResourceDeletion {
+                resource_key: v1,
+                drain: false,
+            },
+            true,
+        ),
+        (
+            Command::BeginResourceDeletion {
+                resource_key: v1,
+                drain: true,
+            },
+            false,
+        ),
+        (
+            Command::FenceResourceDeletion {
+                resource_key: v1,
+                release: false,
+                attempt: 1,
+                drain: false,
+            },
+            true,
+        ),
+        (
+            Command::FenceResourceDeletion {
+                resource_key: v1,
+                release: false,
+                attempt: 1,
+                drain: true,
+            },
+            false,
+        ),
+        (
+            Command::DeleteResource {
+                resource_key: v1,
+                distributed: Some(DeletedResourceKind::Process),
+                attempt: 0,
+                delete_history: false,
+                drain: false,
+            },
+            false,
+        ),
+        (
+            Command::DeleteResource {
+                resource_key: v1,
+                distributed: Some(DeletedResourceKind::Process),
+                attempt: 0,
+                delete_history: false,
+                drain: true,
+            },
+            true,
+        ),
+    ] {
+        assert_eq!(
+            command.live_instance_gate(),
+            gated.then_some(v1),
+            "{command:?}"
+        );
+    }
+}
+
+/// #3209: an unstamped (pre-#3209) per-partition copy deletes, as the
+/// version that wrote it did, even where an instance is live (a pre-#3209
+/// owner fenced every partition first, so none is live in practice); a
+/// stamped copy drains instead.
+#[test]
+fn unstamped_deletion_copy_deletes_and_a_stamped_one_drains() {
+    for drain in [false, true] {
+        let mut engine = Engine::with_partition(1);
+        let v1 = deploy(&mut engine, orders("a"));
+        create(&mut engine, Some(v1)).unwrap();
+        let events = engine
+            .apply_command(Command::DeleteResource {
+                resource_key: v1,
+                distributed: Some(DeletedResourceKind::Process),
+                attempt: 0,
+                delete_history: false,
+                drain,
+            })
+            .unwrap();
+        let drained = matches!(
+            events.as_slice(),
+            [Event::ResourceDeletionDraining { resource_key, .. }] if *resource_key == v1
+        );
+        let deleted = matches!(
+            events.as_slice(),
+            [Event::ResourceDeleted { resource_key, .. }] if *resource_key == v1
+        );
+        assert_eq!((drained, deleted), (drain, !drain), "{events:?}");
+    }
+}
+
+/// #3209 (mixed-version replay): a pre-upgrade journal, decoded from its
+/// on-disk JSON (no `drain` key anywhere), replays under this build to
+/// exactly the state a pre-#3209 build reached: every deletion entry with a
+/// live instance is rejected, the instance runs on, and the deletion that
+/// came after it ended deletes the definition. Replaying it twice is
+/// identical, and each entry re-serializes byte-identically, so a recovered
+/// journal's digests still verify.
+#[cfg(feature = "serde")]
+#[test]
+fn pre_upgrade_deletion_journal_replays_to_the_legacy_state() {
+    let mut seed = Engine::new();
+    let v1 = deploy(&mut seed, orders("a"));
+    let deploy_json = serde_json::to_value(Command::DeployProcess(orders("a"))).unwrap();
+    let journal: Vec<serde_json::Value> = vec![
+        deploy_json,
+        serde_json::json!({"CreateInstance": {
+            "process_id": "", "variables": {}, "tags": [], "business_id": null,
+            "process_definition_key": v1
+        }}),
+        serde_json::json!({"BeginResourceDeletion": {"resource_key": v1}}),
+        serde_json::json!({"FenceResourceDeletion": {"resource_key": v1, "release": false}}),
+        serde_json::json!({"DeleteResource": {"resource_key": v1, "distributed": null}}),
+    ];
+    let replay = || {
+        let mut engine = Engine::new();
+        let mut outcomes = Vec::new();
+        for raw in &journal {
+            let command: Command = serde_json::from_value(raw.clone()).unwrap();
+            // A legacy entry decodes unstamped and re-encodes unchanged.
+            assert_eq!(&serde_json::to_value(&command).unwrap(), raw);
+            outcomes.push(engine.apply_command(command).map(|e| e.len()));
+        }
+        (engine, outcomes)
+    };
+    let (mut engine, outcomes) = replay();
+    let rejected = Err(EngineError::ResourceHasLiveInstances {
+        resource_key: v1,
+        live_instances: 1,
+    });
+    assert_eq!(
+        outcomes[2..],
+        [rejected.clone(), rejected.clone(), rejected]
+    );
+    assert!(engine.state().draining_resource_deletions.is_empty());
+    assert!(!engine.resource_deletion_drain_ever_used());
+    assert!(engine.state().process_by_key(v1).is_some());
+    let (again, outcomes_again) = replay();
+    assert_eq!(outcomes, outcomes_again);
+    assert_eq!(
+        serde_json::to_value(engine.state()).unwrap(),
+        serde_json::to_value(again.state()).unwrap()
+    );
+    // The live instance ends; the legacy deletion then deletes outright.
+    let pi = *engine.state().instances.keys().next().unwrap();
+    engine
+        .apply_command(Command::CancelInstance {
+            instance_key: pi,
+            terminate_suspended: false,
+        })
+        .unwrap();
+    let legacy_delete: Command = serde_json::from_value(
+        serde_json::json!({"DeleteResource": {"resource_key": v1, "distributed": null}}),
+    )
+    .unwrap();
+    assert!(matches!(
+        engine.apply_command(legacy_delete).unwrap().as_slice(),
+        [Event::ResourceDeleted { resource_key, .. }] if *resource_key == v1
+    ));
 }

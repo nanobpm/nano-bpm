@@ -4032,24 +4032,26 @@ pub(crate) type Refusal = (u16, String, Option<nanobpmn_engine_core::ProblemKind
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResourceDeletionCopy {
     /// Install the cross-partition start fence of a deletion attempt (before
-    /// deciding).
-    Fence(u64),
+    /// deciding), with the deletion's drain stamp (#3209).
+    Fence(u64, bool),
     /// Lift every fence at or below a watermark (the monotone, idempotent
     /// `ReleaseResourceDeletionFenceThrough`), after the abort is logged on
     /// the deployment partition and queued in its release outbox (#2447).
     ReleaseThrough(u64),
-    /// Apply the committed deletion (which also completes the fence).
-    Delete(nanobpmn_engine_core::DeletedResourceKind),
+    /// Apply the committed deletion (which also completes the fence), with
+    /// the deletion's drain stamp (#3209).
+    Delete(nanobpmn_engine_core::DeletedResourceKind, bool),
 }
 
 impl ResourceDeletionCopy {
-    /// The `release` flag and attempt of `Command::FenceResourceDeletion`, or
-    /// `None` for a deletion copy.
-    fn fence_args(self) -> Option<(bool, u64)> {
+    /// The `release` flag, attempt and drain stamp of
+    /// `Command::FenceResourceDeletion`, or `None` for a deletion copy. A
+    /// release never reads live instances, so it is never stamped.
+    fn fence_args(self) -> Option<(bool, u64, bool)> {
         match self {
-            ResourceDeletionCopy::Fence(attempt) => Some((false, attempt)),
-            ResourceDeletionCopy::ReleaseThrough(attempt) => Some((true, attempt)),
-            ResourceDeletionCopy::Delete(_) => None,
+            ResourceDeletionCopy::Fence(attempt, drain) => Some((false, attempt, drain)),
+            ResourceDeletionCopy::ReleaseThrough(attempt) => Some((true, attempt, false)),
+            ResourceDeletionCopy::Delete(..) => None,
         }
     }
 }
@@ -21442,7 +21444,22 @@ impl ServerImpl {
         body: &Option<models::DeleteResourceRequest>,
     ) -> Result<apis::resource::DeleteResourceResponse, ()> {
         use apis::resource::DeleteResourceResponse as Resp;
+        let delete_history = body
+            .as_ref()
+            .and_then(|b| b.delete_history)
+            .unwrap_or(false);
         let fail = |(status, detail): (u16, String)| match status {
+            // #3209: a `deleteHistory` deletion never drains (its history
+            // batch covers only ended instances), so say how to proceed.
+            409 if delete_history => {
+                Resp::Status409_TheProcessDefinitionStillHasRunningInstances(rejection(
+                    ProblemKind::InvalidState,
+                    format!(
+                        "{detail}; deleteHistory cannot wait for running instances to end: \
+                         end them first, or delete without deleteHistory to drain them"
+                    ),
+                ))
+            }
             400 => Resp::Status400_TheProvidedDataIsNotValid(rejection(
                 ProblemKind::InvalidArgument,
                 detail,
@@ -21469,10 +21486,6 @@ impl ServerImpl {
                 format!("Expected a numeric resourceKey, but got '{raw}'"),
             )));
         };
-        let delete_history = body
-            .as_ref()
-            .and_then(|b| b.delete_history)
-            .unwrap_or(false);
         let operation_reference = body.as_ref().and_then(|b| b.operation_reference);
         // Rolling-upgrade gate (ADR 0066): the `ResourceDeleted` event fans out
         // to every node, so every peer must decode it (and the forward frame),
@@ -21482,9 +21495,11 @@ impl ServerImpl {
             return Ok(fail(e));
         }
         // #3209 (Camunda 8.10): live instances no longer reject (no 409
-        // preflight). The owner fences every partition and the deciding
-        // command drains each partition that still runs instances: it
-        // refuses new ones and finalizes once its last one ends.
+        // preflight) once the deletion is drain-stamped. The owner fences
+        // every partition and the deciding command drains each partition
+        // that still runs instances: it refuses new ones and finalizes once
+        // its last one ends. An unstamped deletion (a peer cannot drain, or
+        // `deleteHistory`) keeps the legacy 409 for live instances.
         // Read-model barrier (#2395): the history batch below enumerates the
         // ended instances from the read model, so an instance whose end is
         // committed but not yet projected (a paused or lagging exporter) would
@@ -22226,10 +22241,21 @@ impl ServerImpl {
     /// the cluster cannot carry.
     /// With `delete_history`, every peer must also record the cleanup intent
     /// (#2280), or a legacy replica's `ResourceDeleted` diverges the digest.
+    ///
+    /// Returns the deletion's drain stamp (#3209): `true` (live instances
+    /// drain) only while every peer advertises
+    /// `FEATURE_RESOURCE_DELETION_DRAIN`, so a replica that cannot apply the
+    /// drain never sees a stamped entry, and every replica (and a replay of
+    /// the log) decides each entry as the version that wrote it did. An
+    /// unstamped deletion keeps the legacy semantics: live instances reject
+    /// it (409). A `deleteHistory` deletion is never stamped: its history
+    /// batch covers only instances already ended, so it is refused while
+    /// instances are live rather than draining and leaving the history of
+    /// later-ended instances behind.
     async fn resource_deletion_cluster_ready(
         &self,
         delete_history: bool,
-    ) -> Result<(), (u16, String)> {
+    ) -> Result<bool, (u16, String)> {
         use nano_falcon_protocol::cluster_join::{
             FEATURE_RESOURCE_DELETION, FEATURE_RESOURCE_DELETION_DRAIN,
             FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
@@ -22242,18 +22268,17 @@ impl ServerImpl {
                 .peers
                 .all_peers_support(FEATURE_RESOURCE_DELETION_FENCE)
                 .await
-            // #3209: any deletion may drain.
-            && self
-                .peers
-                .all_peers_support(FEATURE_RESOURCE_DELETION_DRAIN)
-                .await
             && (!delete_history
                 || self
                     .peers
                     .all_peers_support(FEATURE_RESOURCE_DELETION_HISTORY_INTENT)
                     .await)
         {
-            return Ok(());
+            return Ok(!delete_history
+                && self
+                    .peers
+                    .all_peers_support(FEATURE_RESOURCE_DELETION_DRAIN)
+                    .await);
         }
         Err((
             503,
@@ -22362,7 +22387,7 @@ impl ServerImpl {
             let _serial = owner.deploy_pipeline.clone().lock_owned().await;
             // Re-checked on the owner BEFORE latching (#2279 review): an older
             // gateway forwards straight here, skipping the gateway preflight.
-            owner
+            let drain = owner
                 .resource_deletion_cluster_ready(delete_history)
                 .await?;
             // Re-run on the owner (#2281 review): an older gateway forwards
@@ -22395,12 +22420,15 @@ impl ServerImpl {
                     nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE,
                 )
                 .await;
-            owner
-                .peers
-                .require_feature(
-                    nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
-                )
-                .await;
+            // #3209: only a drain-stamped deletion depends on the drain.
+            if drain {
+                owner
+                    .peers
+                    .require_feature(
+                        nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
+                    )
+                    .await;
+            }
             if delete_history {
                 owner
                     .peers
@@ -22428,7 +22456,10 @@ impl ServerImpl {
             // so no fence ever lapses on a local timer.
             let begun = owner
                 .apply_on_deploy_partition(
-                    Command::BeginResourceDeletion { resource_key },
+                    Command::BeginResourceDeletion {
+                        resource_key,
+                        drain,
+                    },
                     operation_reference,
                 )
                 .await?;
@@ -22444,13 +22475,14 @@ impl ServerImpl {
             // deciding command. Each fence counts that partition's live
             // instances at its own log position and then refuses new ones, so
             // no instance can be created between the check and the deletion.
-            // A live instance anywhere rejects (409) with the attempt aborted
-            // and every fence lifted. No attempt opened means partition 0
+            // Unstamped (legacy, #3209), a live instance anywhere rejects
+            // (409) with the attempt aborted and every fence lifted; stamped,
+            // live instances drain instead. No attempt opened means partition 0
             // already holds the tombstone: the deciding command then 404s and
             // re-drives the copies.
             if let Some(attempt) = attempt {
                 owner
-                    .fence_resource_deletion(resource_key, attempt, operation_reference)
+                    .fence_resource_deletion(resource_key, attempt, drain, operation_reference)
                     .await?;
             }
             // The `deleteHistory` cleanup intent rides the deciding command
@@ -22464,6 +22496,7 @@ impl ServerImpl {
                 distributed: None,
                 attempt: attempt.unwrap_or(0),
                 delete_history,
+                drain,
             };
             let events = match nano_server_storage::caller_scope::scope(
                 caller,
@@ -22496,7 +22529,7 @@ impl ServerImpl {
             // partition applies its own copy at its own log position.
             if let Some(kind) = kind {
                 owner
-                    .distribute_resource_deletion(resource_key, kind, operation_reference)
+                    .distribute_resource_deletion(resource_key, kind, drain, operation_reference)
                     .await;
             }
             kind.ok_or((
@@ -22967,6 +23000,7 @@ impl ServerImpl {
         &self,
         resource_key: Key,
         attempt: u64,
+        drain: bool,
         operation_reference: Option<i64>,
     ) -> Result<(), (u16, String)> {
         for p in 1..self.engine.partition_count() as u64 {
@@ -22974,7 +23008,7 @@ impl ServerImpl {
                 .apply_resource_deletion_copy_on(
                     p,
                     resource_key,
-                    ResourceDeletionCopy::Fence(attempt),
+                    ResourceDeletionCopy::Fence(attempt, drain),
                     operation_reference,
                 )
                 .await
@@ -23110,6 +23144,7 @@ impl ServerImpl {
             resource_key,
             release: true,
             attempt,
+            drain: false,
         };
         if let Err((status, detail)) = self
             .apply_on_deploy_partition(abort, operation_reference)
@@ -23353,11 +23388,12 @@ impl ServerImpl {
         metrics::set_resource_deletion_release_oldest_owed(oldest);
         let mut down: Vec<u64> = Vec::new();
         let mut acked = 0;
+        let drain = self.resource_deletion_copy_drain().await;
         for (resource_key, target, entry, kind) in owed {
             if down.contains(&target) {
                 continue;
             }
-            let copy = match release_outbox_copy(entry, kind) {
+            let copy = match release_outbox_copy(entry, kind, drain) {
                 Some(copy) => copy,
                 None => {
                     // A queued tombstone always follows the committed
@@ -23461,6 +23497,22 @@ impl ServerImpl {
     /// 404 on partition 0, but it still converges every partition an earlier,
     /// interrupted fan-out missed. A no-op for a key partition 0 never deleted.
     /// Returns whether partition 0 holds the tombstone (copies re-driven).
+    /// The drain stamp (#3209) of a deletion copy re-driven without its
+    /// deciding request (the release outbox, a retried `DELETE`), where the
+    /// original stamp is not at hand. Stamped unless some peer is KNOWN not
+    /// to apply the drain: a stamped copy never deletes under a live
+    /// instance, so it is the safe default; and a peer that lacks the drain
+    /// proves the cluster was never ready for a stamped deletion (the stamp
+    /// latches the requirement, refusing such a peer), so the deletion was
+    /// legacy and fenced every partition free of live instances first, where
+    /// the stamped and unstamped copies decide alike.
+    async fn resource_deletion_copy_drain(&self) -> bool {
+        use nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN as DRAIN;
+        self.peers.requires_feature(DRAIN)
+            || self.peers.all_peers_support(DRAIN).await
+            || !self.peers.some_linked_peer_lacks(DRAIN).await
+    }
+
     async fn redrive_resource_deletion(
         &self,
         resource_key: Key,
@@ -23479,7 +23531,8 @@ impl ServerImpl {
             .await
             .flatten();
         if let Some(kind) = kind {
-            self.distribute_resource_deletion(resource_key, kind, operation_reference)
+            let drain = self.resource_deletion_copy_drain().await;
+            self.distribute_resource_deletion(resource_key, kind, drain, operation_reference)
                 .await;
             return true;
         }
@@ -23500,13 +23553,14 @@ impl ServerImpl {
         &self,
         resource_key: Key,
         kind: nanobpmn_engine_core::DeletedResourceKind,
+        drain: bool,
         operation_reference: Option<i64>,
     ) {
         let pending: Vec<u64> = (1..self.engine.partition_count() as u64).collect();
         self.distribute_resource_deletion_copy(
             pending,
             resource_key,
-            ResourceDeletionCopy::Delete(kind),
+            ResourceDeletionCopy::Delete(kind, drain),
             operation_reference,
         )
         .await;
@@ -23577,7 +23631,7 @@ impl ServerImpl {
                     // `p` is refused (409): it is applied there, and the
                     // release outbox confirms its finalize.
                     .or_else(|(status, detail)| match copy {
-                        ResourceDeletionCopy::Delete(_) if status == 409 => Ok(()),
+                        ResourceDeletionCopy::Delete(..) if status == 409 => Ok(()),
                         _ => Err((status, detail)),
                     })
                 {
@@ -23693,18 +23747,25 @@ impl ServerImpl {
     ) -> Result<(), (u16, String)> {
         let attempt = async {
             match copy {
-                ResourceDeletionCopy::Delete(kind) => {
-                    self.apply_resource_deletion_local(p, resource_key, kind, operation_reference)
-                        .await
+                ResourceDeletionCopy::Delete(kind, drain) => {
+                    self.apply_resource_deletion_local(
+                        p,
+                        resource_key,
+                        kind,
+                        operation_reference,
+                        drain,
+                    )
+                    .await
                 }
-                ResourceDeletionCopy::Fence(attempt)
-                | ResourceDeletionCopy::ReleaseThrough(attempt) => {
+                ResourceDeletionCopy::Fence(..) | ResourceDeletionCopy::ReleaseThrough(_) => {
+                    let (release, attempt, drain) = copy.fence_args().unwrap_or_default();
                     self.apply_resource_deletion_fence_local(
                         p,
                         resource_key,
-                        copy.fence_args().is_some_and(|(release, _)| release),
+                        release,
                         attempt,
                         operation_reference,
+                        drain,
                     )
                     .await
                 }
@@ -23727,18 +23788,19 @@ impl ServerImpl {
     ) -> Result<(), (u16, String)> {
         let link = self.peer_link(node).await?;
         let sent = match copy {
-            ResourceDeletionCopy::Delete(kind) => {
-                link.apply_resource_deletion(p, resource_key, kind, operation_reference)
+            ResourceDeletionCopy::Delete(kind, drain) => {
+                link.apply_resource_deletion(p, resource_key, kind, operation_reference, drain)
                     .await
             }
-            ResourceDeletionCopy::Fence(attempt)
-            | ResourceDeletionCopy::ReleaseThrough(attempt) => {
+            ResourceDeletionCopy::Fence(..) | ResourceDeletionCopy::ReleaseThrough(_) => {
+                let (release, attempt, drain) = copy.fence_args().unwrap_or_default();
                 link.apply_resource_deletion_fence(
                     p,
                     resource_key,
-                    copy.fence_args().is_some_and(|(release, _)| release),
+                    release,
                     attempt,
                     operation_reference,
+                    drain,
                 )
                 .await
             }
@@ -23759,6 +23821,7 @@ impl ServerImpl {
         resource_key: Key,
         kind: nanobpmn_engine_core::DeletedResourceKind,
         operation_reference: Option<i64>,
+        drain: bool,
     ) -> Result<(), (u16, String)> {
         let key = nanobpmn_engine_core::compose_key(p, 0);
         self.apply_partition_command_durable_ref(
@@ -23770,6 +23833,7 @@ impl ServerImpl {
                 distributed: Some(kind),
                 attempt: 0,
                 delete_history: false,
+                drain,
             },
             operation_reference,
         )
@@ -23780,8 +23844,9 @@ impl ServerImpl {
     /// Commits the cross-partition start fence of a resource deletion
     /// (#2279), or its release, on local partition `p` through its
     /// replicated funnel. Also the handler behind the intra-cluster
-    /// `ApplyResourceDeletionFence` frame. A fence never rejects live
-    /// instances (#3209): the deletion drains them instead.
+    /// `ApplyResourceDeletionFence` frame. A drain-stamped fence never
+    /// rejects live instances (#3209): the deletion drains them instead; an
+    /// unstamped (legacy) one rejects them (409).
     pub(crate) async fn apply_resource_deletion_fence_local(
         &self,
         p: u64,
@@ -23789,12 +23854,14 @@ impl ServerImpl {
         release: bool,
         attempt: u64,
         operation_reference: Option<i64>,
+        drain: bool,
     ) -> Result<(), (u16, String)> {
         let key = nanobpmn_engine_core::compose_key(p, 0);
         // An attempt-bound release is the monotone release through the
         // attempt (#2447 review), which recovers a fence whose own release
         // was lost; a legacy attempt-less release stays the legacy release.
-        let command = nanobpmn_engine_core::fence_frame_command(resource_key, release, attempt);
+        let command =
+            nanobpmn_engine_core::fence_frame_command(resource_key, release, attempt, drain);
         self.apply_partition_command_durable_ref(key, command, operation_reference)
             .await
             .map(|_| ())
@@ -43015,9 +43082,10 @@ mod read_exporter_cfg_log_tests {
 fn release_outbox_copy(
     entry: nanobpmn_engine_core::ReleaseOutboxEntry,
     kind: Option<nanobpmn_engine_core::DeletedResourceKind>,
+    drain: bool,
 ) -> Option<ResourceDeletionCopy> {
     match (entry.tombstone, kind) {
-        (true, Some(kind)) => Some(ResourceDeletionCopy::Delete(kind)),
+        (true, Some(kind)) => Some(ResourceDeletionCopy::Delete(kind, drain)),
         (true, None) => None,
         (false, _) => Some(ResourceDeletionCopy::ReleaseThrough(entry.through)),
     }

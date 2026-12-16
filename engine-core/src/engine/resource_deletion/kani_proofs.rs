@@ -3,8 +3,9 @@
 use super::*;
 
 /// Over every kind and live-instance count: a missing key is never deleted,
-/// only a process definition with live instances drains (#3209), and
-/// everything else is deleted. `cover!`s keep all three steps non-vacuous.
+/// a process definition with live instances drains under a stamped command
+/// and is rejected under an unstamped (pre-#3209) one, and everything else is
+/// deleted. `cover!`s keep all four steps non-vacuous.
 #[kani::proof]
 fn resource_deletion_step_total_and_exact() {
     let tag: u8 = kani::any();
@@ -17,13 +18,15 @@ fn resource_deletion_step_total_and_exact() {
         _ => Some(DeletedResourceKind::Resource),
     };
     let live: usize = kani::any();
-    let step = deletion_step(kind, live);
+    let drain: bool = kani::any();
+    let step = deletion_step(kind, live, drain);
+    let busy = kind == Some(DeletedResourceKind::Process) && live > 0;
     assert!((step == DeletionStep::NotFound) == kind.is_none());
-    assert!(
-        (step == DeletionStep::Drain) == (kind == Some(DeletedResourceKind::Process) && live > 0)
-    );
+    assert!((step == DeletionStep::Drain) == (busy && drain));
+    assert!((step == DeletionStep::RejectLiveInstances) == (busy && !drain));
     kani::cover!(step == DeletionStep::NotFound);
     kani::cover!(step == DeletionStep::Drain);
+    kani::cover!(step == DeletionStep::RejectLiveInstances);
     kani::cover!(step == DeletionStep::Delete);
 }
 
@@ -31,6 +34,7 @@ fn resource_deletion_step_total_and_exact() {
 /// tombstone is already present, refuses retryably exactly while the
 /// partition drains (so the outbox acknowledges only a finalized copy,
 /// #3209), and drains exactly a process definition with local live instances.
+/// An unstamped (pre-#3209) copy keeps the legacy semantics: it deletes.
 #[kani::proof]
 fn resource_deletion_distributed_step_is_idempotent() {
     let tombstoned: bool = kani::any();
@@ -42,11 +46,15 @@ fn resource_deletion_distributed_step_is_idempotent() {
         DeletedResourceKind::Form
     };
     let live: usize = kani::any();
-    let step = distributed_step(tombstoned, draining, kind, live);
+    let drain: bool = kani::any();
+    let step = distributed_step(tombstoned, draining, kind, live, drain);
     assert!(step != DeletionStep::NotFound);
+    assert!(step != DeletionStep::RejectLiveInstances);
     assert!((step == DeletionStep::AlreadyDeleted) == tombstoned);
-    assert!((step == DeletionStep::StillDraining) == (!tombstoned && draining));
-    assert!((step == DeletionStep::Drain) == (!tombstoned && !draining && process && live > 0));
+    assert!((step == DeletionStep::StillDraining) == (!tombstoned && drain && draining));
+    assert!(
+        (step == DeletionStep::Drain) == (!tombstoned && drain && !draining && process && live > 0)
+    );
     kani::cover!(step == DeletionStep::Delete);
     kani::cover!(step == DeletionStep::Drain);
     kani::cover!(step == DeletionStep::StillDraining);
@@ -137,7 +145,9 @@ fn resource_deletion_dispatched_start_exact() {
 }
 
 /// The cross-partition start fence (#2279, #2447): a tombstoned partition is
-/// never fenced, live instances never matter (#3209: they drain), a held fence of the same attempt is idempotent, and
+/// never fenced, live instances reject only an unstamped (pre-#3209) fence (a
+/// stamped one drains them, #3209), a held fence of the same attempt is
+/// idempotent, and
 /// a copy of a released or superseded attempt never (re-)installs a fence.
 #[kani::proof]
 fn resource_deletion_fence_step_exact() {
@@ -147,13 +157,22 @@ fn resource_deletion_fence_step_exact() {
     let held = if has_held { Some(held_attempt) } else { None };
     let released: u64 = kani::any();
     let attempt: u64 = kani::any();
-    let step = fence_step(tombstoned, held, released, attempt);
+    let live: usize = kani::any();
+    let drain: bool = kani::any();
+    let step = fence_step(tombstoned, held, released, attempt, live, drain);
     let stale = attempt != 0 && (attempt <= released || (has_held && attempt < held_attempt));
+    let reject = !drain && live > 0;
     assert!((step == FenceStep::AlreadyDeleted) == tombstoned);
     assert!((step == FenceStep::Stale) == (!tombstoned && stale));
+    assert!((step == FenceStep::RejectLiveInstances) == (!tombstoned && !stale && reject));
     let same = has_held && (held_attempt == attempt || attempt == 0);
-    assert!((step == FenceStep::AlreadyFenced) == (!tombstoned && !stale && same));
-    assert!((step == FenceStep::Fence) == (!tombstoned && !stale && !same));
+    assert!((step == FenceStep::AlreadyFenced) == (!tombstoned && !stale && !reject && same));
+    assert!((step == FenceStep::Fence) == (!tombstoned && !stale && !reject && !same));
+    assert!(
+        fence_consults_live(tombstoned, held, released, attempt, drain)
+            == (!drain && !tombstoned && !stale)
+    );
+    kani::cover!(step == FenceStep::RejectLiveInstances);
     kani::cover!(step == FenceStep::AlreadyDeleted);
     kani::cover!(step == FenceStep::Stale);
     kani::cover!(step == FenceStep::AlreadyFenced);
@@ -185,13 +204,13 @@ fn resource_deletion_fence_attempts_exact() {
         assert!(!release_emits(held, released, attempt));
     }
     if attempt != 0 && attempt <= released {
-        assert!(fence_step(false, held, released, attempt, 0) == FenceStep::Stale);
+        assert!(fence_step(false, held, released, attempt, 0, true) == FenceStep::Stale);
     }
     kani::assume(released < u64::MAX && held_attempt < u64::MAX);
     let next = next_attempt(held, released);
     assert!(next > released);
     assert!(!has_held || next > held_attempt);
-    assert!(fence_step(false, held, released, next, 0) == FenceStep::Fence);
+    assert!(fence_step(false, held, released, next, 0, true) == FenceStep::Fence);
     let decide_attempt: u64 = kani::any();
     let admitted = decide_admitted(held, released, decide_attempt);
     if decide_attempt != 0 {
@@ -282,11 +301,12 @@ fn resource_deletion_cleanup_intent_iff_committed() {
     };
     let live: usize = kani::any();
     let delete_history: bool = kani::any();
+    let drain: bool = kani::any();
     let committed = matches!(
-        deletion_step(kind, live),
+        deletion_step(kind, live, drain),
         DeletionStep::Delete | DeletionStep::Drain
     );
-    let intent = deletion_records_cleanup_intent(kind, live, delete_history);
+    let intent = deletion_records_cleanup_intent(kind, live, delete_history, drain);
     let history_kind = matches!(
         kind,
         Some(DeletedResourceKind::Process) | Some(DeletedResourceKind::DecisionRequirements)

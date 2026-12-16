@@ -1254,6 +1254,7 @@ mod tests {
             distributed: None,
             attempt: 0,
             delete_history: false,
+            drain: true,
         };
         // One witness suffices to reject: never page the whole set in.
         assert_eq!(idx.command_targets(&delete(50)), vec![800]);
@@ -1273,12 +1274,16 @@ mod tests {
                 distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
                 attempt: 0,
                 delete_history: false,
+                drain: true,
             }),
             vec![800]
         );
         assert!(
-            idx.command_targets(&Command::BeginResourceDeletion { resource_key: 50 })
-                .is_empty()
+            idx.command_targets(&Command::BeginResourceDeletion {
+                resource_key: 50,
+                drain: true
+            })
+            .is_empty()
         );
         for release in [false, true] {
             assert!(
@@ -1286,6 +1291,7 @@ mod tests {
                     resource_key: 50,
                     release,
                     attempt: 3,
+                    drain: true,
                 })
                 .is_empty()
             );
@@ -1296,6 +1302,7 @@ mod tests {
                 distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Form),
                 attempt: 0,
                 delete_history: false,
+                drain: true,
             })
             .is_empty()
         );

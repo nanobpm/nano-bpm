@@ -267,12 +267,12 @@ async fn deletion_funnels_fail_when_the_journal_write_is_not_durable() {
             .await;
     }
     let err = server
-        .apply_resource_deletion_fence_local(1, def, false, 1, None)
+        .apply_resource_deletion_fence_local(1, def, false, 1, None, true)
         .await
         .expect_err("a non-durable fence must not succeed");
     assert_eq!(err.0, 503, "{err:?}");
     let err = server
-        .apply_resource_deletion_fence_local(1, def, true, 1, None)
+        .apply_resource_deletion_fence_local(1, def, true, 1, None, false)
         .await
         .expect_err("a non-durable release must not be acknowledged");
     assert_eq!(err.0, 503, "{err:?}");
@@ -282,12 +282,19 @@ async fn deletion_funnels_fail_when_the_journal_write_is_not_durable() {
             def,
             nanobpmn_engine_core::DeletedResourceKind::Process,
             None,
+            true,
         )
         .await
         .expect_err("a non-durable delete copy must not succeed");
     assert_eq!(err.0, 503, "{err:?}");
     let err = server
-        .apply_on_deploy_partition(Command::BeginResourceDeletion { resource_key: def }, None)
+        .apply_on_deploy_partition(
+            Command::BeginResourceDeletion {
+                resource_key: def,
+                drain: true,
+            },
+            None,
+        )
         .await
         .expect_err("a non-durable deployment-partition write must not succeed");
     assert_eq!(err.0, 503, "{err:?}");
@@ -483,6 +490,57 @@ async fn accepts_live_definition_and_deletes_it_once_drained() {
         matches!(bad, Resp::Status400_TheProvidedDataIsNotValid(_)),
         "got {bad:?}"
     );
+}
+
+/// #3209 review: a `deleteHistory` deletion never drains. Its history batch
+/// covers only instances already ended, so draining would leave the history
+/// of every instance that ends later behind. While an instance is live it
+/// is refused (409) with nothing changed; once none is, it deletes and mints
+/// the batch.
+#[tokio::test]
+async fn delete_history_is_refused_while_instances_are_live() {
+    let server = ServerImpl::default();
+    deploy(&server, model("historic", true, "e")).await;
+    let def = definition_key(&server, "historic", 1).await;
+    let key = create(&server, "historic").await;
+    eventually("instance projects", || {
+        server.store.process_instance(key).is_some()
+    })
+    .await;
+
+    match delete(&server, &def.to_string(), true).await {
+        Resp::Status409_TheProcessDefinitionStillHasRunningInstances(p) => {
+            let detail = p.detail;
+            assert!(detail.contains("deleteHistory"), "{detail}");
+        }
+        other => panic!("deleteHistory with a live instance is 409, got {other:?}"),
+    }
+    // Nothing drains: the definition still starts instances.
+    assert!(server.store.process_definition_by_key(def).is_some());
+    let second = create(&server, "historic").await;
+
+    for instance in [key, second] {
+        assert!(matches!(
+            server.cancel_instance_core(instance, None).await,
+            CancelInstanceOutcome::Canceled
+        ));
+        eventually("instance terminates", || {
+            server
+                .store
+                .process_instance(instance)
+                .is_some_and(|r| r.state == ProcessInstanceState::Terminated)
+        })
+        .await;
+    }
+    match delete(&server, &def.to_string(), true).await {
+        Resp::Status200_TheResourceIsDeleted(r) => {
+            assert!(
+                !matches!(r.batch_operation, types::Nullable::Null),
+                "deleteHistory mints a batch"
+            );
+        }
+        other => panic!("deleteHistory once nothing is live is 200, got {other:?}"),
+    }
 }
 
 /// Deleting the latest version re-resolves `latest` to the previous one:
@@ -1143,7 +1201,12 @@ async fn recovery_releases_a_fence_on_a_partition_the_deployment_leader_does_not
     // fenced on the remote partition, no decision or abort.
     n0.engine_handle_for(0)
         .expect("hosted")
-        .with(move |j| j.apply_synced(Command::BeginResourceDeletion { resource_key: key }))
+        .with(move |j| {
+            j.apply_synced(Command::BeginResourceDeletion {
+                resource_key: key,
+                drain: true,
+            })
+        })
         .await
         .expect("begin applies");
     n1.engine_handle_for(remote)
@@ -1153,6 +1216,7 @@ async fn recovery_releases_a_fence_on_a_partition_the_deployment_leader_does_not
                 resource_key: key,
                 release: false,
                 attempt: 1,
+                drain: true,
             })
         })
         .await

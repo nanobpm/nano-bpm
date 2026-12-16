@@ -1367,6 +1367,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         distributed: None,
         attempt: 0,
         delete_history: false,
+        drain: false,
     });
     // #2279: fence a resource deletion, then release the fence (the deletion
     // was rejected elsewhere), so both fence records are exercised.
@@ -1378,26 +1379,31 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         resource_key: fenced_key,
         release: false,
         attempt: 0,
+        drain: false,
     });
     g.push(Command::FenceResourceDeletion {
         resource_key: fenced_key,
         release: true,
         attempt: 0,
+        drain: false,
     });
     // #2447: an attempt opened on the deployment partition, aborted, then a
     // delayed fence copy of the aborted attempt (stale: installs nothing).
     g.push(Command::BeginResourceDeletion {
         resource_key: fenced_key,
+        drain: false,
     });
     g.push(Command::FenceResourceDeletion {
         resource_key: fenced_key,
         release: true,
         attempt: 1,
+        drain: false,
     });
     g.push(Command::FenceResourceDeletion {
         resource_key: fenced_key,
         release: false,
         attempt: 1,
+        drain: false,
     });
     // #2447 review: an attempt-bound deciding DeleteResource (nonzero
     // `attempt`), so the command-shape golden pins the persisted attempt
@@ -1408,12 +1414,14 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     let bound_key = find(&bound, "GenericResourceDeployed", "resource_key").unwrap_or(0);
     let begun = g.push(Command::BeginResourceDeletion {
         resource_key: bound_key,
+        drain: false,
     });
     g.push(Command::DeleteResource {
         resource_key: bound_key,
         distributed: None,
         attempt: find(&begun, "ResourceDeletionFenceChanged", "attempt").unwrap_or(1),
         delete_history: false,
+        drain: false,
     });
     // #2447: the monotone release through a watermark, and an outbox
     // acknowledgement (a no-op on a single partition: nothing was queued).
@@ -1426,6 +1434,31 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         target: 1,
         through: 1,
         tombstone: false,
+    });
+    // #3209: the drain-stamped (`drain: true`) begin, fence and deciding
+    // command, so the command-shape golden pins the persisted stamp.
+    let stamped = g.push_json(json!({"DeployGenericResources": [{
+        "resource_id": "det-stamped", "resource_name": "det-stamped.md", "content": "# stamped"
+    }]}));
+    let stamped_key = find(&stamped, "GenericResourceDeployed", "resource_key").unwrap_or(0);
+    let stamped_begun = g.push(Command::BeginResourceDeletion {
+        resource_key: stamped_key,
+        drain: true,
+    });
+    let stamped_attempt =
+        find(&stamped_begun, "ResourceDeletionFenceChanged", "attempt").unwrap_or(1);
+    g.push(Command::FenceResourceDeletion {
+        resource_key: stamped_key,
+        release: false,
+        attempt: stamped_attempt,
+        drain: true,
+    });
+    g.push(Command::DeleteResource {
+        resource_key: stamped_key,
+        distributed: None,
+        attempt: stamped_attempt,
+        delete_history: false,
+        drain: true,
     });
     // #3209: the per-partition finalize of a draining deletion (a no-op
     // here: nothing drains).

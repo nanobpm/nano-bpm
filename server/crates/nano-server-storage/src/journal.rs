@@ -8631,6 +8631,7 @@ mod tests {
             distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
             attempt: 0,
             delete_history: false,
+            drain: true,
         };
         let (events, original) = journal.apply_command_at(copy.clone(), 1).unwrap();
         assert!(!events.is_empty(), "the first copy really deletes");
@@ -10341,6 +10342,7 @@ mod tests {
             distributed: None,
             attempt: 0,
             delete_history: false,
+            drain: true,
         };
         let hot_events = hot.apply_synced(delete()).unwrap();
         let cold_events = cold.apply_synced(delete()).unwrap();
@@ -10383,6 +10385,7 @@ mod tests {
                 distributed: None,
                 attempt: 0,
                 delete_history: false,
+                drain: true,
             })
             .unwrap();
         assert!(
@@ -10418,12 +10421,14 @@ mod tests {
                     distributed: None,
                     attempt: 0,
                     delete_history: false,
+                    drain: true,
                 },
                 Command::DeleteResource {
                     resource_key: definition,
                     distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
                     attempt: 0,
                     delete_history: false,
+                    drain: true,
                 },
                 Command::FinalizeResourceDeletion {
                     resource_key: definition,
@@ -10449,6 +10454,7 @@ mod tests {
                             distributed: None,
                             attempt: 0,
                             delete_history: false,
+                            drain: true,
                         })
                         .unwrap();
                 }
@@ -10492,6 +10498,7 @@ mod tests {
             resource_key: definition,
             release: true,
             attempt: 1,
+            drain: true,
         })
         .unwrap();
         assert_eq!(lost.force_cold_spill_all(), 1);
@@ -10506,6 +10513,7 @@ mod tests {
                 resource_key: definition,
                 release: false,
                 attempt: 1,
+                drain: true,
             })
             .unwrap();
         assert!(events.is_empty(), "{events:?}");
@@ -10524,6 +10532,7 @@ mod tests {
             resource_key: definition,
             release: true,
             attempt: 1,
+            drain: true,
         })
         .unwrap();
         assert!(lost.force_cold_spill_all() >= 1);
@@ -10539,6 +10548,7 @@ mod tests {
                 distributed: None,
                 attempt: 1,
                 delete_history: false,
+                drain: true,
             })
             .unwrap_err();
         assert!(
@@ -10564,7 +10574,10 @@ mod tests {
             .forget(&[key])
             .unwrap();
         for resource_key in [0, 0x7fff_ffff_ffff] {
-            let command = Command::BeginResourceDeletion { resource_key };
+            let command = Command::BeginResourceDeletion {
+                resource_key,
+                drain: true,
+            };
             assert_eq!(lost.engine.consulted_live_instance_gate(&command), None);
             let err = lost.apply_synced(command).unwrap_err();
             assert!(
@@ -10591,6 +10604,7 @@ mod tests {
                 distributed: None,
                 attempt: 0,
                 delete_history: false,
+                drain: true,
             },
             &snapshot
         ));
@@ -10621,6 +10635,7 @@ mod tests {
                 distributed: None,
                 attempt: 0,
                 delete_history: false,
+                drain: true,
             })
             .unwrap_err();
         assert!(
@@ -10660,6 +10675,7 @@ mod tests {
             distributed: None,
             attempt: 0,
             delete_history: false,
+            drain: true,
         };
         let err = journal.apply_synced(delete()).unwrap_err();
         assert!(
@@ -10705,6 +10721,7 @@ mod tests {
             distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
             attempt: 0,
             delete_history: false,
+            drain: true,
         });
         assert!(
             matches!(result, Err(EngineError::InstanceUnavailable { instance_key }) if instance_key == key),
@@ -10715,6 +10732,7 @@ mod tests {
             distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Form),
             attempt: 0,
             delete_history: false,
+            drain: true,
         });
         assert!(
             !matches!(result, Err(EngineError::InstanceUnavailable { .. })),
@@ -17262,17 +17280,22 @@ mod tests {
         let mut attempt = 0;
         for (i, step) in ["begin", "abort", "begin", "decide"].iter().enumerate() {
             let command = match *step {
-                "begin" => Command::BeginResourceDeletion { resource_key: key },
+                "begin" => Command::BeginResourceDeletion {
+                    resource_key: key,
+                    drain: true,
+                },
                 "abort" => Command::FenceResourceDeletion {
                     resource_key: key,
                     release: true,
                     attempt,
+                    drain: true,
                 },
                 _ => Command::DeleteResource {
                     resource_key: key,
                     distributed: None,
                     attempt,
                     delete_history: false,
+                    drain: true,
                 },
             };
             let (events, c) = j

@@ -167,6 +167,18 @@ pub enum Command {
             serde(default, skip_serializing_if = "std::ops::Not::not")
         )]
         delete_history: bool,
+        /// #3209: the replicated drain-semantics stamp. `true` (set by a
+        /// host once every peer supports `resource-deletion-drain-v1`)
+        /// accepts live instances and drains them; `false` (absent on the
+        /// wire: every pre-#3209 entry, an old leader's or a retained log's)
+        /// keeps the legacy semantics, so a mixed-version cluster and a
+        /// replayed pre-upgrade log decide exactly as the version that wrote
+        /// the entry did.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        drain: bool,
     },
     /// The cross-partition start fence of a resource deletion (#2279),
     /// proposed through the own Raft log of every partition other than the
@@ -197,6 +209,18 @@ pub enum Command {
         release: bool,
         #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
         attempt: u64,
+        /// #3209: the replicated drain-semantics stamp. `true` (set by a
+        /// host once every peer supports `resource-deletion-drain-v1`)
+        /// accepts live instances and drains them; `false` (absent on the
+        /// wire: every pre-#3209 entry, an old leader's or a retained log's)
+        /// keeps the legacy semantics, so a mixed-version cluster and a
+        /// replayed pre-upgrade log decide exactly as the version that wrote
+        /// the entry did.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        drain: bool,
     },
     /// Opens a new resource-deletion attempt on the deployment partition
     /// (#2447), before any other partition is fenced. Mints the attempt (one
@@ -209,7 +233,21 @@ pub enum Command {
     /// partition holds the tombstone. The attempt ends with the deciding
     /// `DeleteResource` or with its logged abort (`FenceResourceDeletion`
     /// `release: true` with the attempt, on this partition).
-    BeginResourceDeletion { resource_key: Key },
+    BeginResourceDeletion {
+        resource_key: Key,
+        /// #3209: the replicated drain-semantics stamp. `true` (set by a
+        /// host once every peer supports `resource-deletion-drain-v1`)
+        /// accepts live instances and drains them; `false` (absent on the
+        /// wire: every pre-#3209 entry, an old leader's or a retained log's)
+        /// keeps the legacy semantics, so a mixed-version cluster and a
+        /// replayed pre-upgrade log decide exactly as the version that wrote
+        /// the entry did.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        drain: bool,
+    },
     /// Lifts, on this partition, every deletion fence of `resource_key` up to
     /// and including attempt `through`, and raises the released high-water
     /// mark to it (#2447). The monotone release the deployment partition's
@@ -1692,14 +1730,31 @@ impl Command {
     /// command added here is routed everywhere at once.
     pub fn live_instance_gate(&self) -> Option<Key> {
         match self {
-            // #3209: a process copy drains or deletes by the live count, and
-            // a finalize removes the definition only once none is live, so
-            // both read it too. Begin and fence never read it (live
-            // instances drain rather than reject).
+            // #3209: a stamped (`drain`) process copy drains or deletes by
+            // the live count, and a finalize removes the definition only once
+            // none is live, so both read it too. A stamped begin or fence
+            // never reads it (live instances drain rather than reject); an
+            // unstamped (legacy) one rejects on it, as before #3209, and a
+            // legacy copy never reads it.
             Command::DeleteResource {
                 resource_key,
-                distributed:
-                    None | Some(crate::engine::resource_deletion::DeletedResourceKind::Process),
+                distributed: None,
+                ..
+            }
+            | Command::DeleteResource {
+                resource_key,
+                distributed: Some(crate::engine::resource_deletion::DeletedResourceKind::Process),
+                drain: true,
+                ..
+            }
+            | Command::BeginResourceDeletion {
+                resource_key,
+                drain: false,
+            }
+            | Command::FenceResourceDeletion {
+                resource_key,
+                release: false,
+                drain: false,
                 ..
             }
             | Command::FinalizeResourceDeletion { resource_key } => Some(*resource_key),
@@ -1836,8 +1891,13 @@ impl Command {
                 distributed,
                 attempt,
                 delete_history,
+                drain,
             } => {
                 h.key(*resource_key);
+                // Only when set, so a pre-#3209 command keeps its fingerprint.
+                if *drain {
+                    h.str("drain");
+                }
                 // Only when set, so a pre-#2280 command keeps its fingerprint.
                 if *delete_history {
                     h.str("delete_history");
@@ -1859,16 +1919,28 @@ impl Command {
                 resource_key,
                 release,
                 attempt,
+                drain,
             } => {
                 h.key(*resource_key);
                 h.str(if *release { "release" } else { "fence" });
+                // Only when set, so a pre-#3209 command keeps its fingerprint.
+                if *drain {
+                    h.str("drain");
+                }
                 // Legacy (attempt 0) commands keep their pre-#2447 identity.
                 if *attempt != 0 {
                     h.key(*attempt);
                 }
             }
-            Command::BeginResourceDeletion { resource_key } => {
+            Command::BeginResourceDeletion {
+                resource_key,
+                drain,
+            } => {
                 h.key(*resource_key);
+                // Only when set, so a pre-#3209 command keeps its fingerprint.
+                if *drain {
+                    h.str("drain");
+                }
             }
             Command::ReleaseResourceDeletionFenceThrough {
                 resource_key,

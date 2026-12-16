@@ -92,12 +92,14 @@ fn fence(definition: Key, attempt: u64) -> Command {
         resource_key: definition,
         release: false,
         attempt,
+        drain: true,
     }
 }
 
 fn begin(definition: Key) -> Command {
     Command::BeginResourceDeletion {
         resource_key: definition,
+        drain: true,
     }
 }
 
@@ -107,6 +109,7 @@ fn decide(definition: Key) -> Command {
         distributed: None,
         attempt: 0,
         delete_history: false,
+        drain: true,
     }
 }
 
@@ -528,6 +531,7 @@ async fn rf3_fence_survives_leader_failover_until_its_release() {
         resource_key: held,
         release: true,
         attempt,
+        drain: true,
     };
     assert!(
         propose_at(new_leader, 1, release(3), FAR_FUTURE)
@@ -659,6 +663,7 @@ async fn rf3_owner_killed_after_fence_commit_fence_survives_until_logged_abort()
         distributed: None,
         attempt,
         delete_history: false,
+        drain: true,
     };
     assert!(
         propose_at(p0, 0, decide_attempt, FAR_FUTURE)
@@ -858,6 +863,7 @@ async fn rf3_decision_committed_on_new_leader_is_never_released_by_a_late_abort(
         distributed: None,
         attempt,
         delete_history: false,
+        drain: true,
     };
     assert_eq!(
         propose_at(p0, 0, decide_attempt, FAR_FUTURE).await,
@@ -881,6 +887,7 @@ async fn rf3_decision_committed_on_new_leader_is_never_released_by_a_late_abort(
         resource_key: held,
         release: true,
         attempt,
+        drain: true,
     };
     assert_eq!(
         propose_at(leader_node(nodes, 0), 0, abort, FAR_FUTURE).await,
@@ -1021,12 +1028,14 @@ async fn leader_lost_after_decision_before_delivery(outcome: Outcome) {
             resource_key: held,
             release: true,
             attempt,
+            drain: true,
         },
         Outcome::Completed => Command::DeleteResource {
             resource_key: held,
             distributed: None,
             attempt,
             delete_history: false,
+            drain: true,
         },
     };
     assert_eq!(propose_at(owner, 0, decision, 1).await, None, "{outcome:?}");

@@ -981,10 +981,18 @@ pub fn required_features_for_with(
             {
                 required.push(FEATURE_RESOURCE_DELETION_HISTORY_INTENT);
             }
-            // #3209: any deletion may drain (an older peer rejects it
-            // instead and never decodes the drain record).
-            if matches!(item.command, Command::DeleteResource { .. })
-                && !required.contains(&FEATURE_RESOURCE_DELETION_DRAIN)
+            // #3209: only a drain-stamped deletion entry may drain (an older
+            // peer would reject live instances, or delete under one, instead
+            // and never decodes the drain record). An unstamped entry keeps
+            // the legacy semantics every version applies alike, so it ships
+            // to an older peer and a retained pre-upgrade log replays as it
+            // was written.
+            if matches!(
+                item.command,
+                Command::DeleteResource { drain: true, .. }
+                    | Command::BeginResourceDeletion { drain: true, .. }
+                    | Command::FenceResourceDeletion { drain: true, .. }
+            ) && !required.contains(&FEATURE_RESOURCE_DELETION_DRAIN)
             {
                 required.push(FEATURE_RESOURCE_DELETION_DRAIN);
             }
@@ -1957,19 +1965,38 @@ mod codec_tests {
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_PROCESS_INSTANCE_HISTORY_DELETION]
         );
-        // #1954: a resource deletion never ships to a peer that cannot decode it.
-        assert_eq!(
-            required_features_for(&req(vec![entry(Command::DeleteResource {
-                resource_key: 1,
-                distributed: None,
-                attempt: 0,
-                delete_history: false,
-            })])),
-            vec![
-                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
-                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION,
-            ]
-        );
+        // #1954: a resource deletion never ships to a peer that cannot decode
+        // it; #3209: an unstamped (legacy) one needs nothing more, while a
+        // drain-stamped one, a deciding command or a per-partition copy,
+        // also needs a peer that drains.
+        for distributed in [
+            None,
+            Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+        ] {
+            assert_eq!(
+                required_features_for(&req(vec![entry(Command::DeleteResource {
+                    resource_key: 1,
+                    distributed,
+                    attempt: 0,
+                    delete_history: false,
+                    drain: false,
+                })])),
+                vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION]
+            );
+            assert_eq!(
+                required_features_for(&req(vec![entry(Command::DeleteResource {
+                    resource_key: 1,
+                    distributed,
+                    attempt: 0,
+                    delete_history: false,
+                    drain: true,
+                })])),
+                vec![
+                    nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
+                    nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION,
+                ]
+            );
+        }
         // #3209: nor does the finalize of a draining deletion.
         assert_eq!(
             required_features_for(&req(vec![entry(Command::FinalizeResourceDeletion {
@@ -2044,30 +2071,56 @@ mod codec_tests {
                 distributed: None,
                 attempt: 0,
                 delete_history: true,
+                drain: false,
             })])),
             vec![
                 nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
-                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
                 nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION,
             ]
         );
         // #2279: nor does its cross-partition start fence.
+        // #3209: a drain-stamped fence also needs a peer that drains.
         for release in [false, true] {
             assert_eq!(
                 required_features_for(&req(vec![entry(Command::FenceResourceDeletion {
                     resource_key: 1,
                     release,
                     attempt: 2,
+                    drain: false,
                 })])),
                 vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE]
             );
         }
-        // #2447: nor does the attempt that opens a deletion on partition 0.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::FenceResourceDeletion {
+                resource_key: 1,
+                release: false,
+                attempt: 2,
+                drain: true,
+            })])),
+            vec![
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE,
+            ]
+        );
+        // #2447: nor does the attempt that opens a deletion on partition 0;
+        // #3209: a drain-stamped one also needs a peer that drains.
         assert_eq!(
             required_features_for(&req(vec![entry(Command::BeginResourceDeletion {
                 resource_key: 1,
+                drain: false,
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE]
+        );
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::BeginResourceDeletion {
+                resource_key: 1,
+                drain: true,
+            })])),
+            vec![
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE,
+            ]
         );
         // #2447: nor does the release outbox (the monotone release and its
         // acknowledgement), so an older member never sees its records.

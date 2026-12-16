@@ -3755,6 +3755,7 @@ impl Engine {
                 resource_key,
                 distributed: Some(kind),
                 delete_history,
+                drain,
                 ..
             } => {
                 // A per-partition copy (#1954): the deletion was decided on the
@@ -3767,7 +3768,9 @@ impl Engine {
                     .state
                     .draining_resource_deletions
                     .contains_key(&resource_key);
-                let live = if tombstoned
+                // An unstamped (pre-#3209) copy never reads it: it deletes.
+                let live = if !drain
+                    || tombstoned
                     || draining
                     || kind != resource_deletion::DeletedResourceKind::Process
                 {
@@ -3776,7 +3779,7 @@ impl Engine {
                     self.state.live_instances_of_definition(resource_key)
                 };
                 // Decide: the pure kernel.
-                match resource_deletion::distributed_step(tombstoned, draining, kind, live) {
+                match resource_deletion::distributed_step(tombstoned, draining, kind, live, drain) {
                     resource_deletion::DeletionStep::Delete => {
                         self.emit(
                             &mut log,
@@ -3804,6 +3807,7 @@ impl Engine {
                         return Err(EngineError::ResourceDeletionDraining { resource_key });
                     }
                     resource_deletion::DeletionStep::AlreadyDeleted
+                    | resource_deletion::DeletionStep::RejectLiveInstances
                     | resource_deletion::DeletionStep::NotFound => {}
                 }
             }
@@ -3844,6 +3848,7 @@ impl Engine {
                 resource_key,
                 release,
                 attempt,
+                drain,
             } => {
                 // Gather (#2279, #2447): the tombstone, the held fence and its
                 // attempt, the released high-water mark and the live instances
@@ -3899,9 +3904,25 @@ impl Engine {
                         }
                     }
                 } else {
-                    // Decide: the pure kernel. Live instances never reject
-                    // the fence (#3209): they drain.
-                    match resource_deletion::fence_step(tombstoned, held, released, attempt) {
+                    // Only an unstamped (pre-#3209) fence reads the live
+                    // count: a stamped one drains them instead.
+                    let live = if resource_deletion::fence_consults_live(
+                        tombstoned, held, released, attempt, drain,
+                    ) {
+                        self.state.live_instances_of_definition(resource_key)
+                    } else {
+                        0
+                    };
+                    // Decide: the pure kernel.
+                    match resource_deletion::fence_step(
+                        tombstoned, held, released, attempt, live, drain,
+                    ) {
+                        resource_deletion::FenceStep::RejectLiveInstances => {
+                            return Err(EngineError::ResourceHasLiveInstances {
+                                resource_key,
+                                live_instances: live,
+                            });
+                        }
                         resource_deletion::FenceStep::Fence => {
                             self.emit(
                                 &mut log,
@@ -3920,7 +3941,10 @@ impl Engine {
                 }
             }
 
-            Command::BeginResourceDeletion { resource_key } => {
+            Command::BeginResourceDeletion {
+                resource_key,
+                drain,
+            } => {
                 // Gather (#2447): as for a fence, on the deployment partition.
                 let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
                 // An unknown key opens no attempt (#2447 review): its abort
@@ -3943,8 +3967,24 @@ impl Engine {
                 let held = self.state.deletion_fence_held_attempt(resource_key);
                 let released = self.state.deletion_fence_released_attempt(resource_key);
                 let attempt = resource_deletion::next_attempt(held, released);
+                // Only an unstamped (pre-#3209) begin reads the live count.
+                let live = if resource_deletion::fence_consults_live(
+                    tombstoned, held, released, attempt, drain,
+                ) {
+                    self.state.live_instances_of_definition(resource_key)
+                } else {
+                    0
+                };
                 // Decide: the pure kernel. A fresh attempt is never stale.
-                match resource_deletion::fence_step(tombstoned, held, released, attempt) {
+                match resource_deletion::fence_step(
+                    tombstoned, held, released, attempt, live, drain,
+                ) {
+                    resource_deletion::FenceStep::RejectLiveInstances => {
+                        return Err(EngineError::ResourceHasLiveInstances {
+                            resource_key,
+                            live_instances: live,
+                        });
+                    }
                     resource_deletion::FenceStep::Fence => {
                         self.emit(
                             &mut log,
@@ -4012,6 +4052,7 @@ impl Engine {
                 distributed: None,
                 delete_history,
                 attempt,
+                drain,
             } => {
                 // An attempt aborted on this (the deployment) partition
                 // refuses its deciding entry (#2447): the other partitions'
@@ -4042,7 +4083,7 @@ impl Engine {
                     _ => 0,
                 };
                 // Decide: the pure kernel.
-                let step = resource_deletion::deletion_step(kind, live);
+                let step = resource_deletion::deletion_step(kind, live, drain);
                 match (step, kind) {
                     (
                         resource_deletion::DeletionStep::Delete
@@ -4090,6 +4131,12 @@ impl Engine {
                                 target += 1;
                             }
                         }
+                    }
+                    (resource_deletion::DeletionStep::RejectLiveInstances, _) => {
+                        return Err(EngineError::ResourceHasLiveInstances {
+                            resource_key,
+                            live_instances: live,
+                        });
                     }
                     _ => return Err(EngineError::ResourceNotFound { resource_key }),
                 }

@@ -15730,6 +15730,7 @@ mod definition_xml_tests {
                 distributed: None,
                 attempt: 0,
                 delete_history: false,
+                drain: true,
             })
             .unwrap();
         assert!(engine.state().processes.is_empty());
@@ -15786,6 +15787,7 @@ mod definition_xml_tests {
                     distributed: None,
                     attempt: 0,
                     delete_history: false,
+                    drain: true,
                 })
                 .unwrap();
             store.export(&evs.iter().collect::<Vec<_>>()).unwrap();

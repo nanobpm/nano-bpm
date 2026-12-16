@@ -60,6 +60,11 @@ pub enum DeletionStep {
     /// [`finalize_step`] once its last local instance has ended. Emit
     /// `ResourceDeletionDraining`.
     Drain,
+    /// The key names a process definition with live instances on this
+    /// partition and the command is unstamped (`drain: false`, a pre-#3209
+    /// entry): rejected, exactly as the version that wrote it did (Camunda
+    /// 8.8), so mixed-version replicas and a replayed pre-upgrade log agree.
+    RejectLiveInstances,
     /// Delete the resource: emit `ResourceDeleted`.
     Delete,
     /// A per-partition copy of a deletion this partition already applied:
@@ -75,19 +80,24 @@ pub enum DeletionStep {
 /// The decision for a per-partition copy of a committed deletion
 /// (`DeleteResource { distributed: Some(_) }`): a no-op once the partition
 /// holds the tombstone, a retryable refusal while it drains (#3209), and
-/// otherwise [`deletion_step`] over the local live instances.
+/// otherwise [`deletion_step`] over the local live instances. An unstamped
+/// (`drain: false`, pre-#3209) copy keeps the legacy semantics: it never
+/// rejects and never reads the live count, it deletes.
 pub fn distributed_step(
     tombstoned: bool,
     draining: bool,
     kind: DeletedResourceKind,
     live_instances: usize,
+    drain: bool,
 ) -> DeletionStep {
     if tombstoned {
         DeletionStep::AlreadyDeleted
+    } else if !drain {
+        DeletionStep::Delete
     } else if draining {
         DeletionStep::StillDraining
     } else {
-        deletion_step(Some(kind), live_instances)
+        deletion_step(Some(kind), live_instances, true)
     }
 }
 
@@ -129,6 +139,10 @@ pub fn finalize_consults_live(tombstoned: bool, draining: bool) -> bool {
 pub enum FenceStep {
     /// The partition already holds the deletion tombstone: nothing to fence.
     AlreadyDeleted,
+    /// Instances of the definition are still live on this partition and the
+    /// command is unstamped (`drain: false`, pre-#3209): the deletion is
+    /// rejected and nothing is fenced, as the version that wrote it did.
+    RejectLiveInstances,
     /// The fence is already held for this attempt: emit nothing (idempotent
     /// retry).
     AlreadyFenced,
@@ -153,7 +167,17 @@ pub enum FenceStep {
 /// fence never lapses on its own: only a release of its own attempt, or the
 /// tombstone, lifts it. A copy of an attempt at or below `released`, or
 /// below the held one, is stale and changes nothing.
-pub fn fence_step(tombstoned: bool, held: Option<u64>, released: u64, attempt: u64) -> FenceStep {
+///
+/// `drain` is the command's replicated #3209 stamp: unstamped, live
+/// instances reject the fence ([`FenceStep::RejectLiveInstances`]).
+pub fn fence_step(
+    tombstoned: bool,
+    held: Option<u64>,
+    released: u64,
+    attempt: u64,
+    live_instances: usize,
+    drain: bool,
+) -> FenceStep {
     let superseded = match held {
         Some(h) => attempt < h,
         None => false,
@@ -162,11 +186,29 @@ pub fn fence_step(tombstoned: bool, held: Option<u64>, released: u64, attempt: u
         FenceStep::AlreadyDeleted
     } else if attempt != 0 && (attempt <= released || superseded) {
         FenceStep::Stale
+    } else if !drain && live_instances > 0 {
+        FenceStep::RejectLiveInstances
     } else if held == Some(attempt) || (attempt == 0 && held.is_some()) {
         FenceStep::AlreadyFenced
     } else {
         FenceStep::Fence
     }
+}
+
+/// Whether a `FenceResourceDeletion` of `attempt` (or a fresh begin) would
+/// consult the live-instance count at all (#2447 review): only when
+/// [`fence_step`] could select [`FenceStep::RejectLiveInstances`], so never
+/// for a stamped (`drain`, #3209) command. A tombstoned or stale attempt is a
+/// no-op whatever is live, so a storage layer must not page in (and fail
+/// closed on) a cold witness for it.
+pub fn fence_consults_live(
+    tombstoned: bool,
+    held: Option<u64>,
+    released: u64,
+    attempt: u64,
+    drain: bool,
+) -> bool {
+    fence_step(tombstoned, held, released, attempt, 1, drain) == FenceStep::RejectLiveInstances
 }
 
 /// Whether a release of `attempt` emits `ResourceDeletionFenceChanged`
@@ -345,10 +387,19 @@ pub fn creation_fenced(fenced: bool, draining: bool) -> bool {
 
 /// The single canonical deletion decision. Only a process definition can have
 /// live instances; every other kind deletes unconditionally.
-pub fn deletion_step(kind: Option<DeletedResourceKind>, live_instances: usize) -> DeletionStep {
+/// `drain` is the command's replicated #3209 stamp: unstamped, live
+/// instances reject ([`DeletionStep::RejectLiveInstances`]).
+pub fn deletion_step(
+    kind: Option<DeletedResourceKind>,
+    live_instances: usize,
+    drain: bool,
+) -> DeletionStep {
     match kind {
         None => DeletionStep::NotFound,
-        Some(DeletedResourceKind::Process) if live_instances > 0 => DeletionStep::Drain,
+        Some(DeletedResourceKind::Process) if live_instances > 0 && drain => DeletionStep::Drain,
+        Some(DeletedResourceKind::Process) if live_instances > 0 => {
+            DeletionStep::RejectLiveInstances
+        }
         Some(_) => DeletionStep::Delete,
     }
 }
@@ -365,8 +416,8 @@ pub const fn records_cleanup_intent(kind: DeletedResourceKind, delete_history: b
 /// cleanup intent recorded: the deletion is committed ([`deletion_step`] is
 /// `Delete`, so the `ResourceDeleted` record is emitted, or `Drain`, whose
 /// finalize emits it with the same intent, #3209) and the record carries an
-/// intent ([`records_cleanup_intent`]). A rejected deletion (not found)
-/// never records one.
+/// intent ([`records_cleanup_intent`]). A rejected deletion (not found, or
+/// an unstamped one with live instances) never records one.
 /// The composition the engine performs across the command handler and the
 /// applier, stated once for the proof and the tests.
 #[cfg(any(test, kani))]
@@ -374,8 +425,9 @@ pub fn deletion_records_cleanup_intent(
     kind: Option<DeletedResourceKind>,
     live_instances: usize,
     delete_history: bool,
+    drain: bool,
 ) -> bool {
-    match (deletion_step(kind, live_instances), kind) {
+    match (deletion_step(kind, live_instances, drain), kind) {
         (DeletionStep::Delete | DeletionStep::Drain, Some(k)) => {
             records_cleanup_intent(k, delete_history)
         }
@@ -470,11 +522,13 @@ mod kani_proofs;
 /// commits (#2447 review): a fence is committed as-is; an attempt-bound
 /// release becomes the monotone release through that attempt; a legacy,
 /// attempt-less release (attempt `0`) stays the legacy release, because a
-/// watermark of `0` names no attempt and would lift nothing.
+/// watermark of `0` names no attempt and would lift nothing. `drain` is the
+/// frame's #3209 stamp, carried onto the fence unchanged.
 pub fn fence_frame_command(
     resource_key: crate::Key,
     release: bool,
     attempt: u64,
+    drain: bool,
 ) -> crate::command::Command {
     if release && attempt != 0 {
         crate::command::Command::ReleaseResourceDeletionFenceThrough {
@@ -486,6 +540,7 @@ pub fn fence_frame_command(
             resource_key,
             release,
             attempt,
+            drain,
         }
     }
 }
