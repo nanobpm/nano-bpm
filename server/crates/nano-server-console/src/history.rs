@@ -81,6 +81,11 @@ pub(crate) struct ArchiveCompletenessDto {
     partitions: Vec<ArchivePartitionDto>,
     unavailable: Vec<ArchiveUnavailableDto>,
     corrupt_records: u64,
+    /// When the archive only starts recording at a known point (an exporter
+    /// archive dir created after history was already being written), the
+    /// start of that coverage; anything archived earlier is missing, so the
+    /// notice is never `complete` while this is set.
+    coverage_starts_at: Option<String>,
 }
 
 impl ArchiveCompletenessDto {
@@ -95,12 +100,16 @@ impl ArchiveCompletenessDto {
             partitions: Vec::new(),
             unavailable: Vec::new(),
             corrupt_records: 0,
+            coverage_starts_at: None,
         }
     }
 
     fn from_coverage(c: &Coverage) -> Self {
         Self {
-            complete: c.complete(),
+            // Same rule as the point lookup: a coverage start means earlier
+            // history may be absent, so the result is not definitive.
+            complete: c.definitive_miss(),
+            coverage_starts_at: c.coverage_starts_at_ms.map(ms_to_rfc3339),
             // An archive that could not be opened or listed at all is not
             // available (a partially readable one is, with gaps listed).
             available: c.archive_unreadable.is_none(),
@@ -1033,6 +1042,21 @@ mod tests {
         assert_eq!(off["available"], false);
         assert_eq!(off["complete"], false);
         assert!(off["truncatedBy"].is_null());
+
+        // A late-created archive (coverage starts at a marker) is not
+        // complete even when every segment read cleanly.
+        let late = Coverage {
+            coverage_starts_at_ms: Some(1_700_000_000_000),
+            ..Coverage::default()
+        };
+        let json = serde_json::to_value(ArchiveCompletenessDto::from_coverage(&late)).unwrap();
+        assert_eq!(json["complete"], false);
+        assert_eq!(json["coverageStartsAt"], "2023-11-14T22:13:20+00:00");
+        let clean =
+            serde_json::to_value(ArchiveCompletenessDto::from_coverage(&Coverage::default()))
+                .unwrap();
+        assert_eq!(clean["complete"], true);
+        assert!(clean["coverageStartsAt"].is_null());
     }
 
     #[test]
