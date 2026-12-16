@@ -33847,21 +33847,22 @@ impl ServerImpl {
         body: &Option<models::IncidentProcessInstanceStatisticsByErrorQuery>,
     ) -> Result<apis::incident::GetProcessInstanceStatisticsByErrorResponse, ()> {
         use apis::incident::GetProcessInstanceStatisticsByErrorResponse as Resp;
-        let mut groups: std::collections::BTreeMap<String, std::collections::BTreeSet<u64>> =
-            std::collections::BTreeMap::new();
-        for (message, inst) in self.active_incident_errors() {
-            groups.entry(message).or_default().insert(inst.key);
-        }
-        let mut items: Vec<models::IncidentProcessInstanceStatisticsByErrorResult> = groups
+        let errors = self
+            .active_incident_errors()
             .into_iter()
-            .map(
-                |(message, instances)| models::IncidentProcessInstanceStatisticsByErrorResult {
-                    error_hash_code: java_string_hash(&message),
-                    error_message: message,
-                    active_instances_with_error_count: instances.len() as i64,
-                },
-            )
+            .map(|(message, inst)| (message, inst.key))
             .collect();
+        let mut items: Vec<models::IncidentProcessInstanceStatisticsByErrorResult> =
+            group_incident_errors_by_hash(errors)
+                .into_iter()
+                .map(|(hash, message, count)| {
+                    models::IncidentProcessInstanceStatisticsByErrorResult {
+                        error_hash_code: hash,
+                        error_message: message,
+                        active_instances_with_error_count: count as i64,
+                    }
+                })
+                .collect();
         let sort = query::sort_keys(
             body.as_ref().and_then(|q| q.sort.as_ref()),
             |r: &models::IncidentProcessInstanceStatisticsByErrorQuerySortRequest| {
@@ -43971,6 +43972,53 @@ fn offset_page<T>(
 
 /// Java's `String.hashCode` over UTF-16 code units — the `errorHashCode`
 /// Camunda reports for an incident error message (#3206).
+/// Group `(errorMessage, processInstanceKey)` pairs by the message's
+/// [`java_string_hash`] — the `errorHashCode` the contract groups on
+/// (`spec/incidents.yaml`), so colliding messages (`"Aa"` / `"BB"`) form one
+/// row whose count agrees with the by-definition drill-down. Instance keys are
+/// deduplicated per hash; the representative message is the lexicographically
+/// smallest, so the row is deterministic. Returns `(hash, message, count)`.
+fn group_incident_errors_by_hash(errors: Vec<(String, u64)>) -> Vec<(i32, String, usize)> {
+    let mut groups: std::collections::BTreeMap<i32, (String, std::collections::BTreeSet<u64>)> =
+        std::collections::BTreeMap::new();
+    for (message, key) in errors {
+        let hash = java_string_hash(&message);
+        let entry = groups
+            .entry(hash)
+            .or_insert_with(|| (message.clone(), std::collections::BTreeSet::new()));
+        if message < entry.0 {
+            entry.0 = message;
+        }
+        entry.1.insert(key);
+    }
+    groups
+        .into_iter()
+        .map(|(hash, (message, keys))| (hash, message, keys.len()))
+        .collect()
+}
+
+#[cfg(test)]
+mod incident_error_hash_grouping_tests {
+    use super::*;
+
+    #[test]
+    fn colliding_messages_group_into_one_row() {
+        assert_eq!(java_string_hash("Aa"), java_string_hash("BB"));
+        let rows = group_incident_errors_by_hash(vec![
+            ("BB".to_string(), 2),
+            ("Aa".to_string(), 1),
+            ("Aa".to_string(), 1),
+            ("other".to_string(), 3),
+        ]);
+        assert_eq!(rows.len(), 2);
+        let collided = rows.iter().find(|r| r.0 == java_string_hash("Aa")).cloned();
+        assert_eq!(
+            collided,
+            Some((java_string_hash("Aa"), "Aa".to_string(), 2))
+        );
+    }
+}
+
 fn java_string_hash(s: &str) -> i32 {
     s.encode_utf16()
         .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(c)))
