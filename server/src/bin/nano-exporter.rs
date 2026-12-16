@@ -456,11 +456,21 @@ async fn archive(
 
 /// The readable archive directory (#2678): one [`DirArchive`] writer per
 /// partition, opened on its first batch and kept (it holds the partition's
-/// writer lock, so two exporters cannot share a directory).
+/// writer lock, so two exporters cannot share a directory). Each writer also
+/// records the newest node archive time it appended: a batch stamped older
+/// than that is a superseded request (e.g. a timed-out POST whose blocking
+/// append outlived a newer retry) and is dropped, so it can never land after,
+/// and shadow, the newer snapshot.
 struct ArchiveDir {
     dir: std::path::PathBuf,
     writers: std::sync::Mutex<
-        std::collections::BTreeMap<u64, nano_server_storage::history_archive::DirArchive>,
+        std::collections::BTreeMap<
+            u64,
+            (
+                nano_server_storage::history_archive::DirArchive,
+                Option<u64>,
+            ),
+        >,
     >,
 }
 
@@ -483,14 +493,22 @@ impl ArchiveDir {
     ) -> std::io::Result<()> {
         use nano_server_storage::history_archive::{DEFAULT_SEGMENT_BYTES, DirArchive};
         let mut writers = self.writers.lock().unwrap_or_else(|e| e.into_inner());
-        let writer = match writers.entry(partition) {
+        let (writer, newest) = match writers.entry(partition) {
             std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-            std::collections::btree_map::Entry::Vacant(v) => v.insert(DirArchive::open(
-                &self.dir,
-                partition,
-                DEFAULT_SEGMENT_BYTES,
-            )?),
+            std::collections::btree_map::Entry::Vacant(v) => v.insert((
+                DirArchive::open(&self.dir, partition, DEFAULT_SEGMENT_BYTES)?,
+                None,
+            )),
         };
+        if let (Some(at), Some(seen)) = (archived_at, *newest)
+            && at < seen
+        {
+            tracing::warn!(
+                "nano-exporter: partition {partition} dropping a superseded archive batch \
+                 (archived at {at}, a newer batch at {seen} is already durable)"
+            );
+            return Ok(());
+        }
         let at = archived_at.unwrap_or_else(|| {
             tracing::warn!(
                 "nano-exporter: partition {partition} archive batch without {ARCHIVED_AT_HEADER} \
@@ -498,7 +516,11 @@ impl ArchiveDir {
             );
             unix_now_ms()
         });
-        writer.append(lines, at)
+        writer.append(lines, at)?;
+        if archived_at.is_some() {
+            *newest = Some(newest.map_or(at, |seen| seen.max(at)));
+        }
+        Ok(())
     }
 }
 
@@ -1480,6 +1502,25 @@ mod tests {
             );
         }
         assert_eq!(manifest_times(dir.path()).len(), 2);
+    }
+
+    /// #2678: an older request's append that runs after a newer one (a
+    /// timed-out POST outliving its retry) is dropped, so the newer
+    /// snapshot stays the latest in the archive.
+    #[test]
+    fn a_superseded_older_append_never_lands_after_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let line = vec![serde_json::json!({"k": 1}).to_string()];
+        ad.append(3, &line, Some(NODE_MS + 10)).unwrap();
+        ad.append(3, &line, Some(NODE_MS)).unwrap();
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10]);
+        ad.append(3, &line, Some(NODE_MS + 10)).unwrap();
+        ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
+        assert_eq!(
+            manifest_times(dir.path()),
+            vec![NODE_MS + 10, NODE_MS + 10, NODE_MS + 20]
+        );
     }
 
     /// #2678: a directory created empty next to a durable target records its
