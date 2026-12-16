@@ -489,6 +489,25 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #3282: the all-owners instance fact collection round-trips its exact
+    /// wire shape and stays intra-cluster.
+    #[test]
+    fn collect_instance_facts_wire_shape() {
+        let wire = serde_json::json!({
+            "type": "collectInstanceFacts", "corr": 6,
+            "query": {"kind": "activeInstances"}
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            &frame,
+            ClientFrame::CollectInstanceFacts { corr: 6, query }
+                if query["kind"] == "activeInstances"
+        ));
+        assert_eq!(frame.corr(), 6);
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #3206 review: the filtered decision evaluation listing round-trips its
     /// exact wire shape and stays intra-cluster; the statistics read kind
     /// has a stable camelCase tag.
@@ -1434,6 +1453,22 @@ pub enum ClientFrame {
         #[schemars(with = "serde_json::Map<String, Value>")]
         filter: Value,
     },
+    /// **Intra-cluster only.** A gateway answering a process-instance
+    /// statistics endpoint or minting a filter-based process-instance batch
+    /// (#3282) asks each peer for the facts its owned shards hold for `query`
+    /// (a server-defined, tagged JSON query: a batch selection under a
+    /// process-instance filter, a definition's element facts, the active
+    /// instances, or the active incident errors), behind the peer's
+    /// owned-partition Raft fence and projection barrier, answering a non-200
+    /// rather than a partial list. Answered by a `CommandResult`: 200 with a
+    /// JSON array of facts. Only sent to a peer advertising
+    /// `FEATURE_CLUSTER_INSTANCE_COLLECTION` (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    CollectInstanceFacts {
+        corr: u64,
+        #[schemars(with = "serde_json::Map<String, Value>")]
+        query: Value,
+    },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a resource deletion (#1954) to its owner, which
     /// applies `Command::DeleteResource` like a deployment and fans the
@@ -2058,6 +2093,7 @@ impl ClientFrame {
             Self::ListDefinitionInstances { corr, .. } => *corr,
             Self::ListDecisionRequirementsEvaluations { corr, .. } => *corr,
             Self::ListDecisionEvaluations { corr, .. } => *corr,
+            Self::CollectInstanceFacts { corr, .. } => *corr,
             Self::DeleteResource { corr, .. } => *corr,
             Self::ResumeInstance { corr, .. } => *corr,
             Self::MigrateInstance { corr, .. } => *corr,

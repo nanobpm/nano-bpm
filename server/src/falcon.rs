@@ -1545,6 +1545,7 @@ async fn handle_client_frame_body(
             "list_decision_requirements_evaluations"
         }
         ClientFrame::ListDecisionEvaluations { .. } => "list_decision_evaluations",
+        ClientFrame::CollectInstanceFacts { .. } => "collect_instance_facts",
         ClientFrame::DeleteResource { .. } => "delete_resource",
         ClientFrame::MigrateInstance { .. } => "migrate_instance",
         ClientFrame::ModifyInstance { .. } => "modify_instance",
@@ -2357,6 +2358,24 @@ async fn handle_client_frame_body(
                     corr,
                     status: 200,
                     body: Some(Value::from(keys)),
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            conn.send(frame);
+        }
+        ClientFrame::CollectInstanceFacts { corr, query } => {
+            // A gateway collecting statistics or a batch selection across
+            // every owner (#3282): this node's facts, behind its own Raft
+            // fence — or a non-200, never a partial list.
+            let frame = match server.local_instance_facts_json(query).await {
+                Ok(facts) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(facts),
                 },
                 Err((status, message)) => ServerFrame::CommandResult {
                     corr,

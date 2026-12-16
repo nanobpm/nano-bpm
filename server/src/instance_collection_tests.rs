@@ -1,0 +1,276 @@
+//! All-owners instance fact collection (#3282): statistics endpoints and
+//! filter-based batch selections answer the same from every gateway, and fail
+//! closed when an owner cannot answer.
+
+use super::*;
+use crate::instance_collection::{
+    ElementFact, ElementSlot, InstanceFact, InstanceFactQuery, SelectedInstanceFact,
+    WireHierarchyPolicy, WireStatePolicy, union_facts,
+};
+use crate::subscription_placement_tests::{MESSAGE_CATCH_BPMN, two_node_cluster};
+
+fn selected(key: u64, parent_key: Option<u64>) -> SelectedInstanceFact {
+    SelectedInstanceFact {
+        key,
+        parent_key,
+        active_incident_keys: Vec::new(),
+    }
+}
+
+/// Owners' answers union by fact key — a row two owners report counts once —
+/// in key order, whatever order the owners answered in.
+#[test]
+fn union_dedupes_by_key_in_key_order() {
+    let a = vec![selected(3, None), selected(1, None)];
+    let b = vec![selected(2, None), selected(3, None)];
+    let keys: Vec<u64> = union_facts(vec![b.clone(), a.clone()])
+        .into_iter()
+        .map(|f| f.key)
+        .collect();
+    assert_eq!(keys, vec![1, 2, 3]);
+    assert_eq!(union_facts(vec![a, b]).len(), 3);
+}
+
+/// Element statistics over facts count each slot per element.
+#[test]
+fn element_statistics_from_facts_counts_each_slot() {
+    let fact = |k: u64, id: &str, slot| ElementFact {
+        element_instance_key: k,
+        element_id: id.to_string(),
+        slot,
+    };
+    let stats = instance_collection::element_statistics_from_facts(&[
+        fact(1, "a", ElementSlot::Active),
+        fact(2, "a", ElementSlot::Incidents),
+        fact(3, "a", ElementSlot::Completed),
+        fact(4, "b", ElementSlot::Canceled),
+    ]);
+    assert_eq!(stats.len(), 2);
+    assert_eq!(
+        (
+            stats[0].active,
+            stats[0].canceled,
+            stats[0].incidents,
+            stats[0].completed
+        ),
+        (1, 0, 1, 1)
+    );
+    assert_eq!(stats[1].element_id, "b");
+    assert_eq!(stats[1].canceled, 1);
+}
+
+/// The query's wire shape is stable and every state / hierarchy policy
+/// round-trips (the conversions are exhaustive both ways).
+#[test]
+fn query_wire_shape_round_trips_every_policy() {
+    use nanobpmn_search::process_instance::{
+        BatchHierarchyPolicy as H, ProcessInstanceStatePolicy as P,
+    };
+    assert_eq!(
+        serde_json::to_value(InstanceFactQuery::ActiveInstances).unwrap(),
+        serde_json::json!({"kind": "activeInstances"})
+    );
+    let q = InstanceFactQuery::BatchSelection {
+        filter: serde_json::json!({}),
+        state: WireStatePolicy::EndedOnly,
+        hierarchy: WireHierarchyPolicy::RootOnly,
+    };
+    let wire = serde_json::to_value(&q).unwrap();
+    assert_eq!(
+        wire,
+        serde_json::json!({"kind": "batchSelection", "filter": {}, "state": "endedOnly", "hierarchy": "rootOnly"})
+    );
+    assert_eq!(
+        serde_json::from_value::<InstanceFactQuery>(wire).unwrap(),
+        q
+    );
+    for p in [
+        P::HonourFilter,
+        P::ActiveOnly,
+        P::LiveOnly,
+        P::SuspendedOnly,
+        P::ActiveHonourFilter,
+        P::EndedOnly,
+        P::RunningHonourFilter,
+    ] {
+        assert_eq!(P::from(WireStatePolicy::from(p)), p);
+    }
+    for h in [H::HonourFilters, H::RootOnly] {
+        assert_eq!(H::from(WireHierarchyPolicy::from(h)), h);
+    }
+}
+
+/// A selected descendant is dropped when its ancestor is selected on another
+/// owner: the owners' reported parents bridge the gap the local store cannot.
+#[test]
+fn deletion_dedupe_uses_owner_reported_parents() {
+    let facts = vec![
+        selected(1, None),
+        selected(2, Some(1)),
+        selected(3, Some(9)),
+    ];
+    let kept = instance_collection::dedupe_selected_facts(&facts, |_| None);
+    assert_eq!(kept, vec![1, 3]);
+}
+
+/// Deploys the message-catch process and creates `n` parked instances through
+/// `gateway`, waiting until both nodes together project all of them as ACTIVE.
+async fn parked_instances(
+    gateway: &ServerImpl,
+    other: &ServerImpl,
+    n: usize,
+) -> std::collections::BTreeSet<u64> {
+    gateway
+        .deploy_centralized(
+            vec![("await-payment.bpmn".into(), MESSAGE_CATCH_BPMN.into())],
+            "<default>".into(),
+        )
+        .await
+        .expect("deploy");
+    let mut keys = std::collections::BTreeSet::new();
+    for i in 0..n {
+        let body: models::ProcessInstanceCreationInstruction =
+            serde_json::from_value(serde_json::json!({"processDefinitionId": "await-payment",
+                               "variables": {"orderId": format!("o-{i}")}}))
+            .expect("valid creation instruction");
+        match gateway.create_process_instance_impl(&body).await {
+            Ok(apis::process_instance::CreateProcessInstanceResponse::Status200_TheProcessInstanceWasCreated(r)) => {
+                keys.insert(r.process_instance_key.0.parse::<u64>().expect("key"));
+            }
+            other => panic!("expected 200 create, got {other:?}"),
+        }
+    }
+    let active_on = |node: &ServerImpl| {
+        node.store
+            .process_instances()
+            .into_iter()
+            .filter(|i| i.state == ProcessInstanceState::Active && keys.contains(&i.key))
+            .count()
+    };
+    for _ in 0..1000 {
+        if active_on(gateway) + active_on(other) == n {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        active_on(gateway) + active_on(other),
+        n,
+        "every instance projects"
+    );
+    assert!(
+        active_on(gateway) > 0 && active_on(other) > 0,
+        "precondition: instances live on both owners"
+    );
+    keys
+}
+
+/// #3282: the definition instance statistics and every batch selection see
+/// every owner's instances, whichever gateway receives the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn statistics_and_batch_selection_span_every_owner() {
+    use apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse as Resp;
+    let (n0, n1) = two_node_cluster().await;
+    let keys = parked_instances(&n0, &n1, 8).await;
+    for gateway in [&n0, &n1] {
+        let Resp::Status200_TheProcessDefinitionInstanceStatisticResult(r) = gateway
+            .get_process_definition_instance_statistics_impl(&None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected 200");
+        };
+        let total: i64 = r
+            .items
+            .iter()
+            .map(|i| {
+                i.active_instances_without_incident_count + i.active_instances_with_incident_count
+            })
+            .sum();
+        assert_eq!(total, keys.len() as i64, "every owner's instances count");
+
+        let facts: Vec<InstanceFact> = gateway
+            .cluster_instance_facts(InstanceFactQuery::ActiveInstances)
+            .await
+            .expect("collection");
+        assert_eq!(
+            facts
+                .iter()
+                .map(|f| f.key)
+                .collect::<std::collections::BTreeSet<_>>(),
+            keys
+        );
+
+        let selection = gateway
+            .cluster_batch_selection_keys(
+                &models::ProcessInstanceFilter::new(),
+                nanobpmn_search::process_instance::ProcessInstanceStatePolicy::LiveOnly,
+                nanobpmn_search::process_instance::BatchHierarchyPolicy::RootOnly,
+            )
+            .await
+            .expect("selection");
+        assert_eq!(
+            selection
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>(),
+            keys,
+            "the batch selects every owner's instances"
+        );
+    }
+}
+
+/// #3282: a peer that cannot answer the collection (an older binary during a
+/// rolling upgrade) fails statistics and batch selection closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn collection_rejects_an_older_peer() {
+    use apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse as Resp;
+    let (n0, n1) = two_node_cluster().await;
+    n1.withheld_cluster_features
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(nano_falcon_protocol::cluster_join::FEATURE_CLUSTER_INSTANCE_COLLECTION);
+    let err = n0
+        .cluster_instance_facts::<InstanceFact>(InstanceFactQuery::ActiveInstances)
+        .await
+        .expect_err("an older peer must fail the collection");
+    assert_eq!(err.0, 503, "{err:?}");
+    assert!(matches!(
+        n0.get_process_definition_instance_statistics_impl(&None)
+            .await
+            .unwrap(),
+        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(_)
+    ));
+}
+
+/// #3282: an unreachable peer, or a lagging local owner, fails the collection
+/// closed instead of returning a partial answer.
+#[tokio::test]
+async fn collection_fails_closed() {
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 2,
+        replication_factor: 1,
+    };
+    let journals: Vec<Journal> = topology
+        .local_partitions()
+        .iter()
+        .map(|p| Journal::in_memory_partition(*p))
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    let err = server
+        .cluster_instance_facts::<InstanceFact>(InstanceFactQuery::ActiveIncidentErrors)
+        .await
+        .expect_err("an unreachable peer must fail the collection");
+    assert_eq!(err.0, 503, "{err:?}");
+    let err = server
+        .local_instance_facts_with(&InstanceFactQuery::ActiveInstances, async {
+            Err((503, "partition 0 lags its leader".to_string()))
+        })
+        .await
+        .expect_err("a lagging owner must fail the listing");
+    assert_eq!(err.0, 503, "{err:?}");
+}
