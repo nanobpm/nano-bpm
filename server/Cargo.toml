@@ -104,7 +104,7 @@ tokio-tungstenite = "0.29"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
-openraft = { version = "0.9.24", features = ["serde", "storage-v2"] }
+openraft = { version = "0.10.2", features = ["serde"] }
 anyhow = "1.0.102"
 
 base64 = "0.22.1"
@@ -252,8 +252,6 @@ strip = false
 # third_party/openraft-0.9.24.patch, verified in CI by
 # scripts/check-vendored-openraft.sh (#2287) — read that patch, not this comment,
 # for what differs.
-[patch.crates-io]
-openraft = { path = "../third_party/openraft-0.9.24" }
 
 [lints.rust]
 # Project policy: warnings are banned. `cargo build`/`check` fail on any rustc

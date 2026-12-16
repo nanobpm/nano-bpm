@@ -23,7 +23,7 @@ nanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }
 # hit openraft's `follower log reversion is not allowed` panic — taking the
 # LEADER's core down too. The feature downgrades that panic to a handled
 # re-sync, so recovering one partition can never cascade into another's death.
-openraft = { version = "0.9.24", features = ["serde", "storage-v2", "loosen-follower-log-revert"] }
+openraft = { version = "0.10.2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "io-util", "fs"] }
