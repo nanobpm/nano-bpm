@@ -529,6 +529,23 @@ struct ArchiveDir {
 struct PartitionSlot {
     writer: Option<nano_server_storage::history_archive::DirArchive>,
     newest: Option<u64>,
+    /// Digest of the last batch made durable here. A retry of exactly that
+    /// batch (the node re-sends it after a downstream target failed) is not
+    /// appended again, so a prolonged target outage cannot fill the disk
+    /// with copies.
+    last_batch: Option<[u8; 32]>,
+}
+
+/// Content digest of one batch's lines (length-prefixed, so line boundaries
+/// are part of the digest).
+fn batch_digest(lines: &[String]) -> [u8; 32] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    for l in lines {
+        h.update((l.len() as u64).to_le_bytes());
+        h.update(l.as_bytes());
+    }
+    h.finalize().into()
 }
 
 /// Why [`ArchiveDir::append`] wrote nothing. Every variant is answered as a
@@ -621,7 +638,11 @@ impl ArchiveDir {
                 "archive writer not open",
             )));
         };
-        writer.append(lines, at)?;
+        let digest = batch_digest(lines);
+        if slot.last_batch != Some(digest) {
+            writer.append(lines, at)?;
+            slot.last_batch = Some(digest);
+        }
         if archived_at.is_some() && slot.newest.is_none_or(|seen| at > seen) {
             // Fail closed: if the watermark cannot be made durable the batch
             // is not acknowledged (the node retries; `at == seen` is allowed).
@@ -1698,10 +1719,9 @@ mod tests {
         );
         assert_eq!(manifest_times(dir.path()), vec![NODE_MS]);
         let before = unix_now_ms();
-        assert_eq!(
-            send(st.clone(), archive_post(None)).await.0,
-            StatusCode::NO_CONTENT
-        );
+        let mut legacy = archive_post(None);
+        *legacy.body_mut() = Body::from("{\"format\":1,\"instanceKey\":13}\n");
+        assert_eq!(send(st.clone(), legacy).await.0, StatusCode::NO_CONTENT);
         let times = manifest_times(dir.path());
         assert_eq!(times.len(), 2);
         assert!(times[1] >= before, "{times:?}");
@@ -1731,7 +1751,10 @@ mod tests {
             Err(AppendError::Superseded { .. })
         ));
         assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10]);
-        ad.append(3, &line, Some(NODE_MS + 10)).unwrap();
+        // A different batch between two equal ones: consecutive identical
+        // batches are retries and kept once.
+        let other = vec![serde_json::json!({"k": 2}).to_string()];
+        ad.append(3, &other, Some(NODE_MS + 10)).unwrap();
         ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
         assert_eq!(
             manifest_times(dir.path()),
@@ -1793,6 +1816,43 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10]);
+    }
+
+    /// #2678: with a durable target next to the directory, repeated target
+    /// failures make the node retry the same batch; the directory keeps one
+    /// copy, the batch is acknowledged only once the target accepts it, and a
+    /// different batch afterwards is still appended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retries_during_a_target_outage_do_not_duplicate_directory_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = Arc::new(RecordingTarget::default());
+        target.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let st = AppState {
+            target: target.clone(),
+            ..readable_state(dir.path())
+        };
+        for i in 0..5u64 {
+            let at = (NODE_MS + i).to_string();
+            assert_eq!(
+                send(st.clone(), archive_post(Some(&at))).await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        assert_eq!(manifest_times(dir.path()).len(), 1);
+        target
+            .fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let at = (NODE_MS + 5).to_string();
+        assert_eq!(
+            send(st.clone(), archive_post(Some(&at))).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(manifest_times(dir.path()).len(), 1);
+        assert_eq!(target.archived.lock().unwrap().len(), 1);
+        let ad = st.archive_dir.clone().unwrap();
+        let other = vec![serde_json::json!({"format": 1, "instanceKey": 99}).to_string()];
+        ad.append(3, &other, Some(NODE_MS + 6)).unwrap();
+        assert_eq!(manifest_times(dir.path()).len(), 2);
     }
 
     /// #2678: an append overlapping one still running on the same partition
