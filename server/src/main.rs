@@ -259,45 +259,6 @@ struct BatchOperationRecord {
     item_index: std::collections::HashMap<u64, usize>,
 }
 
-/// The exporting phase of this physical tenant (#3206), shared between the
-/// REST handlers and the snapshot/compaction loops.
-#[derive(Clone, Default)]
-pub(crate) struct ExportingControl(Arc<std::sync::atomic::AtomicU8>);
-
-impl ExportingControl {
-    const EXPORTING: u8 = 0;
-    const PAUSED: u8 = 1;
-    const SOFT_PAUSED: u8 = 2;
-
-    pub(crate) fn pause(&self, soft: bool) {
-        let phase = if soft {
-            Self::SOFT_PAUSED
-        } else {
-            Self::PAUSED
-        };
-        self.0.store(phase, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    pub(crate) fn resume(&self) {
-        self.0
-            .store(Self::EXPORTING, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    pub(crate) fn status(&self) -> models::ExportingStatusCode {
-        match self.0.load(std::sync::atomic::Ordering::SeqCst) {
-            Self::PAUSED => models::ExportingStatusCode::Paused,
-            Self::SOFT_PAUSED => models::ExportingStatusCode::SoftPaused,
-            _ => models::ExportingStatusCode::Exporting,
-        }
-    }
-
-    /// Whether journal compaction is held back: both pause kinds stop the
-    /// exported position from being committed, so neither compacts.
-    pub(crate) fn compaction_held(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst) != Self::EXPORTING
-    }
-}
-
 /// One item a batch operation acts on, as handed to
 /// [`ServerImpl::drive_process_instance_batch`]: the `item_key` is the entity the
 /// per-item command targets (a process instance, an incident or a job — #1863)
@@ -2679,16 +2640,6 @@ pub struct ServerImpl {
     /// Batch-operations read model (#905). Empty until that slice fills it.
     #[allow(dead_code)]
     batch_operations: BatchOperationStore,
-    /// The physical tenant's exporting phase (`pauseExporting` /
-    /// `resumeExporting`, #3206). Nano's exporter is the read-model
-    /// projection; a pause (hard or soft) holds back journal compaction, the
-    /// effect backup tooling relies on.
-    exporting: ExportingControl,
-    /// API-created global user-task listeners (#3206), keyed by id. Held in
-    /// gateway memory (not journaled): they are served by the
-    /// `/v2/global-task-listeners` CRUD surface.
-    global_task_listeners:
-        Arc<std::sync::Mutex<std::collections::BTreeMap<String, models::GlobalTaskListenerResult>>>,
     /// Serializes this gateway's cluster-variable writes (#1657) so the
     /// authoritative apply and its per-partition fan-out of one write never
     /// interleave with another's. The state itself lives in the engine.
@@ -3375,8 +3326,6 @@ impl ServerImpl {
             peer_pressure: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             placement_swrr: Arc::new(std::sync::Mutex::new(Vec::new())),
             batch_operations: BatchOperationStore::default(),
-            exporting: ExportingControl::default(),
-            global_task_listeners: Arc::default(),
             cluster_variable_writes: Arc::new(tokio::sync::Mutex::new(())),
             secret_store: secrets::store_from_env(),
             resource_deletion_proposal_limit: write_forward_timeout(),
@@ -6151,24 +6100,6 @@ fn peer_transport_failure<R>(
         tracing::warn!(node, job_key, error = %e, "job command forward to peer failed; returning retryable 503");
         unavailable(rejection(ProblemKind::Unavailable, e.to_string()))
     }
-}
-
-/// Why a global task listener definition is invalid (#3206), or `None`.
-fn global_listener_rejection(
-    id: &str,
-    r_type: &str,
-    event_types: &[models::GlobalTaskListenerEventTypeEnum],
-) -> Option<String> {
-    if id.trim().is_empty() {
-        return Some("No id provided".to_string());
-    }
-    if r_type.trim().is_empty() {
-        return Some("No type provided".to_string());
-    }
-    if event_types.is_empty() {
-        return Some("No eventTypes provided".to_string());
-    }
-    None
 }
 
 fn problem(title: &str, status: u16, detail: String) -> models::ProblemDetail {
@@ -15610,6 +15541,14 @@ impl ServerImpl {
                 .store
                 .variable(key)
                 .map(|v| serde_json::to_value(variable_result(&v))),
+            ReadKind::ProcessInstanceElementStatistics => {
+                let rows = self.store.element_instances_of_instance(key);
+                (!rows.is_empty() || self.store.process_instance(key).is_some()).then(|| {
+                    serde_json::to_value(models::ProcessInstanceElementStatisticsQueryResult::new(
+                        element_statistics(&rows),
+                    ))
+                })
+            }
             ReadKind::ElementInstance => self.store.element_instance(key).map(|x| {
                 serde_json::to_value(element_instance_result(
                     &x,
@@ -22069,13 +22008,56 @@ impl ServerImpl {
         &self,
         decision_requirements_key: u64,
     ) -> Result<DecisionHistoryHolders, (u16, String)> {
-        let mut all = DecisionHistoryHolders::new();
-        for key in self
+        let local = self
             .local_decision_requirements_history_keys(decision_requirements_key)
-            .await?
-        {
+            .await?;
+        self.cluster_decision_history_holders(
+            local,
+            DecisionHistoryListing::Requirements(decision_requirements_key),
+        )
+        .await
+    }
+
+    /// The decision evaluations matching `filter` across EVERY node (#3206
+    /// review) for a filtered `DELETE_DECISION_INSTANCE` batch: this node's
+    /// [`Self::local_decision_evaluation_keys`] (live store AND terminal
+    /// archive) unioned with every peer's `ListDecisionEvaluations` answer,
+    /// failing closed exactly like the DRD collection.
+    async fn cluster_decision_evaluation_holders(
+        &self,
+        filter: &models::DecisionInstanceFilter,
+    ) -> Result<DecisionHistoryHolders, (u16, String)> {
+        let local = self.local_decision_evaluation_keys(filter).await?;
+        let wire = serde_json::to_value(filter)
+            .map_err(|e| (500, format!("decision instance filter: {e}")))?;
+        self.cluster_decision_history_holders(local, DecisionHistoryListing::Filter(wire))
+            .await
+    }
+
+    /// The one cluster collection behind both decision-history batches
+    /// (#2478 review, #3206 review): `local` (this node's keys) unioned with
+    /// every peer's answer to `listing`. Any peer that is unreachable, does
+    /// not advertise the listing's feature, or cannot enumerate completely
+    /// fails the whole collection (503) — never a partial batch. Each key
+    /// keeps every node that listed it (`None` = this node), so the batch
+    /// step deletes it on EVERY holder.
+    async fn cluster_decision_history_holders(
+        &self,
+        local: Vec<u64>,
+        listing: DecisionHistoryListing,
+    ) -> Result<DecisionHistoryHolders, (u16, String)> {
+        let mut all = DecisionHistoryHolders::new();
+        for key in local {
             all.entry(key).or_default().insert(None);
         }
+        let feature = match listing {
+            DecisionHistoryListing::Requirements(_) => {
+                nano_falcon_protocol::cluster_join::FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING
+            }
+            DecisionHistoryListing::Filter(_) => {
+                nano_falcon_protocol::cluster_join::FEATURE_REST_PARITY_READS
+            }
+        };
         for node in self.engine.peer_nodes() {
             let link = self.peer_link(node).await.map_err(|(_, m)| {
                 (
@@ -22083,26 +22065,29 @@ impl ServerImpl {
                     format!("decision history collection: peer {node} unreachable: {m}"),
                 )
             })?;
-            if !link.supports(
-                nano_falcon_protocol::cluster_join::FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING,
-            ) {
+            if !link.supports(feature) {
                 return Err((
                     503,
                     format!(
-                        "deleteHistory unavailable: peer {node} cannot list its decision \
-                         history yet (rolling upgrade in progress)"
+                        "decision history deletion unavailable: peer {node} cannot list its \
+                         decision history yet (rolling upgrade in progress)"
                     ),
                 ));
             }
-            let res = link
-                .list_decision_requirements_evaluations(decision_requirements_key)
-                .await
-                .map_err(|e| {
-                    (
-                        503,
-                        format!("decision history collection from peer {node} failed: {e}"),
-                    )
-                })?;
+            let res = match &listing {
+                DecisionHistoryListing::Requirements(key) => {
+                    link.list_decision_requirements_evaluations(*key).await
+                }
+                DecisionHistoryListing::Filter(filter) => {
+                    link.list_decision_evaluations(filter.clone()).await
+                }
+            }
+            .map_err(|e| {
+                (
+                    503,
+                    format!("decision history collection from peer {node} failed: {e}"),
+                )
+            })?;
             if res.status != 200 {
                 return Err((
                     503,
@@ -22129,6 +22114,38 @@ impl ServerImpl {
             }
         }
         Ok(all)
+    }
+
+    /// The decision evaluation keys whose decision instances match `filter`
+    /// in this node's read model, live store AND terminal archive (#3206
+    /// review), sorted — after the owned-partition Raft fence and projection
+    /// barrier, so a lagging owner answers 503 instead of a partial list. An
+    /// unreadable archive fails closed (503).
+    async fn local_decision_evaluation_keys(
+        &self,
+        filter: &models::DecisionInstanceFilter,
+    ) -> Result<Vec<u64>, (u16, String)> {
+        self.raft_fenced_read_model_projection(
+            self.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT),
+        )
+        .await?;
+        let rows = self
+            .store
+            .try_decision_instances_with_archive()
+            .map_err(|e| (503, format!("terminal archive unreadable: {e}")))?;
+        Ok(matching_decision_evaluation_keys(filter, &rows))
+    }
+
+    /// Peer side of `ListDecisionEvaluations` (#3206 review): decodes the
+    /// wire filter (400 when malformed) and answers
+    /// [`Self::local_decision_evaluation_keys`].
+    pub(crate) async fn local_decision_evaluation_keys_json(
+        &self,
+        filter: serde_json::Value,
+    ) -> Result<Vec<u64>, (u16, String)> {
+        let filter: models::DecisionInstanceFilter = serde_json::from_value(filter)
+            .map_err(|e| (400, format!("malformed decision instance filter: {e}")))?;
+        self.local_decision_evaluation_keys(&filter).await
     }
 
     /// The per-item step of a DRD `deleteHistory` batch (#2478 review):
@@ -33527,7 +33544,9 @@ impl ServerImpl {
     /// (#3206): per-element counts over the element instances of every process
     /// instance of the definition that the filter matches. The filter is the
     /// process-instance filter subset, evaluated by the same
-    /// [`ProcessInstanceMatcher`] `searchProcessInstances` uses.
+    /// [`ProcessInstanceMatcher`] `searchProcessInstances` uses, restricted to
+    /// instances still running (`spec/process-definitions.yaml`: a completed
+    /// or terminated instance's elements never stay in the totals).
     async fn get_process_definition_statistics_impl(
         &self,
         path_params: &models::GetProcessDefinitionStatisticsPathParams,
@@ -33559,7 +33578,7 @@ impl ServerImpl {
             .filter(|inst| {
                 matcher.matches(
                     inst,
-                    ProcessInstanceStatePolicy::HonourFilter,
+                    ProcessInstanceStatePolicy::RunningHonourFilter,
                     BatchHierarchyPolicy::HonourFilters,
                 )
             })
@@ -33590,10 +33609,46 @@ impl ServerImpl {
                 format!("Process instance key '{raw}' is not a valid key."),
             )));
         };
-        let rows = self.store.element_instances_of_instance(key);
-        Ok(Resp::Status200_TheProcessInstanceStatisticsResult(
-            models::ProcessInstanceElementStatisticsQueryResult::new(element_statistics(&rows)),
-        ))
+        let Some(owner) = self.read_route(key) else {
+            let rows = self.store.element_instances_of_instance(key);
+            return Ok(Resp::Status200_TheProcessInstanceStatisticsResult(
+                models::ProcessInstanceElementStatisticsQueryResult::new(element_statistics(&rows)),
+            ));
+        };
+        // A remote partition's element instances live only in its owner's
+        // read model (#3206 review): ask the owner, and surface its failure
+        // instead of presenting it as an instance with no elements.
+        let fail = |detail: String| {
+            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                "Process instance statistics unavailable",
+                500,
+                detail,
+            ))
+        };
+        let link = match self.peer_link(owner).await {
+            Ok(link) => link,
+            Err((_, m)) => return Ok(fail(format!("owner node {owner} unreachable: {m}"))),
+        };
+        if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_REST_PARITY_READS) {
+            return Ok(fail(format!(
+                "owner node {owner} cannot answer process instance statistics yet \
+                 (rolling upgrade in progress)"
+            )));
+        }
+        let (status, body) = match link
+            .get_by_key(
+                crate::falcon::ReadKind::ProcessInstanceElementStatistics,
+                key,
+            )
+            .await
+        {
+            Ok(r) => (r.status, r.body),
+            Err(e) => return Ok(fail(format!("owner node {owner} read failed: {e}"))),
+        };
+        Ok(match instance_statistics_from_owner(owner, status, body) {
+            Ok(result) => Resp::Status200_TheProcessInstanceStatisticsResult(result),
+            Err(detail) => fail(detail),
+        })
     }
 
     /// `POST /v2/process-definitions/statistics/process-instances` (#3206):
@@ -33914,77 +33969,6 @@ impl ServerImpl {
         )
     }
 
-    /// `GET /v2/system/usage-metrics` (#3206): root process instances created,
-    /// decision instances evaluated and distinct assignees of user tasks
-    /// created within `[startTime, endTime]` (both ends inclusive, `spec/system.yaml`). Nano is single-tenant, so the
-    /// only (and therefore active) tenant is the default one.
-    async fn get_usage_metrics_impl(
-        &self,
-        query_params: &models::GetUsageMetricsQueryParams,
-    ) -> Result<apis::system::GetUsageMetricsResponse, ()> {
-        use apis::system::GetUsageMetricsResponse as Resp;
-        let start = query_params.start_time.timestamp_millis();
-        let end = query_params.end_time.timestamp_millis();
-        if start > end {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                "The startTime must not be after the endTime.".to_string(),
-            )));
-        }
-        let tenant = nanobpmn_engine_core::DEFAULT_TENANT;
-        let in_window = |ms: u64| i64::try_from(ms).is_ok_and(|ms| ms >= start && ms <= end);
-        let other_tenant = query_params
-            .tenant_id
-            .as_deref()
-            .is_some_and(|t| t != tenant);
-        let (process_instances, decision_instances, assignees) = if other_tenant {
-            (0, 0, 0)
-        } else {
-            let process_instances = self
-                .store
-                .process_instances()
-                .iter()
-                .filter(|i| i.parent_process_instance_key.is_none() && in_window(i.start_date_ms))
-                .count() as i64;
-            let decision_instances = self
-                .store
-                .decision_instances()
-                .iter()
-                .filter(|d| in_window(d.evaluation_date_ms))
-                .count() as i64;
-            let assignees = self
-                .store
-                .user_tasks()
-                .into_iter()
-                .filter(|t| in_window(t.created_at_ms))
-                .filter_map(|t| t.assignee)
-                .collect::<std::collections::BTreeSet<String>>()
-                .len() as i64;
-            (process_instances, decision_instances, assignees)
-        };
-        let active = process_instances + decision_instances + assignees > 0;
-        let mut tenants = std::collections::HashMap::new();
-        if query_params.with_tenants.unwrap_or(false) && active {
-            tenants.insert(
-                tenant.to_string(),
-                models::UsageMetricsResponseItem {
-                    process_instances,
-                    decision_instances,
-                    assignees,
-                },
-            );
-        }
-        Ok(Resp::Status200_TheUsageMetricsSearchResult(
-            models::UsageMetricsResponse {
-                process_instances,
-                decision_instances,
-                assignees,
-                active_tenants: i64::from(active),
-                tenants,
-            },
-        ))
-    }
-
     /// `GET /v2/process-instances/{key}/call-hierarchy` (#3206): the chain of
     /// process instances from the root down to (and including) the requested
     /// one, following `parentProcessInstanceKey`.
@@ -34000,41 +33984,57 @@ impl ServerImpl {
                 format!("Process instance key '{raw}' is not a valid key."),
             )));
         };
-        let Some(first) = self.store.process_instance(key) else {
-            return Ok(Resp::Status404_TheProcessInstanceIsNotFound(rejection(
-                ProblemKind::NotFound,
-                format!("Process instance with key '{key}' not found."),
-            )));
+        let fail = |detail: String| {
+            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                "Call hierarchy unavailable",
+                500,
+                detail,
+            ))
+        };
+        // Each hop resolves through its key's owner (#3206 review): a call
+        // activity's parent can live on another partition, so a local-only
+        // walk would 404 or truncate the chain on a cluster.
+        let first = match self.call_hierarchy_node(key).await {
+            Ok(Some(node)) => node,
+            Ok(None) => {
+                return Ok(Resp::Status404_TheProcessInstanceIsNotFound(rejection(
+                    ProblemKind::NotFound,
+                    format!("Process instance with key '{key}' not found."),
+                )));
+            }
+            Err(detail) => return Ok(fail(detail)),
         };
         let mut chain = vec![first];
         // Bounded walk (a corrupt parent cycle cannot loop forever).
-        while chain.len() < 1024 {
-            let Some(parent) = chain
-                .last()
-                .and_then(|i| i.parent_process_instance_key)
-                .and_then(|p| self.store.process_instance(p))
-            else {
+        while chain.len() < CALL_HIERARCHY_MAX_DEPTH {
+            let Some(parent_key) = chain.last().and_then(|n| n.parent) else {
                 break;
             };
-            if chain.iter().any(|i| i.key == parent.key) {
+            if chain.iter().any(|n| n.key == parent_key) {
                 break;
             }
-            chain.push(parent);
+            match self.call_hierarchy_node(parent_key).await {
+                Ok(Some(parent)) => chain.push(parent),
+                // A parent whose history is gone ends the chain at the
+                // oldest ancestor still known.
+                Ok(None) => break,
+                Err(detail) => return Ok(fail(detail)),
+            }
         }
         let entries = chain
             .into_iter()
             .rev()
-            .map(|inst| {
-                let name = inst
+            .map(|node| {
+                let name = node
                     .process_definition_key
                     .parse::<u64>()
                     .ok()
                     .and_then(|k| self.store.process_definition_by_key(k))
                     .and_then(|d| d.name)
-                    .unwrap_or_else(|| inst.process_definition_id.clone());
+                    .unwrap_or_else(|| node.process_definition_id.clone());
                 models::ProcessInstanceCallHierarchyEntry::new(
-                    models::ProcessInstanceKey(inst.key.to_string()),
-                    models::ProcessDefinitionKey(inst.process_definition_key.clone()),
+                    models::ProcessInstanceKey(node.key.to_string()),
+                    models::ProcessDefinitionKey(node.process_definition_key),
                     name,
                 )
             })
@@ -34044,147 +34044,42 @@ impl ServerImpl {
         ))
     }
 
+    /// One call-hierarchy hop (#3206 review): `key`'s instance from this
+    /// node's read model, or from its owner's ([`Self::read_route`]) over the
+    /// existing `GetByKey { ProcessInstance }` read. `Ok(None)` = unknown
+    /// instance; `Err` = the owner could not answer (never shown as absent).
+    /// Definitions are replicated to every node, so the gateway resolves the
+    /// definition name itself.
+    async fn call_hierarchy_node(&self, key: u64) -> Result<Option<CallHierarchyNode>, String> {
+        let Some(owner) = self.read_route(key) else {
+            return Ok(self
+                .store
+                .process_instance(key)
+                .map(|inst| CallHierarchyNode {
+                    key: inst.key,
+                    parent: inst.parent_process_instance_key,
+                    process_definition_key: inst.process_definition_key,
+                    process_definition_id: inst.process_definition_id,
+                }));
+        };
+        let (status, body) = self
+            .forward_get(owner, crate::falcon::ReadKind::ProcessInstance, key)
+            .await;
+        call_hierarchy_node_from_owner(owner, status, body)
+    }
+
     /// `GET /v2/exporting` (#3206): the physical tenant's exporting phase.
+    /// Nano does not serve `pauseExporting` / `resumeExporting` (501, #3206
+    /// follow-up), so its exporter — the read-model projection — never
+    /// pauses and the phase is always `EXPORTING`.
     async fn get_exporting_status_impl(
         &self,
     ) -> Result<apis::exporting::GetExportingStatusResponse, ()> {
         Ok(
             apis::exporting::GetExportingStatusResponse::Status200_TheCurrentExportingStatusOfThePhysicalTenant(
-                models::ExportingStatusResponse::new(self.exporting.status()),
+                models::ExportingStatusResponse::new(models::ExportingStatusCode::Exporting),
             ),
         )
-    }
-
-    /// `POST /v2/exporting/pause` (#3206): hard- or (`soft=true`) soft-pause
-    /// exporting, which holds back journal compaction until resumed.
-    async fn pause_exporting_impl(
-        &self,
-        query_params: &models::PauseExportingQueryParams,
-    ) -> Result<apis::exporting::PauseExportingResponse, ()> {
-        self.exporting.pause(query_params.soft.unwrap_or(false));
-        Ok(apis::exporting::PauseExportingResponse::Status204_ExportingWasSuccessfullyPaused)
-    }
-
-    /// `POST /v2/global-task-listeners` (#3206): register an API-sourced
-    /// global user-task listener. A duplicate id is a 409.
-    async fn create_global_task_listener_impl(
-        &self,
-        body: &models::CreateGlobalTaskListenerRequest,
-    ) -> Result<apis::global_listener::CreateGlobalTaskListenerResponse, ()> {
-        use apis::global_listener::CreateGlobalTaskListenerResponse as Resp;
-        let r_type = body.r_type.clone().unwrap_or_default();
-        let event_types = body.event_types.clone().unwrap_or_default();
-        if let Some(detail) = global_listener_rejection(&body.id, &r_type, &event_types) {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                detail,
-            )));
-        }
-        let listener = models::GlobalTaskListenerResult {
-            r_type: Some(r_type),
-            retries: Some(body.retries.unwrap_or(3)),
-            after_non_global: Some(body.after_non_global.unwrap_or(false)),
-            priority: Some(body.priority.unwrap_or(50)),
-            event_types: Some(event_types),
-            id: body.id.clone(),
-            source: models::GlobalListenerSourceEnum::Api,
-        };
-        let mut map = self
-            .global_task_listeners
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if map.contains_key(&body.id) {
-            return Ok(Resp::Status409_AGlobalListenerWithThisIdAlreadyExists(
-                rejection(
-                    ProblemKind::AlreadyExists,
-                    format!("A global listener with id '{}' already exists", body.id),
-                ),
-            ));
-        }
-        map.insert(body.id.clone(), listener.clone());
-        Ok(Resp::Status201_TheGlobalUserTaskListenerWasCreatedSuccessfully(listener))
-    }
-
-    /// `PUT /v2/global-task-listeners/{id}` (#3206).
-    async fn update_global_task_listener_impl(
-        &self,
-        path_params: &models::UpdateGlobalTaskListenerPathParams,
-        body: &models::UpdateGlobalTaskListenerRequest,
-    ) -> Result<apis::global_listener::UpdateGlobalTaskListenerResponse, ()> {
-        use apis::global_listener::UpdateGlobalTaskListenerResponse as Resp;
-        if let Some(detail) =
-            global_listener_rejection(&path_params.id, &body.r_type, &body.event_types)
-        {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                detail,
-            )));
-        }
-        let mut map = self
-            .global_task_listeners
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(existing) = map.get_mut(&path_params.id) else {
-            return Ok(Resp::Status404_TheGlobalUserTaskListenerWasNotFound(
-                rejection(
-                    ProblemKind::NotFound,
-                    format!("Global listener with id '{}' not found", path_params.id),
-                ),
-            ));
-        };
-        existing.r_type = Some(body.r_type.clone());
-        existing.retries = Some(body.retries.unwrap_or(3));
-        existing.after_non_global = Some(body.after_non_global.unwrap_or(false));
-        existing.priority = Some(body.priority.unwrap_or(50));
-        existing.event_types = Some(body.event_types.clone());
-        Ok(Resp::Status200_TheGlobalListenerWasUpdatedSuccessfully(
-            existing.clone(),
-        ))
-    }
-
-    /// `GET /v2/global-task-listeners/{id}` (#3206).
-    async fn get_global_task_listener_impl(
-        &self,
-        path_params: &models::GetGlobalTaskListenerPathParams,
-    ) -> Result<apis::global_listener::GetGlobalTaskListenerResponse, ()> {
-        use apis::global_listener::GetGlobalTaskListenerResponse as Resp;
-        let map = self
-            .global_task_listeners
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Ok(match map.get(&path_params.id) {
-            Some(l) => Resp::Status200_TheGlobalUserTaskListenerIsSuccessfullyReturned(l.clone()),
-            None => Resp::Status404_TheGlobalUserTaskListenerWithTheGivenIdWasNotFound(rejection(
-                ProblemKind::NotFound,
-                format!("Global listener with id '{}' not found", path_params.id),
-            )),
-        })
-    }
-
-    /// `DELETE /v2/global-task-listeners/{id}` (#3206).
-    async fn delete_global_task_listener_impl(
-        &self,
-        path_params: &models::DeleteGlobalTaskListenerPathParams,
-    ) -> Result<apis::global_listener::DeleteGlobalTaskListenerResponse, ()> {
-        use apis::global_listener::DeleteGlobalTaskListenerResponse as Resp;
-        let removed = self
-            .global_task_listeners
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&path_params.id);
-        Ok(match removed {
-            Some(_) => Resp::Status204_TheGlobalListenerWasDeletedSuccessfully,
-            None => Resp::Status404_TheGlobalUserTaskListenerWasNotFound(rejection(
-                ProblemKind::NotFound,
-                format!("Global listener with id '{}' not found", path_params.id),
-            )),
-        })
-    }
-
-    /// `POST /v2/exporting/resume` (#3206).
-    async fn resume_exporting_impl(&self) -> Result<apis::exporting::ResumeExportingResponse, ()> {
-        self.exporting.resume();
-        Ok(apis::exporting::ResumeExportingResponse::Status204_ExportingWasSuccessfullyResumed)
     }
 
     /// `POST /v2/clock/reset` (#3206): reset the engine clock to system time.
@@ -34279,40 +34174,43 @@ impl ServerImpl {
     /// `POST /v2/decision-instances/deletion` (#3206) — mint a
     /// `DELETE_DECISION_INSTANCE` batch over every decision evaluation with a
     /// decision instance matching the filter (the `searchDecisionInstances`
-    /// predicate, [`decision_instance_matches`]) and delete each evaluation's
-    /// history through [`Self::delete_decision_instance_core`], the step behind
-    /// `DELETE /v2/decision-instances/{key}`.
+    /// predicate, [`decision_instance_matches`]) on EVERY node, live store
+    /// and terminal archive ([`Self::cluster_decision_evaluation_holders`]),
+    /// and delete each evaluation on every holder through
+    /// [`Self::delete_decision_history_item`], the DRD `deleteHistory` step.
     async fn delete_decision_instances_batch_operation_impl(
         &self,
         body: &models::DecisionInstanceDeletionBatchOperationRequest,
     ) -> Result<apis::decision_instance::DeleteDecisionInstancesBatchOperationResponse, ()> {
         use apis::decision_instance::DeleteDecisionInstancesBatchOperationResponse as Resp;
         let op_type = models::BatchOperationTypeEnum::DeleteDecisionInstance;
-        let evaluations: std::collections::BTreeSet<u64> = self
-            .store
-            .decision_instances()
-            .iter()
-            .filter(|row| decision_instance_matches(&body.filter, row))
-            .map(|row| row.decision_evaluation_key)
-            .collect();
-        let items = evaluations
-            .into_iter()
-            .map(|key| BatchItem {
-                item_key: key,
-                process_instance_key: None,
-            })
-            .collect();
+        // Every node's evaluations, live AND archived (#3206 review):
+        // evaluations run on any node and retention prunes ended instances
+        // into the archive, so a local live-store scan would silently miss
+        // history the batch claims to delete.
+        let holders = match self.cluster_decision_evaluation_holders(&body.filter).await {
+            Ok(holders) => std::sync::Arc::new(holders),
+            Err((status, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                        "Decision history unavailable",
+                        status,
+                        detail,
+                    )),
+                );
+            }
+        };
+        let items = decision_history_batch_items(&holders);
         let operation_reference = body.operation_reference;
-        let key = self.drive_process_instance_batch(
-            op_type,
-            items,
-            move |server, evaluation| async move {
+        let key = self.drive_process_instance_batch(op_type, items, move |server, evaluation| {
+            let owners = holders.get(&evaluation).cloned().unwrap_or_default();
+            async move {
                 server
-                    .delete_decision_instance_core(evaluation, operation_reference)
+                    .delete_decision_history_item(evaluation, &owners, operation_reference)
                     .await
                     .map_err(|(_, detail)| detail)
-            },
-        );
+            }
+        });
         Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
             models::BatchOperationCreatedResult::new(key.to_string(), op_type),
         ))
@@ -40106,7 +40004,6 @@ async fn main() {
                 && let Some(handle) = server.engine.all().first().cloned()
             {
                 let store = server.store.clone();
-                let exporting = server.exporting.clone();
                 let health = snapshot_health::global();
                 health.start(std::time::Instant::now());
                 tokio::spawn(async move {
@@ -40169,12 +40066,7 @@ async fn main() {
                         // projected: bound compaction by the exporter watermark
                         // as well as the snapshot.
                         let watermark = covered.min(store.exported_position() as u64);
-                        // A paused exporter (#3206) holds compaction back.
-                        let removed = if exporting.compaction_held() {
-                            0
-                        } else {
-                            seglog::compact(&shared, watermark)
-                        };
+                        let removed = seglog::compact(&shared, watermark);
                         if removed > 0 {
                             tracing::debug!(
                                 "journal compaction removed {removed} sealed segment(s) (watermark {watermark})"
@@ -40220,7 +40112,6 @@ async fn main() {
                 let handles: Vec<DeepthiHandle> = server.engine.all().to_vec();
                 let store = server.store.clone();
                 let lean = varstore.is_some();
-                let exporting = server.exporting.clone();
                 let varstore = varstore.clone();
                 let health = snapshot_health::global();
                 health.start(std::time::Instant::now());
@@ -40405,12 +40296,7 @@ async fn main() {
                             .zip(var_position.iter())
                             .map(|(e, v)| (*e).min(*v))
                             .collect();
-                        // A paused exporter (#3206) holds compaction back.
-                        let removed = if exporting.compaction_held() {
-                            0
-                        } else {
-                            seglog::compact_multi(&shared, &covered, &gate)
-                        };
+                        let removed = seglog::compact_multi(&shared, &covered, &gate);
                         if removed > 0 {
                             tracing::debug!(
                                 "multi-partition journal compaction removed {removed} sealed segment(s) (exported {exported:?})"
@@ -43828,8 +43714,103 @@ mod audit_log_tests;
 #[path = "rest_parity_3206_tests.rs"]
 mod rest_parity_3206_tests;
 
+/// Upper bound on a call-hierarchy walk (#3206): a corrupt parent cycle
+/// cannot loop forever.
+const CALL_HIERARCHY_MAX_DEPTH: usize = 1024;
+
+/// One process instance of a call hierarchy (#3206 review), resolved locally
+/// or from its owner.
+#[derive(Debug, PartialEq)]
+struct CallHierarchyNode {
+    key: u64,
+    parent: Option<u64>,
+    process_definition_key: String,
+    process_definition_id: String,
+}
+
+/// Maps an owner's `GetByKey { ProcessInstance }` answer to a call-hierarchy
+/// hop (#3206 review): 200 decodes the instance, 404 is an unknown instance,
+/// anything else (or a malformed body) is an error — never an absent parent.
+fn call_hierarchy_node_from_owner(
+    owner: u32,
+    status: u16,
+    body: Option<serde_json::Value>,
+) -> Result<Option<CallHierarchyNode>, String> {
+    match (status, body) {
+        (200, Some(b)) => {
+            let inst: models::ProcessInstanceResult = serde_json::from_value(b)
+                .map_err(|e| format!("owner node {owner} returned a malformed instance: {e}"))?;
+            let key = inst
+                .process_instance_key
+                .0
+                .parse::<u64>()
+                .map_err(|e| format!("owner node {owner} returned a malformed key: {e}"))?;
+            let parent = match inst.parent_process_instance_key {
+                types::Nullable::Present(k) => Some(k.0.parse::<u64>().map_err(|e| {
+                    format!("owner node {owner} returned a malformed parent key: {e}")
+                })?),
+                types::Nullable::Null => None,
+            };
+            Ok(Some(CallHierarchyNode {
+                key,
+                parent,
+                process_definition_key: inst.process_definition_key.0,
+                process_definition_id: inst.process_definition_id,
+            }))
+        }
+        (404, _) => Ok(None),
+        (status, _) => Err(format!(
+            "owner node {owner} answered {status} for a process instance read"
+        )),
+    }
+}
+
+/// Maps an owner's `GetByKey { ProcessInstanceElementStatistics }` answer
+/// (#3206 review): 200 decodes the statistics, 404 is an instance the owner
+/// does not know (empty statistics, as for an unknown local key), anything
+/// else (or a malformed body) is an error — never an empty answer.
+fn instance_statistics_from_owner(
+    owner: u32,
+    status: u16,
+    body: Option<serde_json::Value>,
+) -> Result<models::ProcessInstanceElementStatisticsQueryResult, String> {
+    match (status, body) {
+        (200, Some(b)) => serde_json::from_value(b)
+            .map_err(|e| format!("owner node {owner} returned malformed statistics: {e}")),
+        (404, _) => Ok(models::ProcessInstanceElementStatisticsQueryResult::new(
+            Vec::new(),
+        )),
+        (status, _) => Err(format!(
+            "owner node {owner} answered {status} for process instance statistics"
+        )),
+    }
+}
+
+/// What a cluster decision-history collection lists on each peer: a DRD's
+/// evaluations (`deleteHistory`, #2478) or those matching a REST
+/// `DecisionInstanceFilter` as JSON (`DELETE_DECISION_INSTANCE`, #3206).
+enum DecisionHistoryListing {
+    Requirements(u64),
+    Filter(serde_json::Value),
+}
+
+/// The sorted, de-duplicated evaluation keys of `rows` with a decision
+/// instance matching `filter` (#3206 review) — the single predicate both the
+/// gateway's local listing and a peer's `ListDecisionEvaluations` answer use.
+fn matching_decision_evaluation_keys(
+    filter: &models::DecisionInstanceFilter,
+    rows: &[readstore::DecisionInstanceRow],
+) -> Vec<u64> {
+    let keys: std::collections::BTreeSet<u64> = rows
+        .iter()
+        .filter(|row| decision_instance_matches(filter, row))
+        .map(|row| row.decision_evaluation_key)
+        .collect();
+    keys.into_iter().collect()
+}
+
 /// Evaluation key -> every node that listed it (`None` = this node) for a DRD
-/// `deleteHistory` (#2478 review).
+/// `deleteHistory` (#2478 review) or a filtered decision-deletion batch.
 type DecisionHistoryHolders =
     std::collections::BTreeMap<u64, std::collections::BTreeSet<Option<u32>>>;
 

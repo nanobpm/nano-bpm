@@ -7274,6 +7274,51 @@ impl ReadStore {
         Ok(live)
     }
 
+    /// Archive-aware [`Self::decision_instances`] (#3206 review): every live
+    /// decision-instance row plus every row retained in the terminal archive
+    /// for an (instance, evaluation) the live store no longer holds, so a
+    /// filtered `DELETE_DECISION_INSTANCE` batch also covers evaluations whose
+    /// owning instance retention pruned. Archived rows already queued for
+    /// retraction are deleted history and excluded. An unreadable archive is
+    /// an error, never a partial answer.
+    pub fn try_decision_instances_with_archive(
+        &self,
+    ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
+        let mut live = self.decision_instances();
+        let Some(archive) = self.archive_path.as_deref() else {
+            return Ok(live);
+        };
+        if !archive_present(archive)? {
+            return Ok(live);
+        }
+        let pending = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            PendingRetractions::load(&conn)?
+        };
+        let live_pairs: std::collections::HashSet<(Key, Key)> = live
+            .iter()
+            .map(|r| (r.instance_key, r.decision_evaluation_key))
+            .collect();
+        let conn =
+            Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let sql = format!("SELECT {DECISION_INSTANCE_COLS} FROM decision_instances");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], map_decision_instance)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        live.extend(rows.into_iter().filter(|r| {
+            !live_pairs.contains(&(r.instance_key, r.decision_evaluation_key))
+                && !archived_row_pending(
+                    &pending,
+                    r.instance_key,
+                    r.decision_evaluation_key,
+                    r.element_instance_key,
+                    r.root_decision_key,
+                )
+        }));
+        Ok(live)
+    }
+
     /// Archive-aware [`Self::decision_evaluation_keys_by_requirements`]
     /// (#2478 review): the union of the live store and the terminal archive,
     /// so a DRD `deleteHistory` also covers evaluations whose owning instance
@@ -20900,6 +20945,16 @@ mod decision_deletion_tests {
             let rows = store.try_decision_instances_by_evaluation_key(100).unwrap();
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].instance_key, 5);
+            // #3206 review: the filtered decision-deletion batch enumerates
+            // live AND archived rows, without duplicating a live one.
+            let mut all: Vec<(u64, u64)> = store
+                .try_decision_instances_with_archive()
+                .unwrap()
+                .iter()
+                .map(|r| (r.decision_evaluation_key, r.instance_key))
+                .collect();
+            all.sort_unstable();
+            assert_eq!(all, vec![(100, 5), (100, 5), (200, 6)]);
 
             store
                 .export(&[&Event::DecisionInstanceDeleted {
@@ -20918,6 +20973,14 @@ mod decision_deletion_tests {
                     .try_decision_evaluation_keys_by_requirements(77)
                     .unwrap(),
                 vec![200]
+            );
+            assert!(
+                store
+                    .try_decision_instances_with_archive()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r.decision_evaluation_key != 100),
+                "a deleted archived evaluation must not be re-enumerated"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -20942,6 +21005,7 @@ mod decision_deletion_tests {
             let mut store = ReadStore::open(Some(&path)).unwrap();
             store.archive_path = Some(bad);
             assert!(store.try_decision_instances_by_evaluation_key(100).is_err());
+            assert!(store.try_decision_instances_with_archive().is_err());
             assert!(
                 store
                     .try_decision_evaluation_keys_by_requirements(77)

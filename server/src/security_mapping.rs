@@ -345,7 +345,9 @@ pub fn rest(method: &Method, path: &str) -> Option<(Action, Resource)> {
 fn read_kind_resource(kind: ReadKind) -> ResourceType {
     use ResourceType as R;
     match kind {
-        ReadKind::ProcessInstance | ReadKind::ProcessInstanceHistory => R::ProcessInstance,
+        ReadKind::ProcessInstance
+        | ReadKind::ProcessInstanceHistory
+        | ReadKind::ProcessInstanceElementStatistics => R::ProcessInstance,
         ReadKind::Incident => R::Incident,
         ReadKind::UserTask => R::UserTask,
         ReadKind::Variable => R::Variable,
@@ -371,7 +373,9 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         F::AwaitInstance { .. } | F::ListDefinitionInstances { .. } => {
             (Action::Read, R::ProcessInstance)
         }
-        F::ListDecisionRequirementsEvaluations { .. } => (Action::Read, R::Decision),
+        F::ListDecisionRequirementsEvaluations { .. } | F::ListDecisionEvaluations { .. } => {
+            (Action::Read, R::Decision)
+        }
         F::GetByKey { kind, .. } => (Action::Read, read_kind_resource(*kind)),
         F::Heartbeat => (Action::Read, R::System),
         F::Deploy { .. } => (Action::Create, R::Deployment),
@@ -969,6 +973,10 @@ mod tests {
             (ReadKind::ProcessInstance, ResourceType::ProcessInstance),
             (
                 ReadKind::ProcessInstanceHistory,
+                ResourceType::ProcessInstance,
+            ),
+            (
+                ReadKind::ProcessInstanceElementStatistics,
                 ResourceType::ProcessInstance,
             ),
             (ReadKind::Incident, ResourceType::Incident),

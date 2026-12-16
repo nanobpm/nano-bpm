@@ -532,7 +532,6 @@ CreateClusterVariableRequest.kind
 CreateClusterVariableRequest.metadata
 CreateClusterVariableRequest.name
 CreateClusterVariableRequest.value
-CreateGlobalTaskListenerRequest.id
 CursorBackwardPagination.before
 CursorBackwardPagination.limit
 CursorForwardPagination.after
@@ -695,11 +694,6 @@ ExpressionEvaluationRequest.expression
 ExpressionEvaluationRequest.scopeKey
 ExpressionEvaluationRequest.tenantId
 ExpressionEvaluationRequest.variables
-GlobalListenerBase.afterNonGlobal
-GlobalListenerBase.priority
-GlobalListenerBase.retries
-GlobalListenerBase.type
-GlobalTaskListenerBase.eventTypes
 IncidentFilter.creationTime
 IncidentFilter.elementId
 IncidentFilter.elementInstanceKey

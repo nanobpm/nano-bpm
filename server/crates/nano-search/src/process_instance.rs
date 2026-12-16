@@ -560,6 +560,12 @@ pub enum ProcessInstanceStatePolicy {
     /// caller's `state` predicate — which is still honoured, so a
     /// `state = COMPLETED` filter never broadens to TERMINATED instances.
     EndedOnly,
+    /// Process-definition element statistics (#3206): only instances still
+    /// running (not COMPLETED or TERMINATED) count, enforced on top of the
+    /// caller's `state` predicate, which is still honoured so it can only
+    /// narrow. A completed instance's historical elements never stay in the
+    /// totals.
+    RunningHonourFilter,
 }
 
 /// One AND-group of a process-instance filter (the top-level fields, or one
@@ -684,6 +690,10 @@ impl ProcessInstanceMatcher {
                 matches!(inst.state, ProcessInstanceState::Active)
             }
             ProcessInstanceStatePolicy::EndedOnly => matches!(
+                inst.state,
+                ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+            ),
+            ProcessInstanceStatePolicy::RunningHonourFilter => !matches!(
                 inst.state,
                 ProcessInstanceState::Completed | ProcessInstanceState::Terminated
             ),
@@ -812,6 +822,7 @@ pub fn match_process_instance_group(
         ProcessInstanceStatePolicy::HonourFilter
         | ProcessInstanceStatePolicy::EndedOnly
         | ProcessInstanceStatePolicy::SuspendedOnly
+        | ProcessInstanceStatePolicy::RunningHonourFilter
         | ProcessInstanceStatePolicy::ActiveHonourFilter => query::match_process_instance_state(
             &f.state,
             &process_instance_state_enum(inst.state).to_string(),
@@ -1205,6 +1216,49 @@ mod rows_page_tests {
             ),
             Vec::<Key>::new()
         );
+    }
+
+    /// #3206 review: definition statistics count only running instances —
+    /// a COMPLETED or TERMINATED instance never contributes, with or without
+    /// a `state` predicate — while the predicate still narrows.
+    #[test]
+    fn running_policy_excludes_ended_instances_and_honours_the_predicate() {
+        use models::ProcessInstanceStateEnum as S;
+
+        use crate::process_instance::{
+            BatchHierarchyPolicy, ProcessInstanceMatcher, ProcessInstanceStatePolicy,
+        };
+        let store = store_with(1..=4);
+        store
+            .export(&[
+                &Event::ProcessInstanceCompleted { instance_key: 2 },
+                &Event::ProcessInstanceTerminated { instance_key: 3 },
+                &Event::ProcessInstanceSuspended {
+                    instance_key: 4,
+                    at: 1_700_000_000_000,
+                },
+            ])
+            .unwrap();
+        let hits = |f: &models::ProcessInstanceFilter| {
+            let m = ProcessInstanceMatcher::new(f, &store);
+            let mut keys: Vec<Key> = store
+                .process_instances()
+                .into_iter()
+                .filter(|i| {
+                    m.matches(
+                        i,
+                        ProcessInstanceStatePolicy::RunningHonourFilter,
+                        BatchHierarchyPolicy::HonourFilters,
+                    )
+                })
+                .map(|i| i.key)
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        assert_eq!(hits(&models::ProcessInstanceFilter::new()), vec![1, 4]);
+        assert_eq!(hits(&filter(Some(S::Completed), None)), Vec::<Key>::new());
+        assert_eq!(hits(&filter(Some(S::Suspended), None)), vec![4]);
     }
 
     /// The definition dimensions (#2874): key, id and version, alone and
