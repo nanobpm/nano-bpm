@@ -108,6 +108,15 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             parent_element_instance_key,
             ..
         } => {
+            // #3278: a ROOT instance is billable usage (Zeebe's RPI); a
+            // call-activity child is part of its root's usage.
+            if parent_process_instance_key.is_none() {
+                state.usage.record(
+                    *created_at,
+                    crate::cluster_vars::DEFAULT_TENANT,
+                    crate::state::usage::UsageRecord::ProcessInstance,
+                );
+            }
             *state
                 .inflight_by_process
                 .entry(process_id.clone())

@@ -50,6 +50,7 @@ pub(super) fn apply_user_task(state: &mut State, event: &Event) {
             form_key,
             external_form_reference,
         } => {
+            record_assignee(state, *created_at, assignee.as_deref());
             state.put_user_task(UserTask {
                 key: *user_task_key,
                 instance_key: *instance_key,
@@ -73,8 +74,10 @@ pub(super) fn apply_user_task(state: &mut State, event: &Event) {
         Event::UserTaskAssigned {
             user_task_key,
             assignee,
+            assigned_at,
             ..
         } => {
+            record_assignee(state, *assigned_at, assignee.as_deref());
             if let Some(task) = state.user_tasks.get_mut(user_task_key) {
                 task.assignee = assignee.clone();
             }
@@ -147,5 +150,16 @@ pub(super) fn apply_user_task(state: &mut State, event: &Event) {
 fn stamp_terminal_at(task: &mut UserTask, at: u64) {
     if task.terminal_at.is_none() && at != 0 {
         task.terminal_at = Some(at);
+    }
+}
+
+/// #3278: an assignment is a task-user (TU) sighting in the usage ledger.
+fn record_assignee(state: &mut State, at: u64, assignee: Option<&str>) {
+    if let Some(user) = assignee.filter(|a| !a.is_empty()) {
+        state.usage.record(
+            at,
+            crate::cluster_vars::DEFAULT_TENANT,
+            crate::state::usage::UsageRecord::Assignee(user.to_string()),
+        );
     }
 }

@@ -11,8 +11,10 @@ mod kani_model;
 mod kani_proofs;
 pub(crate) mod start_dispatch_dedup;
 pub(crate) mod types;
+pub mod usage;
 
 pub use apply::{apply, apply_reporting};
 #[cfg(test)]
 pub(crate) use types::activation_order;
 pub use types::*;
+pub use usage::{UsageBucket, UsageLedger, UsageRecord, UsageTotals, USAGE_BUCKET_MS};

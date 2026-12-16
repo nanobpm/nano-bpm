@@ -274,6 +274,7 @@ impl Engine {
                     user_task_key,
                     instance_key,
                     assignee,
+                    assigned_at: self.now,
                 });
             }
             crate::model::TaskListenerEventType::Updating => {
@@ -308,6 +309,7 @@ impl Engine {
                         user_task_key,
                         instance_key,
                         assignee,
+                        assigned_at: self.now,
                     });
                 }
             }
@@ -325,6 +327,7 @@ impl Engine {
                         user_task_key,
                         instance_key,
                         assignee,
+                        assigned_at: self.now,
                     });
                 }
                 events.push(Event::UserTaskCompleted {
@@ -531,6 +534,7 @@ impl Engine {
                     user_task_key,
                     instance_key,
                     assignee: Some(assignee.clone()).filter(|a| !a.is_empty()),
+                    assigned_at: self.now,
                 });
             }
         }

@@ -3955,6 +3955,19 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub receive_task_latched: bool,
+    /// The **usage ledger** (#3278): per-interval, per-tenant counts of
+    /// started root process instances, evaluated decision instances and the
+    /// distinct user-task assignees, folded by the applier from the events
+    /// that create usage. Never pruned with instance history, so
+    /// `getUsageMetrics` keeps counting retained-away instances. Omitted from a
+    /// snapshot while empty, so a usage-free snapshot keeps its pre-#3278
+    /// shape; an older reader ignores the field (usage metrics are
+    /// observational and re-accumulate). Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "crate::state::usage::UsageLedger::is_empty")
+    )]
+    pub usage: crate::state::usage::UsageLedger,
     /// Open and settled **conditional** subscriptions, keyed by subscription key.
     /// A fired interrupting subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) so it never fires twice; a

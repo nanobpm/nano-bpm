@@ -197,10 +197,26 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             }
         }
 
-        Event::DecisionEvaluated { .. } => {
-            // Informational/audit only: the decision output is propagated to the
-            // instance via a separate VariablesUpdated event, and the record is
-            // surfaced to the exporter. No core state to mutate.
+        Event::DecisionEvaluated {
+            evaluated_at,
+            evaluated_decisions,
+            failure,
+            ..
+        } => {
+            // The decision output is propagated to the instance via a separate
+            // VariablesUpdated event, and the record is surfaced to the
+            // exporter. The only core state is the usage ledger (#3278): every
+            // decision of a successful evaluation (the root and its required
+            // decisions) is one evaluated decision instance (Zeebe's EDI).
+            if failure.is_none() {
+                for _ in evaluated_decisions.iter() {
+                    state.usage.record(
+                        *evaluated_at,
+                        crate::cluster_vars::DEFAULT_TENANT,
+                        crate::state::usage::UsageRecord::DecisionInstance,
+                    );
+                }
+            }
         }
 
         Event::DecisionInstanceDeleted { .. } => {
