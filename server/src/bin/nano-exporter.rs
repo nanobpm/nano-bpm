@@ -456,22 +456,65 @@ async fn archive(
 
 /// The readable archive directory (#2678): one [`DirArchive`] writer per
 /// partition, opened on its first batch and kept (it holds the partition's
-/// writer lock, so two exporters cannot share a directory). Each writer also
-/// records the newest node archive time it appended: a batch stamped older
-/// than that is a superseded request (e.g. a timed-out POST whose blocking
-/// append outlived a newer retry) and is dropped, so it can never land after,
-/// and shadow, the newer snapshot.
+/// writer lock, so two exporters cannot share a directory).
+///
+/// Each partition has its own lock, taken with `try_lock`: the shared map
+/// lock is held only to look the partition's slot up, never across I/O, so a
+/// stalled partition cannot block another, and an append overlapping one
+/// still running on the same partition is rejected ([`AppendError::Busy`],
+/// a retryable 503) instead of queuing while it holds an admission permit.
+///
+/// Each writer also records the newest node archive time it appended. A
+/// batch stamped older than that ([`AppendError::Superseded`]) is not
+/// written, so it can never land after and shadow the newer snapshot; but it
+/// is never acknowledged either (also a retryable 503), so a node whose clock
+/// went backwards cannot be told its unwritten records are durable and prune
+/// them.
 struct ArchiveDir {
     dir: std::path::PathBuf,
-    writers: std::sync::Mutex<
-        std::collections::BTreeMap<
-            u64,
-            (
-                nano_server_storage::history_archive::DirArchive,
-                Option<u64>,
+    writers:
+        std::sync::Mutex<std::collections::BTreeMap<u64, Arc<std::sync::Mutex<PartitionSlot>>>>,
+}
+
+/// One partition's writer (opened lazily) and newest appended archive time.
+#[derive(Default)]
+struct PartitionSlot {
+    writer: Option<nano_server_storage::history_archive::DirArchive>,
+    newest: Option<u64>,
+}
+
+/// Why [`ArchiveDir::append`] wrote nothing. Every variant is answered as a
+/// retryable failure, never as an acknowledgement.
+#[derive(Debug)]
+enum AppendError {
+    /// Another append on this partition is still running.
+    Busy,
+    /// The batch is older than one already durable (`at < seen`).
+    Superseded {
+        at: u64,
+        seen: u64,
+    },
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for AppendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => write!(f, "another archive append on this partition is in progress"),
+            Self::Superseded { at, seen } => write!(
+                f,
+                "batch archived at {at} is older than one already durable at {seen} \
+                 (superseded request or node clock rollback); not written"
             ),
-        >,
-    >,
+            Self::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<std::io::Error> for AppendError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
 }
 
 impl ArchiveDir {
@@ -482,32 +525,32 @@ impl ArchiveDir {
         }
     }
 
+    /// The partition's slot; the map lock is released on return.
+    fn slot(&self, partition: u64) -> Arc<std::sync::Mutex<PartitionSlot>> {
+        let mut writers = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(writers.entry(partition).or_default())
+    }
+
     /// Appends one batch to `partition`'s archive, stamped with the node's
     /// archive time `archived_at` (this host's clock only for an older node
-    /// that sends none); `Ok` once it is `fsync`ed.
+    /// that sends none); `Ok` once it is `fsync`ed, and only then.
     fn append(
         &self,
         partition: u64,
         lines: &[String],
         archived_at: Option<u64>,
-    ) -> std::io::Result<()> {
+    ) -> Result<(), AppendError> {
         use nano_server_storage::history_archive::{DEFAULT_SEGMENT_BYTES, DirArchive};
-        let mut writers = self.writers.lock().unwrap_or_else(|e| e.into_inner());
-        let (writer, newest) = match writers.entry(partition) {
-            std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
-            std::collections::btree_map::Entry::Vacant(v) => v.insert((
-                DirArchive::open(&self.dir, partition, DEFAULT_SEGMENT_BYTES)?,
-                None,
-            )),
+        let slot = self.slot(partition);
+        let mut slot = match slot.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(AppendError::Busy),
         };
-        if let (Some(at), Some(seen)) = (archived_at, *newest)
+        if let (Some(at), Some(seen)) = (archived_at, slot.newest)
             && at < seen
         {
-            tracing::warn!(
-                "nano-exporter: partition {partition} dropping a superseded archive batch \
-                 (archived at {at}, a newer batch at {seen} is already durable)"
-            );
-            return Ok(());
+            return Err(AppendError::Superseded { at, seen });
         }
         let at = archived_at.unwrap_or_else(|| {
             tracing::warn!(
@@ -516,9 +559,18 @@ impl ArchiveDir {
             );
             unix_now_ms()
         });
+        let slot = &mut *slot;
+        let writer = match &mut slot.writer {
+            Some(w) => w,
+            None => slot.writer.insert(DirArchive::open(
+                &self.dir,
+                partition,
+                DEFAULT_SEGMENT_BYTES,
+            )?),
+        };
         writer.append(lines, at)?;
         if archived_at.is_some() {
-            *newest = Some(newest.map_or(at, |seen| seen.max(at)));
+            slot.newest = Some(slot.newest.map_or(at, |seen| seen.max(at)));
         }
         Ok(())
     }
@@ -1505,15 +1557,20 @@ mod tests {
     }
 
     /// #2678: an older request's append that runs after a newer one (a
-    /// timed-out POST outliving its retry) is dropped, so the newer
-    /// snapshot stays the latest in the archive.
+    /// timed-out POST outliving its retry, or a node whose clock went
+    /// backwards) is not written, so the newer snapshot stays the latest in
+    /// the archive, and it is an error, never an acknowledgement, so the
+    /// node does not prune records nobody stored.
     #[test]
     fn a_superseded_older_append_never_lands_after_a_newer_one() {
         let dir = tempfile::tempdir().unwrap();
         let ad = ArchiveDir::new(dir.path().to_path_buf());
         let line = vec![serde_json::json!({"k": 1}).to_string()];
         ad.append(3, &line, Some(NODE_MS + 10)).unwrap();
-        ad.append(3, &line, Some(NODE_MS)).unwrap();
+        assert!(matches!(
+            ad.append(3, &line, Some(NODE_MS)),
+            Err(AppendError::Superseded { .. })
+        ));
         assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10]);
         ad.append(3, &line, Some(NODE_MS + 10)).unwrap();
         ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
@@ -1521,6 +1578,45 @@ mod tests {
             manifest_times(dir.path()),
             vec![NODE_MS + 10, NODE_MS + 10, NODE_MS + 20]
         );
+    }
+
+    /// #2678: after a node clock rollback, an older-stamped batch is answered
+    /// 503 (retry), never 204, so the node keeps records the exporter did not
+    /// store.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clock_rolled_back_batch_is_not_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = readable_state(dir.path());
+        let later = (NODE_MS + 10).to_string();
+        let earlier = NODE_MS.to_string();
+        assert_eq!(
+            send(st.clone(), archive_post(Some(&later))).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            send(st.clone(), archive_post(Some(&earlier))).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10]);
+    }
+
+    /// #2678: an append overlapping one still running on the same partition
+    /// is rejected (no queuing while holding a permit), and a busy partition
+    /// never blocks another one.
+    #[test]
+    fn an_overlapping_append_is_rejected_and_other_partitions_proceed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let line = vec![serde_json::json!({"k": 1}).to_string()];
+        let slot = ad.slot(3);
+        let held = slot.lock().unwrap();
+        assert!(matches!(
+            ad.append(3, &line, Some(NODE_MS)),
+            Err(AppendError::Busy)
+        ));
+        ad.append(4, &line, Some(NODE_MS)).unwrap();
+        drop(held);
+        ad.append(3, &line, Some(NODE_MS)).unwrap();
     }
 
     /// #2678: a directory created empty next to a durable target records its
