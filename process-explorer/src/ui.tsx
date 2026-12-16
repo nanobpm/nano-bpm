@@ -387,6 +387,29 @@ export function Badge({
  * dialog composes this so the markup has one implementation — the panels'
  * richer dialogs (header close button, scrollable body, fixed footer) are a
  * different shape and keep their own shells. */
+/** Return focus to the dialog's opener. When the opener has since unmounted
+ *  (e.g. responsive controls re-rendered across a breakpoint), focus its
+ *  mounted equivalent — same `data-focus-key` (or `aria-label`) — so focus
+ *  never falls to <body>. */
+const attrEsc = (v: string) => v.replace(/["\\]/g, "\\$&");
+
+export function restoreFocus(opener: HTMLElement | null): void {
+  if (!opener || typeof document === "undefined") return;
+  if (opener.isConnected) {
+    opener.focus?.();
+    return;
+  }
+  const key = opener.getAttribute?.("data-focus-key");
+  const label = opener.getAttribute?.("aria-label");
+  const sel = key
+    ? `[data-focus-key="${attrEsc(key)}"]`
+    : label
+      ? `${opener.tagName.toLowerCase()}[aria-label="${attrEsc(label)}"]`
+      : null;
+  const twin = sel ? document.querySelector<HTMLElement>(sel) : null;
+  twin?.focus?.();
+}
+
 export function Modal({
   title,
   children,
@@ -412,7 +435,7 @@ export function Modal({
     if (el && !el.contains(document.activeElement)) {
       (focusableIn(el)[0] ?? el).focus();
     }
-    return () => opener?.focus?.();
+    return () => restoreFocus(opener);
   }, [opener]);
   // Content can change while the dialog stays open (a button disabled while a
   // request runs, then replaced by a result view). The browser then drops

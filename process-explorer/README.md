@@ -29,6 +29,8 @@ when its method is absent:
 - `cancelInstance`, `suspendInstance`, `resumeInstance`, `resolveIncident` and
   `setVariables` drive the action buttons and the variable editor.
 - `subscribe(onChange)` pushes "something changed" so open views refetch.
+- `definitions.awaitBatchOperation(key)` (optional) resolves when a deletion's
+  history batch finishes; the Explorer then refreshes its caches again.
   Without it, views refresh only on navigation or reload.
 - `agents` (`listAgentInstances`, `getAgentHistory`) powers the agent-session
   badges and scrubber.

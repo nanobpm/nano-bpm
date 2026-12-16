@@ -148,6 +148,92 @@ test("closing a dialog returns keyboard focus to the control that opened it", as
   await m.unmount();
 });
 
+test("closing a dialog whose opener unmounted focuses the opener's mounted twin", async () => {
+  const m = mount();
+  let setWide: (w: boolean) => void = () => {};
+  function Host() {
+    const [open, setOpen] = useState(false);
+    const [wide, sw] = useState(true);
+    setWide = sw;
+    return createElement(
+      "div",
+      null,
+      createElement(
+        "button",
+        {
+          key: wide ? "wide" : "narrow",
+          id: wide ? "wide" : "narrow",
+          "aria-label": "Open it",
+          onClick: () => setOpen(true),
+        },
+        "Open",
+      ),
+      open &&
+        createElement(ui.Modal, {
+          title: "T",
+          onClose: () => setOpen(false),
+          children: createElement(
+            "button",
+            { onClick: () => setOpen(false) },
+            "Close",
+          ),
+        }),
+    );
+  }
+  await m.render(createElement(Host));
+  const wide = document.getElementById("wide") as unknown as HTMLElement;
+  wide.focus();
+  await act(async () => wide.click());
+  await act(async () => setWide(false));
+  assert.equal(wide.isConnected, false, "the opener unmounted");
+  await act(async () =>
+    byText(m.el as unknown as Element, "button", "Close").click(),
+  );
+  assert.equal(
+    document.activeElement,
+    document.getElementById("narrow"),
+    "focus lands on the mounted equivalent control, not <body>",
+  );
+  await m.unmount();
+});
+
+test("an asynchronous history deletion refreshes again once its batch completes", async () => {
+  let refreshed = 0;
+  let finish: () => void = () => {};
+  const batchDone = new Promise<void>((r) => (finish = r));
+  const outcome = await del.runDefinitionDeletion(
+    async () => ({ batchOperationKey: "9" }),
+    "4242",
+    () => {
+      refreshed++;
+    },
+    async (key) => {
+      assert.equal(key, "9");
+      await batchDone;
+    },
+  );
+  assert.equal(outcome.ok, true);
+  assert.equal(refreshed, 1, "refreshed once when the request resolves");
+  finish();
+  for (let i = 0; i < 10 && refreshed < 2; i++) await Promise.resolve();
+  assert.equal(refreshed, 2, "refreshed again when the batch completes");
+
+  // A failed batch wait still refreshes (state may have changed).
+  let after = 0;
+  await del.runDefinitionDeletion(
+    async () => ({ batchOperationKey: "10" }),
+    "4242",
+    () => {
+      after++;
+    },
+    async () => {
+      throw new Error("lost");
+    },
+  );
+  for (let i = 0; i < 10 && after < 2; i++) await Promise.resolve();
+  assert.equal(after, 2);
+});
+
 test("a delete then redeploy refetches every cached resource of the version", async () => {
   // Cached before the delete: the running count, the definition's XML (cached
   // forever), the version lists, and the instance details.

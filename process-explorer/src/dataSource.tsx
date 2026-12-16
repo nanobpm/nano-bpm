@@ -87,6 +87,15 @@ export interface ExplorerDataSource {
     deleteVersion?(
       processDefinitionKey: string,
     ): Promise<DefinitionDeletionResult>;
+    /**
+     * Resolve once the batch operation a `deleteVersion` started has finished
+     * (its history is deleted asynchronously). When provided, the Explorer
+     * refreshes its caches again on completion, so a source without
+     * `subscribe` never keeps a detail fetched before the batch removed it.
+     * Leave it out when the host has no batch status (or relies on
+     * `subscribe`).
+     */
+    awaitBatchOperation?(batchOperationKey: string): Promise<unknown>;
     /** Link to a batch operation's view, when the host has one. */
     batchOperationHref?(batchOperationKey: string): string | undefined;
   };

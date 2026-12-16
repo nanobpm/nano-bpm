@@ -104,11 +104,17 @@ export type DeletionOutcome =
  * Delete one version through the data source, then refresh the lists. A
  * rejection (409 when an instance started meanwhile, 401/403, …) is returned
  * as an error message, never swallowed, and does not refresh.
+ *
+ * History is deleted asynchronously by a batch operation, so a refresh right
+ * after `deleteVersion` can refetch data the batch has not removed yet. With
+ * `awaitBatch`, a started batch is awaited in the background and `refresh`
+ * runs again when it completes (or fails: the state changed either way).
  */
 export async function runDefinitionDeletion(
   deleteVersion: (key: string) => Promise<DefinitionDeletionResult>,
   processDefinitionKey: string,
   refresh: () => void | Promise<void>,
+  awaitBatch?: (batchOperationKey: string) => Promise<unknown>,
 ): Promise<DeletionOutcome> {
   let result: DefinitionDeletionResult;
   try {
@@ -117,6 +123,14 @@ export async function runDefinitionDeletion(
     return { ok: false, error: deletionErrorMessage(e) };
   }
   await refresh();
+  const batchKey = result.batchOperationKey;
+  if (batchKey && awaitBatch) {
+    void Promise.resolve()
+      .then(() => awaitBatch(batchKey))
+      .catch(() => undefined)
+      .then(() => refresh())
+      .catch(() => undefined);
+  }
   return { ok: true, result };
 }
 
@@ -348,6 +362,7 @@ export function DeleteDefinitionDialog({
       deleteVersion,
       target.version.key,
       () => refreshAfterDeletion(queryClient),
+      source.definitions?.awaitBatchOperation?.bind(source.definitions),
     );
     setPending(false);
     if (outcome.ok) setResult(outcome.result);
