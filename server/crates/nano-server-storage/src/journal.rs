@@ -405,9 +405,10 @@ impl Commit {
 /// wedged in a syscall (write, fsync, segment seal) is visible in the log and
 /// distinguishable from an idle writer that simply received nothing.
 ///
-/// Process-global: with several writer threads it reports the most recent
-/// stage transition of any of them, which is enough to name a stall (a wedged
-/// writer stops transitioning while it is stuck).
+/// Tracked per writer thread: a multi-partition journal runs one writer per
+/// partition, and a healthy writer keeps transitioning, so a single global slot
+/// would report the healthy writer's stage instead of the wedged one. The
+/// report ([`writer_stage`]) names the writer stuck longest in a non-idle stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriterStage {
     /// Waiting for the next request (no write in progress).
@@ -445,21 +446,81 @@ impl WriterStage {
 }
 
 static WRITER_EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
-static WRITER_STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static WRITER_STAGE_SINCE_MS: AtomicU64 = AtomicU64::new(0);
-
-fn enter_writer_stage(stage: WriterStage) {
-    let now = u64::try_from(WRITER_EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX);
-    WRITER_STAGE_SINCE_MS.store(now, Ordering::Relaxed);
-    WRITER_STAGE.store(stage.code(), Ordering::Relaxed);
+/// One writer thread's stage slot: `(stage code, since-ms on WRITER_EPOCH)`.
+#[derive(Default)]
+struct StageSlot {
+    stage: std::sync::atomic::AtomicU8,
+    since_ms: AtomicU64,
 }
 
-/// The writer's current stage and how long it has been in it (#3270).
+/// Every live writer's slot (weak, so an exited writer drops out).
+static WRITER_SLOTS: std::sync::LazyLock<Mutex<Vec<std::sync::Weak<StageSlot>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+thread_local! {
+    static WRITER_SLOT: Arc<StageSlot> = {
+        let slot = Arc::new(StageSlot::default());
+        let mut slots = WRITER_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots.retain(|w| w.strong_count() > 0);
+        slots.push(Arc::downgrade(&slot));
+        slot
+    };
+}
+
+fn writer_now_ms() -> u64 {
+    u64::try_from(WRITER_EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn enter_writer_stage(stage: WriterStage) {
+    let now = writer_now_ms();
+    WRITER_SLOT.with(|slot| {
+        slot.since_ms.store(now, Ordering::Relaxed);
+        slot.stage.store(stage.code(), Ordering::Relaxed);
+    });
+}
+
+/// Pure pick over `(stage, since_ms)` snapshots: the non-idle stage held the
+/// longest, else `Idle` (with the longest idle time; zero with no writers).
+fn most_stuck_stage(slots: &[(WriterStage, u64)], now_ms: u64) -> (WriterStage, Duration) {
+    let mut best: Option<(WriterStage, u64)> = None;
+    for &(stage, since) in slots {
+        let age = now_ms.saturating_sub(since);
+        let better = match best {
+            None => true,
+            Some((b, b_age)) => {
+                let busy = stage != WriterStage::Idle;
+                let b_busy = b != WriterStage::Idle;
+                (busy && !b_busy) || (busy == b_busy && age > b_age)
+            }
+        };
+        if better {
+            best = Some((stage, age));
+        }
+    }
+    let (stage, age) = best.unwrap_or((WriterStage::Idle, 0));
+    (stage, Duration::from_millis(age))
+}
+
+/// The stage of the writer stuck longest in a non-idle stage, and for how long
+/// (#3270); `Idle` when every writer is idle.
 pub fn writer_stage() -> (WriterStage, Duration) {
-    let stage = WriterStage::from_code(WRITER_STAGE.load(Ordering::Relaxed));
-    let since = WRITER_STAGE_SINCE_MS.load(Ordering::Relaxed);
-    let now = u64::try_from(WRITER_EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX);
-    (stage, Duration::from_millis(now.saturating_sub(since)))
+    most_stuck_stage(&writer_stage_snapshots(), writer_now_ms())
+}
+
+fn writer_stage_snapshots() -> Vec<(WriterStage, u64)> {
+    {
+        let slots = WRITER_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .map(|s| {
+                (
+                    WriterStage::from_code(s.stage.load(Ordering::Relaxed)),
+                    s.since_ms.load(Ordering::Relaxed),
+                )
+            })
+            .collect()
+    }
 }
 
 thread_local! {
@@ -8302,6 +8363,52 @@ mod tests {
             Commit::from_ack(rx).wait_durable_within(limit).await,
             DurableWait::TimedOut
         );
+    }
+
+    #[test]
+    fn most_stuck_stage_prefers_the_wedged_writer_over_a_fresh_idle_one() {
+        // Partition A wedged in fsync since t=100; partition B just went idle.
+        let slots = [(WriterStage::Fsync, 100), (WriterStage::Idle, 990)];
+        assert_eq!(
+            most_stuck_stage(&slots, 1000),
+            (WriterStage::Fsync, Duration::from_millis(900))
+        );
+        let rev = [(WriterStage::Idle, 990), (WriterStage::Fsync, 100)];
+        assert_eq!(most_stuck_stage(&rev, 1000).0, WriterStage::Fsync);
+        // Even an older idle writer does not mask a busy one.
+        let slots = [(WriterStage::Idle, 0), (WriterStage::Write, 900)];
+        assert_eq!(most_stuck_stage(&slots, 1000).0, WriterStage::Write);
+        assert_eq!(most_stuck_stage(&[], 5), (WriterStage::Idle, Duration::ZERO));
+    }
+
+    #[test]
+    fn writer_stage_reports_a_wedged_writer_while_another_keeps_transitioning() {
+        let (wedged_tx, wedged_rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let wedged = thread::spawn(move || {
+            enter_writer_stage(WriterStage::Fsync);
+            ready_tx.send(()).ok();
+            wedged_rx.recv().ok();
+            enter_writer_stage(WriterStage::Idle);
+        });
+        ready_rx.recv().ok();
+        thread::sleep(Duration::from_millis(5));
+        let healthy = thread::spawn(|| {
+            for _ in 0..100 {
+                enter_writer_stage(WriterStage::Write);
+                enter_writer_stage(WriterStage::Ack);
+                enter_writer_stage(WriterStage::Idle);
+            }
+        });
+        healthy.join().ok();
+        // Other tests' writers share the registry, so assert on membership:
+        // the healthy writer's transitions did not overwrite the wedged slot.
+        assert!(writer_stage_snapshots()
+            .iter()
+            .any(|&(s, _)| s == WriterStage::Fsync));
+        assert_ne!(writer_stage().0, WriterStage::Idle);
+        wedged_tx.send(()).ok();
+        wedged.join().ok();
     }
 
     #[test]
