@@ -547,11 +547,6 @@ impl ArchiveDir {
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return Err(AppendError::Busy),
         };
-        if let (Some(at), Some(seen)) = (archived_at, slot.newest)
-            && at < seen
-        {
-            return Err(AppendError::Superseded { at, seen });
-        }
         let at = archived_at.unwrap_or_else(|| {
             tracing::warn!(
                 "nano-exporter: partition {partition} archive batch without {ARCHIVED_AT_HEADER} \
@@ -560,13 +555,23 @@ impl ArchiveDir {
             unix_now_ms()
         });
         let slot = &mut *slot;
-        let writer = match &mut slot.writer {
-            Some(w) => w,
-            None => slot.writer.insert(DirArchive::open(
-                &self.dir,
-                partition,
-                DEFAULT_SEGMENT_BYTES,
-            )?),
+        if slot.writer.is_none() {
+            // Opening repairs the manifest tail, so read the watermark after
+            // it: a restarted exporter must still reject a batch older than
+            // one already durable from a previous run.
+            let w = DirArchive::open(&self.dir, partition, DEFAULT_SEGMENT_BYTES)?;
+            slot.newest = durable_newest(&self.dir, partition)?;
+            slot.writer = Some(w);
+        }
+        if let (Some(at), Some(seen)) = (archived_at, slot.newest)
+            && at < seen
+        {
+            return Err(AppendError::Superseded { at, seen });
+        }
+        let Some(writer) = slot.writer.as_mut() else {
+            return Err(AppendError::Io(std::io::Error::other(
+                "archive writer not open",
+            )));
         };
         writer.append(lines, at)?;
         if archived_at.is_some() {
@@ -574,6 +579,32 @@ impl ArchiveDir {
         }
         Ok(())
     }
+}
+
+/// The newest `archivedAtMs` already durable in `partition`'s manifest, so
+/// the supersession watermark survives an exporter restart. An unreadable
+/// manifest line fails closed (an error, never an acknowledgement).
+fn durable_newest(dir: &std::path::Path, partition: u64) -> std::io::Result<Option<u64>> {
+    let path = dir.join(format!("manifest-p{partition}.ndjson"));
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut newest: Option<u64> = None;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let at = serde_json::from_str::<Value>(line)
+            .ok()
+            .and_then(|v| v.get("archivedAtMs").and_then(Value::as_u64))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: manifest line without archivedAtMs", path.display()),
+                )
+            })?;
+        newest = Some(newest.map_or(at, |n| n.max(at)));
+    }
+    Ok(newest)
 }
 
 /// This host's clock, unix ms.
@@ -1578,6 +1609,16 @@ mod tests {
             manifest_times(dir.path()),
             vec![NODE_MS + 10, NODE_MS + 10, NODE_MS + 20]
         );
+        // The watermark survives an exporter restart (#2678): a reopened
+        // partition still rejects a batch older than one durable on disk.
+        drop(ad);
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        assert!(matches!(
+            ad.append(3, &line, Some(NODE_MS + 15)),
+            Err(AppendError::Superseded { seen, .. }) if seen == NODE_MS + 20
+        ));
+        ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
+        assert_eq!(manifest_times(dir.path()).len(), 4);
     }
 
     /// #2678: after a node clock rollback, an older-stamped batch is answered
