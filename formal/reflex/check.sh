@@ -26,7 +26,7 @@ VERUS="${VERUS_BIN:-$VERUS_DIR/verus}"
 if [[ ! -x "$VERUS" ]]; then
   mkdir -p "$VERUS_HOME/$VERUS_VERSION"
   zip="$VERUS_HOME/$VERUS_VERSION/verus.zip"
-  curl -fsSL -o "$zip" \
+  curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$zip" \
     "https://github.com/verus-lang/verus/releases/download/release/$VERUS_VERSION/verus-$VERUS_VERSION-$PLATFORM.zip"
   unzip -qo "$zip" -d "$VERUS_HOME/$VERUS_VERSION"
   rm -f "$zip"

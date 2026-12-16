@@ -393,6 +393,12 @@ jobs:
         run: ./scripts/fmt-stub-codegen.sh
       - name: Format check
         run: make fmt-check
+      # The curl-retry guard scans every shell script and workflow under
+      # .github, formal and scripts. It also runs in parity-coverage, but that
+      # job is path-filtered, so a PR adding a curl elsewhere (formal/reflex,
+      # PR 3263) skipped it and broke main. This job runs for any code change.
+      - name: Every curl download retries on all errors (repo-wide guard)
+        run: node --test formal/parity/coverage/pinned-fetch.test.mjs
       # #1716: a checkout path containing a space must not break the Makefile
       # (word-splitting of unquoted path expansions). The guard scans the
       # Makefile for unquoted path-derived shell words; with
