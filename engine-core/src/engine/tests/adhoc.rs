@@ -8824,3 +8824,111 @@ fn adhoc_seeded_script_tool_outputs_are_identical_across_activation_paths() {
         }
     }
 }
+
+/// #3099 review: the inline boundary fan-out path activates `calls` sibling
+/// `r := r + 1` scripts BEFORE applying any of their events, so each reads
+/// the earlier siblings' still-pending (buffered) writes. Returns the same
+/// observable outcome as `run_script_tool_path`.
+fn run_boundary_fanout_script_tools(calls: usize) -> (Option<Value>, Option<Value>) {
+    let mut scripts = String::new();
+    let mut flows = String::new();
+    for i in 0..calls {
+        scripts.push_str(&format!(
+            r#"<bpmn:scriptTask id="Inc{i}"><bpmn:extensionElements>
+              <zeebe:script expression="=r + 1" resultVariable="r" />
+            </bpmn:extensionElements></bpmn:scriptTask>
+            <bpmn:sequenceFlow id="b{i}" sourceRef="tmo" targetRef="Inc{i}" />"#
+        ));
+    }
+    flows.push_str(
+        r#"<bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+           <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />"#,
+    );
+    let xml = format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=r" />
+            </bpmn:extensionElements>
+            <bpmn:serviceTask id="review">
+              <bpmn:extensionElements><zeebe:taskDefinition type="review-type" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:boundaryEvent id="tmo" attachedToRef="review" cancelActivity="false">
+              <bpmn:messageEventDefinition messageRef="M" />
+            </bpmn:boundaryEvent>
+            {scripts}
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          {flows}
+        </bpmn:process>
+        <bpmn:message id="M" name="tool-timeout">
+          <bpmn:extensionElements><zeebe:subscription correlationKey="=cid" /></bpmn:extensionElements>
+        </bpmn:message>
+      </bpmn:definitions>"#
+    );
+    let mut engine = Engine::new();
+    engine.set_adhoc_tool_boundaries(true);
+    engine.set_adhoc_script_tools(true);
+    for def in crate::bpmn::parse_bpmn(&xml).unwrap() {
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+    }
+    let mut events = engine
+        .apply_command(Command::create_instance_with(
+            "p",
+            vars(&[("cid", Value::Str("C1".into())), ("r", Value::Int(0))]),
+        ))
+        .unwrap();
+    let inst = events.iter().find_map(|e| e.instance_key()).unwrap();
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .unwrap();
+    events.extend(
+        engine
+            .apply_command(Command::complete_job_with_result(
+                agent.key,
+                BTreeMap::new(),
+                crate::model::AdHocJobResult {
+                    activate_elements: vec![activate_element("review")],
+                    ..Default::default()
+                },
+            ))
+            .unwrap(),
+    );
+    events.extend(engine.correlate_message("tool-timeout", "C1", BTreeMap::new(), 0));
+    let container = agent.element_instance_key;
+    let results = container_output_collection(&engine, inst, container, "results")
+        .or_else(|| io_var(&engine, inst, "results"))
+        .or_else(|| merged_var(&events, "results"));
+    let r = io_var(&engine, inst, "r").or_else(|| merged_var(&events, "r"));
+    (results, r)
+}
+
+/// #3099 review: the inline boundary fan-out (the one path that passes a
+/// NON-empty pending-event buffer) yields the same ordered `outputElement`
+/// collection and root `r` as the other activation paths.
+#[test]
+fn adhoc_boundary_fanout_script_tool_outputs_match_other_activation_paths() {
+    for calls in 1..=3usize {
+        let expected = (
+            Some(Value::List((1..=calls as i64).map(Value::Int).collect())),
+            Some(Value::Int(calls as i64)),
+        );
+        assert_eq!(
+            run_script_tool_path(ScriptToolPath::AgentJob, &vec![None; calls]),
+            expected,
+            "AgentJob reference with {calls} call(s)"
+        );
+        assert_eq!(
+            run_boundary_fanout_script_tools(calls),
+            expected,
+            "boundary fan-out with {calls} sibling call(s)"
+        );
+    }
+}
