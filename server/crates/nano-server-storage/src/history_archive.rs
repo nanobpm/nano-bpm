@@ -2164,9 +2164,11 @@ mod tests {
     #[test]
     fn dropping_sealer_abandons_queued_backlog() {
         let gate = SealGate::new();
-        let _release = ReleaseOnDrop(gate.clone());
         let (seal, entered) = gate.seal_fn();
         let sealer = Sealer::spawn_with(seal, SEAL_BACKLOG_MAX_BYTES);
+        // Declared after `sealer` so it drops first on unwind: the gate opens
+        // before `Sealer::drop` joins the worker.
+        let _release = ReleaseOnDrop(gate.clone());
         let shared = std::sync::Arc::clone(&sealer.shared);
         assert!(sealer.queue(PathBuf::from("seg-head"), None));
         // Barrier: the worker is inside the first seal.
@@ -2209,11 +2211,12 @@ mod tests {
     #[test]
     fn seal_backlog_stays_bounded_while_sealing_is_stalled() {
         let gate = SealGate::new();
-        let _release = ReleaseOnDrop(gate.clone());
         let (seal, entered) = gate.seal_fn();
         let cost = seal_request_cost(Path::new("seg-0000"));
         let cap = cost * 4;
         let sealer = Sealer::spawn_with(seal, cap);
+        // Declared after `sealer` so it drops first on unwind (see above).
+        let _release = ReleaseOnDrop(gate.clone());
         assert!(sealer.queue(PathBuf::from("seg-head"), None));
         // Barrier: the worker took seg-head and is stalled in the seal.
         assert_eq!(
@@ -2242,15 +2245,13 @@ mod tests {
         assert_eq!(admitted, len - 1, "only what fit was admitted");
         gate.release();
         let (tx, flushed) = std::sync::mpsc::channel();
-        let flusher = std::sync::Arc::clone(&sealer.shared);
+        // Exercise the production `Sealer::flush` on a helper thread, bounded
+        // by a timeout, and hand the sealer back.
         std::thread::spawn(move || {
-            let mut q = flusher.lock();
-            while !q.dead && !q.stop && (q.busy || !q.pending.is_empty()) {
-                q = flusher.wait(q);
-            }
-            let _ = tx.send(());
+            sealer.flush();
+            let _ = tx.send(sealer);
         });
-        flushed
+        let sealer = flushed
             .recv_timeout(SEAL_TEST_TIMEOUT)
             .expect("backlog never drained after the stall cleared");
         assert_eq!(sealer.backlog(), (0, 0));
