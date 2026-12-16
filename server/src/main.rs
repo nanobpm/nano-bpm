@@ -33750,6 +33750,9 @@ impl ServerImpl {
                 "activeInstancesWithoutIncidentCount" => {
                     query::SortVal::Num(r.active_instances_without_incident_count.into())
                 }
+                // Every row shares the filtered definition id: compare equal so
+                // the next sort field decides.
+                "processDefinitionId" => query::SortVal::Num(0),
                 _ => query::SortVal::Num(r.process_definition_version.into()),
             },
             |r| r.process_definition_version,
@@ -33913,7 +33916,7 @@ impl ServerImpl {
 
     /// `GET /v2/system/usage-metrics` (#3206): root process instances created,
     /// decision instances evaluated and distinct assignees of user tasks
-    /// created within `[startTime, endTime)`. Nano is single-tenant, so the
+    /// created within `[startTime, endTime]` (both ends inclusive, `spec/system.yaml`). Nano is single-tenant, so the
     /// only (and therefore active) tenant is the default one.
     async fn get_usage_metrics_impl(
         &self,
@@ -33929,7 +33932,7 @@ impl ServerImpl {
             )));
         }
         let tenant = nanobpmn_engine_core::DEFAULT_TENANT;
-        let in_window = |ms: u64| i64::try_from(ms).is_ok_and(|ms| ms >= start && ms < end);
+        let in_window = |ms: u64| i64::try_from(ms).is_ok_and(|ms| ms >= start && ms <= end);
         let other_tenant = query_params
             .tenant_id
             .as_deref()
@@ -34212,7 +34215,7 @@ impl ServerImpl {
         let items = self
             .batch_matched_process_instances_in(
                 &body.filter,
-                ProcessInstanceStatePolicy::ActiveOnly,
+                ProcessInstanceStatePolicy::ActiveHonourFilter,
                 BatchHierarchyPolicy::HonourFilters,
             )
             .into_iter()
@@ -44005,7 +44008,8 @@ fn transition_batch_outcome(outcome: TransitionInstanceOutcome) -> Result<(), St
     }
 }
 
-/// The 400 detail for a suspension/resumption batch whose filter requests a
+/// The 400 detail for a suspension/resumption batch whose filter carries both
+/// `batchOperationId` and `batchOperationKey`, or requests a
 /// top-level `state` other than `required` through `$eq` (or a bare value) or
 /// `$in` (#3206, Camunda 8.10 parity). `$or` branches are not validated, as
 /// on Camunda; they are overridden by the batch's state policy instead.
@@ -44013,6 +44017,11 @@ fn batch_state_filter_rejection(
     filter: &models::ProcessInstanceFilter,
     required: models::ProcessInstanceStateEnum,
 ) -> Option<String> {
+    if filter.batch_operation_id.is_some() && filter.batch_operation_key.is_some() {
+        return Some(
+            "Provide only one of batchOperationId and batchOperationKey; batchOperationId is deprecated.".to_string(),
+        );
+    }
     let requested: Vec<models::ProcessInstanceStateEnum> = match filter.state.as_ref()? {
         models::ProcessInstanceStateFilterProperty::ProcessInstanceStateEnum(s) => vec![*s],
         models::ProcessInstanceStateFilterProperty::AdvancedProcessInstanceStateFilter(a) => a

@@ -280,3 +280,25 @@ async fn call_hierarchy_rejects_bad_and_unknown_keys() {
         Ok(Resp::Status404_TheProcessInstanceIsNotFound(_))
     ));
 }
+
+/// Both suspend and resume batches share the validator, so the
+/// batchOperationId + batchOperationKey combination is a 400 for both,
+/// with or without a state predicate (#3206 review).
+#[test]
+fn batch_state_validator_rejects_both_batch_operation_identifiers() {
+    use models::ProcessInstanceStateEnum as S;
+    let f = models::ProcessInstanceFilter {
+        batch_operation_id: Some(models::StringFilterProperty::String("a".to_string())),
+        batch_operation_key: Some(models::StringFilterProperty::String("b".to_string())),
+        ..models::ProcessInstanceFilter::new()
+    };
+    for required in [S::Active, S::Suspended] {
+        assert!(
+            batch_state_filter_rejection(&f, required)
+                .is_some_and(|d| d.contains("batchOperationKey"))
+        );
+    }
+    assert!(
+        batch_state_filter_rejection(&models::ProcessInstanceFilter::new(), S::Active).is_none()
+    );
+}
