@@ -2562,12 +2562,21 @@ mod tests {
                 }
                 panic!("deliberate assertion failure");
             });
-            let _ = tx.send(res.is_err());
+            let msg = res.err().and_then(|p| {
+                p.downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+            });
+            let _ = tx.send(msg);
         });
-        let panicked = rx
+        let msg = rx
             .recv_timeout(SEALER_TEARDOWN * 5)
             .expect("teardown hung after a failed assertion");
-        assert!(panicked, "the original assertion failure must propagate");
+        assert_eq!(
+            msg.as_deref(),
+            Some("deliberate assertion failure"),
+            "the original deliberate assertion failure must propagate"
+        );
     }
 
     /// Sealing stalls while rotations continue: queueing never blocks the
