@@ -13,8 +13,19 @@
 // The pure pieces (`deleteActionState`, `DeleteDefinitionDialogView`,
 // `runDefinitionDeletion`) take plain inputs so they are unit-tested without a
 // DOM or a data source.
-import { useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  useQuery,
+  useQueryClient,
+  type QueryClient,
+} from "@tanstack/react-query";
 import type { ProcessDefinitionVersion } from "./gen";
 import {
   useExplorerData,
@@ -22,9 +33,13 @@ import {
   type ExplorerDataSource,
 } from "./dataSource.tsx";
 import {
+  ANCESTOR_CHAIN_QUERY_KEY,
+  INSTANCE_QUERY_KEY,
   INSTANCES_QUERY_KEY,
+  PROCESS_XML_QUERY_KEY,
   PROCESSES_QUERY_KEY,
   SELECTED_VERSION_QUERY_KEY,
+  TRACE_QUERY_KEY,
   VERSIONS_QUERY_KEY,
 } from "./queryKeys.ts";
 import { Button, Modal } from "./ui";
@@ -231,12 +246,31 @@ export const LIVE_REFRESH_KEYS = [
   RUNNING_COUNT_QUERY_KEY,
 ] as const;
 
-/** Query-key prefixes refreshed after a deletion: the live keys plus the
- *  resolved selected-version identity, which a deletion can invalidate. */
+/** Query-key prefixes refreshed after a deletion: the live keys, the
+ *  resolved selected-version identity, and everything cached per definition or
+ *  per instance (nano-bpm#2897). The deletion refreshes these itself rather than
+ *  relying on the live feed: a source without `subscribe` would otherwise keep
+ *  showing deleted instances' details, and the definition XML (cached forever)
+ *  would be served stale to a redeploy. */
 export const DELETION_REFRESH_KEYS = [
   ...LIVE_REFRESH_KEYS,
   SELECTED_VERSION_QUERY_KEY,
+  INSTANCE_QUERY_KEY,
+  TRACE_QUERY_KEY,
+  ANCESTOR_CHAIN_QUERY_KEY,
+  PROCESS_XML_QUERY_KEY,
 ] as const;
+
+/** Invalidate every query a deletion can make stale (`DELETION_REFRESH_KEYS`). */
+export async function refreshAfterDeletion(
+  queryClient: QueryClient,
+): Promise<void> {
+  await Promise.all(
+    DELETION_REFRESH_KEYS.map((key) =>
+      queryClient.invalidateQueries({ queryKey: [key] }),
+    ),
+  );
+}
 
 /** The version a delete dialog is open for, captured when it opened, so the
  *  dialog survives the version leaving the (refreshed) version list. */
@@ -313,13 +347,7 @@ export function DeleteDefinitionDialog({
     const outcome = await runDefinitionDeletion(
       deleteVersion,
       target.version.key,
-      async () => {
-        await Promise.all(
-          DELETION_REFRESH_KEYS.map((key) =>
-            queryClient.invalidateQueries({ queryKey: [key] }),
-          ),
-        );
-      },
+      () => refreshAfterDeletion(queryClient),
     );
     setPending(false);
     if (outcome.ok) setResult(outcome.result);
@@ -338,5 +366,51 @@ export function DeleteDefinitionDialog({
       onDelete={() => void submit()}
       onClose={() => onClose(result != null)}
     />
+  );
+}
+
+/** Opens the delete dialog for a target; `onDeleted` runs once it was
+ *  deleted and the dialog closed. */
+export type OpenDeletion = (
+  target: DeletionTarget,
+  onDeleted: (target: DeletionTarget) => void,
+) => void;
+
+const DeletionHostContext = createContext<OpenDeletion | null>(null);
+
+/** The nearest `DefinitionDeletionHost`'s opener, or `null` outside one. */
+export function useDeletionHost(): OpenDeletion | null {
+  return useContext(DeletionHostContext);
+}
+
+/**
+ * Owns the open delete dialog for the controls below it (nano-bpm#2897). Put it
+ * above controls that can unmount while a deletion is in flight (the Explorer
+ * renders its filter controls once per breakpoint): the dialog and its pending
+ * request, rejection or result then outlive the control that opened it.
+ */
+export function DefinitionDeletionHost({ children }: { children: ReactNode }) {
+  const [open, setOpen] = useState<{
+    target: DeletionTarget;
+    onDeleted: (target: DeletionTarget) => void;
+  }>();
+  const openDeletion = useCallback<OpenDeletion>(
+    (target, onDeleted) => setOpen({ target, onDeleted }),
+    [],
+  );
+  const value = useMemo(() => openDeletion, [openDeletion]);
+  return (
+    <DeletionHostContext.Provider value={value}>
+      {open && (
+        <DeleteDefinitionDialog
+          target={open.target}
+          onClose={(deleted) => {
+            setOpen(undefined);
+            if (deleted) open.onDeleted(open.target);
+          }}
+        />
+      )}
+      {children}
+    </DeletionHostContext.Provider>
   );
 }

@@ -29,8 +29,11 @@ import {
   type FilterChange,
   type InstanceStateFilter,
 } from "./explorerFilters";
-import { INSTANCES_QUERY_KEY } from "./queryKeys.ts";
-import { LIVE_REFRESH_KEYS } from "./DeleteDefinition.tsx";
+import { INSTANCE_QUERY_KEY, INSTANCES_QUERY_KEY } from "./queryKeys.ts";
+import {
+  DefinitionDeletionHost,
+  LIVE_REFRESH_KEYS,
+} from "./DeleteDefinition.tsx";
 
 const PAGE_SIZE = 50;
 
@@ -83,7 +86,18 @@ export interface ExplorerProps {
   title?: ReactNode;
 }
 
-export default function Explorer({
+export default function Explorer(props: ExplorerProps) {
+  // One deletion host above both breakpoint variants of the filter controls,
+  // so a delete dialog (its pending request, rejection or result) survives
+  // crossing the breakpoint (nano-bpm#2897).
+  return (
+    <DefinitionDeletionHost>
+      <ExplorerBody {...props} />
+    </DefinitionDeletionHost>
+  );
+}
+
+function ExplorerBody({
   searchParams,
   setSearchParams,
   headerExtra,
@@ -230,7 +244,7 @@ export default function Explorer({
     selected != null && items.some((i: Instance) => i.key === selected);
   const pinnedQuery = useQuery({
     // Same key + fetch as InstanceDetail's, so React Query dedupes to one request.
-    queryKey: ["instance", selected],
+    queryKey: [INSTANCE_QUERY_KEY, selected],
     queryFn: () => source.getInstance(selected!),
     enabled: selected != null && !selectedOnPage,
   });

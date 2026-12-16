@@ -1,0 +1,280 @@
+// DOM-level component tests for the definition delete action (nano-bpm#2897,
+// review follow-ups of https://github.com/nanobpm/nano-bpm/pull/2887):
+//   1. a delete followed by a redeploy never serves a stale cached resource;
+//   2. closing a dialog returns keyboard focus to the control that opened it;
+//   3. a deletion's error survives the responsive controls unmounting
+//      (crossing the narrow breakpoint) while the request is in flight;
+//   4. a deletion clears instance details even when the source has no live
+//      subscription to do it.
+import { after, test } from "node:test";
+import assert from "node:assert/strict";
+import { Window } from "happy-dom";
+
+const win = new Window({ url: "http://localhost/" });
+const g = globalThis as Record<string, unknown>;
+for (const k of [
+  "window",
+  "document",
+  "navigator",
+  "HTMLElement",
+  "Node",
+  "Event",
+  "MouseEvent",
+  "KeyboardEvent",
+  "getComputedStyle",
+]) {
+  if (!(k in g) || k === "navigator") {
+    Object.defineProperty(g, k, {
+      value: (win as unknown as Record<string, unknown>)[k],
+      configurable: true,
+      writable: true,
+    });
+  }
+}
+g.IS_REACT_ACT_ENVIRONMENT = true;
+after(() => win.happyDOM.close());
+
+const { createElement, act, useState } = await import("react");
+const { createRoot } = await import("react-dom/client");
+const { QueryClient, QueryClientProvider, useQueryClient } =
+  await import("@tanstack/react-query");
+const del =
+  await import("../../node_modules/@nanobpm/process-explorer/src/DeleteDefinition.tsx");
+const filtersMod =
+  await import("../../node_modules/@nanobpm/process-explorer/src/DefinitionFilters.tsx");
+const ds =
+  await import("../../node_modules/@nanobpm/process-explorer/src/dataSource.tsx");
+const ui =
+  await import("../../node_modules/@nanobpm/process-explorer/src/ui.tsx");
+const keys =
+  await import("../../node_modules/@nanobpm/process-explorer/src/queryKeys.ts");
+
+type Source =
+  import("../../node_modules/@nanobpm/process-explorer/src/dataSource.tsx").ExplorerDataSource;
+
+// No garbage-collection timers: they would keep the test process alive.
+const newClient = () =>
+  new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: Infinity } },
+  });
+
+const version = { key: "4242", version: 2, name: "Order" };
+
+function source(deleteVersion: (k: string) => Promise<object>): Source {
+  return {
+    listInstances: async () => ({ items: [], total: 0, page: 0, pageSize: 1 }),
+    getInstance: async () => {
+      throw new Error("unused");
+    },
+    getTrace: async () => undefined,
+    getProcessXml: async () => null,
+    definitions: {
+      listProcesses: async () => ({
+        items: [{ processDefinitionId: "order", name: "Order" }],
+        total: 1,
+        page: 0,
+        pageSize: 50,
+      }),
+      listVersions: async () => ({
+        items: [version, { key: "4243", version: 3, name: "Order" }],
+        total: 2,
+        page: 0,
+        pageSize: 50,
+      }),
+      deleteVersion,
+    },
+  } as unknown as Source;
+}
+
+function mount() {
+  const el = document.createElement("div");
+  document.body.appendChild(el);
+  const root = createRoot(el as unknown as Element);
+  return {
+    el,
+    render: (node: unknown) =>
+      act(async () => root.render(node as Parameters<typeof root.render>[0])),
+    unmount: () => act(async () => root.unmount()),
+  };
+}
+
+const flush = () => act(async () => new Promise((r) => setTimeout(r, 10)));
+
+function byText(el: Element, tag: string, text: string): HTMLElement {
+  const found = [...el.querySelectorAll(tag)].find((n) =>
+    (n.textContent ?? "").includes(text),
+  );
+  assert.ok(found, `no <${tag}> containing "${text}"`);
+  return found as unknown as HTMLElement;
+}
+
+test("closing a dialog returns keyboard focus to the control that opened it", async () => {
+  const m = mount();
+  function Host() {
+    const [open, setOpen] = useState(false);
+    return createElement(
+      "div",
+      null,
+      createElement(
+        "button",
+        { id: "opener", onClick: () => setOpen(true) },
+        "Open",
+      ),
+      open &&
+        createElement(ui.Modal, {
+          title: "T",
+          onClose: () => setOpen(false),
+          children: createElement(
+            "button",
+            { onClick: () => setOpen(false) },
+            "Close",
+          ),
+        }),
+    );
+  }
+  await m.render(createElement(Host));
+  const opener = document.getElementById("opener") as unknown as HTMLElement;
+  opener.focus();
+  await act(async () => opener.click());
+  assert.notEqual(
+    document.activeElement,
+    opener,
+    "focus moves into the dialog",
+  );
+  await act(async () =>
+    byText(m.el as unknown as Element, "button", "Close").click(),
+  );
+  assert.equal(document.activeElement, opener);
+  await m.unmount();
+});
+
+test("a delete then redeploy refetches every cached resource of the version", async () => {
+  // Cached before the delete: the running count, the definition's XML (cached
+  // forever), the version lists, and the instance details.
+  const qc = newClient();
+  const seeded = [
+    [del.RUNNING_COUNT_QUERY_KEY, version.key],
+    [keys.PROCESS_XML_QUERY_KEY, version.key],
+    [keys.VERSIONS_QUERY_KEY, "order", 0],
+    [keys.SELECTED_VERSION_QUERY_KEY, "order", 2, 2],
+    [keys.INSTANCE_QUERY_KEY, "77"],
+    [keys.TRACE_QUERY_KEY, "77"],
+    [keys.ANCESTOR_CHAIN_QUERY_KEY, "77"],
+  ];
+  for (const k of seeded) qc.setQueryData(k, { cached: true });
+  await del.refreshAfterDeletion(qc);
+  for (const k of seeded) {
+    assert.equal(
+      qc.getQueryState(k)?.isInvalidated,
+      true,
+      `${JSON.stringify(k)} is invalidated`,
+    );
+  }
+});
+
+test("a deletion's error survives the responsive controls unmounting mid-flight", async () => {
+  let reject!: (e: unknown) => void;
+  const src = source(() => new Promise((_, r) => (reject = r)));
+  const host = newClient();
+  const filters = {
+    hasIncident: false,
+    processDefinitionId: "order",
+    processDefinitionVersion: 2,
+  };
+  let setNarrow!: (n: boolean) => void;
+  function Explorer() {
+    const [narrow, set] = useState(false);
+    setNarrow = set;
+    // Explorer renders the controls in two places, one per breakpoint.
+    return createElement(
+      del.DefinitionDeletionHost,
+      null,
+      createElement(filtersMod.ProcessFilterControls, {
+        key: narrow ? "narrow" : "wide",
+        filters,
+        onChange: () => {},
+      }),
+    );
+  }
+  const m = mount();
+  await m.render(
+    createElement(
+      QueryClientProvider,
+      { client: host },
+      createElement(ds.ExplorerDataProvider, {
+        source: src,
+        children: createElement(Explorer),
+      }),
+    ),
+  );
+  await flush();
+  await flush();
+  const root = m.el as unknown as Element;
+  await act(async () =>
+    (
+      root.querySelector(
+        '[aria-label="Delete process definition Order version 2"]',
+      ) as unknown as HTMLElement
+    ).click(),
+  );
+  await act(async () =>
+    (
+      root.querySelector(
+        '[aria-label="Confirm deletion"]',
+      ) as unknown as HTMLElement
+    ).click(),
+  );
+  await act(async () => byText(root, "button", "Delete").click());
+  await act(async () => setNarrow(true));
+  await act(async () => reject(new Error("409: an instance started")));
+  await flush();
+  const alert = root.querySelector('[role="alert"]');
+  assert.ok(alert, "the rejection is still shown");
+  assert.match(alert!.textContent ?? "", /an instance started/);
+  await m.unmount();
+});
+
+test("a deletion clears instance details without a live subscription", async () => {
+  const src = source(async () => ({}));
+  assert.equal(src.subscribe, undefined);
+  const host = newClient();
+  let qc!: InstanceType<typeof QueryClient>;
+  function Grab() {
+    qc = useQueryClient();
+    return null;
+  }
+  const m = mount();
+  await m.render(
+    createElement(
+      QueryClientProvider,
+      { client: host },
+      createElement(ds.ExplorerDataProvider, {
+        source: src,
+        children: [
+          createElement(Grab, { key: "g" }),
+          createElement(del.DeleteDefinitionDialog, {
+            key: "d",
+            target: { processName: "Order", version, isLastVersion: false },
+            onClose: () => {},
+          }),
+        ],
+      }),
+    ),
+  );
+  qc.setQueryData([keys.INSTANCE_QUERY_KEY, "77"], { cached: true });
+  const root = m.el as unknown as Element;
+  await act(async () =>
+    (
+      root.querySelector(
+        '[aria-label="Confirm deletion"]',
+      ) as unknown as HTMLElement
+    ).click(),
+  );
+  await act(async () => byText(root, "button", "Delete").click());
+  await flush();
+  assert.equal(
+    qc.getQueryState([keys.INSTANCE_QUERY_KEY, "77"])?.isInvalidated,
+    true,
+  );
+  await m.unmount();
+});
