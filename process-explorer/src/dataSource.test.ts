@@ -117,3 +117,34 @@ test("a filtered-out query is not invalidated on a live edge", () => {
   );
   qc.clear();
 });
+
+// An edge that lands mid-fetch must not be dropped: the running fetch may have
+// read the server before the change, and its success clears the invalidation.
+test("an edge during an in-flight fetch leads to a later fetch that sees the change", async () => {
+  const qc = new QueryClient();
+  let version = 0;
+  const queryFn = async () => {
+    const seen = version;
+    await new Promise((r) => setTimeout(r, 20));
+    return seen;
+  };
+  const obs = new QueryObserver(qc, {
+    queryKey: ["agent-history", "1"],
+    queryFn,
+  });
+  const unsub = obs.subscribe(() => {});
+  await new Promise((r) => setTimeout(r, 5)); // first fetch in flight, read v0
+  version = 1; // the change commits after that fetch read the server
+  invalidateOnLiveEdge(qc, ["agent-history"]);
+  // Afterwards the run settles: no later edge is admitted for this key.
+  for (
+    let i = 0;
+    i < 20 && qc.getQueryData(["agent-history", "1"]) !== 1;
+    i++
+  ) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(qc.getQueryData(["agent-history", "1"]), 1);
+  unsub();
+  qc.clear();
+});

@@ -22,6 +22,7 @@ import {
   QueryClientProvider,
   useQueryClient,
 } from "@tanstack/react-query";
+import type { Query } from "@tanstack/react-query";
 import type {
   InstanceDetail,
   InstancePage,
@@ -200,26 +201,58 @@ export type LiveQueryFilter = (queryKey: readonly unknown[]) => boolean;
  * Handles one live edge: invalidates every cached query under the given key
  * prefixes that `mayChange` admits (nano-bpm#3255).
  *
- * Never cancels an in-flight fetch (`cancelRefetch: false`). The live stream is
- * engine-global and can fire faster than a slow fetch resolves; cancelling and
- * restarting on each edge would livelock the query in loading forever. A
- * running fetch finishes, and the query is marked stale so the next edge (or
- * mount) refetches it.
+ * Never cancels an in-flight fetch. The live stream is engine-global and can
+ * fire faster than a slow fetch resolves; cancelling and restarting on each
+ * edge would livelock the query in loading forever. But an edge that lands
+ * mid-fetch must not be lost either: that fetch may have read the server
+ * before the change, and its success clears the invalidation. So such a query
+ * is flagged and refetched exactly once after the running fetch settles
+ * (edges during that wait coalesce into the one refetch).
  */
 export function invalidateOnLiveEdge(
   queryClient: QueryClient,
   queryKeys: readonly string[],
   mayChange?: LiveQueryFilter,
 ): void {
+  const cache = queryClient.getQueryCache();
   for (const key of queryKeys) {
+    const admit = (q: Query) => !mayChange || mayChange(q.queryKey);
+    for (const q of cache.findAll({ queryKey: [key] })) {
+      if (q.state.fetchStatus === "fetching" && admit(q)) {
+        refetchAfterSettle(queryClient, q);
+      }
+    }
     void queryClient.invalidateQueries(
       {
         queryKey: [key],
-        predicate: mayChange ? (q) => mayChange(q.queryKey) : undefined,
+        predicate: (q) => admit(q) && q.state.fetchStatus !== "fetching",
       },
       { cancelRefetch: false },
     );
   }
+}
+
+const pendingAfterSettle = new WeakSet<Query>();
+
+function refetchAfterSettle(queryClient: QueryClient, query: Query): void {
+  if (pendingAfterSettle.has(query)) return;
+  pendingAfterSettle.add(query);
+  const cache = queryClient.getQueryCache();
+  const unsubscribe = cache.subscribe((event) => {
+    if (event.query !== query) return;
+    if (event.type === "removed") {
+      pendingAfterSettle.delete(query);
+      unsubscribe();
+      return;
+    }
+    if (query.state.fetchStatus !== "idle") return;
+    pendingAfterSettle.delete(query);
+    unsubscribe();
+    void queryClient.invalidateQueries(
+      { queryKey: query.queryKey, exact: true },
+      { cancelRefetch: false },
+    );
+  });
 }
 
 /**
