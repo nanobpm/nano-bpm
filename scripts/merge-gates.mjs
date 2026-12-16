@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import yaml from "js-yaml";
+import yaml from "yaml";
 
-const root = new URL("../../", import.meta.url);
+const root = new URL("../", import.meta.url);
 const githubActionsAppId = 15368;
 const sorted = (values) => [...values].sort();
 
@@ -16,16 +16,25 @@ export function readMergeGates() {
     1,
     "AGENTS.md must contain one canonical merge protocol",
   );
+  const workflowsDir = new URL(".github/workflows/", root);
+  const workflows = Object.fromEntries(
+    readdirSync(workflowsDir)
+      .filter((file) => /\.ya?ml$/.test(file))
+      .sort()
+      .map((file) => [
+        file,
+        yaml.parse(readFileSync(new URL(file, workflowsDir), "utf8")),
+      ]),
+  );
   return {
     protocol: JSON.parse(blocks[0][1]),
-    workflow: yaml.load(
-      readFileSync(new URL(".github/workflows/ci.yml", root), "utf8"),
-    ),
-    mergify: yaml.load(readFileSync(new URL(".mergify.yml", root), "utf8")),
+    workflow: workflows["ci.yml"],
+    workflows,
+    mergify: yaml.parse(readFileSync(new URL(".mergify.yml", root), "utf8")),
   };
 }
 
-export function assertLocalGates({ protocol, workflow, mergify }) {
+export function assertLocalGates({ protocol, workflow, workflows, mergify }) {
   const names = protocol.requiredChecks.map(({ name }) => name);
   assert.ok(names.length > 0, "The merge protocol must require CI checks");
   assert.equal(
@@ -53,7 +62,7 @@ export function assertLocalGates({ protocol, workflow, mergify }) {
       `${name} must retain success-or-skipped enforcement`,
     );
   }
-  assertEveryJobClassified({ protocol, workflow });
+  assertEveryJobClassified({ protocol, workflow, workflows });
   const gates = mergify.merge_protections.filter(
     ({ name }) => name === "required CI checks",
   );
@@ -81,42 +90,82 @@ export function assertLocalGates({ protocol, workflow, mergify }) {
 }
 
 /**
- * Every ci.yml job (by its check name: `name`, else the job id) must be either
- * a required check or on the explicit optional allowlist, never both and never
- * neither, so a new or renamed job cannot be left non-required unnoticed
- * (#3086). Optional entries must name a live job and give a reason.
+ * Whether a workflow runs on pull requests (and so posts check runs that a
+ * merge orchestrator can see): `pull_request` or `pull_request_target`, in
+ * any of the string, list or map trigger forms.
  */
-export function assertEveryJobClassified({ protocol, workflow }) {
-  const required = new Set(protocol.requiredChecks.map(({ name }) => name));
+export function runsOnPullRequests(workflow) {
+  const on = workflow?.on ?? workflow?.true;
+  const triggers =
+    typeof on === "string"
+      ? [on]
+      : Array.isArray(on)
+        ? on
+        : Object.keys(on ?? {});
+  return triggers.some(
+    (t) => t === "pull_request" || t === "pull_request_target",
+  );
+}
+
+/**
+ * Every job of every pull-request workflow, as `{ workflow, name }` with the
+ * check name (`name`, else the job id). #3307 widened the classification from
+ * ci.yml to these, since any of them posts a check on a PR. ci.yml is always
+ * included, even when a fixture strips its triggers.
+ */
+export function pullRequestJobs({ workflow, workflows }) {
+  const all = { ...(workflows ?? {}), "ci.yml": workflow };
+  return Object.entries(all)
+    .filter(([file, wf]) => file === "ci.yml" || runsOnPullRequests(wf))
+    .flatMap(([file, wf]) =>
+      Object.entries(wf.jobs ?? {}).map(([id, job]) => ({
+        workflow: file,
+        name: job?.name ?? id,
+      })),
+    );
+}
+
+const jobKey = ({ workflow = "ci.yml", name }) => `${workflow}: ${name}`;
+
+/**
+ * Every pull-request workflow job must be either a required check (ci.yml
+ * only: requiredChecks name ci.yml jobs) or on the explicit optional allowlist
+ * (`workflow` defaults to ci.yml), never both and never neither, so a new or
+ * renamed job cannot be left non-required unnoticed (#3086, #3307). Optional
+ * entries must name a live job and give a reason.
+ */
+export function assertEveryJobClassified({ protocol, workflow, workflows }) {
+  const required = new Set(
+    protocol.requiredChecks.map(({ name }) => jobKey({ name })),
+  );
   const optional = protocol.optionalChecks ?? [];
   assert.ok(Array.isArray(optional), "optionalChecks must be an array");
-  const optionalNames = optional.map(({ name }) => name);
+  const optionalKeys = optional.map(jobKey);
   assert.equal(
-    new Set(optionalNames).size,
-    optionalNames.length,
+    new Set(optionalKeys).size,
+    optionalKeys.length,
     "Optional checks must be unique",
   );
-  const jobNames = Object.entries(workflow.jobs).map(
-    ([id, job]) => job.name ?? id,
-  );
-  for (const { name, reason } of optional) {
+  const jobKeys = pullRequestJobs({ workflow, workflows }).map(jobKey);
+  for (const entry of optional) {
+    const key = jobKey(entry);
     assert.ok(
-      typeof reason === "string" && reason.trim().length > 0,
-      `Optional check ${name} must state why it is not required`,
+      typeof entry.reason === "string" && entry.reason.trim().length > 0,
+      `Optional check ${key} must state why it is not required`,
     );
-    assert.ok(!required.has(name), `${name} is both required and optional`);
+    assert.ok(!required.has(key), `${key} is both required and optional`);
     assert.ok(
-      jobNames.includes(name),
-      `Optional check ${name} names no CI job (stale allowlist entry)`,
+      jobKeys.includes(key),
+      `Optional check ${key} names no pull-request workflow job (stale allowlist entry)`,
     );
   }
-  const unclassified = jobNames.filter(
-    (name) => !required.has(name) && !optionalNames.includes(name),
+  const unclassified = jobKeys.filter(
+    (key) => !required.has(key) && !optionalKeys.includes(key),
   );
   assert.deepEqual(
     unclassified,
     [],
-    "Every ci.yml job must be in requiredChecks or optionalChecks (AGENTS.md merge-protocol)",
+    "Every pull-request workflow job must be in requiredChecks or optionalChecks (AGENTS.md merge-protocol)",
   );
 }
 
