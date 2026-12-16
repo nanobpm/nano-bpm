@@ -429,13 +429,20 @@ async fn accepts_live_definition_and_deletes_it_once_drained() {
         "a draining definition cannot start instances"
     );
     assert!(server.store.process_definition_by_key(def).is_some());
+    // spec/deployments.yaml: repeating the request while it drains
+    // succeeds without effect; only a repeat with history deletion conflicts.
     let again = delete(&server, &def.to_string(), false).await;
     assert!(
+        matches!(again, Resp::Status200_TheResourceIsDeleted(_)),
+        "a repeated deletion while draining is idempotent (200), got {again:?}"
+    );
+    let with_history = delete(&server, &def.to_string(), true).await;
+    assert!(
         matches!(
-            again,
+            with_history,
             Resp::Status409_TheProcessDefinitionStillHasRunningInstances(_)
         ),
-        "a deletion still draining is in progress, got {again:?}"
+        "a repeated deletion with history while draining conflicts, got {with_history:?}"
     );
 
     assert!(matches!(

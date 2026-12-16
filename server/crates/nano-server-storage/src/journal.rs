@@ -5221,6 +5221,9 @@ impl Journal {
         // #2700: the ambient caller, as for every other apply.
         let caller = crate::caller_scope::engine_caller();
         let audited = self.audited_rejection(&command, caller.as_ref());
+        // #3209: as on the shared apply body, a hosted engine never
+        // finalizes a drained deletion inline (a cold instance may remain).
+        self.engine.set_inline_drain_finalize(false);
         let events = match self
             .engine
             .apply_command_attributed(command, caller.as_ref())
@@ -10357,6 +10360,48 @@ mod tests {
         assert!(hot.apply_synced(finalize.clone()).unwrap().is_empty());
         assert!(cold.apply_synced(finalize).unwrap().is_empty());
         assert!(cold.engine.state().process_by_key(definition).is_some());
+    }
+
+    /// #3209 review: `apply_command` / `apply_synced` bypass the shared
+    /// apply body, so they too must never finalize a drained deletion
+    /// inline: ending (here: cancelling) the last RESIDENT instance must not delete the
+    /// definition while another live instance sits cold.
+    #[test]
+    fn apply_synced_never_finalizes_inline_with_a_cold_instance_left() {
+        let mut journal = cold_journal();
+        let cold_key = deploy_and_create(&mut journal);
+        let definition = journal.instance(cold_key).unwrap().process_definition_key;
+        assert_eq!(journal.force_cold_spill_all(), 1);
+        let events = journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        let hot_key = events.iter().find_map(|e| e.instance_key()).unwrap();
+        assert!(journal.instance(hot_key).is_some());
+        let drained = journal
+            .apply_synced(Command::DeleteResource {
+                resource_key: definition,
+                distributed: None,
+                attempt: 0,
+                delete_history: false,
+            })
+            .unwrap();
+        assert!(
+            matches!(drained.as_slice(), [Event::ResourceDeletionDraining { .. }]),
+            "{drained:?}"
+        );
+        let events = journal
+            .apply_synced(Command::CancelInstance {
+                instance_key: hot_key,
+                terminate_suspended: false,
+            })
+            .unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::ResourceDeleted { .. })),
+            "finalized inline with a cold instance still live: {events:?}"
+        );
+        assert!(journal.engine.state().process_by_key(definition).is_some());
     }
 
     /// #2447 review, #3209: every live-instance-gated command

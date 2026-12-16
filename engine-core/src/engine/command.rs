@@ -3203,6 +3203,10 @@ impl Engine {
                                 self.state.suspended_process_definitions.contains(&p.key),
                             )
                         })
+                        // #3209: a draining deletion is irrevocable, so its
+                        // definition is skipped, not refused: refusing would
+                        // block unrelated starts for the whole drain.
+                        .filter(|p| !self.state.draining_resource_deletions.contains_key(&p.key))
                         .map(|p| (p.key, p.definition.clone()))
                         .collect(),
                 };

@@ -22409,6 +22409,17 @@ impl ServerImpl {
                     )
                     .await;
             }
+            // #3209 / spec/deployments.yaml: a public repeat of a deletion
+            // already draining succeeds without effect (no history batch).
+            // A repeat asking for history deletion still conflicts, via the
+            // begin below; internal copies never take this path.
+            if !delete_history
+                && let Some(kind) = owner
+                    .draining_deletion_kind_on_deploy_partition(resource_key)
+                    .await
+            {
+                return Ok(kind);
+            }
             // Open the attempt on the deployment partition first (#2447): it
             // mints the attempt number every fence carries and fences
             // partition 0 itself. Every way out of the attempt from here on is
@@ -29959,6 +29970,37 @@ impl ServerImpl {
         self.finalize_drained_resource_deletions().await;
     }
 
+    /// The kind of `resource_key`'s deletion when it is draining (decided,
+    /// not yet finalized) on the deployment partition (#3209), else `None`.
+    /// Read on the owner under the deploy pipeline, after the cluster
+    /// readiness check; `None` on an unreachable engine, so the caller falls
+    /// through to the logged begin, which refuses retryably.
+    async fn draining_deletion_kind_on_deploy_partition(
+        &self,
+        resource_key: Key,
+    ) -> Option<nanobpmn_engine_core::DeletedResourceKind> {
+        let handle = if self.deploys_through_raft() {
+            self.engine_handle_for(0)?
+        } else {
+            self.engine.deploy_partition().clone()
+        };
+        tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(move |journal| {
+                journal
+                    .engine()
+                    .state()
+                    .draining_resource_deletions
+                    .get(&resource_key)
+                    .map(|d| d.kind)
+            }),
+        )
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+    }
+
     /// Finalizes, on every partition this node leads, each draining resource
     /// deletion (#3209) whose definition has no resident live instance left
     /// (Zeebe's `finalizeDrainingDefinitionsWithoutLocalInstances`). The
@@ -29972,7 +30014,9 @@ impl ServerImpl {
     /// Returns the number of finalize proposals committed.
     async fn finalize_drained_resource_deletions(&self) -> usize {
         let mut finalized = 0;
-        for p in self.engine.topology().local_partitions() {
+        // Every partition this node replicates, not only the statically
+        // owned ones: after a Raft failover a non-owner can lead.
+        for p in self.engine.topology().replica_partitions() {
             let leads = if self.raft_replicated() {
                 self.i_lead_raft(p)
             } else {
@@ -30005,14 +30049,20 @@ impl ServerImpl {
             .flatten()
             .unwrap_or_default();
             for resource_key in drained {
-                match self
-                    .apply_partition_command_durable_ref(
+                // Bounded, so a lost quorum on one partition cannot stall
+                // the others; finalize is idempotent, so an unknown outcome
+                // is simply retried next tick.
+                let proposal = tokio::time::timeout(
+                    self.resource_deletion_proposal_limit,
+                    self.apply_partition_command_durable_ref(
                         nanobpmn_engine_core::compose_key(p, 0),
                         Command::FinalizeResourceDeletion { resource_key },
                         None,
-                    )
-                    .await
-                {
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| Err((504, "finalize proposal timed out".to_string())));
+                match proposal {
                     Ok(_) => finalized += 1,
                     Err((status, detail)) => tracing::warn!(
                         partition = p,

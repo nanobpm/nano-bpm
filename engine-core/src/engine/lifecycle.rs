@@ -330,12 +330,15 @@ impl Engine {
         // dropped, never released onto the latest remaining version.
         let suspended = &self.state.suspended_process_definitions;
         let deleted = &self.state.deleted_resources;
+        // #3209: nor is a start released onto a definition whose deletion
+        // is draining.
+        let draining = &self.state.draining_resource_deletions;
         let next = message_start_lock::next_startable_deferred(
             deferred.iter().map(|d| {
                 let k = d.process_definition_key;
                 (
                     d.deadline,
-                    suspended.contains(&k) || deleted.contains_key(&k),
+                    suspended.contains(&k) || deleted.contains_key(&k) || draining.contains_key(&k),
                 )
             }),
             now,

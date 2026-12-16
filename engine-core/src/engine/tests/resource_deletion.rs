@@ -2025,3 +2025,104 @@ fn deletion_with_live_instances_is_accepted_and_finishes_when_they_end() {
         .unwrap();
     assert!(engine.state().process_by_key(v1).is_none());
 }
+
+/// #3209 review: a deferred message start pinned to a definition whose
+/// deletion is DRAINING is dropped on lock release, never released onto it
+/// (a draining definition starts no new instance).
+#[test]
+fn deferred_message_start_pinned_to_a_draining_version_is_dropped() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let pid = "orders".to_string();
+    let ck = "c".to_string();
+    crate::state::apply(
+        &mut engine.state,
+        &Event::MessageStartDeferred {
+            partition: engine.partition_id,
+            process_id: pid.clone(),
+            correlation_key: ck.clone(),
+            message_key: 900,
+            message_name: "m".into(),
+            start_element_id: "start".into(),
+            process_definition_key: v1,
+            variables: Default::default(),
+            business_id: None,
+            deadline: u64::MAX,
+        },
+    );
+    crate::state::apply(
+        &mut engine.state,
+        &Event::ResourceDeletionDraining {
+            partition: engine.partition_id,
+            resource_key: v1,
+            kind: DeletedResourceKind::Process,
+            delete_history: false,
+        },
+    );
+    let mut log = Vec::new();
+    let mut queue = VecDeque::new();
+    engine.start_next_deferred_message_start(&mut log, &mut queue, pid, ck);
+    assert!(
+        !log.iter().any(|e| matches!(
+            e,
+            Event::ProcessInstanceCreated { .. }
+                | Event::StartInstanceDispatched { .. }
+                | Event::MessageStartLockAcquired { .. }
+        )),
+        "released a start onto draining v1: {log:?}"
+    );
+    assert!(log
+        .iter()
+        .any(|e| matches!(e, Event::MessageStartDeferredRemoved { .. })));
+}
+
+/// #3209 review: a draining deletion is irrevocable, so an unscoped
+/// conditional evaluation skips the draining definition instead of refusing
+/// the whole evaluation for the entire drain; other definitions still start.
+/// The explicitly scoped form is still refused.
+#[test]
+fn unscoped_conditional_evaluation_skips_a_draining_definition() {
+    let mut engine = Engine::new();
+    let build = |id: &str| {
+        ProcessBuilder::new(id)
+            .conditional_start_event("cs", "=amount > 100")
+            .end_event("end")
+            .connect("cs", "end")
+            .build()
+            .unwrap()
+    };
+    let draining = deploy(&mut engine, build("draining"));
+    let other = deploy(&mut engine, build("other"));
+    crate::state::apply(
+        &mut engine.state,
+        &Event::ResourceDeletionDraining {
+            partition: engine.partition_id,
+            resource_key: draining,
+            kind: DeletedResourceKind::Process,
+            delete_history: false,
+        },
+    );
+    let events = engine
+        .apply_command(Command::EvaluateConditionalStartEvents {
+            variables: vars(&[("amount", Value::Int(500))]),
+            process_definition_key: None,
+        })
+        .unwrap();
+    let started: Vec<Key> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ProcessInstanceCreated {
+                process_definition_key,
+                ..
+            } => Some(*process_definition_key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, vec![other]);
+    assert!(engine
+        .apply_command(Command::EvaluateConditionalStartEvents {
+            variables: vars(&[("amount", Value::Int(500))]),
+            process_definition_key: Some(draining),
+        })
+        .is_err());
+}
