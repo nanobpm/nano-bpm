@@ -6,6 +6,8 @@ import {
   type ReactNode,
 } from "react";
 import { updateProjectFromTemplate, type UpdatePlan } from "../gen";
+import { useQueryClient } from "@tanstack/react-query";
+import { invalidateMarketplace } from "../lib/marketplaceQuery";
 import { Button } from "@nanobpm/process-explorer/ui";
 import {
   planChangeCount,
@@ -35,6 +37,10 @@ export function useTemplateUpdate(opts?: {
   modals: ReactNode;
 } {
   const onApplied = opts?.onApplied;
+  // A template update changes project state the marketplace listing reports
+  // on; refresh the shared listing so the rail badge never waits for its poll
+  // (#3257).
+  const queryClient = useQueryClient();
   // The full diff/plan review modal (conflicts, applied result, or a stale
   // "nothing to do"); and the lightweight Continue/Cancel confirm for a clean
   // plan. Only one is ever open at a time.
@@ -118,6 +124,7 @@ export function useTemplateUpdate(opts?: {
         const plan = await apply(target, takeTheirs);
         setConfirm(null);
         setReviewPlan({ target, plan, takeTheirs });
+        void invalidateMarketplace(queryClient);
         await onApplied?.(target.name);
       } catch (e) {
         setError(e instanceof Error ? e.message : String(e));
@@ -125,7 +132,7 @@ export function useTemplateUpdate(opts?: {
         setBusy(false);
       }
     },
-    [apply, onApplied],
+    [apply, onApplied, queryClient],
   );
 
   /// Resolve some/all conflicts take-upstream and re-run the dry run so the
@@ -162,6 +169,7 @@ export function useTemplateUpdate(opts?: {
           try {
             const plan = await apply(target);
             results.push({ name: target.name, plan });
+            void invalidateMarketplace(queryClient);
             await onApplied?.(target.name);
             if (plan.conflicts.length > 0) {
               setReviewPlan({ target, plan, takeTheirs: [] });
@@ -180,7 +188,7 @@ export function useTemplateUpdate(opts?: {
       }
       return results;
     },
-    [apply, onApplied],
+    [apply, onApplied, queryClient],
   );
 
   const modals = useMemo(
