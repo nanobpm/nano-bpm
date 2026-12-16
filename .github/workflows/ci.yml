@@ -672,7 +672,7 @@ jobs:
         run: node --test scripts/docs-env-drift.test.mjs
       - name: Nano response extensions are an explicit, documented allowance (#3212)
         # Derived from spec-patches/patches.yaml; strict schema validators get
-        # it from scripts/nano-response-extensions.mjs.
+        # it from scripts/nano-response-extensions.mjs (--apply-to-spec, #3232).
         run: |
           npm ci --prefix scripts --no-audit --no-fund --ignore-scripts
           node --test scripts/nano-response-extensions.test.mjs
