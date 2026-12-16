@@ -60,6 +60,10 @@ The console reads the user from `GET /v2/authentication/me` (the standalone cons
 
 These routes are exempt from authentication. A browser navigation to a console page without a session is redirected (`303`) to the login page.
 
+## Tests
+
+`server/tests/security_console_login.rs` covers the flows against the gateway with hand-made requests. `console/e2e-tls/` runs them in real Chromium, over TLS behind Caddy, with the IdP on another site (https://github.com/nanobpm/nano-bpm/issues/2855); see its README.
+
 ## Standalone console
 
 The standalone console (`--console-standalone`) uses the same security gate and console login as the gateway, built from the same config file. It no longer has its own token check.
