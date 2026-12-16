@@ -7148,6 +7148,40 @@ impl ReadStore {
         rows.filter_map(Result::ok).collect()
     }
 
+    /// Fallible [`Self::decision_instances`] (#3206 review): an unreadable
+    /// row is an error, never a silently partial list, so a filtered deletion
+    /// batch cannot complete while omitting an evaluation.
+    pub fn try_decision_instances(&self) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let sql = format!("SELECT {DECISION_INSTANCE_COLS} FROM decision_instances");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], map_decision_instance)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Fallible [`Self::decision_instances_by_evaluation_key`] (#3206 review):
+    /// an unreadable row is an error, never a silently partial owner list.
+    pub fn try_decision_instances_by_evaluation_key_live(
+        &self,
+        decision_evaluation_key: Key,
+    ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let sql = format!(
+            "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances \
+             WHERE decision_evaluation_key = ?1 ORDER BY idx"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(
+                params![decision_evaluation_key as i64],
+                map_decision_instance,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// All decision-instance rows in this shard.
     pub fn decision_instances(&self) -> Vec<DecisionInstanceRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -7220,6 +7254,27 @@ impl ReadStore {
         keys
     }
 
+    /// Fallible [`Self::decision_evaluation_keys_by_requirements`] (#3206
+    /// review): an unreadable live row is an error, never a silently dropped
+    /// key, so a DRD deletion cannot complete while leaving an evaluation.
+    pub fn try_decision_evaluation_keys_by_requirements_live(
+        &self,
+        decision_requirements_key: Key,
+    ) -> rusqlite::Result<Vec<Key>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
+             WHERE decision_requirements_key = ?1",
+        )?;
+        let mut keys = stmt
+            .query_map(params![decision_requirements_key as i64], |r| {
+                r.get::<_, i64>(0).map(|k| k as Key)
+            })?
+            .collect::<rusqlite::Result<Vec<Key>>>()?;
+        keys.sort_unstable();
+        Ok(keys)
+    }
+
     /// Archive-aware [`Self::decision_instances_by_evaluation_key`] (#2478
     /// review): the live rows, or — once retention pruned the owning
     /// instance — the rows retained in the terminal archive. An evaluation
@@ -7235,7 +7290,8 @@ impl ReadStore {
         // share a root-definition-keyed evaluation key, and each owning
         // instance must be deleted. Archived rows queued for retraction are
         // excluded per (instance, key), not per key alone.
-        let mut live = self.decision_instances_by_evaluation_key(decision_evaluation_key);
+        let mut live =
+            self.try_decision_instances_by_evaluation_key_live(decision_evaluation_key)?;
         let Some(archive) = self.archive_path.as_deref() else {
             return Ok(live);
         };
@@ -7274,6 +7330,51 @@ impl ReadStore {
         Ok(live)
     }
 
+    /// Archive-aware [`Self::decision_instances`] (#3206 review): every live
+    /// decision-instance row plus every row retained in the terminal archive
+    /// for an (instance, evaluation) the live store no longer holds, so a
+    /// filtered `DELETE_DECISION_INSTANCE` batch also covers evaluations whose
+    /// owning instance retention pruned. Archived rows already queued for
+    /// retraction are deleted history and excluded. An unreadable archive is
+    /// an error, never a partial answer.
+    pub fn try_decision_instances_with_archive(
+        &self,
+    ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
+        let mut live = self.try_decision_instances()?;
+        let Some(archive) = self.archive_path.as_deref() else {
+            return Ok(live);
+        };
+        if !archive_present(archive)? {
+            return Ok(live);
+        }
+        let pending = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            PendingRetractions::load(&conn)?
+        };
+        let live_pairs: std::collections::HashSet<(Key, Key)> = live
+            .iter()
+            .map(|r| (r.instance_key, r.decision_evaluation_key))
+            .collect();
+        let conn =
+            Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let sql = format!("SELECT {DECISION_INSTANCE_COLS} FROM decision_instances");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], map_decision_instance)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        live.extend(rows.into_iter().filter(|r| {
+            !live_pairs.contains(&(r.instance_key, r.decision_evaluation_key))
+                && !archived_row_pending(
+                    &pending,
+                    r.instance_key,
+                    r.decision_evaluation_key,
+                    r.element_instance_key,
+                    r.root_decision_key,
+                )
+        }));
+        Ok(live)
+    }
+
     /// Archive-aware [`Self::decision_evaluation_keys_by_requirements`]
     /// (#2478 review): the union of the live store and the terminal archive,
     /// so a DRD `deleteHistory` also covers evaluations whose owning instance
@@ -7287,7 +7388,7 @@ impl ReadStore {
         decision_requirements_key: Key,
     ) -> rusqlite::Result<Vec<Key>> {
         let mut keys: std::collections::BTreeSet<Key> = self
-            .decision_evaluation_keys_by_requirements(decision_requirements_key)
+            .try_decision_evaluation_keys_by_requirements_live(decision_requirements_key)?
             .into_iter()
             .collect();
         let archive = match self.archive_path.as_deref() {
@@ -20905,6 +21006,16 @@ mod decision_deletion_tests {
             let rows = store.try_decision_instances_by_evaluation_key(100).unwrap();
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].instance_key, 5);
+            // #3206 review: the filtered decision-deletion batch enumerates
+            // live AND archived rows, without duplicating a live one.
+            let mut all: Vec<(u64, u64)> = store
+                .try_decision_instances_with_archive()
+                .unwrap()
+                .iter()
+                .map(|r| (r.decision_evaluation_key, r.instance_key))
+                .collect();
+            all.sort_unstable();
+            assert_eq!(all, vec![(100, 5), (100, 5), (200, 6)]);
 
             store
                 .export(&[&Event::DecisionInstanceDeleted {
@@ -20923,6 +21034,14 @@ mod decision_deletion_tests {
                     .try_decision_evaluation_keys_by_requirements(77)
                     .unwrap(),
                 vec![200]
+            );
+            assert!(
+                store
+                    .try_decision_instances_with_archive()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r.decision_evaluation_key != 100),
+                "a deleted archived evaluation must not be re-enumerated"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -20947,6 +21066,7 @@ mod decision_deletion_tests {
             let mut store = ReadStore::open(Some(&path)).unwrap();
             store.archive_path = Some(bad);
             assert!(store.try_decision_instances_by_evaluation_key(100).is_err());
+            assert!(store.try_decision_instances_with_archive().is_err());
             assert!(
                 store
                     .try_decision_evaluation_keys_by_requirements(77)
@@ -21058,6 +21178,39 @@ mod decision_deletion_tests {
             store
                 .decision_evaluation_keys_by_requirements(78)
                 .is_empty()
+        );
+    }
+
+    /// #3206 review: an unreadable live row fails the fallible DRD key
+    /// source instead of being silently dropped from the deletion batch.
+    #[test]
+    fn try_decision_evaluation_keys_by_requirements_fails_closed_on_unreadable_row() {
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&evaluated_event(0, 100, 1)]).unwrap();
+        assert_eq!(
+            store
+                .try_decision_evaluation_keys_by_requirements(77)
+                .unwrap(),
+            vec![100]
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE decision_instances SET decision_evaluation_key = 'garbage'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            store
+                .try_decision_evaluation_keys_by_requirements(77)
+                .is_err()
+        );
+        assert!(
+            store
+                .try_decision_evaluation_keys_by_requirements_live(77)
+                .is_err()
         );
     }
 }
