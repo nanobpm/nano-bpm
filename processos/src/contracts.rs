@@ -354,7 +354,7 @@ pub struct ArchivedInstance {
     pub key: String,
     pub process_id: String,
     #[serde(default)]
-    pub version: Option<i32>,
+    pub version: Option<i64>,
     /// `Completed` | `Terminated` (an archived instance is terminal).
     pub state: String,
     #[serde(default)]
@@ -490,6 +490,8 @@ where
     let mut seen = 0usize;
     let mut page = 0usize;
     let mut exhausted = false;
+    let mut limit_dropped = false;
+    let mut undecodable = 0u64;
     while page < max_pages && out.instances.len() < limit {
         let wire = fetch(page).await?;
         let Some(n) = wire.archive else {
@@ -506,10 +508,12 @@ where
         seen = seen.saturating_add(count);
         for item in wire.items {
             if item.get("archived").is_some_and(|a| !a.is_null()) {
-                if let Ok(inst) = serde_json::from_value::<ArchivedInstance>(item) {
-                    if out.instances.len() < limit {
-                        out.instances.push(inst);
-                    }
+                match serde_json::from_value::<ArchivedInstance>(item) {
+                    Ok(inst) if out.instances.len() < limit => out.instances.push(inst),
+                    Ok(_) => limit_dropped = true,
+                    // Never drop a row silently: an undecodable archived item makes
+                    // the read incomplete and is counted as corrupt.
+                    Err(_) => undecodable = undecodable.saturating_add(1),
                 }
             }
         }
@@ -520,7 +524,11 @@ where
         }
     }
     let mut notice = notice.unwrap_or_else(|| ArchiveCompleteness::not_available("no page read"));
-    if !exhausted && notice.available {
+    if undecodable > 0 {
+        notice.complete = false;
+        notice.corrupt_records = notice.corrupt_records.saturating_add(undecodable);
+    }
+    if (!exhausted || limit_dropped) && notice.available {
         notice.complete = false;
         if !notice.truncated {
             notice.truncated = true;
@@ -798,6 +806,34 @@ mod tests {
         );
         assert!(got.completeness.truncated);
         assert_eq!(got.completeness.truncated_by.as_deref(), Some("limit"));
+    }
+
+    #[test]
+    fn rows_dropped_by_the_limit_on_the_last_page_are_reported_as_truncated() {
+        let got = rt()
+            .block_on(collect_archived(1, 4, |_| async {
+                Ok(page(serde_json::json!([cold("5"), cold("4")]), 2, complete()))
+            }))
+            .unwrap();
+        assert_eq!(got.instances.len(), 1);
+        assert!(!got.completeness.complete);
+        assert!(got.completeness.truncated);
+        assert_eq!(got.completeness.truncated_by.as_deref(), Some("limit"));
+    }
+
+    #[test]
+    fn an_undecodable_archived_row_makes_the_read_incomplete() {
+        let mut bad = cold("7");
+        bad["state"] = serde_json::json!(42);
+        let got = rt()
+            .block_on(collect_archived(100, 4, move |_| {
+                let items = serde_json::json!([cold("5"), bad.clone()]);
+                async move { Ok(page(items, 2, complete())) }
+            }))
+            .unwrap();
+        assert_eq!(got.instances.len(), 1);
+        assert!(!got.completeness.complete);
+        assert_eq!(got.completeness.corrupt_records, 1);
     }
 
     #[test]
