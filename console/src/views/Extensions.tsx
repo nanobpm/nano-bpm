@@ -30,6 +30,8 @@ import {
 import { PostUpdateProjectsDialog } from "../components/PostUpdateProjectsDialog";
 import { registerFileTypesFromOverview } from "../lib/editorLang";
 import { MARKETPLACE_POLL_MS } from "../lib/marketplace";
+import { publishMarketplace } from "../lib/marketplaceQuery";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   createMarketFetchGate,
   marketFetchBegin,
@@ -127,6 +129,7 @@ export default function Extensions() {
   // dropped — the user asked to bypass the cache, so silently serving the
   // cached listing would be wrong.
   const marketGate = useRef(createMarketFetchGate());
+  const queryClient = useQueryClient();
   const [q, setQ] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -236,14 +239,17 @@ export default function Extensions() {
     try {
       // `force` is the explicit "check now": it bypasses the server's cache TTL
       // (still single-flight) so a freshly-published version surfaces at once.
-      setMarket(
-        (
-          await getMarketplace({
-            throwOnError: true,
-            query: force ? { refresh: true } : undefined,
-          })
-        ).data.entries,
-      );
+      const listing = (
+        await getMarketplace({
+          throwOnError: true,
+          query: force ? { refresh: true } : undefined,
+        })
+      ).data;
+      setMarket(listing.entries);
+      // Feed the shared `["marketplace"]` query, so the rail badge reflects
+      // this listing — including the post-install/update/remove reload — at
+      // once rather than on its next 5-minute poll (#3257).
+      publishMarketplace(queryClient, listing);
     } catch (e) {
       setMarketErr(String(e));
     } finally {
@@ -268,7 +274,8 @@ export default function Extensions() {
   // surface without the user having to leave and come back. On a several-minute
   // cadence (not 30 s), never overlapping an unfinished poll — a tight cadence
   // across several tabs swap-thrashed a small host (#1330). The left-rail badge
-  // is refreshed on the same cadence from App.tsx.
+  // is fed from every listing fetched here (publishMarketplace) and
+  // polls on the same cadence from App.tsx.
   useEffect(() => {
     const id = window.setInterval(() => {
       if (!document.hidden) void loadMarket();
