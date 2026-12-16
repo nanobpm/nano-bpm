@@ -387,6 +387,35 @@ export function needsFinalRefresh(
   return prev !== undefined && !isHistoryFinal(prev) && isHistoryFinal(next);
 }
 
+/** The slice of a React Query client that {@link refreshFinalHistory} uses. */
+export interface HistoryRefresher {
+  cancelQueries(filters: {
+    queryKey: unknown[];
+    exact: boolean;
+  }): Promise<void>;
+  invalidateQueries(filters: {
+    queryKey: unknown[];
+    exact: boolean;
+  }): Promise<void>;
+}
+
+/** Refetch one run's history after its status turned final (nano-bpm#3255).
+ *  Any in-flight fetch is cancelled first, explicitly: its snapshot may predate
+ *  completion, and `invalidateQueries({ cancelRefetch: true })` does NOT cancel
+ *  a pending first fetch of a query with no cached data — it reuses it. Since
+ *  live edges skip a final run's history, that stale response would stick. */
+export async function refreshFinalHistory(
+  qc: HistoryRefresher,
+  agentInstanceKey: string,
+): Promise<void> {
+  const filters = {
+    queryKey: [AGENT_HISTORY_KEY, agentInstanceKey],
+    exact: true,
+  };
+  await qc.cancelQueries(filters);
+  await qc.invalidateQueries(filters);
+}
+
 /** React Query key prefix of one run's history (`[AGENT_HISTORY_KEY, key]`). */
 export const AGENT_HISTORY_KEY = "agent-history";
 

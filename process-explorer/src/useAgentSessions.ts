@@ -5,6 +5,7 @@ import {
   AGENT_HISTORY_KEY,
   needsFinalRefresh,
   orderHistory,
+  refreshFinalHistory,
 } from "./agentHistory.ts";
 import type { AgentInstanceStatusEnum } from "./gen-c8/types.gen";
 import {
@@ -58,10 +59,7 @@ export function useAgentHistory(
       status !== undefined &&
       needsFinalRefresh(prev, status)
     ) {
-      void qc.invalidateQueries(
-        { queryKey: [AGENT_HISTORY_KEY, agentInstanceKey], exact: true },
-        { cancelRefetch: true },
-      );
+      void refreshFinalHistory(qc, agentInstanceKey);
     }
   }, [qc, agentInstanceKey, status]);
   return useQuery({

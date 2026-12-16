@@ -14,6 +14,8 @@ import {
   isAgentActive,
   historyMayChange,
   needsFinalRefresh,
+  AGENT_HISTORY_KEY,
+  refreshFinalHistory,
   onHistoryChanged,
   orderHistory,
   scrub,
@@ -467,4 +469,35 @@ test("needsFinalRefresh: refetch once when a run's status turns final (nano-bpm#
   assert.equal(needsFinalRefresh("THINKING", "IDLE"), false);
   // First observation: the history's first fetch already follows this status.
   assert.equal(needsFinalRefresh(undefined, "COMPLETED"), false);
+});
+
+test("refreshFinalHistory: a pending first fetch is cancelled, not reused, when the run turns final (nano-bpm#3255)", async () => {
+  const { QueryClient, QueryObserver } = await import("@tanstack/query-core");
+  const qc = new QueryClient();
+  const queryKey = [AGENT_HISTORY_KEY, "a1"];
+  const resolvers: Array<(v: string) => void> = [];
+  const observer = new QueryObserver<string>(qc, {
+    queryKey,
+    queryFn: ({ signal }) =>
+      new Promise<string>((resolve, reject) => {
+        resolvers.push(resolve);
+        signal.addEventListener("abort", () => reject(new Error("aborted")));
+      }),
+    retry: false,
+  });
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    assert.equal(resolvers.length, 1, "first fetch in flight, nothing cached");
+    const refresh = refreshFinalHistory(qc, "a1");
+    // Resolve the stale first fetch late; it must not become the data.
+    resolvers[0]("stale");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(resolvers.length, 2, "a fresh fetch was started");
+    resolvers[1]("final");
+    await refresh;
+    assert.equal(qc.getQueryData(queryKey), "final");
+  } finally {
+    unsubscribe();
+    qc.clear();
+  }
 });
