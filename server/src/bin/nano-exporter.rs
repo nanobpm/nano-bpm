@@ -529,12 +529,19 @@ struct ArchiveDir {
 struct PartitionSlot {
     writer: Option<nano_server_storage::history_archive::DirArchive>,
     newest: Option<u64>,
-    /// Digest of the last batch made durable here. A retry of exactly that
-    /// batch (the node re-sends it after a downstream target failed) is not
+    /// Digests of the most recent batches (or chunks) made durable here,
+    /// newest last, at most [`RECENT_BATCH_DIGESTS`]. A retry of any of them
+    /// (the node re-sends a whole split batch after a downstream target
+    /// failed on a later chunk, so its chunks arrive alternately) is not
     /// appended again, so a prolonged target outage cannot fill the disk
     /// with copies.
-    last_batch: Option<[u8; 32]>,
+    recent: std::collections::VecDeque<[u8; 32]>,
 }
+
+/// How many recent batch digests a partition remembers for retry dedupe.
+/// Covers a split eviction batch of this many chunks (each up to the node's
+/// per-POST budget); bounded so memory stays constant.
+const RECENT_BATCH_DIGESTS: usize = 64;
 
 /// Content digest of one batch's lines (length-prefixed, so line boundaries
 /// are part of the digest).
@@ -639,9 +646,12 @@ impl ArchiveDir {
             )));
         };
         let digest = batch_digest(lines);
-        if slot.last_batch != Some(digest) {
+        if !slot.recent.contains(&digest) {
             writer.append(lines, at)?;
-            slot.last_batch = Some(digest);
+            if slot.recent.len() >= RECENT_BATCH_DIGESTS {
+                slot.recent.pop_front();
+            }
+            slot.recent.push_back(digest);
         }
         if archived_at.is_some() && slot.newest.is_none_or(|seen| at > seen) {
             // Fail closed: if the watermark cannot be made durable the batch
@@ -1751,15 +1761,13 @@ mod tests {
             Err(AppendError::Superseded { .. })
         ));
         assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10]);
-        // A different batch between two equal ones: consecutive identical
-        // batches are retries and kept once.
+        // A batch identical to a recent one is a retry (even with another
+        // batch in between: a split batch's chunks alternate) and kept once;
+        // the newer stamp still advances the watermark.
         let other = vec![serde_json::json!({"k": 2}).to_string()];
         ad.append(3, &other, Some(NODE_MS + 10)).unwrap();
         ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
-        assert_eq!(
-            manifest_times(dir.path()),
-            vec![NODE_MS + 10, NODE_MS + 10, NODE_MS + 20]
-        );
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10, NODE_MS + 10]);
         // The watermark survives an exporter restart (#2678): a reopened
         // partition still rejects a batch older than one durable on disk.
         drop(ad);
@@ -1769,7 +1777,7 @@ mod tests {
             Err(AppendError::Superseded { seen, .. }) if seen == NODE_MS + 20
         ));
         ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
-        assert_eq!(manifest_times(dir.path()).len(), 4);
+        assert_eq!(manifest_times(dir.path()).len(), 3);
     }
 
     /// #2678: a headerless (legacy, exporter-clock) batch never raises the
@@ -1853,6 +1861,30 @@ mod tests {
         let other = vec![serde_json::json!({"format": 1, "instanceKey": 99}).to_string()];
         ad.append(3, &other, Some(NODE_MS + 6)).unwrap();
         assert_eq!(manifest_times(dir.path()).len(), 2);
+    }
+
+    /// #2678: a split batch whose later chunk keeps failing downstream is
+    /// re-sent whole, so its chunks reach the directory alternately; each
+    /// chunk is still stored once, and the remembered window stays bounded.
+    #[test]
+    fn alternating_chunk_retries_are_archived_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let a = vec![serde_json::json!({"format": 1, "instanceKey": 1}).to_string()];
+        let b = vec![serde_json::json!({"format": 1, "instanceKey": 2}).to_string()];
+        for i in 0..5u64 {
+            ad.append(3, &a, Some(NODE_MS + i)).unwrap();
+            ad.append(3, &b, Some(NODE_MS + i)).unwrap();
+        }
+        assert_eq!(manifest_times(dir.path()).len(), 2);
+        for k in 0..(RECENT_BATCH_DIGESTS as u64 + 10) {
+            let l = vec![serde_json::json!({"format": 1, "instanceKey": 100 + k}).to_string()];
+            ad.append(3, &l, Some(NODE_MS + 10)).unwrap();
+        }
+        assert_eq!(
+            ad.slot(3).lock().unwrap().recent.len(),
+            RECENT_BATCH_DIGESTS
+        );
     }
 
     /// #2678: an append overlapping one still running on the same partition
