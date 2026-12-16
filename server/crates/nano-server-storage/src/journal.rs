@@ -8378,7 +8378,10 @@ mod tests {
         // Even an older idle writer does not mask a busy one.
         let slots = [(WriterStage::Idle, 0), (WriterStage::Write, 900)];
         assert_eq!(most_stuck_stage(&slots, 1000).0, WriterStage::Write);
-        assert_eq!(most_stuck_stage(&[], 5), (WriterStage::Idle, Duration::ZERO));
+        assert_eq!(
+            most_stuck_stage(&[], 5),
+            (WriterStage::Idle, Duration::ZERO)
+        );
     }
 
     #[test]
@@ -8403,9 +8406,11 @@ mod tests {
         healthy.join().ok();
         // Other tests' writers share the registry, so assert on membership:
         // the healthy writer's transitions did not overwrite the wedged slot.
-        assert!(writer_stage_snapshots()
-            .iter()
-            .any(|&(s, _)| s == WriterStage::Fsync));
+        assert!(
+            writer_stage_snapshots()
+                .iter()
+                .any(|&(s, _)| s == WriterStage::Fsync)
+        );
         assert_ne!(writer_stage().0, WriterStage::Idle);
         wedged_tx.send(()).ok();
         wedged.join().ok();

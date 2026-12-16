@@ -6122,6 +6122,23 @@ async fn await_job_command_durable(commit: Commit) -> Result<(), models::Problem
         .map_err(|detail| rejection(ProblemKind::Unavailable, detail.to_string()))
 }
 
+/// Awaits a detached Raft job-command proposal for at most `limit` (#3270).
+/// The task keeps running past the deadline (it owns completion); the caller
+/// gets the retryable `503`. A panicked proposal task is a retryable `503` too.
+async fn bound_job_proposal<T>(
+    proposal: tokio::task::JoinHandle<Result<T, (u16, String)>>,
+    limit: std::time::Duration,
+) -> Result<T, (u16, String)> {
+    match tokio::time::timeout(limit, proposal).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(join)) => Err((
+            503,
+            format!("job command proposal failed: {join}; retry it."),
+        )),
+        Err(_) => Err((503, crate::falcon::note_job_ack_timeout(limit).to_string())),
+    }
+}
+
 #[cfg(test)]
 mod await_job_command_durable_tests {
     use tokio::sync::oneshot;
@@ -6151,6 +6168,59 @@ mod await_job_command_durable_tests {
             assert_eq!(problem.status, 503);
             assert_eq!(problem.detail, crate::falcon::JOB_COMMAND_NOT_DURABLE);
         }
+    }
+
+    /// #3270 (Raft path): a job-command proposal that never finishes (its
+    /// apply waits on a wedged journal writer) is answered with a retryable
+    /// 503 within the bound, and the detached proposal keeps running so it
+    /// still owns its eventual completion.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_raft_proposal_is_a_bounded_503_and_keeps_running() {
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let proposal = tokio::spawn(async move {
+            let _ = release_rx.await;
+            let _ = done_tx.send(());
+            Ok::<u8, (u16, String)>(7)
+        });
+        let before = crate::metrics::job_ack_timeouts();
+        let err = super::bound_job_proposal(proposal, std::time::Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 503);
+        assert_eq!(err.1, crate::falcon::JOB_COMMAND_ACK_TIMED_OUT);
+        assert!(crate::metrics::job_ack_timeouts() > before);
+        release_tx.send(()).unwrap();
+        done_rx
+            .await
+            .expect("the detached proposal must run to completion");
+    }
+
+    #[tokio::test]
+    async fn finished_raft_proposal_passes_through() {
+        let ok = tokio::spawn(async { Ok::<u8, (u16, String)>(7) });
+        assert_eq!(
+            super::bound_job_proposal(ok, std::time::Duration::from_secs(1)).await,
+            Ok(7)
+        );
+        let rejected = tokio::spawn(async { Err::<u8, _>((409, "x".to_string())) });
+        assert_eq!(
+            super::bound_job_proposal(rejected, std::time::Duration::from_secs(1)).await,
+            Err((409, "x".to_string()))
+        );
+    }
+
+    /// #3270: the durability gate a routing task holds (a `tee`d half) still
+    /// sees an ack that lands AFTER the reply's bounded wait timed out, so a
+    /// late-durable completion still routes its off-partition follow-ups.
+    #[tokio::test(start_paused = true)]
+    async fn routing_gate_sees_an_ack_after_the_reply_deadline() {
+        let (tx, rx) = oneshot::channel::<()>();
+        let (reply, gate) = Commit::from_ack(rx).tee();
+        let problem = await_job_command_durable(reply).await.unwrap_err();
+        assert_eq!(problem.detail, crate::falcon::JOB_COMMAND_ACK_TIMED_OUT);
+        tx.send(()).unwrap();
+        assert!(gate.wait_durable().await);
     }
 
     /// #3270: a REST job command whose write is never answered (a wedged
@@ -6198,6 +6268,14 @@ mod await_job_command_durable_tests {
             assert!(
                 body.contains("await_job_command_durable(commit)"),
                 "{name} must gate its reply on await_job_command_durable"
+            );
+            assert!(
+                !body.contains("spawn_routing_if_needed("),
+                "{name} must gate routing with route_after_durable before its bounded wait (#3270)"
+            );
+            assert!(
+                !body.contains(concat!(".propose_partition", "_command(")),
+                "{name} must propose through propose_job_command_bounded (#3270)"
             );
         }
     }
@@ -10206,7 +10284,7 @@ impl ServerImpl {
             // stream-completion diagnostic (`record_stream_outcome = false`). #1306.
             return Ok(
                 match self
-                    .propose_partition_command(job_key, command, false)
+                    .propose_job_command_bounded(job_key, command, false, None)
                     .await
                 {
                     Ok((events, commit)) => {
@@ -10289,14 +10367,17 @@ impl ServerImpl {
                 // a journaled event (#3189): a write whose writer vanished
                 // unacknowledged is a retryable 503, never a success. (The
                 // stream path, `falcon::job_command_reply`, holds the same rule.)
+                // Completing a job may advance the token into an off-partition
+                // message catch: route the resulting subscription open/correlate.
+                // Routing is gated on durability by its own detached task, set up
+                // BEFORE the bounded reply wait (#3270): a write that turns
+                // durable after the 503 deadline still routes (an idempotent
+                // retry emits no events, so it could not). The completion request
+                // carries no `operationReference` in the synced spec.
+                let (commit, _routing) = self.route_after_durable(&events, commit, None);
                 if let Err(problem) = await_job_command_durable(commit).await {
                     return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem));
                 }
-                // Completing a job may advance the token into an off-partition
-                // message catch: route the resulting subscription open/correlate.
-                // The completion request carries no `operationReference` in the
-                // synced spec, so the routed follow-ups are unreferenced too.
-                self.spawn_routing_if_needed(&events, None);
                 self.observe_job_sojourn(&events, now_millis());
                 self.record_adhoc_events(&events);
                 // Completing a job may advance the token onto a following service
@@ -10461,7 +10542,7 @@ impl ServerImpl {
             // REST fail is not the stream CompleteJob path (`record_stream_outcome = false`). #1306.
             return Ok(
                 match self
-                    .propose_partition_command(job_key, command, false)
+                    .propose_job_command_bounded(job_key, command, false, None)
                     .await
                 {
                     Ok((events, commit)) => {
@@ -10660,7 +10741,7 @@ impl ServerImpl {
             // REST throw-error is not the stream CompleteJob path (`record_stream_outcome = false`). #1306.
             return Ok(
                 match self
-                    .propose_partition_command(job_key, command, false)
+                    .propose_job_command_bounded(job_key, command, false, None)
                     .await
                 {
                     Ok((events, commit)) => {
@@ -31932,7 +32013,7 @@ impl ServerImpl {
         record_stream_outcome: bool,
         operation_reference: Option<i64>,
     ) -> Result<Commit, (u16, String)> {
-        self.propose_partition_command_ref(
+        self.propose_job_command_bounded(
             job_key,
             command,
             record_stream_outcome,
@@ -31940,6 +32021,37 @@ impl ServerImpl {
         )
         .await
         .map(|(_, commit)| commit)
+    }
+
+    /// THE Raft job-command propose (#3270): every job-lifecycle command
+    /// (complete / fail / throwError, REST and stream) proposes through here.
+    /// The state-machine apply awaits the journal commit, so a wedged writer
+    /// would otherwise hang the proposal — and the caller — forever. The
+    /// proposal runs on a detached task that owns its eventual completion
+    /// (apply, and any routing the apply drives), and the caller waits at most
+    /// [`crate::falcon::job_ack_timeout`]; past that it gets the same
+    /// retryable `503`, WARN and counter as a direct-path ack timeout. A retry
+    /// after a late apply is answered by the idempotent settlement replay
+    /// (#1181).
+    async fn propose_job_command_bounded(
+        &self,
+        key: Key,
+        command: Command,
+        record_stream_outcome: bool,
+        operation_reference: Option<i64>,
+    ) -> Result<(Arc<Vec<Event>>, Commit), (u16, String)> {
+        let server = self.clone();
+        let proposal = tokio::spawn(async move {
+            server
+                .propose_partition_command_ref(
+                    key,
+                    command,
+                    record_stream_outcome,
+                    operation_reference,
+                )
+                .await
+        });
+        bound_job_proposal(proposal, crate::falcon::job_ack_timeout()).await
     }
 
     /// `record_stream_outcome` gates the `stream_complete_outcome_total`
@@ -32187,7 +32299,9 @@ impl ServerImpl {
         if self.raft_replicated() {
             // The stream CompleteJob path owns the stream-completion diagnostic
             // (`record_stream_outcome = true`). #1306.
-            return self.propose_partition_command(job_key, command, true).await;
+            return self
+                .propose_job_command_bounded(job_key, command, true, None)
+                .await;
         }
         let result = self.apply_job_command_direct(job_key, command).await;
         let result = self.gate_stream_routing(result);
@@ -32258,12 +32372,12 @@ impl ServerImpl {
             lease_token,
         );
         let outcome = if self.raft_replicated() {
-            self.propose_partition_command(
+            self.propose_job_command_bounded(
                 job_key, command,
                 // `stream_complete_outcome_total` is a CompleteJob-only
                 // diagnostic (metrics.rs); a FailJob outcome must not be
                 // recorded as a CompleteJob outcome. #1306.
-                false,
+                false, None,
             )
             .await
         } else {
@@ -32288,7 +32402,7 @@ impl ServerImpl {
     ) -> JobStreamOutcome {
         if self.raft_replicated() {
             return self
-                .propose_partition_command(
+                .propose_job_command_bounded(
                     job_key,
                     job_command_with_lease(
                         Command::throw_job_error_with(
@@ -32303,6 +32417,7 @@ impl ServerImpl {
                     // diagnostic (metrics.rs); a ThrowError outcome must not be
                     // recorded as a CompleteJob outcome. #1306.
                     false,
+                    None,
                 )
                 .await;
         }

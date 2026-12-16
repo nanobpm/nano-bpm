@@ -3457,18 +3457,24 @@ pub(crate) async fn await_job_ack(commit: Commit, limit: Duration) -> Result<(),
     match commit.wait_durable_within(limit).await {
         DurableWait::Durable => Ok(()),
         DurableWait::NotDurable => Err(JOB_COMMAND_NOT_DURABLE),
-        DurableWait::TimedOut => {
-            let (stage, for_) = crate::journal::writer_stage();
-            crate::metrics::record_job_ack_timeout();
-            tracing::warn!(
-                limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
-                writer_stage = ?stage,
-                writer_stage_ms = u64::try_from(for_.as_millis()).unwrap_or(u64::MAX),
-                "job command durability ack timed out; answering 503 (retryable) (#3270)"
-            );
-            Err(JOB_COMMAND_ACK_TIMED_OUT)
-        }
+        DurableWait::TimedOut => Err(note_job_ack_timeout(limit)),
     }
+}
+
+/// Records one job-command ack timeout (#3270) — the counter plus a WARN naming
+/// the writer's stage — and returns the retryable `503` detail. Shared by the
+/// direct-path durability wait ([`await_job_ack`]) and the Raft proposal wait
+/// (`propose_job_command_bounded`), so both timeouts are equally visible.
+pub(crate) fn note_job_ack_timeout(limit: Duration) -> &'static str {
+    let (stage, for_) = crate::journal::writer_stage();
+    crate::metrics::record_job_ack_timeout();
+    tracing::warn!(
+        limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+        writer_stage = ?stage,
+        writer_stage_ms = u64::try_from(for_.as_millis()).unwrap_or(u64::MAX),
+        "job command durability ack timed out; answering 503 (retryable) (#3270)"
+    );
+    JOB_COMMAND_ACK_TIMED_OUT
 }
 
 /// Reconcile the canonical Camunda 8.10 `jobLeaseToken` with the deprecated
