@@ -1432,11 +1432,7 @@ pub async fn run_investigation(
     allow_python: bool,
 ) -> Result<InvestigationReport, String> {
     let analysis = Analysis::from_source(src, limit).await?;
-    let dataset = DatasetShape {
-        instances: analysis.instance_count(),
-        jobs: analysis.job_count(),
-        incidents: analysis.incident_count(),
-    };
+    let dataset = DatasetShape::of(&analysis);
     let tools = if allow_python {
         AnalysisTools::with_python(analysis, py)
     } else {
@@ -1549,11 +1545,7 @@ pub async fn run_chat_turn(
     mut checkpoint: Checkpoint<'_>,
 ) -> Result<ChatTurnResult, String> {
     let analysis = Analysis::from_source(src, limit).await?;
-    let dataset = DatasetShape {
-        instances: analysis.instance_count(),
-        jobs: analysis.job_count(),
-        incidents: analysis.incident_count(),
-    };
+    let dataset = DatasetShape::of(&analysis);
     let mut tools = if allow_python {
         AnalysisTools::with_python(analysis, py)
     } else {
@@ -1687,6 +1679,23 @@ pub struct DatasetShape {
     pub instances: usize,
     pub jobs: usize,
     pub incidents: usize,
+    /// Archived (evicted) instances included from the history archive (#2676).
+    pub archived_instances: usize,
+    /// The archive completeness notice: the archived part is partial unless
+    /// `archive.complete`.
+    pub archive: crate::contracts::ArchiveCompleteness,
+}
+
+impl DatasetShape {
+    pub fn of(analysis: &Analysis) -> Self {
+        Self {
+            instances: analysis.instance_count(),
+            jobs: analysis.job_count(),
+            incidents: analysis.incident_count(),
+            archived_instances: analysis.archived_count(),
+            archive: analysis.archive_completeness().clone(),
+        }
+    }
 }
 /// The full investigation result: the dataset shape + the agent's lab notebook.
 #[derive(Debug, Clone, Serialize)]

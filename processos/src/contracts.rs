@@ -345,6 +345,271 @@ pub fn engine_key_segment(key: &str) -> Result<&str, String> {
     }
 }
 
+/// One archived (evicted) process instance, as the console instance list serves it
+/// under `include=archive` (#2676, follow-up of #1783). Only the read-model row
+/// survives eviction (no element/job trace), so this is a narrower shape than
+/// [`InstanceTrace`].
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
+pub struct ArchivedInstance {
+    pub key: String,
+    pub process_id: String,
+    #[serde(default)]
+    pub version: Option<i64>,
+    /// `Completed` | `Terminated` (an archived instance is terminal).
+    pub state: String,
+    #[serde(default)]
+    pub start_date_ms: u64,
+    #[serde(default)]
+    pub has_incident: bool,
+    pub archived: ArchiveLocation,
+}
+
+/// Where an archived instance was read from.
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveLocation {
+    pub segment: String,
+    /// RFC 3339 archive time of the batch holding the instance.
+    pub archived_at: String,
+}
+
+/// One partition's part of an archive read.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchivePartition {
+    pub partition: u64,
+    #[serde(default)]
+    pub segments_total: u64,
+    #[serde(default)]
+    pub segments_scanned: u64,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+}
+
+/// A segment or manifest the archive read could not use.
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
+pub struct ArchiveUnavailable {
+    pub file: String,
+    pub reason: String,
+}
+
+/// The archive completeness notice — the same shape the console API attaches to an
+/// `include=archive` page, so ProcessOS reports exactly what the server reports and
+/// a partial archive read is never presented as complete.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveCompleteness {
+    #[serde(default)]
+    pub complete: bool,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub truncated_by: Option<String>,
+    #[serde(default)]
+    pub partitions: Vec<ArchivePartition>,
+    #[serde(default)]
+    pub unavailable: Vec<ArchiveUnavailable>,
+    #[serde(default)]
+    pub corrupt_records: u64,
+}
+
+impl ArchiveCompleteness {
+    /// A notice for when no archive could be read at all.
+    pub fn not_available(reason: impl Into<String>) -> Self {
+        Self {
+            reason: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Fold the notice of a later page into this one: the result is complete only
+    /// if every page was, and keeps the first reason/truncation seen.
+    fn merge(&mut self, other: ArchiveCompleteness) {
+        self.complete = self.complete && other.complete;
+        self.available = self.available && other.available;
+        if self.reason.is_none() {
+            self.reason = other.reason;
+        }
+        if !self.truncated && other.truncated {
+            self.truncated = true;
+            self.truncated_by = other.truncated_by;
+        }
+        for u in other.unavailable {
+            if !self.unavailable.contains(&u) {
+                self.unavailable.push(u);
+            }
+        }
+        self.corrupt_records = self.corrupt_records.max(other.corrupt_records);
+        self.merge_partitions(other.partitions);
+    }
+
+    /// Merge per-partition coverage conservatively: a partition seen on any page is
+    /// kept, and its coverage is what *every* page covered — the most segments any
+    /// page saw, the fewest any page scanned, and the narrowest `from..to` window
+    /// (an unknown bound on any page makes the bound unknown). A partition present
+    /// on one page but missing from another means the pages disagree about what
+    /// the archive holds, so the read is not complete.
+    fn merge_partitions(&mut self, other: Vec<ArchivePartition>) {
+        let mut disagree = self.partitions.len() != other.len();
+        let mut matched = vec![false; self.partitions.len()];
+        for o in other {
+            match self
+                .partitions
+                .iter()
+                .position(|p| p.partition == o.partition)
+            {
+                Some(i) => {
+                    if let Some(m) = matched.get_mut(i) {
+                        *m = true;
+                    }
+                    if let Some(p) = self.partitions.get_mut(i) {
+                        p.segments_total = p.segments_total.max(o.segments_total);
+                        p.segments_scanned = p.segments_scanned.min(o.segments_scanned);
+                        p.from = match (p.from.take(), o.from) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            _ => None,
+                        };
+                        p.to = match (p.to.take(), o.to) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            _ => None,
+                        };
+                    }
+                }
+                None => {
+                    disagree = true;
+                    self.partitions.push(o);
+                }
+            }
+        }
+        if matched.iter().any(|m| !m) {
+            disagree = true;
+        }
+        if disagree {
+            self.complete = false;
+            if self.reason.is_none() {
+                self.reason = Some("archive partition coverage changed between pages".into());
+            }
+        }
+    }
+}
+
+/// Archived history read for analysis, with its completeness notice.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArchivedHistory {
+    pub instances: Vec<ArchivedInstance>,
+    pub completeness: ArchiveCompleteness,
+}
+
+#[derive(Deserialize)]
+struct InstancePageWire {
+    #[serde(default)]
+    items: Vec<serde_json::Value>,
+    #[serde(default)]
+    total: i64,
+    #[serde(default)]
+    archive: Option<ArchiveCompleteness>,
+}
+
+/// Page size used when paging `include=archive` (the server's own clamp).
+const ARCHIVE_PAGE_SIZE: usize = 500;
+
+/// Collect archived instances from successive `include=archive` pages (`fetch(page)`
+/// returns one decoded page), stopping at `limit` archived rows, at the end of the
+/// list, or after `max_pages`. Stopping early is reported as truncation
+/// (`truncatedBy: "limit"`), never as a complete read.
+async fn collect_archived<F, Fut>(
+    limit: usize,
+    max_pages: usize,
+    mut fetch: F,
+) -> Result<ArchivedHistory, String>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<InstancePageWire, String>>,
+{
+    let mut out = ArchivedHistory::default();
+    let mut notice: Option<ArchiveCompleteness> = None;
+    let mut seen = 0usize;
+    let mut page = 0usize;
+    let mut exhausted = false;
+    let mut limit_dropped = false;
+    let mut undecodable = 0u64;
+    // Offset paging reads a live list: a hot instance inserted or removed between
+    // requests shifts the window, repeating or skipping rows. Detect it (a changed
+    // `total` or a repeated key) and report the read as incomplete.
+    let mut first_total: Option<i64> = None;
+    let mut shifted = false;
+    let mut keys = std::collections::HashSet::new();
+    while page < max_pages && out.instances.len() < limit {
+        let wire = fetch(page).await?;
+        let Some(n) = wire.archive else {
+            return Err("server ignored include=archive (no archive notice); \
+                        it predates the fused history view"
+                .into());
+        };
+        let unavailable = !n.available;
+        match notice.as_mut() {
+            None => notice = Some(n),
+            Some(acc) => acc.merge(n),
+        }
+        match first_total {
+            None => first_total = Some(wire.total),
+            Some(t) if t != wire.total => shifted = true,
+            Some(_) => {}
+        }
+        let count = wire.items.len();
+        seen = seen.saturating_add(count);
+        for item in wire.items {
+            if let Some(k) = item.get("key").and_then(|k| k.as_str()) {
+                if !keys.insert(k.to_string()) {
+                    // A repeated row is skipped, never counted twice.
+                    shifted = true;
+                    continue;
+                }
+            }
+            if item.get("archived").is_some_and(|a| !a.is_null()) {
+                match serde_json::from_value::<ArchivedInstance>(item) {
+                    Ok(inst) if out.instances.len() < limit => out.instances.push(inst),
+                    Ok(_) => limit_dropped = true,
+                    // Never drop a row silently: an undecodable archived item makes
+                    // the read incomplete and is counted as corrupt.
+                    Err(_) => undecodable = undecodable.saturating_add(1),
+                }
+            }
+        }
+        page += 1;
+        if unavailable || count == 0 || i64::try_from(seen).unwrap_or(i64::MAX) >= wire.total {
+            exhausted = true;
+            break;
+        }
+    }
+    let mut notice = notice.unwrap_or_else(|| ArchiveCompleteness::not_available("no page read"));
+    if undecodable > 0 {
+        notice.complete = false;
+        notice.corrupt_records = notice.corrupt_records.saturating_add(undecodable);
+    }
+    if shifted {
+        notice.complete = false;
+        if notice.reason.is_none() {
+            notice.reason = Some("instance list changed while paging; rows may be missing".into());
+        }
+    }
+    if (!exhausted || limit_dropped) && notice.available {
+        notice.complete = false;
+        if !notice.truncated {
+            notice.truncated = true;
+            notice.truncated_by = Some("limit".into());
+        }
+    }
+    out.completeness = notice;
+    Ok(out)
+}
+
 /// HTTP client for Nano's public read contract. One-way: it only ever issues GETs
 /// against the gateway's `/console/api` surface — never the journal, read DB, or
 /// engine internals.
@@ -376,6 +641,24 @@ impl NanoClient {
     pub async fn trace(&self, instance_key: &str) -> Result<InstanceTrace, String> {
         let url = format!("{}/console/api/traces/{}", self.base_url, instance_key);
         self.get_json(&url).await
+    }
+
+    /// Archived (evicted) history via `GET /console/api/instances?include=archive`
+    /// (#2676): the server reads its NDJSON.gz archive segments through its bounded
+    /// cold-read path (manifest key/time ranges, `ColdBudget`, deletion tombstones,
+    /// `NANOBPMN_HISTORY_COLD_READS`) and attaches the completeness notice, which is
+    /// returned verbatim. ProcessOS never reads the archive files itself, so there
+    /// is one archive reader and deleted history stays deleted.
+    pub async fn archived_history(&self, limit: usize) -> Result<ArchivedHistory, String> {
+        let max_pages = limit.div_ceil(ARCHIVE_PAGE_SIZE).saturating_add(8).min(64);
+        collect_archived(limit, max_pages, |page| {
+            let url = format!(
+                "{}/console/api/instances?include=archive&page={page}&pageSize={ARCHIVE_PAGE_SIZE}",
+                self.base_url
+            );
+            async move { self.get_json::<InstancePageWire>(&url).await }
+        })
+        .await
     }
 
     /// `GET /console/api/metrics` — live node gauges.
@@ -514,6 +797,258 @@ impl NanoClient {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn page(items: serde_json::Value, total: i64, archive: serde_json::Value) -> InstancePageWire {
+        serde_json::from_value(serde_json::json!({
+            "items": items, "total": total, "page": 0, "pageSize": 500, "archive": archive
+        }))
+        .unwrap()
+    }
+
+    fn hot(key: &str) -> serde_json::Value {
+        serde_json::json!({"key": key, "process_id": "p", "version": 1, "state": "Active",
+            "start_date_ms": 1, "has_incident": false})
+    }
+
+    fn cold(key: &str) -> serde_json::Value {
+        serde_json::json!({"key": key, "process_id": "p", "version": 2, "state": "Completed",
+            "start_date_ms": 1_704_067_200_000u64, "has_incident": true,
+            "archived": {"segment": "history-p1-20240101-0000.ndjson.gz",
+                         "archivedAt": "2024-01-02T00:00:00+00:00"}})
+    }
+
+    fn complete() -> serde_json::Value {
+        serde_json::json!({"complete": true, "available": true, "reason": null,
+            "truncated": false, "truncatedBy": null,
+            "partitions": [{"partition": 1, "segmentsTotal": 2, "segmentsScanned": 2,
+                            "from": "2024-01-01T00:00:00+00:00", "to": "2024-01-02T00:00:00+00:00"}],
+            "unavailable": [], "corruptRecords": 0})
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    }
+
+    fn notice_with(parts: serde_json::Value) -> ArchiveCompleteness {
+        let mut v = complete();
+        v["partitions"] = parts;
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn merge_keeps_partitions_only_later_pages_report() {
+        let mut a = notice_with(serde_json::json!([{"partition": 1, "segmentsTotal": 2,
+            "segmentsScanned": 2, "from": "2024-01-01", "to": "2024-01-02"}]));
+        a.merge(notice_with(serde_json::json!([
+            {"partition": 1, "segmentsTotal": 2, "segmentsScanned": 2,
+             "from": "2024-01-01", "to": "2024-01-02"},
+            {"partition": 2, "segmentsTotal": 1, "segmentsScanned": 1,
+             "from": "2024-01-01", "to": "2024-01-02"}])));
+        assert_eq!(a.partitions.len(), 2);
+        assert!(!a.complete);
+        assert!(a.reason.is_some());
+    }
+
+    #[test]
+    fn merge_flags_partitions_missing_from_a_later_page() {
+        let mut a = notice_with(serde_json::json!([
+            {"partition": 1, "segmentsTotal": 1, "segmentsScanned": 1},
+            {"partition": 2, "segmentsTotal": 1, "segmentsScanned": 1}]));
+        a.merge(notice_with(serde_json::json!([
+            {"partition": 1, "segmentsTotal": 1, "segmentsScanned": 1}])));
+        assert_eq!(a.partitions.len(), 2);
+        assert!(!a.complete);
+    }
+
+    #[test]
+    fn merge_takes_the_coverage_every_page_had() {
+        let mut a = notice_with(serde_json::json!([{"partition": 1, "segmentsTotal": 2,
+            "segmentsScanned": 2, "from": "2024-01-01", "to": "2024-01-05"}]));
+        a.merge(notice_with(
+            serde_json::json!([{"partition": 1, "segmentsTotal": 3,
+            "segmentsScanned": 1, "from": "2024-01-02", "to": null}]),
+        ));
+        let p = &a.partitions[0];
+        assert_eq!((p.segments_total, p.segments_scanned), (3, 1));
+        assert_eq!(p.from.as_deref(), Some("2024-01-02"));
+        assert_eq!(p.to, None);
+        assert!(a.complete, "same partition set is not a disagreement");
+    }
+
+    #[test]
+    fn archived_history_keeps_only_archived_rows_and_the_server_notice() {
+        let pages = [page(
+            serde_json::json!([hot("9"), cold("5"), hot("3"), cold("1")]),
+            4,
+            complete(),
+        )];
+        let got = rt()
+            .block_on(collect_archived(100, 4, |i| {
+                let p = pages.get(i).map(|p| InstancePageWire {
+                    items: p.items.clone(),
+                    total: p.total,
+                    archive: p.archive.clone(),
+                });
+                async move { p.ok_or_else(|| "no page".to_string()) }
+            }))
+            .unwrap();
+        let keys: Vec<_> = got.instances.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["5", "1"]);
+        assert!(got.completeness.complete);
+        assert_eq!(got.completeness.partitions[0].segments_scanned, 2);
+        assert_eq!(
+            got.instances[0].archived.segment,
+            "history-p1-20240101-0000.ndjson.gz"
+        );
+    }
+
+    #[test]
+    fn a_total_change_between_pages_is_reported_incomplete() {
+        let got = rt()
+            .block_on(collect_archived(100, 4, |i| async move {
+                Ok(match i {
+                    0 => page(serde_json::json!([cold("5")]), 2, complete()),
+                    _ => page(serde_json::json!([cold("4")]), 1, complete()),
+                })
+            }))
+            .unwrap();
+        assert!(!got.completeness.complete);
+        assert!(got.completeness.reason.is_some());
+    }
+
+    #[test]
+    fn a_row_repeated_by_an_insert_between_pages_is_deduplicated_and_incomplete() {
+        let got = rt()
+            .block_on(collect_archived(100, 4, |i| async move {
+                Ok(match i {
+                    0 => page(serde_json::json!([cold("5"), cold("4")]), 3, complete()),
+                    _ => page(serde_json::json!([cold("4")]), 3, complete()),
+                })
+            }))
+            .unwrap();
+        let keys: Vec<_> = got.instances.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["5", "4"]);
+        assert!(!got.completeness.complete);
+    }
+
+    #[test]
+    fn stopping_before_the_end_of_the_list_is_reported_as_truncated() {
+        let got = rt()
+            .block_on(collect_archived(1, 4, |_| async {
+                Ok(page(
+                    serde_json::json!([cold("5"), cold("4")]),
+                    1000,
+                    complete(),
+                ))
+            }))
+            .unwrap();
+        assert_eq!(got.instances.len(), 1);
+        assert!(
+            !got.completeness.complete,
+            "a partial read is never complete"
+        );
+        assert!(got.completeness.truncated);
+        assert_eq!(got.completeness.truncated_by.as_deref(), Some("limit"));
+    }
+
+    #[test]
+    fn rows_dropped_by_the_limit_on_the_last_page_are_reported_as_truncated() {
+        let got = rt()
+            .block_on(collect_archived(1, 4, |_| async {
+                Ok(page(
+                    serde_json::json!([cold("5"), cold("4")]),
+                    2,
+                    complete(),
+                ))
+            }))
+            .unwrap();
+        assert_eq!(got.instances.len(), 1);
+        assert!(!got.completeness.complete);
+        assert!(got.completeness.truncated);
+        assert_eq!(got.completeness.truncated_by.as_deref(), Some("limit"));
+    }
+
+    #[test]
+    fn an_undecodable_archived_row_makes_the_read_incomplete() {
+        let mut bad = cold("7");
+        bad["state"] = serde_json::json!(42);
+        let got = rt()
+            .block_on(collect_archived(100, 4, move |_| {
+                let items = serde_json::json!([cold("5"), bad.clone()]);
+                async move { Ok(page(items, 2, complete())) }
+            }))
+            .unwrap();
+        assert_eq!(got.instances.len(), 1);
+        assert!(!got.completeness.complete);
+        assert_eq!(got.completeness.corrupt_records, 1);
+    }
+
+    #[test]
+    fn a_degraded_later_page_makes_the_whole_read_incomplete() {
+        let got = rt()
+            .block_on(collect_archived(100, 4, |i| async move {
+                let notice = if i == 0 {
+                    complete()
+                } else {
+                    serde_json::json!({"complete": false, "available": true,
+                        "truncated": true, "truncatedBy": "timeout",
+                        "unavailable": [{"file": "manifest-p2.ndjson", "reason": "io"}],
+                        "corruptRecords": 3})
+                };
+                Ok(page(
+                    serde_json::json!([cold(&format!("{}", 10 - i))]),
+                    2,
+                    notice,
+                ))
+            }))
+            .unwrap();
+        assert_eq!(got.instances.len(), 2);
+        let c = &got.completeness;
+        assert!(!c.complete);
+        assert_eq!(c.truncated_by.as_deref(), Some("timeout"));
+        assert_eq!(c.unavailable.len(), 1);
+        assert_eq!(c.corrupt_records, 3);
+    }
+
+    #[test]
+    fn an_unavailable_archive_is_passed_through_not_treated_as_empty() {
+        let got = rt()
+            .block_on(collect_archived(100, 4, |_| async {
+                Ok(page(
+                    serde_json::json!([hot("1")]),
+                    1000,
+                    serde_json::json!({"complete": false, "available": false,
+                        "reason": "archive reads are disabled"}),
+                ))
+            }))
+            .unwrap();
+        assert!(got.instances.is_empty());
+        assert!(!got.completeness.available);
+        assert_eq!(
+            got.completeness.reason.as_deref(),
+            Some("archive reads are disabled")
+        );
+        // Not relabelled as a "limit" truncation: the server's reason stands.
+        assert!(!got.completeness.truncated);
+    }
+
+    #[test]
+    fn a_server_without_the_fused_view_is_an_error() {
+        let err = rt()
+            .block_on(collect_archived(100, 4, |_| async {
+                Ok(InstancePageWire {
+                    items: vec![],
+                    total: 0,
+                    archive: None,
+                })
+            }))
+            .unwrap_err();
+        assert!(err.contains("include=archive"), "{err}");
+    }
+
     // CodeQL rust/request-forgery (nanobpm/nano-bpm#2679): an engine key spliced
     // into a request path must be a plain numeric key, never a path fragment.
     #[test]
@@ -538,8 +1073,6 @@ mod tests {
             );
         }
     }
-
-    use super::*;
 
     #[test]
     fn instance_trace_roundtrips_with_domain_signals_and_outcome_truth() {

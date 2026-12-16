@@ -15,7 +15,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::contracts::{InstanceTrace, Metrics, NanoClient, TraceSummary};
+use crate::contracts::{
+    ArchiveCompleteness, ArchivedHistory, InstanceTrace, Metrics, NanoClient, TraceSummary,
+};
 
 /// An in-memory dataset of instance traces loaded from a directory.
 ///
@@ -195,6 +197,31 @@ impl TraceSource {
         }
     }
 
+    /// Archived (evicted) history with its completeness notice (#2676). A live
+    /// source reads it through Nano's `include=archive` surface; a failure (an older
+    /// Nano, a network error) and a captured dataset (which carries no archive) are
+    /// reported as an unavailable notice — never as an empty, complete archive.
+    pub async fn archived_history(&self, limit: usize) -> ArchivedHistory {
+        match self {
+            TraceSource::Live(c) => {
+                c.archived_history(limit)
+                    .await
+                    .unwrap_or_else(|e| ArchivedHistory {
+                        instances: Vec::new(),
+                        completeness: ArchiveCompleteness::not_available(format!(
+                            "archive read failed: {e}"
+                        )),
+                    })
+            }
+            TraceSource::Dataset(_) => ArchivedHistory {
+                instances: Vec::new(),
+                completeness: ArchiveCompleteness::not_available(
+                    "a captured dataset carries no history archive",
+                ),
+            },
+        }
+    }
+
     /// Live gauges, when available. A dataset only has them if a `metrics.json`
     /// shipped with it; a live source may transiently fail — both map to `None`.
     pub async fn metrics(&self) -> Option<Metrics> {
@@ -232,6 +259,25 @@ impl From<NanoClient> for TraceSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dataset_reports_no_archive_rather_than_an_empty_complete_one() {
+        let d = DatasetSource {
+            path: PathBuf::from("x"),
+            traces: vec![],
+            summaries: vec![],
+            by_key: BTreeMap::new(),
+            metrics: None,
+        };
+        let src = TraceSource::Dataset(Arc::new(d));
+        let got = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(src.archived_history(10));
+        assert!(got.instances.is_empty());
+        assert!(!got.completeness.available);
+        assert!(!got.completeness.complete);
+    }
 
     fn write(dir: &Path, name: &str, body: &str) {
         std::fs::write(dir.join(name), body).unwrap();
