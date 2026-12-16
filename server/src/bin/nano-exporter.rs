@@ -535,7 +535,34 @@ struct PartitionSlot {
     /// failed on a later chunk, so its chunks arrive alternately) is not
     /// appended again, so a prolonged target outage cannot fill the disk
     /// with copies.
-    recent: std::collections::VecDeque<[u8; 32]>,
+    /// Each entry carries the batch's instance keys (`None` when a line has
+    /// none, so it overlaps every batch): appending a batch drops every
+    /// remembered digest it overlaps, so an A→B→A update sequence stores
+    /// the final A again instead of skipping it as a retry while B is the
+    /// newest physical copy.
+    recent: std::collections::VecDeque<([u8; 32], Option<Vec<u64>>)>,
+}
+
+/// The instance keys of a batch's lines, sorted and deduplicated; `None`
+/// when any line is not a JSON object with an integer `instanceKey`.
+fn batch_instance_keys(lines: &[String]) -> Option<Vec<u64>> {
+    let mut keys = Vec::with_capacity(lines.len());
+    for l in lines {
+        let v: serde_json::Value = serde_json::from_str(l).ok()?;
+        keys.push(v.get("instanceKey")?.as_u64()?);
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    Some(keys)
+}
+
+/// Whether two batches' instance-key sets (see [`batch_instance_keys`])
+/// may share an instance; unknown keys overlap everything.
+fn keys_overlap(a: &Option<Vec<u64>>, b: &Option<Vec<u64>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.iter().any(|k| b.binary_search(k).is_ok()),
+        _ => true,
+    }
 }
 
 /// How many recent batch digests a partition remembers for retry dedupe.
@@ -646,12 +673,16 @@ impl ArchiveDir {
             )));
         };
         let digest = batch_digest(lines);
-        if !slot.recent.contains(&digest) {
+        if !slot.recent.iter().any(|(d, _)| *d == digest) {
             writer.append(lines, at)?;
+            let keys = batch_instance_keys(lines);
+            // The new copy supersedes every remembered snapshot of the same
+            // instances: a later identical batch must be stored again.
+            slot.recent.retain(|(_, k)| !keys_overlap(k, &keys));
             if slot.recent.len() >= RECENT_BATCH_DIGESTS {
                 slot.recent.pop_front();
             }
-            slot.recent.push_back(digest);
+            slot.recent.push_back((digest, keys));
         }
         if archived_at.is_some() && slot.newest.is_none_or(|seen| at > seen) {
             // Fail closed: if the watermark cannot be made durable the batch
@@ -1754,7 +1785,7 @@ mod tests {
     fn a_superseded_older_append_never_lands_after_a_newer_one() {
         let dir = tempfile::tempdir().unwrap();
         let ad = ArchiveDir::new(dir.path().to_path_buf());
-        let line = vec![serde_json::json!({"k": 1}).to_string()];
+        let line = vec![serde_json::json!({"instanceKey": 1}).to_string()];
         ad.append(3, &line, Some(NODE_MS + 10)).unwrap();
         assert!(matches!(
             ad.append(3, &line, Some(NODE_MS)),
@@ -1764,7 +1795,7 @@ mod tests {
         // A batch identical to a recent one is a retry (even with another
         // batch in between: a split batch's chunks alternate) and kept once;
         // the newer stamp still advances the watermark.
-        let other = vec![serde_json::json!({"k": 2}).to_string()];
+        let other = vec![serde_json::json!({"instanceKey": 2}).to_string()];
         ad.append(3, &other, Some(NODE_MS + 10)).unwrap();
         ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
         assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10, NODE_MS + 10]);
@@ -1885,6 +1916,30 @@ mod tests {
             ad.slot(3).lock().unwrap().recent.len(),
             RECENT_BATCH_DIGESTS
         );
+    }
+
+    /// #2678: a terminal instance updated A→B→A across captures stores the
+    /// final A again (the newest physical copy must be the newest state),
+    /// while a retry of a non-overlapping chunk is still deduplicated; a
+    /// keyless batch overlaps everything.
+    #[test]
+    fn a_reverted_snapshot_is_archived_again_not_deduplicated() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let a = vec![serde_json::json!({"format": 1, "instanceKey": 1, "v": "A"}).to_string()];
+        let b = vec![serde_json::json!({"format": 1, "instanceKey": 1, "v": "B"}).to_string()];
+        let c = vec![serde_json::json!({"format": 1, "instanceKey": 2}).to_string()];
+        ad.append(3, &a, Some(NODE_MS)).unwrap();
+        ad.append(3, &c, Some(NODE_MS)).unwrap();
+        ad.append(3, &b, Some(NODE_MS + 1)).unwrap();
+        ad.append(3, &a, Some(NODE_MS + 2)).unwrap();
+        assert_eq!(manifest_times(dir.path()).len(), 4);
+        ad.append(3, &c, Some(NODE_MS + 2)).unwrap();
+        assert_eq!(manifest_times(dir.path()).len(), 4);
+        let keyless = vec![serde_json::json!({"k": 1}).to_string()];
+        ad.append(3, &keyless, Some(NODE_MS + 3)).unwrap();
+        ad.append(3, &c, Some(NODE_MS + 3)).unwrap();
+        assert_eq!(manifest_times(dir.path()).len(), 6);
     }
 
     /// #2678: an append overlapping one still running on the same partition
