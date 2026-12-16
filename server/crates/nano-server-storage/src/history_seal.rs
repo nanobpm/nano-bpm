@@ -220,7 +220,12 @@ fn write_sidecar(
                 .map_err(|e| invalid(format!("{name}: line {line_no}: {e}")))?;
             let text = crate::history_archive::record_text(body);
             if text.is_empty() {
-                continue;
+                // The writer never emits blank lines, and a scan counts them
+                // against its record budget, so a sidecar that skipped them
+                // would answer bounded scans differently: refuse to seal.
+                return Err(invalid(format!(
+                    "{name}: line {line_no} is blank; refusing to seal"
+                )));
             }
             let rec = nanobpmn_read_model::decode_archive_record(text)
                 .map_err(|e| invalid(format!("{name}: line {line_no}: {e}")))?;

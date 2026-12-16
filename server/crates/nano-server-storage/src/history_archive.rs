@@ -276,9 +276,12 @@ impl DirArchive {
             self.manifest_tainted = true;
         }
         res?;
-        self.sync_dir_if_pending()?;
+        // The manifest entry is durable now: count it before the fallible
+        // directory sync, so a retry after a failed sync (which appends the
+        // batch again, with a second manifest entry) is counted twice too.
         let n = self.acked.entry(path).or_insert(0);
         *n = n.saturating_add(u64::try_from(lines.len()).unwrap_or(u64::MAX));
+        self.sync_dir_if_pending()?;
         Ok(())
     }
 
@@ -1811,6 +1814,36 @@ mod tests {
         a.append(&[r#"{"instanceKey":1}"#.to_string()], t).unwrap();
         assert!(SYNCS.load(Ordering::SeqCst) >= 1);
         assert!(!a.dir_sync_pending);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_failed_sync_after_the_manifest_write_still_counts_the_records() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        // Succeeds for the segment's dir sync, fails the one after the
+        // manifest is created.
+        fn second_fails(d: &Path) -> io::Result<()> {
+            if CALLS.fetch_add(1, Ordering::SeqCst) == 1 {
+                return Err(io::Error::other("injected dir fsync failure"));
+            }
+            sync_dir(d)
+        }
+        let dir = tmp("dir-sync-after-manifest");
+        let t = 1_795_262_400_000;
+        let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        a.io = IoHooks {
+            sync_dir: second_fails,
+            ..IoHooks::default()
+        };
+        let rec = [r#"{"instanceKey":1}"#.to_string()];
+        assert!(a.append(&rec, t).is_err());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2, "manifest sync must fail");
+        a.append(&rec, t).unwrap();
+        let seg = dir.join("history-p0-20261121-0000.ndjson.gz");
+        assert_eq!(gunzip_all(&seg).lines().count(), 2);
+        // Both durable acknowledgements are counted, so sealing verifies.
+        assert_eq!(a.acked.get(&seg).copied(), Some(2));
         std::fs::remove_dir_all(&dir).ok();
     }
 

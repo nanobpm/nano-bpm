@@ -2259,6 +2259,30 @@ mod tests {
         assert!(!crate::history_seal::sidecar_path(&seg).exists());
     }
 
+    /// A blank line counts against a bounded scan's record budget on the
+    /// gzip path, so a sidecar that skipped it would change bounded-scan
+    /// answers after sealing: such a segment is refused, not sealed.
+    #[test]
+    fn seal_refuses_a_segment_with_a_blank_line() {
+        use std::io::Write as _;
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(1)], 1_700_000_000_000).unwrap();
+        drop(a);
+        let seg = segments_of(d.path()).pop().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(format!("\n{}\n", record(2)).as_bytes()).unwrap();
+        let member = gz.finish().unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&seg)
+            .unwrap()
+            .write_all(&member)
+            .unwrap();
+        assert!(crate::history_seal::seal_segment(&seg, Some(2)).is_err());
+        assert!(!crate::history_seal::sidecar_path(&seg).exists());
+    }
+
     /// Seals the single segment of a fresh archive holding `batches`.
     fn sealed_dir(batches: &[&[u64]]) -> (TmpDir, std::path::PathBuf) {
         let d = tmp();
