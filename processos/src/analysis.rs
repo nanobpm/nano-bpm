@@ -166,6 +166,21 @@ impl Analysis {
             inc.flush().map_err(|e| format!("flush incidents: {e}"))?;
         }
 
+        // The server de-duplicates against its hot read model, not against the
+        // trace ring that fills `instances`: drop any archived row whose key is
+        // already a trace so `UNION ALL` never counts an instance twice.
+        let trace_keys: std::collections::HashSet<&str> =
+            traces.iter().map(|t| t.instance_key.as_str()).collect();
+        let archive = ArchivedHistory {
+            instances: archive
+                .instances
+                .iter()
+                .filter(|a| !trace_keys.contains(a.key.as_str()))
+                .cloned()
+                .collect(),
+            completeness: archive.completeness.clone(),
+        };
+        let archive = &archive;
         load_archive(&conn, archive)?;
 
         // Add a real TIMESTAMP column derived from the epoch-ms so the droid can use
@@ -706,6 +721,20 @@ mod tests {
                 archived_at: "2024-01-02T00:00:00+00:00".into(),
             },
         }
+    }
+
+    #[test]
+    fn an_archived_row_already_in_the_trace_ring_is_not_counted_twice() {
+        let archive = ArchivedHistory {
+            instances: vec![archived("1", MON_2024), archived("8", MON_2024)],
+            completeness: ArchiveCompleteness::default(),
+        };
+        let a = Analysis::build_with_archive(&[trace("1", MON_2024, 10)], &archive).expect("build");
+        assert_eq!(a.archived_count(), 1);
+        let r = a
+            .query("SELECT instance_key FROM archived_instances")
+            .unwrap();
+        assert_eq!(r.rows, [["8"]]);
     }
 
     #[test]

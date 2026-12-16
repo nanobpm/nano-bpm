@@ -492,6 +492,12 @@ where
     let mut exhausted = false;
     let mut limit_dropped = false;
     let mut undecodable = 0u64;
+    // Offset paging reads a live list: a hot instance inserted or removed between
+    // requests shifts the window, repeating or skipping rows. Detect it (a changed
+    // `total` or a repeated key) and report the read as incomplete.
+    let mut first_total: Option<i64> = None;
+    let mut shifted = false;
+    let mut keys = std::collections::HashSet::new();
     while page < max_pages && out.instances.len() < limit {
         let wire = fetch(page).await?;
         let Some(n) = wire.archive else {
@@ -504,9 +510,21 @@ where
             None => notice = Some(n),
             Some(acc) => acc.merge(n),
         }
+        match first_total {
+            None => first_total = Some(wire.total),
+            Some(t) if t != wire.total => shifted = true,
+            Some(_) => {}
+        }
         let count = wire.items.len();
         seen = seen.saturating_add(count);
         for item in wire.items {
+            if let Some(k) = item.get("key").and_then(|k| k.as_str()) {
+                if !keys.insert(k.to_string()) {
+                    // A repeated row is skipped, never counted twice.
+                    shifted = true;
+                    continue;
+                }
+            }
             if item.get("archived").is_some_and(|a| !a.is_null()) {
                 match serde_json::from_value::<ArchivedInstance>(item) {
                     Ok(inst) if out.instances.len() < limit => out.instances.push(inst),
@@ -527,6 +545,12 @@ where
     if undecodable > 0 {
         notice.complete = false;
         notice.corrupt_records = notice.corrupt_records.saturating_add(undecodable);
+    }
+    if shifted {
+        notice.complete = false;
+        if notice.reason.is_none() {
+            notice.reason = Some("instance list changed while paging; rows may be missing".into());
+        }
     }
     if (!exhausted || limit_dropped) && notice.available {
         notice.complete = false;
@@ -789,6 +813,35 @@ mod tests {
     }
 
     #[test]
+    fn a_total_change_between_pages_is_reported_incomplete() {
+        let got = rt()
+            .block_on(collect_archived(100, 4, |i| async move {
+                Ok(match i {
+                    0 => page(serde_json::json!([cold("5")]), 2, complete()),
+                    _ => page(serde_json::json!([cold("4")]), 1, complete()),
+                })
+            }))
+            .unwrap();
+        assert!(!got.completeness.complete);
+        assert!(got.completeness.reason.is_some());
+    }
+
+    #[test]
+    fn a_row_repeated_by_an_insert_between_pages_is_deduplicated_and_incomplete() {
+        let got = rt()
+            .block_on(collect_archived(100, 4, |i| async move {
+                Ok(match i {
+                    0 => page(serde_json::json!([cold("5"), cold("4")]), 3, complete()),
+                    _ => page(serde_json::json!([cold("4")]), 3, complete()),
+                })
+            }))
+            .unwrap();
+        let keys: Vec<_> = got.instances.iter().map(|i| i.key.as_str()).collect();
+        assert_eq!(keys, ["5", "4"]);
+        assert!(!got.completeness.complete);
+    }
+
+    #[test]
     fn stopping_before_the_end_of_the_list_is_reported_as_truncated() {
         let got = rt()
             .block_on(collect_archived(1, 4, |_| async {
@@ -812,7 +865,11 @@ mod tests {
     fn rows_dropped_by_the_limit_on_the_last_page_are_reported_as_truncated() {
         let got = rt()
             .block_on(collect_archived(1, 4, |_| async {
-                Ok(page(serde_json::json!([cold("5"), cold("4")]), 2, complete()))
+                Ok(page(
+                    serde_json::json!([cold("5"), cold("4")]),
+                    2,
+                    complete(),
+                ))
             }))
             .unwrap();
         assert_eq!(got.instances.len(), 1);
