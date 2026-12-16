@@ -1057,7 +1057,7 @@ fn next_seq(last: Option<u32>) -> io::Result<u32> {
 /// `create_dir_all` that also fsyncs the parent of every directory it
 /// created, so a power loss cannot drop the new directory entries (and with
 /// them the acknowledged archive files beneath) after eviction committed.
-fn create_dir_all_synced(dir: &Path) -> io::Result<()> {
+pub fn create_dir_all_synced(dir: &Path) -> io::Result<()> {
     let mut missing = Vec::new();
     let mut cur = Some(dir);
     while let Some(d) = cur {

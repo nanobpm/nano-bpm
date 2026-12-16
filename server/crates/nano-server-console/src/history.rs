@@ -101,8 +101,10 @@ impl ArchiveCompletenessDto {
     fn from_coverage(c: &Coverage) -> Self {
         Self {
             complete: c.complete(),
-            available: true,
-            reason: None,
+            // An archive that could not be opened or listed at all is not
+            // available (a partially readable one is, with gaps listed).
+            available: c.archive_unreadable.is_none(),
+            reason: c.archive_unreadable.clone(),
             truncated: c.truncated.is_some(),
             truncated_by: c.truncated.map(|t| t.as_str().to_string()),
             partitions: c
@@ -648,41 +650,50 @@ pub async fn instances_with_archive(
                 let store = server.store().clone();
                 let gen_dir = dir.clone();
                 let read = run_cold(ColdBudget::default(), move |b| {
-                    // Taken before the scan: compared after the hot fetch below.
-                    let generation = history_cold::archive_generation_in(&dir, b.timeout);
                     let mut rows = Vec::new();
                     let mut deferred = Vec::new();
                     let mut undecodable = 0u64;
                     let owned = |p| store.owns_partition(p);
-                    let mut coverage = history_cold::scan_in(&dir, &owned, b, |rec, at| {
-                        match rec.process_instance_row() {
-                            Some(row) => {
-                                match instance_history_deleted(&store, row.key, at.archived_at_ms) {
-                                    // Deleted history (#1948) is not archive history.
-                                    Ok(true) => {}
-                                    // Unknown: never show it; count it as unreadable so
-                                    // the notice reports the page as incomplete.
-                                    Err(_) => undecodable += 1,
-                                    Ok(false) => {
-                                        if cold_row_matches(&row, state.as_deref(), has_incident)
-                                            && definition(&row)
-                                        {
-                                            // Hot wins: the two overlap until pruning commits.
-                                            // A hot-held row is deferred, not dropped: pruning
-                                            // can delete it before the hot fetch below.
-                                            if store.process_instance(row.key).is_none() {
-                                                rows.push((row, at));
-                                            } else {
-                                                deferred.push((row, at));
+                    // The generation is taken before the scan, under the scan's
+                    // own deadline (one listing for an exporter): compared after
+                    // the hot fetch below.
+                    let (mut coverage, generation) =
+                        history_cold::scan_in_with_generation(&dir, &owned, b, |rec, at| {
+                            match rec.process_instance_row() {
+                                Some(row) => {
+                                    match instance_history_deleted(
+                                        &store,
+                                        row.key,
+                                        at.archived_at_ms,
+                                    ) {
+                                        // Deleted history (#1948) is not archive history.
+                                        Ok(true) => {}
+                                        // Unknown: never show it; count it as unreadable so
+                                        // the notice reports the page as incomplete.
+                                        Err(_) => undecodable += 1,
+                                        Ok(false) => {
+                                            if cold_row_matches(
+                                                &row,
+                                                state.as_deref(),
+                                                has_incident,
+                                            ) && definition(&row)
+                                            {
+                                                // Hot wins: the two overlap until pruning commits.
+                                                // A hot-held row is deferred, not dropped: pruning
+                                                // can delete it before the hot fetch below.
+                                                if store.process_instance(row.key).is_none() {
+                                                    rows.push((row, at));
+                                                } else {
+                                                    deferred.push((row, at));
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                None => undecodable += 1,
                             }
-                            None => undecodable += 1,
-                        }
-                        ControlFlow::Continue(())
-                    });
+                            ControlFlow::Continue(())
+                        });
                     coverage.corrupt_records = coverage.corrupt_records.saturating_add(undecodable);
                     (rows, deferred, coverage, generation)
                 })
@@ -974,6 +985,7 @@ mod tests {
             }],
             truncated: Some(Truncation::Bytes),
             corrupt_records: 0,
+            archive_unreadable: None,
         };
         let json = serde_json::to_value(ArchiveCompletenessDto::from_coverage(&c)).unwrap();
         assert_eq!(json["complete"], false);
@@ -983,6 +995,16 @@ mod tests {
         assert_eq!(json["partitions"][0]["segmentsScanned"], 1);
         assert_eq!(json["partitions"][0]["from"], "2023-11-14T22:13:20+00:00");
         assert_eq!(json["unavailable"][0]["reason"], "gone");
+
+        // An archive that could not be listed at all (e.g. an exporter
+        // answering 501/401, or unreachable) is not available.
+        let unlisted = Coverage {
+            archive_unreadable: Some("archive listing unavailable: 501".into()),
+            ..Coverage::default()
+        };
+        let json = serde_json::to_value(ArchiveCompletenessDto::from_coverage(&unlisted)).unwrap();
+        assert_eq!(json["available"], false);
+        assert_eq!(json["reason"], "archive listing unavailable: 501");
 
         let off = serde_json::to_value(ArchiveCompletenessDto::not_available("x".into())).unwrap();
         assert_eq!(off["available"], false);

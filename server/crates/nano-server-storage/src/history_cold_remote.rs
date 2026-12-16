@@ -25,6 +25,26 @@ use std::time::Instant;
 /// Most bytes accepted for the `GET …/files` listing.
 const MAX_LISTING_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Most bytes read from a non-success response body (for the error text).
+const MAX_ERROR_BODY_BYTES: usize = 1024;
+
+/// `{endpoint}/files[/{name}]`, appended to the URL *path* (any query string,
+/// e.g. a credential, is kept as the query).
+fn files_url(endpoint: &str, name: Option<&str>) -> io::Result<String> {
+    let mut u = reqwest::Url::parse(endpoint)
+        .map_err(|_| io::Error::other("invalid archive endpoint URL"))?;
+    {
+        let mut segs = u
+            .path_segments_mut()
+            .map_err(|()| io::Error::other("archive endpoint URL cannot take a path"))?;
+        segs.pop_if_empty().push("files");
+        if let Some(n) = name {
+            segs.push(n);
+        }
+    }
+    Ok(u.to_string())
+}
+
 /// Where a node reads an exporter-held archive: the archive endpoint the node
 /// writes to (`NANOBPMN_HISTORY_ARCHIVE_ENDPOINT`) and the shared secret.
 #[derive(Clone, PartialEq, Eq)]
@@ -101,12 +121,8 @@ impl RemoteFiles {
         redacted_url(&self.source.endpoint)
     }
 
-    fn url(&self, name: Option<&str>) -> String {
-        let base = self.source.endpoint.trim_end_matches('/');
-        match name {
-            None => format!("{base}/files"),
-            Some(n) => format!("{base}/files/{n}"),
-        }
+    fn url(&self, name: Option<&str>) -> io::Result<String> {
+        files_url(&self.source.endpoint, name)
     }
 
     /// GETs `url` before `deadline`, handing each body chunk to `sink`; at most
@@ -139,8 +155,21 @@ impl RemoteFiles {
                     .map_err(|e| io::Error::other(e.without_url()))?;
                 let status = resp.status();
                 if !status.is_success() {
-                    let body = resp.text().await.unwrap_or_default();
-                    let body: String = body.chars().take(200).collect();
+                    // Read at most MAX_ERROR_BODY_BYTES: never buffer a whole
+                    // (possibly huge) error body.
+                    let mut raw = Vec::new();
+                    while raw.len() < MAX_ERROR_BODY_BYTES {
+                        match resp.chunk().await {
+                            Ok(Some(c)) => {
+                                let room = MAX_ERROR_BODY_BYTES.saturating_sub(raw.len());
+                                raw.extend_from_slice(
+                                    c.get(..room.min(c.len())).unwrap_or_default(),
+                                );
+                            }
+                            _ => break,
+                        }
+                    }
+                    let body: String = String::from_utf8_lossy(&raw).chars().take(200).collect();
                     return Err(io::Error::other(format!(
                         "nano-exporter archive read returned {status}: {}",
                         body.trim()
@@ -177,7 +206,7 @@ impl RemoteFiles {
     pub(crate) fn list(&mut self, deadline: Instant) -> io::Result<&BTreeMap<String, u64>> {
         if self.listing.is_none() {
             let mut body = Vec::new();
-            let whole = self.get(self.url(None), MAX_LISTING_BYTES, deadline, |c| {
+            let whole = self.get(self.url(None)?, MAX_LISTING_BYTES, deadline, |c| {
                 body.extend_from_slice(c);
                 Ok(())
             })?;
@@ -226,7 +255,7 @@ impl RemoteFiles {
             .create_new(true)
             .open(&path)?;
         let mut file = std::io::BufWriter::new(created);
-        let whole = self.get(self.url(Some(name)), cap, deadline, |c| file.write_all(c))?;
+        let whole = self.get(self.url(Some(name))?, cap, deadline, |c| file.write_all(c))?;
         file.flush()?;
         Ok((path, whole))
     }
@@ -383,6 +412,24 @@ mod tests {
         assert!(parse_listing(br#"[{"name":"manifest-p1.ndjson","bytes":3}]"#).is_ok());
         assert!(parse_listing(br#"[{"name":"../etc/passwd","bytes":3}]"#).is_err());
         assert!(parse_listing(b"not json").is_err());
+    }
+
+    #[test]
+    fn files_url_appends_to_the_path_not_the_query() {
+        assert_eq!(
+            files_url("https://e:9700/archive?token=t", None).unwrap(),
+            "https://e:9700/archive/files?token=t"
+        );
+        assert_eq!(
+            files_url(
+                "https://e:9700/archive/?token=t",
+                Some("manifest-p1.ndjson")
+            )
+            .unwrap(),
+            "https://e:9700/archive/files/manifest-p1.ndjson?token=t"
+        );
+        assert_eq!(files_url("http://e/a", None).unwrap(), "http://e/a/files");
+        assert!(files_url("not a url", None).is_err());
     }
 
     #[test]

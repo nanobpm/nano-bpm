@@ -184,7 +184,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("nano-exporter: target = {}", target.name());
     let archive_dir = match archive_dir {
         Some(dir) => {
-            std::fs::create_dir_all(&dir).map_err(|e| {
+            // Durable creation (parent fsyncs): the directory may be the only
+            // copy of batches the node pruned after our 204.
+            nano_server_storage::history_archive::create_dir_all_synced(&dir).map_err(|e| {
                 format!(
                     "nano-exporter: NANO_EXPORTER_ARCHIVE_DIR {} unusable: {e}",
                     dir.display()
@@ -251,13 +253,20 @@ async fn admit(State(state): State<AppState>, req: Request, next: Next) -> Respo
         return StatusCode::UNAUTHORIZED.into_response();
     }
     // Shed, don't queue: a 503 makes the node retry with backoff.
-    let Ok(_permit) = state.gate.clone().try_acquire_owned() else {
+    let Ok(permit) = state.gate.clone().try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // The permit is shared: blocking tasks (`Work`) and the streamed response
+    // body each hold a clone, so it is released only once ALL work for the
+    // request has stopped — not when the handler future returns or times out.
+    let permit = Work(Arc::new(permit));
+    let mut req = req;
+    req.extensions_mut().insert(permit.clone());
     // Bound the permit's lifetime: a stalled target must not pin it forever.
+    let deadline = tokio::time::Instant::now() + state.request_timeout;
     let path = req.uri().path().to_owned();
-    match tokio::time::timeout(state.request_timeout, next.run(req)).await {
-        Ok(resp) => resp,
+    match tokio::time::timeout_at(deadline, next.run(req)).await {
+        Ok(resp) => bounded_body(resp, permit, deadline),
         Err(_) => {
             tracing::warn!(
                 "nano-exporter: {} exceeded {:?}; shedding with 503",
@@ -267,6 +276,38 @@ async fn admit(State(state): State<AppState>, req: Request, next: Next) -> Respo
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
     }
+}
+
+/// A clone of a request's admission permit (see [`admit`]); the permit is
+/// returned to the gate when the last clone drops.
+#[derive(Clone)]
+struct Work(
+    #[allow(dead_code, reason = "held for its Drop")] Arc<tokio::sync::OwnedSemaphorePermit>,
+);
+
+/// Keeps `permit` and `deadline` attached to `resp`'s body: the body is
+/// streamed after the handler returns, so the permit drops only when the body
+/// finishes or is dropped, and a body still streaming at `deadline` is cut.
+fn bounded_body(resp: Response, permit: Work, deadline: tokio::time::Instant) -> Response {
+    use futures_util::StreamExt;
+    let (parts, body) = resp.into_parts();
+    let data = body.into_data_stream();
+    let stream = futures_util::stream::unfold(Some((data, permit)), move |st| async move {
+        let (mut data, permit) = st?;
+        match tokio::time::timeout_at(deadline, data.next()).await {
+            Ok(Some(Ok(chunk))) => Some((Ok(chunk), Some((data, permit)))),
+            Ok(Some(Err(e))) => Some((Err(std::io::Error::other(e)), None)),
+            Ok(None) => None,
+            Err(_) => Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "nano-exporter request deadline",
+                )),
+                None,
+            )),
+        }
+    });
+    Response::from_parts(parts, axum::body::Body::from_stream(stream))
 }
 
 /// `POST /ingest` handler (behind [`admit`]): parse the batch and hand it to
@@ -319,6 +360,7 @@ fn partition_of(headers: &HeaderMap) -> u64 {
 /// is 503 (the node rolls back and retries).
 async fn archive(
     State(state): State<AppState>,
+    work: Option<axum::Extension<Work>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> StatusCode {
@@ -337,7 +379,11 @@ async fn archive(
         }
         let lines: Vec<String> = records.iter().map(Value::to_string).collect();
         let dir = dir.clone();
-        let written = tokio::task::spawn_blocking(move || dir.append(partition, &lines)).await;
+        let written = tokio::task::spawn_blocking(move || {
+            let _work = work; // holds the admission permit until the write ends
+            dir.append(partition, &lines)
+        })
+        .await;
         match written {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
@@ -416,11 +462,15 @@ fn no_readable_archive() -> Response {
 
 /// `GET /archive/files` (behind [`admit`]): the readable archive's manifest
 /// and segment files with their sizes (#2678).
-async fn archive_files(State(state): State<AppState>) -> Response {
+async fn archive_files(
+    State(state): State<AppState>,
+    work: Option<axum::Extension<Work>>,
+) -> Response {
     let Some(dir) = state.archive_dir.clone() else {
         return no_readable_archive();
     };
     let listed = tokio::task::spawn_blocking(move || {
+        let _work = work; // holds the admission permit until the listing ends
         nano_server_storage::history_cold_remote::list_archive_dir(&dir.dir)
     })
     .await;
@@ -1164,6 +1214,53 @@ mod tests {
             .body(Body::from(READABLE_BODY))
             .unwrap();
         assert_eq!(send(st, post).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    /// A streamed file download keeps its admission permit until the body is
+    /// finished or dropped (not merely until the handler returns), and a
+    /// body still streaming at the request deadline is cut.
+    #[tokio::test]
+    async fn a_streamed_download_holds_its_permit_until_the_body_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("manifest-p3.ndjson"), b"{}\n").unwrap();
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let st = AppState {
+            gate: gate.clone(),
+            ..readable_state(dir.path())
+        };
+        let resp = app(st.clone(), 1 << 20)
+            .oneshot(get("/archive/files/manifest-p3.ndjson", Some("s3cret")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            gate.available_permits(),
+            0,
+            "permit released before the body"
+        );
+        assert_eq!(
+            send(st.clone(), get("/archive/files", Some("s3cret")))
+                .await
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(resp);
+        assert_eq!(gate.available_permits(), 1);
+
+        // Deadline: a body that never ends is cut at the request timeout.
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let pending = axum::body::Body::from_stream(futures_util::stream::pending::<
+            Result<axum::body::Bytes, std::io::Error>,
+        >());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+        let permit = Work(Arc::new(gate.clone().try_acquire_owned().unwrap()));
+        let resp = bounded_body(Response::new(pending), permit, deadline);
+        assert!(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .is_err()
+        );
+        assert_eq!(gate.available_permits(), 1);
     }
 
     /// Without a readable archive directory the read endpoints say so (501),

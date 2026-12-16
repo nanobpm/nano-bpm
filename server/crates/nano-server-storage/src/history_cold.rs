@@ -240,6 +240,10 @@ pub struct Coverage {
     pub truncated: Option<Truncation>,
     /// Records skipped as corrupt or of an unknown format.
     pub corrupt_records: u64,
+    /// Set when the archive itself could not be opened or listed (an
+    /// unreachable or refusing exporter, an unreadable directory): nothing of
+    /// it was readable, as opposed to a partially readable archive.
+    pub archive_unreadable: Option<String>,
 }
 
 impl Coverage {
@@ -441,9 +445,11 @@ fn load_segments(
                 names
             }
             Err(e) => {
+                let reason = format!("archive directory unreadable: {e}");
+                coverage.archive_unreadable = Some(reason.clone());
                 coverage.unavailable.push(Unavailable {
                     file: dir.display().to_string(),
-                    reason: format!("archive directory unreadable: {e}"),
+                    reason,
                 });
                 return Vec::new();
             }
@@ -455,9 +461,11 @@ fn load_segments(
                 return Vec::new();
             }
             Err(e) => {
+                let reason = format!("archive listing unavailable: {e}");
+                coverage.archive_unreadable = Some(reason.clone());
                 coverage.unavailable.push(Unavailable {
                     file: r.label(),
-                    reason: format!("archive listing unavailable: {e}"),
+                    reason,
                 });
                 return Vec::new();
             }
@@ -994,6 +1002,7 @@ fn open_files<'a>(archive: &'a ColdArchive, coverage: &mut Coverage) -> Option<F
     match Files::open(archive) {
         Ok(f) => Some(f),
         Err(e) => {
+            coverage.archive_unreadable = Some(format!("archive reader could not start: {e}"));
             coverage.unavailable.push(Unavailable {
                 file: match archive {
                     ColdArchive::Dir(d) => d.display().to_string(),
@@ -1086,16 +1095,40 @@ pub fn scan_in(
     archive: &ColdArchive,
     owned: &dyn Fn(u64) -> bool,
     budget: &ColdBudget,
-    mut on_record: impl FnMut(ArchivedInstance, ArchivedAt) -> ControlFlow<()>,
+    on_record: impl FnMut(ArchivedInstance, ArchivedAt) -> ControlFlow<()>,
 ) -> Coverage {
+    scan_in_with_generation(archive, owned, budget, on_record).0
+}
+
+/// [`scan_in`] that also returns the archive's generation (see
+/// [`archive_generation_in`]) taken before the scan, under the SAME budget
+/// deadline: for an exporter-held archive the one listing fetched serves
+/// both, so the whole operation never outlasts `budget.timeout`.
+pub fn scan_in_with_generation(
+    archive: &ColdArchive,
+    owned: &dyn Fn(u64) -> bool,
+    budget: &ColdBudget,
+    mut on_record: impl FnMut(ArchivedInstance, ArchivedAt) -> ControlFlow<()>,
+) -> (Coverage, Option<Vec<(String, u64)>>) {
     let started = Instant::now();
+    let deadline = started.checked_add(budget.timeout).unwrap_or(started);
     let mut coverage = Coverage::default();
     let Some(mut files) = open_files(archive, &mut coverage) else {
-        return coverage;
+        return (coverage, None);
+    };
+    let generation = match &mut files {
+        Files::Dir(dir) => archive_generation(dir),
+        Files::Remote(r) => r.list(deadline).ok().map(|listing| {
+            listing
+                .iter()
+                .filter(|(name, _)| manifest_partition(name).is_some())
+                .map(|(name, len)| (name.clone(), *len))
+                .collect()
+        }),
     };
     let segments = load_segments(&mut files, budget, started, &mut coverage);
     if coverage.truncated.is_some() {
-        return coverage;
+        return (coverage, generation);
     }
     let segments = restrict_to_owned(segments, owned, &mut coverage);
     let mut seen: BTreeSet<u64> = BTreeSet::new();
@@ -1113,7 +1146,7 @@ pub fn scan_in(
             on_record(rec, at)
         },
     );
-    coverage
+    (coverage, generation)
 }
 
 /// How long a deletion tombstone is kept even when no retained segment covers
@@ -2964,6 +2997,18 @@ mod tests {
             "{cov:?}"
         );
         assert_eq!(archive_generation_in(&wrong, Duration::from_secs(5)), None);
+        assert!(cov.archive_unreadable.is_some(), "{cov:?}");
+        // One listing serves both the generation and the scan.
+        let right = exporter(serve_archive(d.path(), "s3cret"), "s3cret");
+        let (cov, generation) =
+            scan_in_with_generation(&right, &all, &ColdBudget::default(), |_, _| {
+                ControlFlow::Continue(())
+            });
+        assert!(
+            cov.complete() && cov.archive_unreadable.is_none(),
+            "{cov:?}"
+        );
+        assert_eq!(generation, archive_generation(d.path()));
         // Nothing listens on a just-closed port.
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -2976,5 +3021,6 @@ mod tests {
         });
         assert!(!cov.complete(), "{cov:?}");
         assert!(!cov.unavailable.is_empty(), "{cov:?}");
+        assert!(cov.archive_unreadable.is_some(), "{cov:?}");
     }
 }
