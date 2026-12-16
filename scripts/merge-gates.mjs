@@ -208,7 +208,7 @@ if (
     extra.length === 0 &&
       ((mode === undefined && path === undefined) ||
         (["--check-protection", "--protection-update"].includes(mode) && path)),
-    "Usage: node console/scripts/merge-gates.mjs [--check-protection|--protection-update FILE]",
+    "Usage: node scripts/merge-gates.mjs [--check-protection|--protection-update FILE]",
   );
   const config = readMergeGates();
   assertLocalGates(config);
