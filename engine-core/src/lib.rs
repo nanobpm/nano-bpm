@@ -127,6 +127,7 @@ pub use command::{OrphanIncidentStamp, OrphanKind};
 pub use engine::resource_deletion::{fence_frame_command, DeletedResourceKind, ReleaseOutboxEntry};
 #[cfg(feature = "serde")]
 pub use engine::EngineSnapshot;
+pub use engine::STRANDED_AUDIT_BUDGET;
 pub use engine::{
     snapshot_format_version, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
