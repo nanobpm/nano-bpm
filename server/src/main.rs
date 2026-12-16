@@ -39724,7 +39724,7 @@ fn gateway_usage() -> String {
          Advanced Research Prototype.\n\n\
          USAGE:\n  \
          {name} [OPTIONS]\n  \
-         {name} cluster-tls <init|issue> ...  Private cluster CA tooling (P-384)\n\n\
+         {name} cluster-tls <init|issue|issue-client> ...  Private cluster CA tooling\n\n\
          Starts the gateway server. Configuration is via environment variables.\n\n\
          OPTIONS:\n  \
          -h, --help       Print this help\n  \
