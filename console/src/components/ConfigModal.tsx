@@ -9,17 +9,94 @@ const inputCls = `mt-1 w-full ${inputClass}`;
  * keeps the stored value; the editor shows it as "set (hidden)". */
 export const REDACTED_ENV_VALUE = "***";
 
+/** Credential words of `nano_server_runtime::secret_env::CREDENTIAL_WORDS`:
+ * the server redacts a URL query value only when its key contains one. Kept
+ * in lockstep by a parity test that reads the Rust source. */
+export const CREDENTIAL_WORDS = [
+  "SECRET",
+  "TOKEN",
+  "PASSWORD",
+  "PASSWD",
+  "PASS",
+  "PWD",
+  "CREDENTIAL",
+  "KEY",
+  "AUTH",
+  "BEARER",
+  "CERT",
+  "PRIVATE",
+  "SIGNATURE",
+  "COOKIE",
+] as const;
+
+const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
+
+/** Mirrors the server's `decode_query_key` (form-urlencoded key). */
+const decodeQueryKey = (k: string): string => {
+  try {
+    return decodeURIComponent(k.replace(/\+/g, " "));
+  } catch {
+    return k.replace(/\+/g, " ");
+  }
+};
+
+const nameLooksSecret = (name: string): boolean => {
+  const upper = name.toUpperCase();
+  return CREDENTIAL_WORDS.some((w) => upper.includes(w));
+};
+
+/** Splits at each comma followed (after optional whitespace) by `scheme://`,
+ * like the server's `list_items`. */
+const listItems = (value: string): string[] => {
+  const items: string[] = [];
+  let start = 0;
+  for (let i = 0; i < value.length; i++) {
+    if (
+      value[i] === "," &&
+      i > start &&
+      SCHEME_RE.test(value.slice(i + 1).trimStart())
+    ) {
+      items.push(value.slice(start, i));
+      start = i + 1;
+    }
+  }
+  items.push(value.slice(start));
+  return items;
+};
+
+/** Whether one list item carries a placeholder where `redact_one` writes it. */
+const itemIsRedacted = (item: string): boolean => {
+  const schemeEnd = item.indexOf("://");
+  if (schemeEnd < 0) return false;
+  const rest = item.slice(schemeEnd + 3);
+  const authEnd = rest.search(/[/?#]/);
+  const authority = authEnd < 0 ? rest : rest.slice(0, authEnd);
+  const tail = authEnd < 0 ? "" : rest.slice(authEnd);
+  const at = authority.lastIndexOf("@");
+  if (at >= 0 && authority.slice(0, at) === REDACTED_ENV_VALUE) return true;
+  const q = tail.indexOf("?");
+  if (q < 0) return false;
+  const query = tail.slice(q + 1).split("#")[0];
+  return query.split("&").some((pair) => {
+    const eq = pair.indexOf("=");
+    return (
+      eq >= 0 &&
+      pair.slice(eq + 1) === REDACTED_ENV_VALUE &&
+      nameLooksSecret(decodeQueryKey(pair.slice(0, eq)))
+    );
+  });
+};
+
 /** Whether a loaded env value is (fully or partially) redacted, e.g. `***` or
  * `https://***@gw.test/x`. Such a value only round-trips if both its key and
  * its text stay untouched, so the editor locks the row until Replace.
  *
- * Recognised by the exact placeholder token or a placeholder in a position the
- * server's redaction rewrites (URL userinfo, a query value) — never by a
- * substring, so a literal value such as `left***right` stays editable (#3128). */
+ * Recognised by the exact placeholder token or a placeholder exactly where the
+ * server's `redact_value` writes one (the userinfo of a `scheme://` item, or
+ * the value of a credential-named query key) — never by a substring, so
+ * literals such as `left***right` or `http://h/?mode=***` stay editable (#3128). */
 export const isRedactedEnvValue = (value: string): boolean =>
-  value === REDACTED_ENV_VALUE ||
-  /:\/\/\*\*\*@/.test(value) ||
-  /[?&][^=&#]+=\*\*\*(?=[&#,]|$)/.test(value);
+  value === REDACTED_ENV_VALUE || listItems(value).some(itemIsRedacted);
 
 /// "Configure project" modal (extracted from ProjectWorkspace so the
 /// configuration-save gate is directly testable — issue #1350). The caller

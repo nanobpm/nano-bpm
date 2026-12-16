@@ -4,7 +4,11 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ConfigModal, isRedactedEnvValue } from "./ConfigModal.tsx";
+import {
+  ConfigModal,
+  CREDENTIAL_WORDS,
+  isRedactedEnvValue,
+} from "./ConfigModal.tsx";
 import type { ProjectConfig } from "../gen";
 
 // Issue #1350: the configuration-save gate. While the app runs, the Configure
@@ -183,8 +187,33 @@ test("isRedactedEnvValue matches placeholders, not substrings", () => {
     "***",
     "https://***@gw.test/x",
     "https://gw.test/?token=***",
+    "https://gw.test/?%74oken=***#f",
+    "a://h, https://gw.test/?api_key=***",
   ])
     assert.ok(isRedactedEnvValue(v), v);
-  for (const v of ["left***right", "a***", "https://gw.test/a***b", "x=***y"])
+  for (const v of [
+    "left***right",
+    "a***",
+    "https://gw.test/a***b",
+    "x=***y",
+    "http://h/?mode=***",
+    "foo?token=***",
+    "https://***x@gw.test",
+  ])
     assert.ok(!isRedactedEnvValue(v), v);
+});
+
+// No drift surface: the client's credential words are the server's.
+test("CREDENTIAL_WORDS matches the server's secret_env list", () => {
+  const rs = readFileSync(
+    join(
+      dirname(fileURLToPath(import.meta.url)),
+      "../../../server/crates/nano-server-runtime/src/secret_env.rs",
+    ),
+    "utf8",
+  );
+  const block = rs.match(/const CREDENTIAL_WORDS[^=]*=\s*\[([^\]]*)\]/)?.[1];
+  assert.ok(block, "CREDENTIAL_WORDS not found in secret_env.rs");
+  const words = [...block.matchAll(/"([^"]*)"/g)].map((m) => m[1]);
+  assert.deepEqual([...CREDENTIAL_WORDS], words);
 });
