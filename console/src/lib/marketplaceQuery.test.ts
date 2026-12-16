@@ -98,3 +98,37 @@ test("the badge query is disabled while the tab is hidden or outside studio", ()
   assert.equal(marketplaceBadgeEnabled(true, true), false);
   assert.equal(marketplaceBadgeEnabled(false, false), false);
 });
+
+test("a publish-cancelled GET still on the wire is never overlapped by a refresh (#1330)", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const releases: Array<() => void> = [];
+  let gated = false;
+  const { qc, obs, unsub } = await badge(() => {
+    if (!gated) return Promise.resolve(listing(1));
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    return new Promise((r) =>
+      releases.push(() => {
+        inFlight--;
+        r(listing(0));
+      }),
+    );
+  });
+  gated = true;
+  void qc.refetchQueries({ queryKey: MARKETPLACE_QUERY_KEY });
+  await new Promise((r) => setTimeout(r, 0));
+  publishMarketplace(qc, listing(0));
+  const refresh = invalidateMarketplace(qc);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(releases.length, 1, "second GET must wait for the first");
+  releases[0]!();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(releases.length, 2, "the refresh runs once the first settles");
+  releases[1]!();
+  await refresh;
+  assert.equal(maxInFlight, 1);
+  assert.equal(obs.getCurrentResult().data, 0);
+  unsub();
+  qc.clear();
+});

@@ -31,13 +31,48 @@ export function countMarketplaceUpdates(data: GetMarketplaceResponse): number {
  * `cancelRefetch: false` — never starts a fetch while one is in flight. A
  * failed fetch keeps the last known count (no retry fan-out).
  */
+/**
+ * The listing GET currently on the wire (settled or not), shared by every
+ * badge query fetch. `publishMarketplace` cancels the query, which discards a
+ * stale result and resets the query to idle — but the HTTP request itself
+ * keeps running. Without this gate a visibility refetch or an invalidation
+ * could then start a second GET on top of it, breaking #1330's no-overlap
+ * rule. Each fetch waits for the previous one to actually settle first.
+ */
+let wireFetch: Promise<unknown> | null = null;
+
+/**
+ * Serialise listing GETs: wait for any request still on the wire (even one
+ * whose query was cancelled) to settle, then start a fresh one, so at most one
+ * marketplace GET is ever in flight and the result reflects post-wait state.
+ */
+export async function serialisedFetch<T>(
+  fetchListing: () => Promise<T>,
+): Promise<T> {
+  while (wireFetch) {
+    const prev = wireFetch;
+    await prev.then(
+      () => undefined,
+      () => undefined,
+    );
+    if (wireFetch === prev) wireFetch = null;
+  }
+  const p = fetchListing();
+  wireFetch = p;
+  try {
+    return await p;
+  } finally {
+    if (wireFetch === p) wireFetch = null;
+  }
+}
+
 export function marketplaceBadgeQueryOptions(
   fetchListing: () => Promise<GetMarketplaceResponse>,
   enabled = true,
 ) {
   return {
     queryKey: MARKETPLACE_QUERY_KEY,
-    queryFn: fetchListing,
+    queryFn: () => serialisedFetch(fetchListing),
     enabled,
     refetchInterval: MARKETPLACE_POLL_MS,
     refetchIntervalInBackground: false,
