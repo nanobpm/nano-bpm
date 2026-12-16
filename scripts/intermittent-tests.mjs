@@ -917,7 +917,9 @@ export function playwrightTestDirs(text) {
               withDevice.add(out); // device descriptors carry no testDir/projects (refs checked unmutated below)
               continue;
             }
-            for (const [k, v] of effective(toObject(p.expression))) out.set(k, v);
+            const inner = effective(toObject(p.expression));
+            if (withDevice.has(inner)) withDevice.add(out); // opacity survives nested/indirect spreads
+            for (const [k, v] of inner) out.set(k, v);
             continue;
           }
           const name = propName(p);
