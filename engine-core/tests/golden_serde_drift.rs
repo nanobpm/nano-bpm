@@ -1813,6 +1813,16 @@ fn build_event_witnesses() -> Vec<Event> {
             target: 2,
             through: 29,
             tombstone: true,
+            drain: false,
+        },
+        // #3209: the drain-stamped owed copy (`drain` non-default).
+        Event::ResourceDeletionReleaseQueued {
+            partition: 1,
+            resource_key: 28,
+            target: 2,
+            through: 29,
+            tombstone: true,
+            drain: true,
         },
         Event::ResourceDeletionReleaseAcked {
             partition: 1,

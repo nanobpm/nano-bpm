@@ -76,8 +76,16 @@ pub fn apply(state: &mut State, event: &Event) {
             target,
             through,
             tombstone,
+            drain,
             ..
-        } => resource::apply_release_queued(state, *resource_key, *target, *through, *tombstone),
+        } => {
+            // #3209: a drain-stamped owed copy latches the drain requirement
+            // even where this partition deleted immediately.
+            if *drain {
+                state.resource_deletion_drain_used = true;
+            }
+            resource::apply_release_queued(state, *resource_key, *target, *through, *tombstone)
+        }
         Event::ResourceDeletionReleaseAcked {
             resource_key,
             target,

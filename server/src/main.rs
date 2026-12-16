@@ -23524,7 +23524,11 @@ impl ServerImpl {
     /// proves the cluster was never ready for a stamped deletion (the stamp
     /// latches the requirement, refusing such a peer), so the deletion was
     /// legacy and fenced every partition free of live instances first, where
-    /// the stamped and unstamped copies decide alike.
+    /// the stamped and unstamped copies decide alike. The requirement is
+    /// durable across a restart even when partition 0 deleted immediately:
+    /// its stamped owed copies (`ResourceDeletionReleaseQueued { drain }`)
+    /// latch `resource_deletion_drain_ever_used`, which the startup seed and
+    /// the periodic sync re-latch before any older peer is admitted.
     async fn resource_deletion_copy_drain(&self) -> bool {
         use nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN as DRAIN;
         self.peers.requires_feature(DRAIN)

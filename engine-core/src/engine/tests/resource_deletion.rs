@@ -1818,6 +1818,48 @@ fn deciding_deletion_queues_tombstones_that_only_a_tombstone_ack_drains() {
     assert!(engine.state().deletion_release_owed(v1, 1).is_none());
 }
 
+/// #3209 review: partition 0 deleting immediately (nothing live here) while
+/// another partition is still owed a drain-stamped copy must latch the drain
+/// requirement durably, or a restart admits a pre-drain peer and the owed
+/// copy is re-driven unstamped beneath that partition's live instances. An
+/// unstamped decision latches nothing.
+#[test]
+fn stamped_immediate_deletion_latches_the_drain_requirement_through_its_outbox() {
+    for drain in [true, false] {
+        let mut engine = Engine::new();
+        engine.set_num_partitions(2);
+        let v1 = deploy(&mut engine, orders("a"));
+        let begin = Command::BeginResourceDeletion {
+            resource_key: v1,
+            drain,
+        };
+        let attempt = fenced_attempt(&engine.apply_command(begin).unwrap()).unwrap();
+        let decided = engine
+            .apply_command(Command::DeleteResource {
+                resource_key: v1,
+                distributed: None,
+                attempt,
+                delete_history: false,
+                drain,
+            })
+            .unwrap();
+        assert!(decided
+            .iter()
+            .any(|e| matches!(e, Event::ResourceDeleted { .. })));
+        assert!(decided.iter().any(|e| matches!(
+            e,
+            Event::ResourceDeletionReleaseQueued { tombstone: true, drain: d, .. } if *d == drain
+        )));
+        assert_eq!(engine.resource_deletion_drain_ever_used(), drain);
+        // Survives recovery: replaying the decided events rebuilds the latch.
+        let mut replayed = crate::state::State::default();
+        for e in &decided {
+            crate::state::apply(&mut replayed, e);
+        }
+        assert_eq!(replayed.resource_deletion_drain_used, drain);
+    }
+}
+
 /// #2447: legacy (attempt-less) decisions and every decision on a
 /// single-partition host queue nothing.
 #[test]

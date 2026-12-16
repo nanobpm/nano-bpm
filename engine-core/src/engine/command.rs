@@ -3897,6 +3897,7 @@ impl Engine {
                                         target,
                                         through: attempt,
                                         tombstone: false,
+                                        drain: false,
                                     },
                                 );
                                 target += 1;
@@ -4126,6 +4127,7 @@ impl Engine {
                                         target,
                                         through: attempt,
                                         tombstone: true,
+                                        drain,
                                     },
                                 );
                                 target += 1;

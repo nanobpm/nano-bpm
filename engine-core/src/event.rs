@@ -552,6 +552,18 @@ pub enum Event {
         target: u64,
         through: u64,
         tombstone: bool,
+        /// #3209: the deciding deletion was drain-stamped. Applying a
+        /// stamped entry latches `resource_deletion_drain_used`, so the
+        /// `resource-deletion-drain-v1` peer requirement is re-derived after
+        /// a restart even when partition 0 itself deleted immediately (no
+        /// `ResourceDeletionDraining` here) and the owed copy must still
+        /// drain the target's live instances. Additive: `serde(default)`,
+        /// omitted when `false` so older records keep their bytes.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        drain: bool,
     },
 
     /// #2447: `target` acknowledged the release (or deletion copy) the
