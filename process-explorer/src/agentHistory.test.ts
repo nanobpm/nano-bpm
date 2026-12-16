@@ -12,6 +12,10 @@ import {
   initialPlayhead,
   isPendingItem,
   isAgentActive,
+  historyMayChange,
+  needsFinalRefresh,
+  AGENT_HISTORY_KEY,
+  refreshFinalHistory,
   onHistoryChanged,
   orderHistory,
   scrub,
@@ -370,11 +374,13 @@ test("overlapping runs: badge status comes from the newest active run, not a new
   assert.equal(settled.get("review")!.status, "UNKNOWN");
 });
 
-test("only COMPLETED and UNKNOWN are settled", () => {
+test("COMPLETED, UNKNOWN and IDLE (a finished run at rest) are settled", () => {
   assert.equal(isAgentActive("COMPLETED"), false);
   assert.equal(isAgentActive("UNKNOWN"), false);
+  // nano-bpm#3255: a run whose job completed rests at IDLE until the process
+  // instance ends; it must not read (and refetch) as live.
+  assert.equal(isAgentActive("IDLE"), false);
   for (const s of [
-    "IDLE",
     "INITIALIZING",
     "THINKING",
     "TOOL_CALLING",
@@ -433,4 +439,65 @@ test("time window spans model starts to last item; open spans reach now only whi
 test("a single instant still yields a non-zero window", () => {
   const w = timeWindow([item("1", 1, "USER", 0)], [], false, 0)!;
   assert.ok(w.endMs > w.startMs);
+});
+
+test("historyMayChange: only a known final run's history is skipped (nano-bpm#3255)", () => {
+  const runs = [
+    agent("1", "e", "COMPLETED", 1),
+    agent("2", "e", "THINKING", 2),
+    agent("4", "e", "UNKNOWN", 4),
+    agent("5", "e", "IDLE", 5),
+  ];
+  assert.equal(historyMayChange(["agent-history", "1"], runs), false);
+  assert.equal(historyMayChange(["agent-history", "4"], runs), false);
+  // IDLE reads as settled, but settling can discard turns and a run can
+  // resume and return to IDLE between notifications: keep refreshing it.
+  assert.equal(historyMayChange(["agent-history", "5"], runs), true);
+  assert.equal(historyMayChange(["agent-history", "2"], runs), true);
+  assert.equal(historyMayChange(["agent-history", "3"], runs), true);
+  assert.equal(historyMayChange(["agent-history", "1"], undefined), true);
+  assert.equal(historyMayChange(["instance", "1"], runs), true);
+});
+
+test("needsFinalRefresh: refetch once when a run's status turns final (nano-bpm#3255)", () => {
+  // The cached history may predate the completion edge that live edges now skip.
+  assert.equal(needsFinalRefresh("THINKING", "COMPLETED"), true);
+  assert.equal(needsFinalRefresh("IDLE", "COMPLETED"), true);
+  assert.equal(needsFinalRefresh("IDLE", "UNKNOWN"), true);
+  // Already final, or not final: nothing to seal.
+  assert.equal(needsFinalRefresh("COMPLETED", "COMPLETED"), false);
+  assert.equal(needsFinalRefresh("THINKING", "IDLE"), false);
+  // First observation: the history's first fetch already follows this status.
+  assert.equal(needsFinalRefresh(undefined, "COMPLETED"), false);
+});
+
+test("refreshFinalHistory: a pending first fetch is cancelled, not reused, when the run turns final (nano-bpm#3255)", async () => {
+  const { QueryClient, QueryObserver } = await import("@tanstack/react-query");
+  const qc = new QueryClient();
+  const queryKey = [AGENT_HISTORY_KEY, "a1"];
+  const resolvers: Array<(v: string) => void> = [];
+  const observer = new QueryObserver<string>(qc, {
+    queryKey,
+    queryFn: ({ signal }) =>
+      new Promise<string>((resolve, reject) => {
+        resolvers.push(resolve);
+        signal.addEventListener("abort", () => reject(new Error("aborted")));
+      }),
+    retry: false,
+  });
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    assert.equal(resolvers.length, 1, "first fetch in flight, nothing cached");
+    const refresh = refreshFinalHistory(qc, "a1");
+    // Resolve the stale first fetch late; it must not become the data.
+    resolvers[0]("stale");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(resolvers.length, 2, "a fresh fetch was started");
+    resolvers[1]("final");
+    await refresh;
+    assert.equal(qc.getQueryData(queryKey), "final");
+  } finally {
+    unsubscribe();
+    qc.clear();
+  }
 });
