@@ -156,3 +156,17 @@ fn identity_state_decodes_inside_an_internally_tagged_envelope() {
         other => panic!("expected a sync, got {other:?}"),
     }
 }
+
+/// #3207: the shared multi-tenancy-disabled rule.
+#[test]
+fn multi_tenancy_disabled_rejection_rule() {
+    use super::multi_tenancy_disabled_rejection as r;
+    let mut state = IdentityState::default();
+    assert_eq!(r(&state, None, "X"), None);
+    assert_eq!(r(&state, Some(crate::DEFAULT_TENANT), "X"), None);
+    let detail = r(&state, Some("acme"), "Deploy Resources").expect("rejected");
+    assert!(detail.contains("multi-tenancy is disabled"), "{detail}");
+    assert!(detail.contains("'acme'"), "{detail}");
+    state.enforcement.multi_tenancy_checks_enabled = true;
+    assert_eq!(r(&state, Some("acme"), "X"), None);
+}

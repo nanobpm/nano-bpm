@@ -760,6 +760,26 @@ impl IdentityRecord {
     }
 }
 
+/// The `400` detail Camunda 8.10 answers when a request names a non-default
+/// tenant while multi-tenancy is disabled (#3207): `None` when `tenant_id` is
+/// absent or the default tenant, or when the enforcement policy has
+/// multi-tenancy checks enabled. The ONE rule and wording every tenant-scoped
+/// endpoint (native gateway and engine-wasm) shares, so neither can drift.
+pub fn multi_tenancy_disabled_rejection(
+    state: &IdentityState,
+    tenant_id: Option<&str>,
+    operation: &str,
+) -> Option<String> {
+    let other = tenant_id.filter(|t| *t != crate::DEFAULT_TENANT)?;
+    if state.enforcement.multi_tenancy_checks_enabled {
+        return None;
+    }
+    Some(format!(
+        "Expected to handle request {operation} with tenant identifier '{other}', \
+         but multi-tenancy is disabled"
+    ))
+}
+
 /// The identity state of a partition, folded only from
 /// [`crate::Event::IdentityChanged`] records.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

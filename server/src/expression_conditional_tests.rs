@@ -300,6 +300,8 @@ async fn expression_evaluation_reports_trusted_referenced_secrets() {
 #[tokio::test]
 async fn expression_evaluation_provenance_is_evaluation_driven_and_tenant_aware() {
     let srv = server();
+    // A tenant overlay is only addressable with multi-tenancy enabled (#3207).
+    enable_multi_tenancy(&srv).await;
     // A SECRET_REFERENCE global carrying a STRUCTURED value (reference text
     // nested in an object) — finding: provenance must survive projection.
     let mut cfg = models::CreateClusterVariableRequest {
@@ -876,4 +878,120 @@ async fn expression_evaluation_without_equals_is_a_static_literal() {
     );
     // Leading whitespace before `=` still marks FEEL.
     assert_eq!(eval_ok(&srv, "  =1 + 1", None).await, serde_json::json!(2));
+}
+
+async fn enable_multi_tenancy(srv: &ServerImpl) {
+    use nanobpmn_engine_core::identity::IdentityCommand;
+    use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+    srv.apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+        authorizations_enabled: false,
+        multi_tenancy_checks_enabled: true,
+    }))
+    .await
+    .expect("policy applies");
+}
+
+fn assert_mt_disabled(p: &models::ProblemDetail) {
+    assert_eq!(p.status, 400);
+    assert!(
+        p.detail.contains("multi-tenancy is disabled"),
+        "detail must name the disabled multi-tenancy: {}",
+        p.detail
+    );
+}
+
+/// #3207: with multi-tenancy disabled, every tenant-scoped endpoint rejects a
+/// non-default `tenantId` with the shared Camunda 8.10 wording.
+#[tokio::test]
+async fn non_default_tenant_is_rejected_when_multi_tenancy_is_disabled() {
+    let srv = server();
+    {
+        use apis::expression::EvaluateExpressionResponse as Resp;
+        let body = models::ExpressionEvaluationRequest {
+            expression: "=1".into(),
+            tenant_id: Some("tenant-a".into()),
+            scope_key: None,
+            variables: None,
+        };
+        match srv.evaluate_expression_impl(&body).await.unwrap() {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => assert_mt_disabled(&p),
+            other => panic!("expected 400, got {other:?}"),
+        }
+    }
+    {
+        use apis::message::PublishMessageResponse as Resp;
+        let body: models::MessagePublicationRequest = serde_json::from_value(
+            serde_json::json!({"name": "m", "correlationKey": "k", "tenantId": "tenant-a"}),
+        )
+        .unwrap();
+        match srv.publish_message_impl(&body).await.unwrap() {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => assert_mt_disabled(&p),
+            other => panic!("expected 400, got {other:?}"),
+        }
+    }
+    {
+        use apis::signal::BroadcastSignalResponse as Resp;
+        let body = models::SignalBroadcastRequest {
+            signal_name: "go".into(),
+            variables: None,
+            tenant_id: Some("tenant-a".into()),
+        };
+        match srv.broadcast_signal_impl(&body).await.unwrap() {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => assert_mt_disabled(&p),
+            other => panic!("expected 400, got {other:?}"),
+        }
+    }
+    {
+        use apis::conditional::EvaluateConditionalsResponse as Resp;
+        let body = models::ConditionalEvaluationInstruction {
+            tenant_id: Some("tenant-a".into()),
+            process_definition_key: None,
+            variables: std::collections::HashMap::new(),
+        };
+        match srv.evaluate_conditionals_impl(&body).await.unwrap() {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => assert_mt_disabled(&p),
+            other => panic!("expected 400, got {other:?}"),
+        }
+    }
+    {
+        use apis::decision_definition::EvaluateDecisionResponse as Resp;
+        let body: models::DecisionEvaluationInstruction = serde_json::from_value(
+            serde_json::json!({"decisionDefinitionId": "d", "tenantId": "tenant-a"}),
+        )
+        .unwrap();
+        match srv.evaluate_decision_impl(&body).await.unwrap() {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => assert_mt_disabled(&p),
+            other => panic!("expected 400, got {other:?}"),
+        }
+    }
+}
+
+/// #3207: a multipart deployment naming a non-default `tenantId` is rejected
+/// with the shared wording while multi-tenancy is disabled.
+#[tokio::test]
+async fn deployment_with_non_default_tenant_is_rejected_when_multi_tenancy_is_disabled() {
+    use apis::resource::CreateDeploymentResponse as Resp;
+    use axum::extract::FromRequest;
+    let srv = server();
+    let boundary = "nano3207";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"tenantId\"\r\n\r\ntenant-a\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"p.bpmn\"\r\n\
+         Content-Type: application/xml\r\n\r\n<x/>\r\n--{boundary}--\r\n"
+    );
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    let multipart = axum::extract::Multipart::from_request(req, &())
+        .await
+        .unwrap();
+    match srv.create_deployment_impl(multipart).await.unwrap() {
+        Resp::Status400_TheProvidedDataIsNotValid(p) => assert_mt_disabled(&p),
+        other => panic!("expected 400, got {other:?}"),
+    }
 }
