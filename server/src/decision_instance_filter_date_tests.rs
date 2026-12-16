@@ -61,3 +61,32 @@ fn deletion_keys_respect_evaluation_date_exact() {
     };
     assert_eq!(matching_decision_evaluation_keys(&filter, &rows), vec![20]);
 }
+
+/// Legacy history can share one evaluation key across process instances, and
+/// deleting a key deletes every owner (#3206 review). A key is selected only
+/// when every owning instance has a matching row, so a filter that matches
+/// instance 5 never deletes unmatched instance 6's history.
+#[test]
+fn deletion_keys_skip_shared_key_when_an_owner_does_not_match() {
+    let mut a = row(30, 1_000);
+    a.instance_key = 5;
+    let mut b = row(30, 9_000);
+    b.instance_key = 6;
+    let mut c = row(40, 1_000);
+    c.instance_key = 7;
+    let mut d = row(40, 2_000);
+    d.instance_key = 8;
+    let filter = models::DecisionInstanceFilter {
+        evaluation_date: Some(models::DateTimeFilterProperty::AdvancedDateTimeFilter(
+            models::AdvancedDateTimeFilter {
+                dollar_lt: Some(cutoff(3_000)),
+                ..models::AdvancedDateTimeFilter::new()
+            },
+        )),
+        ..models::DecisionInstanceFilter::new()
+    };
+    assert_eq!(
+        matching_decision_evaluation_keys(&filter, &[a, b, c, d]),
+        vec![40]
+    );
+}

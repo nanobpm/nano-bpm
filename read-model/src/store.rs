@@ -7148,6 +7148,40 @@ impl ReadStore {
         rows.filter_map(Result::ok).collect()
     }
 
+    /// Fallible [`Self::decision_instances`] (#3206 review): an unreadable
+    /// row is an error, never a silently partial list, so a filtered deletion
+    /// batch cannot complete while omitting an evaluation.
+    pub fn try_decision_instances(&self) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let sql = format!("SELECT {DECISION_INSTANCE_COLS} FROM decision_instances");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], map_decision_instance)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Fallible [`Self::decision_instances_by_evaluation_key`] (#3206 review):
+    /// an unreadable row is an error, never a silently partial owner list.
+    pub fn try_decision_instances_by_evaluation_key_live(
+        &self,
+        decision_evaluation_key: Key,
+    ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let sql = format!(
+            "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances \
+             WHERE decision_evaluation_key = ?1 ORDER BY idx"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(
+                params![decision_evaluation_key as i64],
+                map_decision_instance,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// All decision-instance rows in this shard.
     pub fn decision_instances(&self) -> Vec<DecisionInstanceRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -7235,7 +7269,8 @@ impl ReadStore {
         // share a root-definition-keyed evaluation key, and each owning
         // instance must be deleted. Archived rows queued for retraction are
         // excluded per (instance, key), not per key alone.
-        let mut live = self.decision_instances_by_evaluation_key(decision_evaluation_key);
+        let mut live =
+            self.try_decision_instances_by_evaluation_key_live(decision_evaluation_key)?;
         let Some(archive) = self.archive_path.as_deref() else {
             return Ok(live);
         };
@@ -7284,7 +7319,7 @@ impl ReadStore {
     pub fn try_decision_instances_with_archive(
         &self,
     ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
-        let mut live = self.decision_instances();
+        let mut live = self.try_decision_instances()?;
         let Some(archive) = self.archive_path.as_deref() else {
             return Ok(live);
         };

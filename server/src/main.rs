@@ -43800,16 +43800,32 @@ enum DecisionHistoryListing {
 /// The sorted, de-duplicated evaluation keys of `rows` with a decision
 /// instance matching `filter` (#3206 review) — the single predicate both the
 /// gateway's local listing and a peer's `ListDecisionEvaluations` answer use.
+///
+/// Legacy history can share one evaluation key across process instances, and
+/// deleting a key deletes every owner of it. So a key is selected only when
+/// EVERY instance owning it has a matching row: an ambiguous key, where some
+/// owner does not match, is left alone (fail closed) rather than deleting
+/// unmatched history.
 fn matching_decision_evaluation_keys(
     filter: &models::DecisionInstanceFilter,
     rows: &[readstore::DecisionInstanceRow],
 ) -> Vec<u64> {
-    let keys: std::collections::BTreeSet<u64> = rows
-        .iter()
-        .filter(|row| decision_instance_matches(filter, row))
-        .map(|row| row.decision_evaluation_key)
-        .collect();
-    keys.into_iter().collect()
+    // key -> (owners, owners with a matching row)
+    type Owners = std::collections::BTreeSet<u64>;
+    let mut by_key: std::collections::BTreeMap<u64, (Owners, Owners)> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        let entry = by_key.entry(row.decision_evaluation_key).or_default();
+        entry.0.insert(row.instance_key);
+        if decision_instance_matches(filter, row) {
+            entry.1.insert(row.instance_key);
+        }
+    }
+    by_key
+        .into_iter()
+        .filter(|(_, (owners, matched))| !matched.is_empty() && owners == matched)
+        .map(|(key, _)| key)
+        .collect()
 }
 
 /// Evaluation key -> every node that listed it (`None` = this node) for a DRD
