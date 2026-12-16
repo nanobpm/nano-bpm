@@ -188,6 +188,8 @@ test("isRedactedEnvValue matches placeholders, not substrings", () => {
     "https://***@gw.test/x",
     "https://gw.test/?token=***",
     "https://gw.test/?%74oken=***#f",
+    "https://h/?%74oken%FF=***",
+    "https://h/?%74oken%zz=***",
     "a://h, https://gw.test/?api_key=***",
   ])
     assert.ok(isRedactedEnvValue(v), v);
@@ -199,6 +201,7 @@ test("isRedactedEnvValue matches placeholders, not substrings", () => {
     "http://h/?mode=***",
     "foo?token=***",
     "https://***x@gw.test",
+    "https://gw.test/?paſſ=***",
   ])
     assert.ok(!isRedactedEnvValue(v), v);
 });

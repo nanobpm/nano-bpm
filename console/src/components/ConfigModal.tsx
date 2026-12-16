@@ -31,17 +31,42 @@ export const CREDENTIAL_WORDS = [
 
 const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:\/\//;
 
-/** Mirrors the server's `decode_query_key` (form-urlencoded key). */
+/** Mirrors the server's `decode_query_key`: tolerant form decoding (valid
+ * `%XX` escapes decode, malformed ones stay literal, `+` is a space) and
+ * lossy UTF-8, so a key mixing good and bad escapes decodes like Rust's. */
 const decodeQueryKey = (k: string): string => {
-  try {
-    return decodeURIComponent(k.replace(/\+/g, " "));
-  } catch {
-    return k.replace(/\+/g, " ");
+  const bytes = new TextEncoder().encode(k);
+  const out: number[] = [];
+  const hex = (j: number): number => {
+    const c = j < bytes.length ? bytes[j] : -1;
+    if (c >= 48 && c <= 57) return c - 48;
+    if (c >= 65 && c <= 70) return c - 55;
+    if (c >= 97 && c <= 102) return c - 87;
+    return -1;
+  };
+  let i = 0;
+  while (i < bytes.length) {
+    const b = bytes[i];
+    const hi = hex(i + 1);
+    const lo = hex(i + 2);
+    if (b === 0x25 && hi >= 0 && lo >= 0) {
+      out.push(hi * 16 + lo);
+      i += 3;
+    } else {
+      out.push(b === 0x2b ? 0x20 : b);
+      i += 1;
+    }
   }
+  return new TextDecoder().decode(new Uint8Array(out));
 };
 
+/** ASCII-only uppercasing, like Rust's `to_ascii_uppercase` (no Unicode
+ * folding: `ſ` must not become `S`). */
+const asciiUpper = (s: string): string =>
+  s.replace(/[a-z]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 32));
+
 const nameLooksSecret = (name: string): boolean => {
-  const upper = name.toUpperCase();
+  const upper = asciiUpper(name);
   return CREDENTIAL_WORDS.some((w) => upper.includes(w));
 };
 
