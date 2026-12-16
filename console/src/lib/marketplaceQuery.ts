@@ -25,13 +25,6 @@ export function countMarketplaceUpdates(data: GetMarketplaceResponse): number {
 }
 
 /**
- * Options for the rail badge's subscription. Polls every
- * `MARKETPLACE_POLL_MS` only while the tab is visible, refetches when it
- * becomes visible again, and — React Query's interval and focus refetches use
- * `cancelRefetch: false` — never starts a fetch while one is in flight. A
- * failed fetch keeps the last known count (no retry fan-out).
- */
-/**
  * The listing GET currently on the wire (settled or not), shared by every
  * badge query fetch. `publishMarketplace` cancels the query, which discards a
  * stale result and resets the query to idle — but the HTTP request itself
@@ -66,6 +59,13 @@ export async function serialisedFetch<T>(
   }
 }
 
+/**
+ * Options for the rail badge's subscription. Polls every
+ * `MARKETPLACE_POLL_MS` only while the tab is visible, refetches when it
+ * becomes visible again, and — React Query's interval and focus refetches use
+ * `cancelRefetch: false` — never starts a fetch while one is in flight. A
+ * failed fetch keeps the last known count (no retry fan-out).
+ */
 export function marketplaceBadgeQueryOptions(
   fetchListing: () => Promise<GetMarketplaceResponse>,
   enabled = true,
