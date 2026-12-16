@@ -77,6 +77,7 @@ jobs:
       parityruntime: ${{ steps.filter.outputs.parityruntime }}
       paritycoverage: ${{ steps.filter.outputs.paritycoverage }}
       code: ${{ steps.filter.outputs.code }}
+      consoletls: ${{ steps.filter.outputs.consoletls }}
       site: ${{ steps.filter.outputs.site }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -323,6 +324,12 @@ jobs:
               - '!spec-app/**'
               - '!docs/**/*.md'
               - '!USERGUIDE.md'
+            # The console login TLS e2e suite (#2855): `code` excludes console/**,
+            # so this filter re-adds the suite's own files to its gate (and to
+            # server-build's, which produces the binary it runs).
+            consoletls:
+              - 'console/e2e-tls/**'
+              - 'console/playwright.tls.config.ts'
       - name: Guard landing.html removal while still referenced by include_str!
         run: |
           set -euo pipefail
@@ -1851,7 +1858,8 @@ jobs:
     name: server (build test archive)
     runs-on: ubuntu-24.04
     needs: changes
-    if: *code_gate
+    # Also on the console login TLS e2e suite's own files (#2855): it runs the binary built here.
+    if: &console_tls_gate ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.consoletls == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
@@ -2097,11 +2105,10 @@ jobs:
     # archive, so it needs no compiler. A member of `server (clippy + test)`.
     runs-on: ubuntu-24.04
     needs: [changes, server-build]
-    # Server code changes only (the `code` filter): the binary under test comes
-    # from server-build, which runs on the same gate. A change confined to
-    # console/e2e-tls/ is typechecked by the console job (tsconfig.test.json)
-    # and runs here with the next server change or merge-queue run.
-    if: *code_gate
+    # Server code changes (the `code` filter) or the suite's own files (the
+    # `consoletls` filter, since `code` excludes console/**): the binary under
+    # test comes from server-build, which runs on the same gate.
+    if: *console_tls_gate
     env:
       CADDY_VERSION: 2.10.2
       CADDY_SHA256: 5c218bc34c9197369263da7e9317a83acdbd80ef45d94dca5eff76e727c67cdd

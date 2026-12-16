@@ -1307,6 +1307,15 @@ test("classify: a change to the app or a bundled file: package ties its Playwrig
   assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, (p) => (p.endsWith("playwright.config.ts") ? cfg : null)), ["console"]);
   // An unreadable config fails safe: the lookup throws (to failSafe: a real red).
   assert.throws(() => e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, () => null), /cannot determine/);
+  // A named config variant (playwright.<name>.config.*) is recognized too (#2855).
+  {
+    const files = [...repoFiles, "console/playwright.tls.config.ts", "console/e2e-tls/login.spec.ts"];
+    const tlsCfg = `import { defineConfig } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e-tls" });`;
+    const r = (p) => (p === "console/playwright.tls.config.ts" ? tlsCfg : read(p));
+    assert.deepEqual(e2eSubjectDirs("console/e2e-tls/login.spec.ts", files, r), ["console", "process-explorer", "engine-wasm/pkg"]);
+    assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", files, r), ["console", "process-explorer", "engine-wasm/pkg"]);
+    assert.throws(() => e2eSubjectDirs("console/e2e-tls/login.spec.ts", files, (p) => (p === "console/playwright.tls.config.ts" ? null : read(p))), /cannot determine/);
+  }
   // A same-package non-browser junit test (node:test outside testDir) is not tied.
   assert.deepEqual(e2eSubjectDirs("console/src/lib/chunkReload.test.ts", repoFiles, read), []);
   const unit = { name: "chunkReload.test.ts > x", framework: "junit", file: "console/src/lib/chunkReload.test.ts" };

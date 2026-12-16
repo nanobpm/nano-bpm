@@ -387,8 +387,18 @@ export async function startStack(
   const proxyPort = await freePort();
   const origin = `https://localhost:${proxyPort}`;
   const toml = `[security]\nproviders = ${JSON.stringify(providers)}\n\n${idp.toml(`${origin}/console/auth/oidc/callback`)}`;
-  const gateway = await Gateway.boot(toml, env);
-  const proxy = await Proxy.start(gateway.port, proxyPort);
+  // A failed boot must not leak what already started (the IdP, the gateway
+  // process and its temp dir): stop it before rethrowing.
+  let gateway: Gateway | undefined;
+  let proxy: Proxy;
+  try {
+    gateway = await Gateway.boot(toml, env);
+    proxy = await Proxy.start(gateway.port, proxyPort);
+  } catch (err) {
+    await gateway?.stop().catch(() => {});
+    await idp.stop().catch(() => {});
+    throw err;
+  }
   return {
     idp,
     gateway,
