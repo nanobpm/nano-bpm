@@ -118,7 +118,8 @@ test.describe("Explorer pagination reset on definition filter change", () => {
 
     // Page forward, then pick a process.
     await goToPage(page, 3);
-    expect(requests.at(-1)?.page).toBe(2);
+    // The pager renders from local state, so wait for the request itself.
+    await expect.poll(() => requests.at(-1)?.page).toBe(2);
     await page.getByLabel("Process", { exact: true }).selectOption("order");
     await expect(page.getByText("Page 1 of 4").first()).toBeVisible();
     await expect
@@ -135,11 +136,13 @@ test.describe("Explorer pagination reset on definition filter change", () => {
 
     // Page forward again, then pick a version.
     await goToPage(page, 2);
-    expect(requests.at(-1)).toEqual({
-      page: 1,
-      processDefinitionId: "order",
-      processDefinitionVersion: null,
-    });
+    await expect
+      .poll(() => requests.at(-1))
+      .toEqual({
+        page: 1,
+        processDefinitionId: "order",
+        processDefinitionVersion: null,
+      });
     await page.getByLabel("Version", { exact: true }).selectOption("1");
     await expect(page.getByText("Page 1 of 4").first()).toBeVisible();
     await expect
