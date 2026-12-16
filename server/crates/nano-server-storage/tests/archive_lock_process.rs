@@ -42,13 +42,35 @@ fn lock_child_probe() {
 fn a_second_process_on_the_same_shard_fails_fast() {
     let dir = tmp("lock-proc");
     let _held = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "lock_child_probe", "--nocapture"])
         .env("NANO_ARCHIVE_LOCK_PROBE_DIR", &dir)
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
         .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "{stdout}");
+    // Bounded teardown: a child that hangs (e.g. blocking on the lock instead
+    // of failing fast) is killed and the test fails loudly, never hangs.
+    let mut pipe = child.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut pipe, &mut s).ok();
+        s
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().ok();
+            child.wait().ok();
+            panic!("lock probe child did not exit within 30s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let stdout = reader.join().unwrap();
+    assert!(status.success(), "{stdout}");
     assert!(stdout.contains("1 passed"), "{stdout}");
     std::fs::remove_dir_all(&dir).ok();
 }
