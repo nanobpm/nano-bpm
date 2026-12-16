@@ -26136,3 +26136,73 @@ async fn identity_bootstrap_repair_refuses_non_durable_seed() {
     assert!(p1_unused, "non-durable identity must not reach partition 1");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #3169 regression: identity state ACCUMULATED over many small commands
+/// must never outgrow one replicated frame, because its whole-state
+/// `Synced` seed is a single event `chunk_seed_events` cannot split. The
+/// issue's shape (groups with 8 KiB descriptions under
+/// `NANOBPMN_RAFT_MAX_RPC_BYTES=4194304`) is grown until admission refuses:
+/// every admitted state's sync fits the limit, and a removal is still
+/// admitted so the state can shrink again.
+#[test]
+fn accumulated_identity_state_is_bounded_to_one_replicated_frame() {
+    use nanobpmn_engine_core::identity::{IdentityCommand, IdentityState};
+    let limit = identity_sync_limit_bytes(4 * 1024 * 1024);
+    assert!(limit < 4 * 1024 * 1024);
+    let description = "d".repeat(8 * 1024);
+    let mut state = IdentityState::default();
+    let mut admitted = 0usize;
+    let refusal = loop {
+        let command = IdentityCommand::CreateGroup {
+            group_id: format!("group-{admitted}"),
+            name: format!("Group {admitted}"),
+            description: description.clone(),
+        };
+        // The first 400 groups (~3.3 MiB) are known to fit: skip sizing
+        // them, so the test stays fast in debug builds.
+        if admitted >= 400
+            && let Err(message) = check_identity_sync_size(&state, &command, limit)
+        {
+            break message;
+        }
+        state = state.project(&command, false).expect("accepted");
+        if admitted >= 400 {
+            assert!(identity_sync_event_bytes(&state) <= limit);
+        }
+        admitted += 1;
+        assert!(admitted < 1_100, "the issue's oversized state was admitted");
+    };
+    assert!(
+        admitted > 100,
+        "the bound is not needlessly tight: {admitted}"
+    );
+    assert!(refusal.contains("too large"), "{refusal}");
+    // Every seed batch the admitted state yields fits the frame limit.
+    let seed: Vec<Event> = state
+        .sync_records()
+        .into_iter()
+        .map(|record| Event::IdentityChanged {
+            record,
+            revision: 0,
+        })
+        .collect();
+    for batch in chunk_seed_events(seed, SEED_BATCH_MAX_BYTES) {
+        assert!(serde_json::to_vec(&batch).map_or(usize::MAX, |v| v.len()) <= limit + 2);
+    }
+    // Shrinking is always admitted.
+    let delete = IdentityCommand::DeleteGroup {
+        group_id: "group-0".into(),
+    };
+    assert!(check_identity_sync_size(&state, &delete, limit).is_ok());
+}
+
+/// #3169: the identity sync bound never exceeds one seed batch, however
+/// large the configured replicated command limit.
+#[test]
+fn identity_sync_limit_is_capped_by_the_seed_batch() {
+    assert_eq!(
+        identity_sync_limit_bytes(u64::MAX),
+        MAX_REPLICATED_EVENT_BYTES
+    );
+    assert_eq!(identity_sync_limit_bytes(0), 0);
+}

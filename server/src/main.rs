@@ -3891,6 +3891,61 @@ fn identity_sync_events(state: &nanobpmn_engine_core::State) -> Vec<Event> {
         .collect()
 }
 
+/// Largest serialized whole-state identity sync event admission lets
+/// partition 0 accumulate (#3169): one seed batch
+/// ([`MAX_REPLICATED_EVENT_BYTES`]), and no more than one replicated command
+/// under `command_limit` (derived from `NANOBPMN_RAFT_MAX_RPC_BYTES`) minus
+/// [`INSTALL_RECORD_HEADROOM_BYTES`] for the envelope. The sync is ONE event,
+/// which `chunk_seed_events` cannot split, so a larger state would make every
+/// seed or repair attempt resend the same oversized frame forever.
+fn identity_sync_limit_bytes(command_limit: u64) -> usize {
+    let frame = command_limit.saturating_sub(INSTALL_RECORD_HEADROOM_BYTES);
+    usize::try_from(frame).map_or(MAX_REPLICATED_EVENT_BYTES, |f| {
+        f.min(MAX_REPLICATED_EVENT_BYTES)
+    })
+}
+
+/// Serialized size of the largest event among `state`'s sync records, as
+/// [`identity_sync_events`] ships them (#3169).
+fn identity_sync_event_bytes(state: &nanobpmn_engine_core::identity::IdentityState) -> usize {
+    state
+        .sync_records()
+        .into_iter()
+        .map(|record| {
+            serde_json::to_vec(&Event::IdentityChanged {
+                record,
+                revision: u64::MAX,
+            })
+            .map_or(usize::MAX, |v| v.len())
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The #3169 admission decision: `Err` with an actionable message when
+/// applying `command` to `state` would grow its whole-state sync past
+/// `limit` bytes. A command the engine rejects passes here: the apply
+/// rejects it with its own class and message.
+fn check_identity_sync_size(
+    state: &nanobpmn_engine_core::identity::IdentityState,
+    command: &nanobpmn_engine_core::identity::IdentityCommand,
+    limit: usize,
+) -> Result<(), String> {
+    let Ok(projected) = state.project(command, false) else {
+        return Ok(());
+    };
+    let size = identity_sync_event_bytes(&projected);
+    if size > limit {
+        return Err(format!(
+            "Identity state is too large: after this {} its replicated form would be \
+             {size} bytes, over the {limit}-byte limit for one replicated event. \
+             Delete or shorten existing identity entities first.",
+            command.name()
+        ));
+    }
+    Ok(())
+}
+
 /// State of the non-Raft identity delivery pump (#2805).
 #[derive(Debug)]
 struct IdentitySyncPump {
@@ -22756,6 +22811,12 @@ impl ServerImpl {
                 .identity_stamp_decision(identity_command_removes(&command))
                 .await
                 .map_err(|(status, message)| (status, message, None))?;
+            // #3169: refuse growth whose whole-state sync could never reach
+            // another partition. Removals stay admitted, so an operator can
+            // always shrink an oversized state back under the bound.
+            if owner.engine.partition_count() > 1 && !identity_command_removes(&command) {
+                owner.identity_sync_admission(&command).await?;
+            }
             let applied = nano_server_storage::caller_scope::scope(
                 caller,
                 owner.apply_on_deploy_partition_kinded(
@@ -22885,6 +22946,46 @@ impl ServerImpl {
                 ))
             }
         }
+    }
+
+    /// The #3169 admission bound on accumulated identity state: projects
+    /// `command` onto partition 0's identity state and refuses it when the
+    /// resulting whole-state sync ([`check_identity_sync_size`]) would not
+    /// fit one replicated frame. An engine rejection is left to the apply
+    /// (which reports it with its own class); an unreachable or wedged
+    /// partition 0 fails closed with a retryable 503. Call under
+    /// `deploy_pipeline`, so no other identity change lands in between.
+    async fn identity_sync_admission(
+        &self,
+        command: &nanobpmn_engine_core::identity::IdentityCommand,
+    ) -> Result<(), Refusal> {
+        let unavailable = || {
+            (
+                503,
+                "partition 0 did not answer the identity size check; retry".to_string(),
+                None,
+            )
+        };
+        let handle = self.engine_handle_for(0).ok_or_else(unavailable)?;
+        let command = command.clone();
+        let limit = identity_sync_limit_bytes(crate::raft::replicated_command_limit_bytes());
+        let checked = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(move |journal| {
+                check_identity_sync_size(&journal.engine().state().identity, &command, limit)
+            }),
+        )
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(unavailable)?;
+        checked.map_err(|message| {
+            (
+                400,
+                message,
+                Some(nanobpmn_engine_core::ProblemKind::InvalidArgument),
+            )
+        })
     }
 
     /// Comma-separated ids of the peers whose cached link does not advertise
