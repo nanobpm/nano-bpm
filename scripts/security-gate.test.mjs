@@ -909,6 +909,49 @@ describe("collectCodeScanning", () => {
     assert.equal((await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 1, api: api2, now: () => (t += 60_000) })).status, "superseded");
   });
 
+  it("after a timeout, supersedes when only a category that never analysed the commit moved to a descendant", async () => {
+    let t = 0;
+    // js analysed SHA and is still on it; actions never analysed SHA and its
+    // newest analysis is of a descendant the branch has moved on to.
+    const partial = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const { api } = fakeApi([partial, [analysis(NEXT, "actions", 40), ...partial]]);
+    const r = await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "superseded", r.message);
+    assert.equal(r.supersededBy, NEXT);
+    // Not on a push run: no supersession, the ordinary timeout result.
+    t = 0;
+    const { api: api2 } = fakeApi([partial, [analysis(NEXT, "actions", 40), ...partial]]);
+    assert.notEqual((await collectCodeScanning({ ...opts, waitMinutes: 1, api: api2, now: () => (t += 60_000) })).status, "superseded");
+  });
+
+  it("after a timeout with no category analysing the commit, supersedes when the branch moved to a descendant", async () => {
+    let t = 0;
+    const partial = [analysis(PREV, "js", 10)];
+    const { api } = fakeApi([partial, [analysis(NEXT, "js", 40), ...partial]]);
+    const r = await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "superseded", r.message);
+  });
+
+  it("after a timeout, supersedes from a partial recheck when only a never-analysed category moved", async () => {
+    let t = 0;
+    const partial = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const page1 = [analysis(NEXT, "actions", 45), analysis(SHA, "js", 30), ...Array.from({ length: 98 }, (_, i) => analysis("e".repeat(40), "js", 9 - i * 0.01))];
+    let poll = 0;
+    const api = (args) => {
+      const path = args.at(-1);
+      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(DATES[sha]) })) };
+      if (path.includes("/alerts")) return { ok: true, data: alertsPage };
+      if (path.includes("/compare/")) return { ok: true, data: { status: "ahead" } };
+      if (path.includes("/git/ref/")) return { ok: true, data: { object: { sha: NEXT } } };
+      if (/[?&]page=1(&|$)/.test(path)) poll += 1;
+      if (poll === 1) return { ok: true, data: partial };
+      if (/[?&]page=2/.test(path)) return { ok: false, status: 502, message: "bad gateway" };
+      return { ok: true, data: page1 };
+    };
+    const r = await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "superseded", r.message);
+  });
+
   it("treats a mix of an ancestor and a descendant as moved on", async () => {
     const both = [analysis(SHA, "js", 30), analysis(SHA, "actions", 31), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
     const recheck = [analysis(NEXT, "actions", 41), analysis(PREV, "js", 40), ...both];

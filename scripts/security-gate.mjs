@@ -844,11 +844,15 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     const merged = [...page, ...collected.filter((a) => !a?.error && !(a?.id !== undefined && pageIds.has(a.id)))];
     const partial = analysisCoverage(merged, sha, ancestorShas);
     const { moved, behind } = movedPast(merged, sha, [...new Set([...coverage.present, ...partial.present])], ancestorShas);
-    if (moved && waitMinutes > 0) {
-      // Resolved over the recheck's own pages only: a category they did not
-      // reach is unresolved, so it fails closed rather than supersede.
+    // Resolved over the recheck's own pages only: a category they did not
+    // reach is unresolved, so it fails closed rather than supersede. Tried
+    // even when no analysed category moved: after a timeout, a category that
+    // never analysed the commit may have moved to a descendant.
+    if (waitMinutes > 0) {
       const resolved = resolveMoved(after.data ?? []);
       if (resolved) return resolved.superseded;
+    }
+    if (moved && waitMinutes > 0) {
       return fail(`${movedText(moved)} Re-run the release from the latest commit, or use the override.`);
     }
     const stale = staleAlerts(after.data);
@@ -871,18 +875,21 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   // Categories that analysed the commit only after the wait count too: if one
   // has since moved on, its alerts describe another commit.
   const analysed = [...new Set([...coverage.present, ...late.present])];
-  if (analysed.length) {
-    const { moved, unresolved, behind } = movedPast(after.data, sha, analysed, ancestorShas);
-    if (unresolved.length) {
-      return fail(`could not establish the latest analysis of ${ref} for ${unresolved.join(", ")}, so its alerts may describe another commit.`);
-    }
+  const past = analysed.length ? movedPast(after.data, sha, analysed, ancestorShas) : null;
+  if (past?.unresolved.length) {
+    return fail(`could not establish the latest analysis of ${ref} for ${past.unresolved.join(", ")}, so its alerts may describe another commit.`);
+  }
+  // Resolved over every expected category, whether or not one that analysed
+  // the commit moved: after a timeout, a category that never analysed it may
+  // be the one that moved to a descendant. A superseded run gates nothing, so
+  // it need not read the commit's own results for the categories behind.
+  const resolved = waitMinutes > 0 ? resolveMoved(after.data) : null;
+  if (resolved) return resolved.superseded;
+  if (past) {
+    const { moved, behind } = past;
     // Out of order (#2684): an ancestor's analysis finished after the commit's,
     // so the ref's alerts for these categories describe the ancestor. Add the
     // commit's own results for them, read from its analysis.
-    // A superseded run gates nothing, so it need not read the commit's own
-    // results for the categories that are behind.
-    const resolved = moved && waitMinutes > 0 ? resolveMoved(after.data) : null;
-    if (resolved) return resolved.superseded;
     const own = readBehind(behind);
     if (own) return own;
     if (moved) {
