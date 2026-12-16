@@ -7254,6 +7254,27 @@ impl ReadStore {
         keys
     }
 
+    /// Fallible [`Self::decision_evaluation_keys_by_requirements`] (#3206
+    /// review): an unreadable live row is an error, never a silently dropped
+    /// key, so a DRD deletion cannot complete while leaving an evaluation.
+    pub fn try_decision_evaluation_keys_by_requirements_live(
+        &self,
+        decision_requirements_key: Key,
+    ) -> rusqlite::Result<Vec<Key>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
+             WHERE decision_requirements_key = ?1",
+        )?;
+        let mut keys = stmt
+            .query_map(params![decision_requirements_key as i64], |r| {
+                r.get::<_, i64>(0).map(|k| k as Key)
+            })?
+            .collect::<rusqlite::Result<Vec<Key>>>()?;
+        keys.sort_unstable();
+        Ok(keys)
+    }
+
     /// Archive-aware [`Self::decision_instances_by_evaluation_key`] (#2478
     /// review): the live rows, or — once retention pruned the owning
     /// instance — the rows retained in the terminal archive. An evaluation
@@ -7367,7 +7388,7 @@ impl ReadStore {
         decision_requirements_key: Key,
     ) -> rusqlite::Result<Vec<Key>> {
         let mut keys: std::collections::BTreeSet<Key> = self
-            .decision_evaluation_keys_by_requirements(decision_requirements_key)
+            .try_decision_evaluation_keys_by_requirements_live(decision_requirements_key)?
             .into_iter()
             .collect();
         let archive = match self.archive_path.as_deref() {
@@ -21152,6 +21173,39 @@ mod decision_deletion_tests {
             store
                 .decision_evaluation_keys_by_requirements(78)
                 .is_empty()
+        );
+    }
+
+    /// #3206 review: an unreadable live row fails the fallible DRD key
+    /// source instead of being silently dropped from the deletion batch.
+    #[test]
+    fn try_decision_evaluation_keys_by_requirements_fails_closed_on_unreadable_row() {
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&evaluated_event(0, 100, 1)]).unwrap();
+        assert_eq!(
+            store
+                .try_decision_evaluation_keys_by_requirements(77)
+                .unwrap(),
+            vec![100]
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE decision_instances SET decision_evaluation_key = 'garbage'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            store
+                .try_decision_evaluation_keys_by_requirements(77)
+                .is_err()
+        );
+        assert!(
+            store
+                .try_decision_evaluation_keys_by_requirements_live(77)
+                .is_err()
         );
     }
 }
