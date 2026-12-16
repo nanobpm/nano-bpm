@@ -30070,7 +30070,8 @@ impl ServerImpl {
     /// acknowledged, so a deletion that timed out on a stalled writer must
     /// not be reported as an idempotent success a restart would lose.
     /// `Ok(None)` on an unreachable engine, so the caller falls through to
-    /// the logged begin, which refuses retryably; 503 when not durable.
+    /// the logged begin, which refuses retryably; 503 when not durable, or
+    /// (Raft) when a local hit cannot be confirmed by a quorum read.
     async fn draining_deletion_kind_on_deploy_partition(
         &self,
         resource_key: Key,
@@ -30083,18 +30084,36 @@ impl ServerImpl {
         } else {
             self.engine.deploy_partition().clone()
         };
-        let read = tokio::time::timeout(
-            ENGINE_HEALTH_PROBE_BOUND,
-            handle.try_with(move |journal| {
-                let state = journal.engine().state();
-                let kind = draining_deletion_kind_in(state, resource_key);
-                let barrier = kind.map(|_| journal.barrier());
-                (kind, barrier)
-            }),
-        )
-        .await
-        .ok()
-        .flatten();
+        let read_local = || async {
+            tokio::time::timeout(
+                ENGINE_HEALTH_PROBE_BOUND,
+                handle.try_with(move |journal| {
+                    let state = journal.engine().state();
+                    let kind = draining_deletion_kind_in(state, resource_key);
+                    let barrier = kind.map(|_| journal.barrier());
+                    (kind, barrier)
+                }),
+            )
+            .await
+            .ok()
+            .flatten()
+        };
+        let mut read = read_local().await;
+        // #3209 review: in Raft mode local durability is not a linearizable
+        // read. A freshly elected partition-0 leader may still hold draining
+        // state whose finalize its predecessor already committed, so a local
+        // hit is confirmed through a quorum read barrier and re-read once the
+        // leader has applied up to the read index. No quorum: retryable 503.
+        if self.deploys_through_raft() && matches!(read, Some((Some(_), _))) {
+            if !self.partition0_read_barrier().await {
+                return Err((
+                    503,
+                    "resource deletion unavailable: cannot confirm the draining deletion with a quorum read"
+                        .to_string(),
+                ));
+            }
+            read = read_local().await;
+        }
         let Some((Some(kind), Some(barrier))) = read else {
             return Ok(None);
         };
