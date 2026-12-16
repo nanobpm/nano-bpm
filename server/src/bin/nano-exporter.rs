@@ -47,6 +47,18 @@
 //! directory both answer 501: Elasticsearch documents are not a readable
 //! archive.
 //!
+//! Each archive batch carries the node's archive time in
+//! `x-nano-archived-at-ms`; the directory stores that time, not this host's
+//! clock, because the node compares it with its own deletion coverage. Only a
+//! batch from an older node without the header is stamped with this host's
+//! clock (and logged). When the directory is created empty next to a durable
+//! target (Elasticsearch), earlier history may exist only in that target: the
+//! directory then records its coverage start (`coverage-start.json`) and the
+//! listing reports it in `x-nano-archive-coverage-start-ms`, so a node treats a
+//! lookup miss as unavailable (503), not a definitive 404. Deleting the marker
+//! (for example after backfilling the directory from Elasticsearch) declares
+//! the directory complete.
+//!
 //! Targets are pluggable behind [`RemoteTarget`]:
 //! * [`ElasticsearchTarget`] — bulk-appends to an ES index via `_bulk`.
 //! * [`StdoutTarget`] — logs batch summaries (and rejects `/archive`: it is not
@@ -61,7 +73,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use nano_server_storage::history_archive::PARTITION_HEADER;
+use nano_server_storage::history_archive::{ARCHIVED_AT_HEADER, PARTITION_HEADER};
 use nano_server_storage::remote_sink::{
     EXPORTER_SECRET_HEADER, exporter_secret_ok, validate_exporter_secret,
 };
@@ -192,6 +204,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     dir.display()
                 )
             })?;
+            if target.keeps_archive() {
+                // The durable target may already hold history this new
+                // directory never received: record where its coverage starts.
+                let marked = nano_server_storage::history_cold_remote::ensure_coverage_marker(
+                    &dir,
+                    unix_now_ms(),
+                )
+                .map_err(|e| {
+                    format!(
+                        "nano-exporter: NANO_EXPORTER_ARCHIVE_DIR {} coverage marker: {e}",
+                        dir.display()
+                    )
+                })?;
+                if let Some(at) = marked {
+                    tracing::info!(
+                        "nano-exporter: readable archive covers batches archived from {at} (unix ms)"
+                    );
+                }
+            }
             tracing::info!("nano-exporter: readable archive in {}", dir.display());
             Some(Arc::new(ArchiveDir::new(dir)))
         }
@@ -365,6 +396,15 @@ async fn archive(
     body: axum::body::Bytes,
 ) -> StatusCode {
     let partition = partition_of(&headers);
+    let archived_at = match archived_at_of(&headers) {
+        Ok(at) => at,
+        Err(()) => {
+            tracing::warn!(
+                "nano-exporter: partition {partition} archive batch with a malformed {ARCHIVED_AT_HEADER}"
+            );
+            return StatusCode::BAD_REQUEST;
+        }
+    };
     let records = match parse_archive_records(&body) {
         Ok(r) => r,
         Err(e) => {
@@ -381,7 +421,7 @@ async fn archive(
         let dir = dir.clone();
         let written = tokio::task::spawn_blocking(move || {
             let _work = work; // holds the admission permit until the write ends
-            dir.append(partition, &lines)
+            dir.append(partition, &lines, archived_at)
         })
         .await;
         match written {
@@ -432,8 +472,15 @@ impl ArchiveDir {
         }
     }
 
-    /// Appends one batch to `partition`'s archive; `Ok` once it is `fsync`ed.
-    fn append(&self, partition: u64, lines: &[String]) -> std::io::Result<()> {
+    /// Appends one batch to `partition`'s archive, stamped with the node's
+    /// archive time `archived_at` (this host's clock only for an older node
+    /// that sends none); `Ok` once it is `fsync`ed.
+    fn append(
+        &self,
+        partition: u64,
+        lines: &[String],
+        archived_at: Option<u64>,
+    ) -> std::io::Result<()> {
         use nano_server_storage::history_archive::{DEFAULT_SEGMENT_BYTES, DirArchive};
         let mut writers = self.writers.lock().unwrap_or_else(|e| e.into_inner());
         let writer = match writers.entry(partition) {
@@ -444,10 +491,35 @@ impl ArchiveDir {
                 DEFAULT_SEGMENT_BYTES,
             )?),
         };
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-        writer.append(lines, now_ms)
+        let at = archived_at.unwrap_or_else(|| {
+            tracing::warn!(
+                "nano-exporter: partition {partition} archive batch without {ARCHIVED_AT_HEADER} \
+                 (an older node): stamping it with this host's clock"
+            );
+            unix_now_ms()
+        });
+        writer.append(lines, at)
+    }
+}
+
+/// This host's clock, unix ms.
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The node's archive time ([`ARCHIVED_AT_HEADER`]): `Ok(None)` when absent
+/// (an older node), `Err` when malformed.
+fn archived_at_of(headers: &HeaderMap) -> Result<Option<u64>, ()> {
+    match headers.get(ARCHIVED_AT_HEADER) {
+        None => Ok(None),
+        Some(v) => v
+            .to_str()
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(Some)
+            .ok_or(()),
     }
 }
 
@@ -471,11 +543,22 @@ async fn archive_files(
     };
     let listed = tokio::task::spawn_blocking(move || {
         let _work = work; // holds the admission permit until the listing ends
-        nano_server_storage::history_cold_remote::list_archive_dir(&dir.dir)
+        use nano_server_storage::history_cold_remote as remote;
+        let files = remote::list_archive_dir(&dir.dir)?;
+        Ok::<_, std::io::Error>((files, remote::read_coverage_marker(&dir.dir)?))
     })
     .await;
     match listed {
-        Ok(Ok(files)) => axum::Json(files).into_response(),
+        Ok(Ok((files, coverage_start))) => {
+            let mut resp = axum::Json(files).into_response();
+            if let Some(at) = coverage_start {
+                resp.headers_mut().insert(
+                    nano_server_storage::history_cold_remote::COVERAGE_START_HEADER,
+                    axum::http::HeaderValue::from(at),
+                );
+            }
+            resp
+        }
         Ok(Err(e)) => {
             tracing::warn!("nano-exporter: archive listing failed: {e}");
             StatusCode::SERVICE_UNAVAILABLE.into_response()
@@ -1329,14 +1412,149 @@ mod tests {
         });
         let (found, coverage) = tokio::task::spawn_blocking(move || {
             let lines: Vec<String> = READABLE_BODY.lines().map(str::to_string).collect();
-            archive.append(&lines).unwrap();
+            // A node clock far behind this host's (clock skew, #2678).
+            archive.append(&lines, NODE_MS).unwrap();
             find_instance_in(&source, &|_| true, 12, &ColdBudget::default())
         })
         .await
         .unwrap();
         assert!(coverage.complete(), "{coverage:?}");
+        assert!(coverage.definitive_miss(), "{coverage:?}");
         let (rec, at) = found.unwrap();
         assert_eq!(rec.instance_key, 12);
         assert!(at.segment.starts_with("history-p3-"));
+        // The node's archive time is stored, not this host's clock.
+        assert_eq!(at.archived_at_ms, NODE_MS);
+    }
+
+    const NODE_MS: u64 = 1_600_000_000_123;
+
+    fn archive_post(at: Option<&str>) -> Request<Body> {
+        let mut req = Request::post("/archive")
+            .header("x-nano-partition", "3")
+            .header(EXPORTER_SECRET_HEADER, "s3cret");
+        if let Some(at) = at {
+            req = req.header(ARCHIVED_AT_HEADER, at);
+        }
+        req.body(Body::from(READABLE_BODY)).unwrap()
+    }
+
+    fn manifest_times(dir: &std::path::Path) -> Vec<u64> {
+        std::fs::read_to_string(dir.join("manifest-p3.ndjson"))
+            .unwrap()
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["archivedAtMs"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// #2678: the node's archive time is the source of truth; only an older
+    /// node without the header gets this host's clock, and a malformed one
+    /// is rejected rather than guessed.
+    #[tokio::test]
+    async fn the_archive_dir_stores_the_node_archive_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = readable_state(dir.path());
+        let sent = NODE_MS.to_string();
+        assert_eq!(
+            send(st.clone(), archive_post(Some(&sent))).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS]);
+        let before = unix_now_ms();
+        assert_eq!(
+            send(st.clone(), archive_post(None)).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let times = manifest_times(dir.path());
+        assert_eq!(times.len(), 2);
+        assert!(times[1] >= before, "{times:?}");
+        for bad in ["soon", "-1", ""] {
+            assert_eq!(
+                send(st.clone(), archive_post(Some(bad))).await.0,
+                StatusCode::BAD_REQUEST,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(manifest_times(dir.path()).len(), 2);
+    }
+
+    /// #2678: a directory created empty next to a durable target records its
+    /// coverage start; the listing reports it, and a node then answers a miss
+    /// as unavailable, never as a definitive "not archived". Deleting the
+    /// marker (after a backfill) makes misses definitive again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_archive_dir_reports_its_coverage_start_and_misses_are_not_definitive() {
+        use nano_server_storage::history_cold::{
+            ColdArchive, ColdBudget, ExporterSource, find_instance_in,
+        };
+        use nano_server_storage::history_cold_remote as remote;
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            remote::ensure_coverage_marker(dir.path(), 1_700_000_000_000).unwrap(),
+            Some(1_700_000_000_000)
+        );
+        // Kept across restarts, never moved forward.
+        assert_eq!(
+            remote::ensure_coverage_marker(dir.path(), 1_800_000_000_000).unwrap(),
+            Some(1_700_000_000_000)
+        );
+        let st = readable_state(dir.path());
+        let listing = Request::get("/archive/files")
+            .header(EXPORTER_SECRET_HEADER, "s3cret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app(st.clone(), 1 << 20).oneshot(listing).await.unwrap();
+        assert_eq!(
+            resp.headers()
+                .get(remote::COVERAGE_START_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1700000000000")
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, app(st, 1 << 20)).into_future());
+        let source = ColdArchive::Exporter(ExporterSource {
+            endpoint: format!("http://{addr}/archive"),
+            secret: Some("s3cret".to_string()),
+        });
+        let path = dir.path().to_path_buf();
+        let (late, after) = tokio::task::spawn_blocking(move || {
+            let (found, late) = find_instance_in(&source, &|_| true, 99, &ColdBudget::default());
+            assert!(found.is_none());
+            std::fs::remove_file(path.join(remote::COVERAGE_MARKER_FILE)).unwrap();
+            let (_, after) = find_instance_in(&source, &|_| true, 99, &ColdBudget::default());
+            (late, after)
+        })
+        .await
+        .unwrap();
+        assert_eq!(late.coverage_starts_at_ms, Some(1_700_000_000_000));
+        assert!(!late.definitive_miss(), "{late:?}");
+        assert!(after.definitive_miss(), "{after:?}");
+    }
+
+    /// A directory that already holds archive files from before markers
+    /// existed gets none (its start is unknown; nothing is invented), and a
+    /// corrupt marker fails the listing rather than reading as "complete".
+    #[tokio::test]
+    async fn coverage_marker_edge_cases() {
+        use nano_server_storage::history_cold_remote as remote;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("manifest-p3.ndjson"), b"").unwrap();
+        assert_eq!(remote::ensure_coverage_marker(dir.path(), 5).unwrap(), None);
+        assert!(!dir.path().join(remote::COVERAGE_MARKER_FILE).exists());
+        std::fs::write(dir.path().join(remote::COVERAGE_MARKER_FILE), b"{oops").unwrap();
+        assert_eq!(
+            send(
+                readable_state(dir.path()),
+                get("/archive/files", Some("s3cret"))
+            )
+            .await
+            .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }

@@ -22,6 +22,76 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+/// Response header on `GET …/files`: the exporter's archive coverage start
+/// (unix ms), present when the readable archive was created after history may
+/// already have reached the exporter's downstream target (#2678). Records
+/// archived before it are held only downstream, so a lookup that misses in
+/// the readable archive is not a definitive "not archived".
+pub const COVERAGE_START_HEADER: &str = "x-nano-archive-coverage-start-ms";
+
+/// The marker file in an exporter archive directory that records
+/// [`COVERAGE_START_HEADER`]: `{"coverageStartMs": <unix ms>}`. It is not a
+/// servable archive file, so it is never listed or fetched.
+pub const COVERAGE_MARKER_FILE: &str = "coverage-start.json";
+
+/// Reads `dir`'s coverage marker: `Ok(None)` when there is none. An
+/// unreadable or malformed marker is an error, never "no marker" (that would
+/// turn misses into definitive 404s).
+pub fn read_coverage_marker(dir: &Path) -> io::Result<Option<u64>> {
+    let body = match std::fs::read(dir.join(COVERAGE_MARKER_FILE)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let v: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|e| io::Error::other(format!("coverage marker unreadable: {e}")))?;
+    v.get("coverageStartMs")
+        .and_then(serde_json::Value::as_u64)
+        .map(Some)
+        .ok_or_else(|| io::Error::other("coverage marker has no numeric coverageStartMs"))
+}
+
+/// Records `dir`'s coverage start as `now_ms` (durably: file and directory
+/// fsynced) if `dir` holds no archive file and no marker yet, i.e. the
+/// readable archive starts now while earlier history may live elsewhere.
+/// An existing marker is kept. Returns the marker in force.
+pub fn ensure_coverage_marker(dir: &Path, now_ms: u64) -> io::Result<Option<u64>> {
+    if let Some(at) = read_coverage_marker(dir)? {
+        return Ok(Some(at));
+    }
+    if !list_archive_dir(dir)?.is_empty() {
+        // Archive files from before markers existed: their coverage start is
+        // unknown, so record none rather than invent one.
+        return Ok(None);
+    }
+    let tmp = dir.join(format!(".{COVERAGE_MARKER_FILE}.tmp"));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(
+            serde_json::json!({ "coverageStartMs": now_ms })
+                .to_string()
+                .as_bytes(),
+        )?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, dir.join(COVERAGE_MARKER_FILE))?;
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(Some(now_ms))
+}
+
+/// Parses a [`COVERAGE_START_HEADER`] value; a malformed one is an error.
+fn parse_coverage_start(headers: &reqwest::header::HeaderMap) -> io::Result<Option<u64>> {
+    match headers.get(COVERAGE_START_HEADER) {
+        None => Ok(None),
+        Some(v) => v
+            .to_str()
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(Some)
+            .ok_or_else(|| io::Error::other("malformed archive coverage-start header")),
+    }
+}
+
 /// Most bytes accepted for the `GET …/files` listing.
 const MAX_LISTING_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -92,6 +162,7 @@ pub(crate) struct RemoteFiles {
     client: reqwest::Client,
     rt: tokio::runtime::Runtime,
     listing: Option<BTreeMap<String, u64>>,
+    coverage_start_ms: Option<u64>,
     staging: Option<PathBuf>,
 }
 
@@ -109,6 +180,7 @@ impl RemoteFiles {
             client,
             rt,
             listing: None,
+            coverage_start_ms: None,
             staging: None,
         })
     }
@@ -130,6 +202,7 @@ impl RemoteFiles {
         url: String,
         cap: u64,
         deadline: Instant,
+        on_headers: impl FnOnce(&reqwest::header::HeaderMap) -> io::Result<()>,
         mut sink: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<bool> {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -157,6 +230,7 @@ impl RemoteFiles {
                     // and surface this error.
                     return Err(error_for_status(status));
                 }
+                on_headers(resp.headers())?;
                 let mut got = 0u64;
                 while let Some(chunk) = resp
                     .chunk()
@@ -188,18 +262,35 @@ impl RemoteFiles {
     pub(crate) fn list(&mut self, deadline: Instant) -> io::Result<&BTreeMap<String, u64>> {
         if self.listing.is_none() {
             let mut body = Vec::new();
-            let whole = self.get(self.url(None)?, MAX_LISTING_BYTES, deadline, |c| {
-                body.extend_from_slice(c);
-                Ok(())
-            })?;
+            let mut start = None;
+            let whole = self.get(
+                self.url(None)?,
+                MAX_LISTING_BYTES,
+                deadline,
+                |h| {
+                    start = parse_coverage_start(h)?;
+                    Ok(())
+                },
+                |c| {
+                    body.extend_from_slice(c);
+                    Ok(())
+                },
+            )?;
             if !whole {
                 return Err(io::Error::other(format!(
                     "archive listing exceeds {MAX_LISTING_BYTES} bytes"
                 )));
             }
             self.listing = Some(parse_listing(&body)?);
+            self.coverage_start_ms = start;
         }
         Ok(self.listing.get_or_insert_with(BTreeMap::new))
+    }
+
+    /// The exporter's archive coverage start from the listing (see
+    /// [`COVERAGE_START_HEADER`]); meaningful once [`Self::list`] succeeded.
+    pub(crate) fn coverage_start_ms(&self) -> Option<u64> {
+        self.coverage_start_ms
     }
 
     fn staging(&mut self) -> io::Result<PathBuf> {
@@ -237,7 +328,13 @@ impl RemoteFiles {
             .create_new(true)
             .open(&path)?;
         let mut file = std::io::BufWriter::new(created);
-        let whole = self.get(self.url(Some(name))?, cap, deadline, |c| file.write_all(c))?;
+        let whole = self.get(
+            self.url(Some(name))?,
+            cap,
+            deadline,
+            |_| Ok(()),
+            |c| file.write_all(c),
+        )?;
         file.flush()?;
         Ok((path, whole))
     }

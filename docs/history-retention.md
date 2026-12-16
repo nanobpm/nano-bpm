@@ -236,6 +236,21 @@ target instead of a directory. If both are set, the directory wins.
   and segment files as `[{"name","bytes"}]`, and `GET /archive/files/<name>`
   returns one. Nodes use these for cold reads. Without the directory both
   answer `501`.
+- Each `POST /archive` also carries the node's archive time for the batch in
+  `x-nano-archived-at-ms`. The node is the source of truth for that time (it
+  compares it with its own deletion coverage), so the directory stores it, not
+  the exporter's clock. A batch from an older node without the header is
+  stamped with the exporter's clock, and the exporter logs a warning.
+- If the directory is created empty while Elasticsearch is configured,
+  Elasticsearch may already hold history the directory never received. The
+  exporter then writes `coverage-start.json` (`{"coverageStartMs": …}`) into
+  the directory and reports it in the listing's
+  `x-nano-archive-coverage-start-ms` header. Cold-read hits are served as
+  usual, but a get-by-key miss answers `503` (the instance may have been
+  archived before the directory existed), never a definitive `404`. A
+  directory that already holds archive files is left without a marker.
+  Optional later step: backfill the directory from Elasticsearch (not yet
+  automated), then delete `coverage-start.json` to declare it complete.
 - The timeout and stall behaviour below applies unchanged.
 
 The remote read-model exporter (`NANOBPMN_READ_EXPORTER=remote`) is

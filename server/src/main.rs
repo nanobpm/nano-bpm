@@ -5842,7 +5842,7 @@ fn spawn_adaptive_pruner(
                 history_archive_timeout(),
             )
             .map(|a| a.with_max_body(history_archive_max_body()))
-            .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout())),
+            .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
         } {
             Ok(a) => Some(a),
             Err(e) => {

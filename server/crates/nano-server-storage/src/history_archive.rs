@@ -543,6 +543,12 @@ fn unsealed_segments(dir: &Path, manifest: &Path) -> Vec<(PathBuf, Option<u64>)>
 /// Request header naming the shard on `POST /archive` (same as `/ingest`).
 pub const PARTITION_HEADER: &str = "x-nano-partition";
 
+/// Request header on `POST /archive`: the node's archive time for the batch
+/// (unix ms, #2678). The node is the source of truth for it: its read paths
+/// compare it with node-local times (the deletion-coverage start), so
+/// nano-exporter stores it rather than stamping its own clock.
+pub const ARCHIVED_AT_HEADER: &str = "x-nano-archived-at-ms";
+
 /// An archive target that ships each eviction batch to `nano-exporter`'s
 /// `POST /archive` endpoint (#2271) and is acknowledged only by a 2xx, which
 /// the exporter returns once its downstream target has accepted the batch. Any
@@ -629,19 +635,23 @@ impl ExporterArchive {
     /// a failed chunk fails the whole batch, so the eviction rolls back and
     /// the already-acked chunks are re-sent later (duplicates, never a loss:
     /// archive ids are idempotent).
-    pub fn append(&mut self, lines: &[String]) -> io::Result<()> {
+    ///
+    /// `now_ms` is the node's archive time for the batch, sent as
+    /// [`ARCHIVED_AT_HEADER`] on every chunk.
+    pub fn append(&mut self, lines: &[String], now_ms: u64) -> io::Result<()> {
         for body in ndjson_chunks(lines, self.max_body) {
-            self.post(body)?;
+            self.post(body, now_ms)?;
         }
         Ok(())
     }
 
-    fn post(&mut self, body: String) -> io::Result<()> {
+    fn post(&mut self, body: String, now_ms: u64) -> io::Result<()> {
         let mut req = self
             .client
             .post(&self.endpoint)
             .timeout(self.timeout)
             .header(PARTITION_HEADER, self.partition)
+            .header(ARCHIVED_AT_HEADER, now_ms)
             .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson");
         if let Some(secret) = &self.secret {
             req = req.header(crate::remote_sink::EXPORTER_SECRET_HEADER, secret.as_str());
@@ -846,13 +856,15 @@ impl BoundedArchive {
         )
     }
 
-    /// Wraps an [`ExporterArchive`] (nano-exporter as the archive target, #2271).
+    /// Wraps an [`ExporterArchive`] (nano-exporter as the archive target,
+    /// #2271); each batch is stamped with `now_ms()` (sent to the exporter).
     pub fn exporter(
         mut archive: ExporterArchive,
         timeout: std::time::Duration,
+        now_ms: fn() -> u64,
     ) -> io::Result<Self> {
         Self::spawn(
-            Box::new(move |lines: &[String]| archive.append(lines)),
+            Box::new(move |lines: &[String]| archive.append(lines, now_ms())),
             timeout,
         )
     }
@@ -1982,15 +1994,23 @@ mod tests {
             std::time::Duration::from_secs(5),
         )
         .unwrap();
-        a.append(&[
-            r#"{"instanceKey":1}"#.to_string(),
-            r#"{"instanceKey":2}"#.to_string(),
-        ])
+        a.append(
+            &[
+                r#"{"instanceKey":1}"#.to_string(),
+                r#"{"instanceKey":2}"#.to_string(),
+            ],
+            1_795_262_400_123,
+        )
         .unwrap();
         let req = rx.recv().unwrap();
         let lower = req.to_ascii_lowercase();
         assert!(lower.starts_with("post /archive"), "{req}");
         assert!(lower.contains("x-nano-partition: 7"), "{req}");
+        // The node's archive time travels with the batch (#2678).
+        assert!(
+            lower.contains("x-nano-archived-at-ms: 1795262400123"),
+            "{req}"
+        );
         assert!(lower.contains("x-nano-exporter-secret: s3cret"), "{req}");
         assert!(
             req.ends_with("{\"instanceKey\":1}\n{\"instanceKey\":2}\n"),
@@ -2008,7 +2028,7 @@ mod tests {
             std::time::Duration::from_secs(5),
         )
         .unwrap();
-        assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()]).is_err());
+        assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()], 0).is_err());
     }
 
     #[test]
@@ -2025,7 +2045,7 @@ mod tests {
             std::time::Duration::from_secs(5),
         )
         .unwrap();
-        assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()]).is_err());
+        assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()], 0).is_err());
     }
 
     #[test]
@@ -2062,7 +2082,7 @@ mod tests {
         )
         .unwrap()
         .with_max_body(20);
-        assert!(a.append(&lines).is_err());
+        assert!(a.append(&lines, 0).is_err());
         let req = r1.recv().unwrap();
         assert!(req.ends_with("{\"instanceKey\":1}\n"), "{req}");
     }

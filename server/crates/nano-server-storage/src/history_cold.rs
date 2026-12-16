@@ -244,9 +244,20 @@ pub struct Coverage {
     /// unreachable or refusing exporter, an unreadable directory): nothing of
     /// it was readable, as opposed to a partially readable archive.
     pub archive_unreadable: Option<String>,
+    /// Set when the archive covers only records archived from this time
+    /// (unix ms) on: earlier history is held elsewhere (an exporter's
+    /// downstream target, #2678), so a miss is not definitive.
+    pub coverage_starts_at_ms: Option<u64>,
 }
 
 impl Coverage {
+    /// True only when a point lookup that found nothing proves the record
+    /// is not archived: coverage is [`Self::complete`] and starts at the
+    /// beginning of history.
+    pub fn definitive_miss(&self) -> bool {
+        self.complete() && self.coverage_starts_at_ms.is_none()
+    }
+
     /// True only when every needed segment was read in full, nothing was
     /// unavailable and nothing was skipped.
     pub fn complete(&self) -> bool {
@@ -455,7 +466,11 @@ fn load_segments(
             }
         },
         Files::Remote(r) => match r.list(deadline) {
-            Ok(listing) => listing.keys().cloned().map(Ok).collect(),
+            Ok(listing) => {
+                let names = listing.keys().cloned().map(Ok).collect();
+                coverage.coverage_starts_at_ms = r.coverage_start_ms();
+                names
+            }
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                 coverage.truncated = Some(Truncation::Timeout);
                 return Vec::new();

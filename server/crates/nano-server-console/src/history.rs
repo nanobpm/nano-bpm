@@ -445,10 +445,17 @@ fn lookup_verdict<T>(
     found: Option<T>,
     coverage: &Coverage,
 ) -> Result<Option<T>, ArchiveLookupIncomplete> {
-    if coverage.complete() {
-        Ok(found)
-    } else {
-        Err(ArchiveLookupIncomplete(incomplete_reason(coverage)))
+    if !coverage.complete() {
+        return Err(ArchiveLookupIncomplete(incomplete_reason(coverage)));
+    }
+    match (found, coverage.coverage_starts_at_ms) {
+        // The archive covers only records from `from` on (#2678): a miss
+        // may be an instance archived earlier, held only downstream.
+        (None, Some(from)) if !coverage.definitive_miss() => Err(ArchiveLookupIncomplete(format!(
+            "the readable history archive covers only records archived from {from} (unix ms); \
+             the instance may have been archived before that, outside it"
+        ))),
+        (found, _) => Ok(found),
     }
 }
 
@@ -911,6 +918,21 @@ mod tests {
         }
     }
 
+    /// #2678: an archive whose coverage starts late (an exporter archive dir
+    /// enabled after history already reached Elasticsearch) still serves a
+    /// hit, but a miss is unavailable (503), never a definitive 404.
+    #[test]
+    fn a_miss_before_the_archive_coverage_start_is_inconclusive() {
+        let late = Coverage {
+            coverage_starts_at_ms: Some(1_700_000_000_000),
+            ..Coverage::default()
+        };
+        assert!(!late.definitive_miss());
+        assert_eq!(lookup_verdict(Some(1), &late), Ok(Some(1)));
+        let miss = lookup_verdict::<u8>(None, &late).unwrap_err();
+        assert!(miss.0.contains("1700000000000"), "{}", miss.0);
+    }
+
     #[test]
     fn a_row_pruned_between_scan_and_hot_fetch_rejoins_the_cold_side() {
         let deferred = vec![
@@ -986,6 +1008,7 @@ mod tests {
             truncated: Some(Truncation::Bytes),
             corrupt_records: 0,
             archive_unreadable: None,
+            coverage_starts_at_ms: None,
         };
         let json = serde_json::to_value(ArchiveCompletenessDto::from_coverage(&c)).unwrap();
         assert_eq!(json["complete"], false);
