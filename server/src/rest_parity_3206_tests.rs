@@ -1,6 +1,4 @@
-//! REST parity 8.10 (#3206): `getProcessInstanceSequenceFlows`,
-//! `getProcessInstanceWaitStateStatistics` and `listSecrets` are served
-//! instead of returning 501.
+//! REST parity 8.10 (#3206): the operations that returned 501 are served.
 use nanobpmn_engine_core::Event;
 
 use super::*;
@@ -155,4 +153,130 @@ async fn list_secrets_returns_camunda_references() {
         ),
         other => panic!("expected 200, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn global_task_listener_crud_round_trips() {
+    use apis::global_listener::*;
+    use models::GlobalTaskListenerEventTypeEnum as Ev;
+    let server = ServerImpl::default();
+    let create = models::CreateGlobalTaskListenerRequest {
+        r_type: Some("audit".to_string()),
+        retries: None,
+        after_non_global: None,
+        priority: None,
+        event_types: Some(vec![Ev::Creating]),
+        id: "l1".to_string(),
+    };
+    match server.create_global_task_listener_impl(&create).await {
+        Ok(CreateGlobalTaskListenerResponse::Status201_TheGlobalUserTaskListenerWasCreatedSuccessfully(r)) => {
+            assert_eq!(r.id, "l1");
+            assert_eq!(r.source, models::GlobalListenerSourceEnum::Api);
+            assert_eq!(r.retries, Some(3));
+        }
+        other => panic!("expected 201, got {other:?}"),
+    }
+    assert!(matches!(
+        server.create_global_task_listener_impl(&create).await,
+        Ok(CreateGlobalTaskListenerResponse::Status409_AGlobalListenerWithThisIdAlreadyExists(_))
+    ));
+    let mut bad = create.clone();
+    bad.id = "l2".to_string();
+    bad.event_types = None;
+    assert!(matches!(
+        server.create_global_task_listener_impl(&bad).await,
+        Ok(CreateGlobalTaskListenerResponse::Status400_TheProvidedDataIsNotValid(_))
+    ));
+
+    let update = models::UpdateGlobalTaskListenerRequest {
+        r_type: "audit2".to_string(),
+        retries: Some(5),
+        after_non_global: Some(true),
+        priority: None,
+        event_types: vec![Ev::All],
+    };
+    let path = models::UpdateGlobalTaskListenerPathParams {
+        id: "l1".to_string(),
+    };
+    match server
+        .update_global_task_listener_impl(&path, &update)
+        .await
+    {
+        Ok(
+            UpdateGlobalTaskListenerResponse::Status200_TheGlobalListenerWasUpdatedSuccessfully(r),
+        ) => {
+            assert_eq!(r.r_type.as_deref(), Some("audit2"));
+            assert_eq!(r.retries, Some(5));
+        }
+        other => panic!("expected 200, got {other:?}"),
+    }
+    let missing = models::UpdateGlobalTaskListenerPathParams {
+        id: "nope".to_string(),
+    };
+    assert!(matches!(
+        server
+            .update_global_task_listener_impl(&missing, &update)
+            .await,
+        Ok(UpdateGlobalTaskListenerResponse::Status404_TheGlobalUserTaskListenerWasNotFound(_))
+    ));
+
+    let get = models::GetGlobalTaskListenerPathParams {
+        id: "l1".to_string(),
+    };
+    assert!(matches!(
+        server.get_global_task_listener_impl(&get).await,
+        Ok(GetGlobalTaskListenerResponse::Status200_TheGlobalUserTaskListenerIsSuccessfullyReturned(_))
+    ));
+    let del = models::DeleteGlobalTaskListenerPathParams {
+        id: "l1".to_string(),
+    };
+    assert!(matches!(
+        server.delete_global_task_listener_impl(&del).await,
+        Ok(DeleteGlobalTaskListenerResponse::Status204_TheGlobalListenerWasDeletedSuccessfully)
+    ));
+    assert!(matches!(
+        server.get_global_task_listener_impl(&get).await,
+        Ok(GetGlobalTaskListenerResponse::Status404_TheGlobalUserTaskListenerWithTheGivenIdWasNotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn exporting_pause_resume_and_clock_reset_are_served() {
+    let server = ServerImpl::default();
+    let q = models::PauseExportingQueryParams { soft: None };
+    assert!(matches!(
+        server.pause_exporting_impl(&q).await,
+        Ok(apis::exporting::PauseExportingResponse::Status204_ExportingWasSuccessfullyPaused)
+    ));
+    assert!(server.get_exporting_status_impl().await.is_ok());
+    assert!(matches!(
+        server.resume_exporting_impl().await,
+        Ok(apis::exporting::ResumeExportingResponse::Status204_ExportingWasSuccessfullyResumed)
+    ));
+    assert!(matches!(
+        server.reset_clock_impl().await,
+        Ok(apis::clock::ResetClockResponse::Status204_TheClockWasSuccessfullyResetToTheSystemTime)
+    ));
+}
+
+#[tokio::test]
+async fn call_hierarchy_rejects_bad_and_unknown_keys() {
+    use apis::process_instance::GetProcessInstanceCallHierarchyResponse as Resp;
+    let server = ServerImpl::default();
+    let bad = models::GetProcessInstanceCallHierarchyPathParams {
+        process_instance_key: "x".to_string(),
+    };
+    assert!(matches!(
+        server.get_process_instance_call_hierarchy_impl(&bad).await,
+        Ok(Resp::Status400_TheProvidedDataIsNotValid(_))
+    ));
+    let unknown = models::GetProcessInstanceCallHierarchyPathParams {
+        process_instance_key: "7".to_string(),
+    };
+    assert!(matches!(
+        server
+            .get_process_instance_call_hierarchy_impl(&unknown)
+            .await,
+        Ok(Resp::Status404_TheProcessInstanceIsNotFound(_))
+    ));
 }

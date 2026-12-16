@@ -259,6 +259,45 @@ struct BatchOperationRecord {
     item_index: std::collections::HashMap<u64, usize>,
 }
 
+/// The exporting phase of this physical tenant (#3206), shared between the
+/// REST handlers and the snapshot/compaction loops.
+#[derive(Clone, Default)]
+pub(crate) struct ExportingControl(Arc<std::sync::atomic::AtomicU8>);
+
+impl ExportingControl {
+    const EXPORTING: u8 = 0;
+    const PAUSED: u8 = 1;
+    const SOFT_PAUSED: u8 = 2;
+
+    pub(crate) fn pause(&self, soft: bool) {
+        let phase = if soft {
+            Self::SOFT_PAUSED
+        } else {
+            Self::PAUSED
+        };
+        self.0.store(phase, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn resume(&self) {
+        self.0
+            .store(Self::EXPORTING, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn status(&self) -> models::ExportingStatusCode {
+        match self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            Self::PAUSED => models::ExportingStatusCode::Paused,
+            Self::SOFT_PAUSED => models::ExportingStatusCode::SoftPaused,
+            _ => models::ExportingStatusCode::Exporting,
+        }
+    }
+
+    /// Whether journal compaction is held back: both pause kinds stop the
+    /// exported position from being committed, so neither compacts.
+    pub(crate) fn compaction_held(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst) != Self::EXPORTING
+    }
+}
+
 /// One item a batch operation acts on, as handed to
 /// [`ServerImpl::drive_process_instance_batch`]: the `item_key` is the entity the
 /// per-item command targets (a process instance, an incident or a job — #1863)
@@ -2640,6 +2679,16 @@ pub struct ServerImpl {
     /// Batch-operations read model (#905). Empty until that slice fills it.
     #[allow(dead_code)]
     batch_operations: BatchOperationStore,
+    /// The physical tenant's exporting phase (`pauseExporting` /
+    /// `resumeExporting`, #3206). Nano's exporter is the read-model
+    /// projection; a pause (hard or soft) holds back journal compaction, the
+    /// effect backup tooling relies on.
+    exporting: ExportingControl,
+    /// API-created global user-task listeners (#3206), keyed by id. Held in
+    /// gateway memory (not journaled): they are served by the
+    /// `/v2/global-task-listeners` CRUD surface.
+    global_task_listeners:
+        Arc<std::sync::Mutex<std::collections::BTreeMap<String, models::GlobalTaskListenerResult>>>,
     /// Serializes this gateway's cluster-variable writes (#1657) so the
     /// authoritative apply and its per-partition fan-out of one write never
     /// interleave with another's. The state itself lives in the engine.
@@ -3326,6 +3375,8 @@ impl ServerImpl {
             peer_pressure: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             placement_swrr: Arc::new(std::sync::Mutex::new(Vec::new())),
             batch_operations: BatchOperationStore::default(),
+            exporting: ExportingControl::default(),
+            global_task_listeners: Arc::default(),
             cluster_variable_writes: Arc::new(tokio::sync::Mutex::new(())),
             secret_store: secrets::store_from_env(),
             resource_deletion_proposal_limit: write_forward_timeout(),
@@ -6100,6 +6151,24 @@ fn peer_transport_failure<R>(
         tracing::warn!(node, job_key, error = %e, "job command forward to peer failed; returning retryable 503");
         unavailable(rejection(ProblemKind::Unavailable, e.to_string()))
     }
+}
+
+/// Why a global task listener definition is invalid (#3206), or `None`.
+fn global_listener_rejection(
+    id: &str,
+    r_type: &str,
+    event_types: &[models::GlobalTaskListenerEventTypeEnum],
+) -> Option<String> {
+    if id.trim().is_empty() {
+        return Some("No id provided".to_string());
+    }
+    if r_type.trim().is_empty() {
+        return Some("No type provided".to_string());
+    }
+    if event_types.is_empty() {
+        return Some("No eventTypes provided".to_string());
+    }
+    None
 }
 
 fn problem(title: &str, status: u16, detail: String) -> models::ProblemDetail {
@@ -18159,60 +18228,7 @@ impl ServerImpl {
 
         let mut matched: Vec<&readstore::DecisionInstanceRow> = rows
             .iter()
-            .filter(|row| match filter {
-                None => true,
-                Some(f) => {
-                    query::match_decision_evaluation_instance_key(
-                        &f.decision_evaluation_instance_key,
-                        &row.eval_instance_key,
-                    ) && query::match_decision_instance_state(&f.state, &row.state)
-                        && f.evaluation_failure.as_ref().is_none_or(|want| {
-                            row.evaluation_failure.as_deref() == Some(want.as_str())
-                        })
-                        && f.decision_definition_id
-                            .as_ref()
-                            .is_none_or(|want| want == &row.decision_id)
-                        && f.decision_definition_name
-                            .as_ref()
-                            .is_none_or(|want| want == &row.decision_name)
-                        && f.decision_definition_version
-                            .is_none_or(|want| want == row.version)
-                        && f.decision_definition_type
-                            .as_ref()
-                            .is_none_or(|want| want.to_string() == row.decision_type)
-                        && f.tenant_id
-                            .as_ref()
-                            .is_none_or(|want| want == &row.tenant_id)
-                        && f.decision_evaluation_key
-                            .as_ref()
-                            .is_none_or(|want| want.0 == row.decision_evaluation_key.to_string())
-                        && f.process_definition_key
-                            .as_ref()
-                            .is_none_or(|want| want.0 == row.process_definition_key)
-                        && f.process_instance_key
-                            .as_ref()
-                            .is_none_or(|want| want.0 == row.instance_key.to_string())
-                        && query::match_decision_definition_key(
-                            &f.decision_definition_key,
-                            &row.decision_key.to_string(),
-                        )
-                        && query::match_element_instance_key(
-                            &f.element_instance_key,
-                            &row.element_instance_key.to_string(),
-                        )
-                        && query::match_decision_definition_key(
-                            &f.root_decision_definition_key,
-                            &row.root_decision_key.to_string(),
-                        )
-                        && query::match_decision_requirements_key(
-                            &f.decision_requirements_key,
-                            &row.decision_requirements_key.to_string(),
-                        )
-                        // The business id snapshotted at evaluation (a standalone
-                        // evaluation has none, so it matches as an absent value).
-                        && query::match_string_opt(&f.business_id, row.business_id.as_deref())
-                }
-            })
+            .filter(|row| filter.is_none_or(|f| decision_instance_matches(f, row)))
             .collect();
 
         // A unique cursor key for stable sort tiebreak + cursors. The decision
@@ -33507,6 +33523,798 @@ impl ServerImpl {
         ))
     }
 
+    /// `POST /v2/process-definitions/{key}/statistics/element-instances`
+    /// (#3206): per-element counts over the element instances of every process
+    /// instance of the definition that the filter matches. The filter is the
+    /// process-instance filter subset, evaluated by the same
+    /// [`ProcessInstanceMatcher`] `searchProcessInstances` uses.
+    async fn get_process_definition_statistics_impl(
+        &self,
+        path_params: &models::GetProcessDefinitionStatisticsPathParams,
+        body: &Option<models::ProcessDefinitionElementStatisticsQuery>,
+    ) -> Result<apis::process_definition::GetProcessDefinitionStatisticsResponse, ()> {
+        use apis::process_definition::GetProcessDefinitionStatisticsResponse as Resp;
+        let raw = &path_params.process_definition_key;
+        if raw.parse::<u64>().is_err() {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                format!("Process definition key '{raw}' is not a valid key."),
+            )));
+        }
+        let filter =
+            match statistics_instance_filter(body.as_ref().and_then(|q| q.filter.as_ref()), raw) {
+                Ok(f) => f,
+                Err(detail) => {
+                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                        ProblemKind::InvalidArgument,
+                        detail,
+                    )));
+                }
+            };
+        let matcher = ProcessInstanceMatcher::new(&filter, &self.read_source());
+        let instances: std::collections::HashSet<u64> = self
+            .store
+            .process_instances()
+            .into_iter()
+            .filter(|inst| {
+                matcher.matches(
+                    inst,
+                    ProcessInstanceStatePolicy::HonourFilter,
+                    BatchHierarchyPolicy::HonourFilters,
+                )
+            })
+            .map(|inst| inst.key)
+            .collect();
+        let rows: Vec<readstore::ElementInstanceRow> = self
+            .store
+            .element_instances()
+            .into_iter()
+            .filter(|row| instances.contains(&row.instance_key))
+            .collect();
+        Ok(Resp::Status200_TheProcessDefinitionStatisticsResult(
+            models::ProcessDefinitionElementStatisticsQueryResult::new(element_statistics(&rows)),
+        ))
+    }
+
+    /// `GET /v2/process-instances/{key}/statistics/element-instances` (#3206):
+    /// per-element counts over one process instance's element instances.
+    async fn get_process_instance_statistics_impl(
+        &self,
+        path_params: &models::GetProcessInstanceStatisticsPathParams,
+    ) -> Result<apis::process_instance::GetProcessInstanceStatisticsResponse, ()> {
+        use apis::process_instance::GetProcessInstanceStatisticsResponse as Resp;
+        let raw = &path_params.process_instance_key;
+        let Ok(key) = raw.parse::<u64>() else {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                format!("Process instance key '{raw}' is not a valid key."),
+            )));
+        };
+        let rows = self.store.element_instances_of_instance(key);
+        Ok(Resp::Status200_TheProcessInstanceStatisticsResult(
+            models::ProcessInstanceElementStatisticsQueryResult::new(element_statistics(&rows)),
+        ))
+    }
+
+    /// `POST /v2/process-definitions/statistics/process-instances` (#3206):
+    /// active process instances grouped by process definition id, with and
+    /// without an incident.
+    async fn get_process_definition_instance_statistics_impl(
+        &self,
+        body: &Option<models::ProcessDefinitionInstanceStatisticsQuery>,
+    ) -> Result<apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse, ()> {
+        use apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse as Resp;
+        let definitions = self.store.process_definitions();
+        let mut groups: std::collections::BTreeMap<String, (i64, i64)> =
+            std::collections::BTreeMap::new();
+        for inst in self.store.process_instances() {
+            if inst.state != ProcessInstanceState::Active {
+                continue;
+            }
+            let counts = groups
+                .entry(inst.process_definition_id.clone())
+                .or_default();
+            if inst.has_incident {
+                counts.1 += 1;
+            } else {
+                counts.0 += 1;
+            }
+        }
+        let mut items: Vec<models::ProcessDefinitionInstanceStatisticsResult> = groups
+            .into_iter()
+            .map(|(id, (without, with))| {
+                let versions: Vec<&readstore::ProcessDefinitionRow> =
+                    definitions.iter().filter(|d| d.process_id == id).collect();
+                let latest_name = versions
+                    .iter()
+                    .max_by_key(|d| d.version)
+                    .and_then(|d| d.name.clone());
+                models::ProcessDefinitionInstanceStatisticsResult {
+                    process_definition_id: id,
+                    tenant_id: nanobpmn_engine_core::DEFAULT_TENANT.to_string(),
+                    latest_process_definition_name: latest_name
+                        .map_or(types::Nullable::Null, types::Nullable::Present),
+                    has_multiple_versions: versions.len() > 1,
+                    active_instances_without_incident_count: without,
+                    active_instances_with_incident_count: with,
+                }
+            })
+            .collect();
+        let sort = query::sort_keys(
+            body.as_ref().and_then(|q| q.sort.as_ref()),
+            |r: &models::ProcessDefinitionInstanceStatisticsQuerySortRequest| {
+                (r.field.clone(), r.order)
+            },
+        );
+        query::sort_items(
+            &mut items,
+            &sort,
+            |r, field| match field {
+                "activeInstancesWithIncidentCount" => {
+                    query::SortVal::Num(r.active_instances_with_incident_count.into())
+                }
+                "activeInstancesWithoutIncidentCount" => {
+                    query::SortVal::Num(r.active_instances_without_incident_count.into())
+                }
+                _ => query::SortVal::Str(r.process_definition_id.clone()),
+            },
+            |r| r.process_definition_id.clone(),
+        );
+        let (page, items) = offset_page(items, body.as_ref().and_then(|q| q.page.as_ref()));
+        Ok(Resp::Status200_TheProcessDefinitionInstanceStatisticResult(
+            models::ProcessDefinitionInstanceStatisticsQueryResult::new(page, items),
+        ))
+    }
+
+    /// `POST /v2/process-definitions/statistics/process-instances-by-version`
+    /// (#3206): the active process instances of one process definition id,
+    /// grouped by version, with and without an incident.
+    async fn get_process_definition_instance_version_statistics_impl(
+        &self,
+        body: &models::ProcessDefinitionInstanceVersionStatisticsQuery,
+    ) -> Result<apis::process_definition::GetProcessDefinitionInstanceVersionStatisticsResponse, ()>
+    {
+        use apis::process_definition::GetProcessDefinitionInstanceVersionStatisticsResponse as Resp;
+        let tenant = nanobpmn_engine_core::DEFAULT_TENANT;
+        if body
+            .filter
+            .tenant_id
+            .as_deref()
+            .is_some_and(|t| t != tenant)
+        {
+            return Ok(
+                Resp::Status200_TheProcessDefinitionInstanceVersionStatisticResult(
+                    models::ProcessDefinitionInstanceVersionStatisticsQueryResult::new(
+                        query::page_response::<u64>(0, None, None),
+                        Vec::new(),
+                    ),
+                ),
+            );
+        }
+        let id = &body.filter.process_definition_id;
+        let mut groups: std::collections::BTreeMap<String, (i32, i64, i64)> =
+            std::collections::BTreeMap::new();
+        for inst in self.store.process_instances() {
+            if inst.state != ProcessInstanceState::Active || &inst.process_definition_id != id {
+                continue;
+            }
+            let counts = groups
+                .entry(inst.process_definition_key.clone())
+                .or_insert((inst.version, 0, 0));
+            if inst.has_incident {
+                counts.1 += 1;
+            } else {
+                counts.2 += 1;
+            }
+        }
+        let mut items: Vec<models::ProcessDefinitionInstanceVersionStatisticsResult> = groups
+            .into_iter()
+            .map(|(key, (version, with, without))| {
+                let name = key
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|k| self.store.process_definition_by_key(k))
+                    .and_then(|d| d.name);
+                models::ProcessDefinitionInstanceVersionStatisticsResult {
+                    process_definition_id: id.clone(),
+                    process_definition_key: models::ProcessDefinitionKey(key),
+                    process_definition_name: name
+                        .map_or(types::Nullable::Null, types::Nullable::Present),
+                    tenant_id: tenant.to_string(),
+                    process_definition_version: version,
+                    active_instances_with_incident_count: with,
+                    active_instances_without_incident_count: without,
+                }
+            })
+            .collect();
+        let sort = query::sort_keys(
+            body.sort.as_ref(),
+            |r: &models::ProcessDefinitionInstanceVersionStatisticsQuerySortRequest| {
+                (r.field.clone(), r.order)
+            },
+        );
+        query::sort_items(
+            &mut items,
+            &sort,
+            |r, field| match field {
+                "processDefinitionKey" => query::key_sort_val(&r.process_definition_key.0),
+                "processDefinitionName" => {
+                    query::opt_str_sort_val(match &r.process_definition_name {
+                        types::Nullable::Present(n) => Some(n.as_str()),
+                        types::Nullable::Null => None,
+                    })
+                }
+                "activeInstancesWithIncidentCount" => {
+                    query::SortVal::Num(r.active_instances_with_incident_count.into())
+                }
+                "activeInstancesWithoutIncidentCount" => {
+                    query::SortVal::Num(r.active_instances_without_incident_count.into())
+                }
+                _ => query::SortVal::Num(r.process_definition_version.into()),
+            },
+            |r| r.process_definition_version,
+        );
+        let (page, items) = offset_page(items, body.page.as_ref());
+        Ok(
+            Resp::Status200_TheProcessDefinitionInstanceVersionStatisticResult(
+                models::ProcessDefinitionInstanceVersionStatisticsQueryResult::new(page, items),
+            ),
+        )
+    }
+
+    /// The `(error message, process instance)` pairs of every active incident
+    /// of an active process instance: the rows both incident statistics
+    /// endpoints (#3206) aggregate.
+    fn active_incident_errors(&self) -> Vec<(String, readstore::ProcessInstanceRow)> {
+        let mut out = Vec::new();
+        for inc in self.store.incidents() {
+            if inc.state != IncidentState::Active {
+                continue;
+            }
+            if let Some(inst) = self.store.process_instance(inc.instance_key)
+                && inst.state == ProcessInstanceState::Active
+            {
+                out.push((inc.reason, inst));
+            }
+        }
+        out
+    }
+
+    /// `POST /v2/incidents/statistics/process-instances-by-error` (#3206): the
+    /// active process instances with an active incident, grouped by error
+    /// message. `errorHashCode` is the message's Java `String.hashCode`, the
+    /// value Camunda reports.
+    async fn get_process_instance_statistics_by_error_impl(
+        &self,
+        body: &Option<models::IncidentProcessInstanceStatisticsByErrorQuery>,
+    ) -> Result<apis::incident::GetProcessInstanceStatisticsByErrorResponse, ()> {
+        use apis::incident::GetProcessInstanceStatisticsByErrorResponse as Resp;
+        let mut groups: std::collections::BTreeMap<String, std::collections::BTreeSet<u64>> =
+            std::collections::BTreeMap::new();
+        for (message, inst) in self.active_incident_errors() {
+            groups.entry(message).or_default().insert(inst.key);
+        }
+        let mut items: Vec<models::IncidentProcessInstanceStatisticsByErrorResult> = groups
+            .into_iter()
+            .map(
+                |(message, instances)| models::IncidentProcessInstanceStatisticsByErrorResult {
+                    error_hash_code: java_string_hash(&message),
+                    error_message: message,
+                    active_instances_with_error_count: instances.len() as i64,
+                },
+            )
+            .collect();
+        let sort = query::sort_keys(
+            body.as_ref().and_then(|q| q.sort.as_ref()),
+            |r: &models::IncidentProcessInstanceStatisticsByErrorQuerySortRequest| {
+                (r.field.clone(), r.order)
+            },
+        );
+        query::sort_items(
+            &mut items,
+            &sort,
+            |r, field| match field {
+                "activeInstancesWithErrorCount" => {
+                    query::SortVal::Num(r.active_instances_with_error_count.into())
+                }
+                "errorHashCode" => query::SortVal::Num(r.error_hash_code.into()),
+                "errorMessage" => query::SortVal::Str(r.error_message.clone()),
+                _ => query::SortVal::Str(r.error_message.clone()),
+            },
+            |r| r.error_message.clone(),
+        );
+        let (page, items) = offset_page(items, body.as_ref().and_then(|q| q.page.as_ref()));
+        Ok(
+            Resp::Status200_TheStatisticsAboutProcessInstancesWithIncident(
+                models::IncidentProcessInstanceStatisticsByErrorQueryResult::new(page, items),
+            ),
+        )
+    }
+
+    /// `POST /v2/incidents/statistics/process-instances-by-definition`
+    /// (#3206): the active process instances with an active incident whose
+    /// error hash code is `filter.errorHashCode`, grouped by process definition.
+    async fn get_process_instance_statistics_by_definition_impl(
+        &self,
+        body: &models::IncidentProcessInstanceStatisticsByDefinitionQuery,
+    ) -> Result<apis::incident::GetProcessInstanceStatisticsByDefinitionResponse, ()> {
+        use apis::incident::GetProcessInstanceStatisticsByDefinitionResponse as Resp;
+        let wanted = body.filter.error_hash_code;
+        let mut groups: std::collections::BTreeMap<
+            String,
+            (String, i32, std::collections::BTreeSet<u64>),
+        > = std::collections::BTreeMap::new();
+        for (message, inst) in self.active_incident_errors() {
+            if java_string_hash(&message) != wanted {
+                continue;
+            }
+            groups
+                .entry(inst.process_definition_key.clone())
+                .or_insert_with(|| {
+                    (
+                        inst.process_definition_id.clone(),
+                        inst.version,
+                        Default::default(),
+                    )
+                })
+                .2
+                .insert(inst.key);
+        }
+        let mut items: Vec<models::IncidentProcessInstanceStatisticsByDefinitionResult> = groups
+            .into_iter()
+            .map(|(key, (id, version, instances))| {
+                let name = key
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|k| self.store.process_definition_by_key(k))
+                    .and_then(|d| d.name)
+                    .unwrap_or_else(|| id.clone());
+                models::IncidentProcessInstanceStatisticsByDefinitionResult {
+                    process_definition_id: id,
+                    process_definition_key: models::ProcessDefinitionKey(key),
+                    process_definition_name: name,
+                    process_definition_version: version,
+                    tenant_id: nanobpmn_engine_core::DEFAULT_TENANT.to_string(),
+                    active_instances_with_error_count: instances.len() as i64,
+                }
+            })
+            .collect();
+        let sort = query::sort_keys(
+            body.sort.as_ref(),
+            |r: &models::IncidentProcessInstanceStatisticsByDefinitionQuerySortRequest| {
+                (r.field.clone(), r.order)
+            },
+        );
+        query::sort_items(
+            &mut items,
+            &sort,
+            |r, field| match field {
+                "activeInstancesWithErrorCount" => {
+                    query::SortVal::Num(r.active_instances_with_error_count.into())
+                }
+                "processDefinitionId" => query::SortVal::Str(r.process_definition_id.clone()),
+                "processDefinitionName" => query::SortVal::Str(r.process_definition_name.clone()),
+                "processDefinitionVersion" => {
+                    query::SortVal::Num(r.process_definition_version.into())
+                }
+                "tenantId" => query::SortVal::Str(r.tenant_id.clone()),
+                "processDefinitionKey" => query::key_sort_val(&r.process_definition_key.0),
+                _ => query::key_sort_val(&r.process_definition_key.0),
+            },
+            |r| r.process_definition_key.0.clone(),
+        );
+        let (page, items) = offset_page(items, body.page.as_ref());
+        Ok(
+            Resp::Status200_TheProcessInstanceIncidentStatisticsGroupedByProcessDefinitionAreSuccessfullyReturned(
+                models::IncidentProcessInstanceStatisticsByDefinitionQueryResult::new(page, items),
+            ),
+        )
+    }
+
+    /// `GET /v2/system/usage-metrics` (#3206): root process instances created,
+    /// decision instances evaluated and distinct assignees of user tasks
+    /// created within `[startTime, endTime)`. Nano is single-tenant, so the
+    /// only (and therefore active) tenant is the default one.
+    async fn get_usage_metrics_impl(
+        &self,
+        query_params: &models::GetUsageMetricsQueryParams,
+    ) -> Result<apis::system::GetUsageMetricsResponse, ()> {
+        use apis::system::GetUsageMetricsResponse as Resp;
+        let start = query_params.start_time.timestamp_millis();
+        let end = query_params.end_time.timestamp_millis();
+        if start > end {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                "The startTime must not be after the endTime.".to_string(),
+            )));
+        }
+        let tenant = nanobpmn_engine_core::DEFAULT_TENANT;
+        let in_window = |ms: u64| i64::try_from(ms).is_ok_and(|ms| ms >= start && ms < end);
+        let other_tenant = query_params
+            .tenant_id
+            .as_deref()
+            .is_some_and(|t| t != tenant);
+        let (process_instances, decision_instances, assignees) = if other_tenant {
+            (0, 0, 0)
+        } else {
+            let process_instances = self
+                .store
+                .process_instances()
+                .iter()
+                .filter(|i| i.parent_process_instance_key.is_none() && in_window(i.start_date_ms))
+                .count() as i64;
+            let decision_instances = self
+                .store
+                .decision_instances()
+                .iter()
+                .filter(|d| in_window(d.evaluation_date_ms))
+                .count() as i64;
+            let assignees = self
+                .store
+                .user_tasks()
+                .into_iter()
+                .filter(|t| in_window(t.created_at_ms))
+                .filter_map(|t| t.assignee)
+                .collect::<std::collections::BTreeSet<String>>()
+                .len() as i64;
+            (process_instances, decision_instances, assignees)
+        };
+        let active = process_instances + decision_instances + assignees > 0;
+        let mut tenants = std::collections::HashMap::new();
+        if query_params.with_tenants.unwrap_or(false) && active {
+            tenants.insert(
+                tenant.to_string(),
+                models::UsageMetricsResponseItem {
+                    process_instances,
+                    decision_instances,
+                    assignees,
+                },
+            );
+        }
+        Ok(Resp::Status200_TheUsageMetricsSearchResult(
+            models::UsageMetricsResponse {
+                process_instances,
+                decision_instances,
+                assignees,
+                active_tenants: i64::from(active),
+                tenants,
+            },
+        ))
+    }
+
+    /// `GET /v2/process-instances/{key}/call-hierarchy` (#3206): the chain of
+    /// process instances from the root down to (and including) the requested
+    /// one, following `parentProcessInstanceKey`.
+    async fn get_process_instance_call_hierarchy_impl(
+        &self,
+        path_params: &models::GetProcessInstanceCallHierarchyPathParams,
+    ) -> Result<apis::process_instance::GetProcessInstanceCallHierarchyResponse, ()> {
+        use apis::process_instance::GetProcessInstanceCallHierarchyResponse as Resp;
+        let raw = &path_params.process_instance_key;
+        let Ok(key) = raw.parse::<u64>() else {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                format!("Process instance key '{raw}' is not a valid key."),
+            )));
+        };
+        let Some(first) = self.store.process_instance(key) else {
+            return Ok(Resp::Status404_TheProcessInstanceIsNotFound(rejection(
+                ProblemKind::NotFound,
+                format!("Process instance with key '{key}' not found."),
+            )));
+        };
+        let mut chain = vec![first];
+        // Bounded walk (a corrupt parent cycle cannot loop forever).
+        while chain.len() < 1024 {
+            let Some(parent) = chain
+                .last()
+                .and_then(|i| i.parent_process_instance_key)
+                .and_then(|p| self.store.process_instance(p))
+            else {
+                break;
+            };
+            if chain.iter().any(|i| i.key == parent.key) {
+                break;
+            }
+            chain.push(parent);
+        }
+        let entries = chain
+            .into_iter()
+            .rev()
+            .map(|inst| {
+                let name = inst
+                    .process_definition_key
+                    .parse::<u64>()
+                    .ok()
+                    .and_then(|k| self.store.process_definition_by_key(k))
+                    .and_then(|d| d.name)
+                    .unwrap_or_else(|| inst.process_definition_id.clone());
+                models::ProcessInstanceCallHierarchyEntry::new(
+                    models::ProcessInstanceKey(inst.key.to_string()),
+                    models::ProcessDefinitionKey(inst.process_definition_key.clone()),
+                    name,
+                )
+            })
+            .collect();
+        Ok(Resp::Status200_TheCallHierarchyIsSuccessfullyReturned(
+            entries,
+        ))
+    }
+
+    /// `GET /v2/exporting` (#3206): the physical tenant's exporting phase.
+    async fn get_exporting_status_impl(
+        &self,
+    ) -> Result<apis::exporting::GetExportingStatusResponse, ()> {
+        Ok(
+            apis::exporting::GetExportingStatusResponse::Status200_TheCurrentExportingStatusOfThePhysicalTenant(
+                models::ExportingStatusResponse::new(self.exporting.status()),
+            ),
+        )
+    }
+
+    /// `POST /v2/exporting/pause` (#3206): hard- or (`soft=true`) soft-pause
+    /// exporting, which holds back journal compaction until resumed.
+    async fn pause_exporting_impl(
+        &self,
+        query_params: &models::PauseExportingQueryParams,
+    ) -> Result<apis::exporting::PauseExportingResponse, ()> {
+        self.exporting.pause(query_params.soft.unwrap_or(false));
+        Ok(apis::exporting::PauseExportingResponse::Status204_ExportingWasSuccessfullyPaused)
+    }
+
+    /// `POST /v2/global-task-listeners` (#3206): register an API-sourced
+    /// global user-task listener. A duplicate id is a 409.
+    async fn create_global_task_listener_impl(
+        &self,
+        body: &models::CreateGlobalTaskListenerRequest,
+    ) -> Result<apis::global_listener::CreateGlobalTaskListenerResponse, ()> {
+        use apis::global_listener::CreateGlobalTaskListenerResponse as Resp;
+        let r_type = body.r_type.clone().unwrap_or_default();
+        let event_types = body.event_types.clone().unwrap_or_default();
+        if let Some(detail) = global_listener_rejection(&body.id, &r_type, &event_types) {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                detail,
+            )));
+        }
+        let listener = models::GlobalTaskListenerResult {
+            r_type: Some(r_type),
+            retries: Some(body.retries.unwrap_or(3)),
+            after_non_global: Some(body.after_non_global.unwrap_or(false)),
+            priority: Some(body.priority.unwrap_or(50)),
+            event_types: Some(event_types),
+            id: body.id.clone(),
+            source: models::GlobalListenerSourceEnum::Api,
+        };
+        let mut map = self
+            .global_task_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.contains_key(&body.id) {
+            return Ok(Resp::Status409_AGlobalListenerWithThisIdAlreadyExists(
+                rejection(
+                    ProblemKind::AlreadyExists,
+                    format!("A global listener with id '{}' already exists", body.id),
+                ),
+            ));
+        }
+        map.insert(body.id.clone(), listener.clone());
+        Ok(Resp::Status201_TheGlobalUserTaskListenerWasCreatedSuccessfully(listener))
+    }
+
+    /// `PUT /v2/global-task-listeners/{id}` (#3206).
+    async fn update_global_task_listener_impl(
+        &self,
+        path_params: &models::UpdateGlobalTaskListenerPathParams,
+        body: &models::UpdateGlobalTaskListenerRequest,
+    ) -> Result<apis::global_listener::UpdateGlobalTaskListenerResponse, ()> {
+        use apis::global_listener::UpdateGlobalTaskListenerResponse as Resp;
+        if let Some(detail) =
+            global_listener_rejection(&path_params.id, &body.r_type, &body.event_types)
+        {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                detail,
+            )));
+        }
+        let mut map = self
+            .global_task_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(existing) = map.get_mut(&path_params.id) else {
+            return Ok(Resp::Status404_TheGlobalUserTaskListenerWasNotFound(
+                rejection(
+                    ProblemKind::NotFound,
+                    format!("Global listener with id '{}' not found", path_params.id),
+                ),
+            ));
+        };
+        existing.r_type = Some(body.r_type.clone());
+        existing.retries = Some(body.retries.unwrap_or(3));
+        existing.after_non_global = Some(body.after_non_global.unwrap_or(false));
+        existing.priority = Some(body.priority.unwrap_or(50));
+        existing.event_types = Some(body.event_types.clone());
+        Ok(Resp::Status200_TheGlobalListenerWasUpdatedSuccessfully(
+            existing.clone(),
+        ))
+    }
+
+    /// `GET /v2/global-task-listeners/{id}` (#3206).
+    async fn get_global_task_listener_impl(
+        &self,
+        path_params: &models::GetGlobalTaskListenerPathParams,
+    ) -> Result<apis::global_listener::GetGlobalTaskListenerResponse, ()> {
+        use apis::global_listener::GetGlobalTaskListenerResponse as Resp;
+        let map = self
+            .global_task_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Ok(match map.get(&path_params.id) {
+            Some(l) => Resp::Status200_TheGlobalUserTaskListenerIsSuccessfullyReturned(l.clone()),
+            None => Resp::Status404_TheGlobalUserTaskListenerWithTheGivenIdWasNotFound(rejection(
+                ProblemKind::NotFound,
+                format!("Global listener with id '{}' not found", path_params.id),
+            )),
+        })
+    }
+
+    /// `DELETE /v2/global-task-listeners/{id}` (#3206).
+    async fn delete_global_task_listener_impl(
+        &self,
+        path_params: &models::DeleteGlobalTaskListenerPathParams,
+    ) -> Result<apis::global_listener::DeleteGlobalTaskListenerResponse, ()> {
+        use apis::global_listener::DeleteGlobalTaskListenerResponse as Resp;
+        let removed = self
+            .global_task_listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&path_params.id);
+        Ok(match removed {
+            Some(_) => Resp::Status204_TheGlobalListenerWasDeletedSuccessfully,
+            None => Resp::Status404_TheGlobalUserTaskListenerWasNotFound(rejection(
+                ProblemKind::NotFound,
+                format!("Global listener with id '{}' not found", path_params.id),
+            )),
+        })
+    }
+
+    /// `POST /v2/exporting/resume` (#3206).
+    async fn resume_exporting_impl(&self) -> Result<apis::exporting::ResumeExportingResponse, ()> {
+        self.exporting.resume();
+        Ok(apis::exporting::ResumeExportingResponse::Status204_ExportingWasSuccessfullyResumed)
+    }
+
+    /// `POST /v2/clock/reset` (#3206): reset the engine clock to system time.
+    /// Nano's engine clock is the system clock (`pinClock` is not served), so
+    /// the clock is always at system time and the reset succeeds as a no-op.
+    async fn reset_clock_impl(&self) -> Result<apis::clock::ResetClockResponse, ()> {
+        Ok(apis::clock::ResetClockResponse::Status204_TheClockWasSuccessfullyResetToTheSystemTime)
+    }
+
+    /// `POST /v2/process-instances/suspension` (#3206) — mint a
+    /// `SUSPEND_PROCESS_INSTANCE` batch over every ACTIVE process instance the
+    /// filter matches and suspend each one through the single-instance
+    /// [`Self::suspend_instance_core`]. A top-level `state` other than ACTIVE
+    /// (`$eq` / `$in`) is a 400, as on Camunda 8.10.
+    async fn suspend_process_instances_batch_operation_impl(
+        &self,
+        body: &models::ProcessInstanceSuspensionBatchOperationRequest,
+    ) -> Result<apis::process_instance::SuspendProcessInstancesBatchOperationResponse, ()> {
+        use apis::process_instance::SuspendProcessInstancesBatchOperationResponse as Resp;
+        if let Some(detail) =
+            batch_state_filter_rejection(&body.filter, models::ProcessInstanceStateEnum::Active)
+        {
+            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
+                rejection(ProblemKind::InvalidArgument, detail),
+            ));
+        }
+        let op_type = models::BatchOperationTypeEnum::SuspendProcessInstance;
+        let items = self
+            .batch_matched_process_instances_in(
+                &body.filter,
+                ProcessInstanceStatePolicy::ActiveOnly,
+                BatchHierarchyPolicy::HonourFilters,
+            )
+            .into_iter()
+            .map(BatchItem::process_instance)
+            .collect();
+        let operation_reference = body.operation_reference;
+        let key =
+            self.drive_process_instance_batch(op_type, items, move |server, instance| async move {
+                transition_batch_outcome(
+                    server
+                        .suspend_instance_core(instance, operation_reference)
+                        .await,
+                )
+            });
+        Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
+            models::BatchOperationCreatedResult::new(key.to_string(), op_type),
+        ))
+    }
+
+    /// `POST /v2/process-instances/resumption` (#3206) — mint a
+    /// `RESUME_PROCESS_INSTANCE` batch over every SUSPENDED process instance
+    /// the filter matches and resume each one through the single-instance
+    /// [`Self::resume_instance_core`]. A top-level `state` other than
+    /// SUSPENDED (`$eq` / `$in`) is a 400, as on Camunda 8.10.
+    async fn resume_process_instances_batch_operation_impl(
+        &self,
+        body: &models::ProcessInstanceResumptionBatchOperationRequest,
+    ) -> Result<apis::process_instance::ResumeProcessInstancesBatchOperationResponse, ()> {
+        use apis::process_instance::ResumeProcessInstancesBatchOperationResponse as Resp;
+        if let Some(detail) =
+            batch_state_filter_rejection(&body.filter, models::ProcessInstanceStateEnum::Suspended)
+        {
+            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
+                rejection(ProblemKind::InvalidArgument, detail),
+            ));
+        }
+        let op_type = models::BatchOperationTypeEnum::ResumeProcessInstance;
+        let items = self
+            .batch_matched_process_instances_in(
+                &body.filter,
+                ProcessInstanceStatePolicy::SuspendedOnly,
+                BatchHierarchyPolicy::HonourFilters,
+            )
+            .into_iter()
+            .map(BatchItem::process_instance)
+            .collect();
+        let operation_reference = body.operation_reference;
+        let key =
+            self.drive_process_instance_batch(op_type, items, move |server, instance| async move {
+                transition_batch_outcome(
+                    server
+                        .resume_instance_core(instance, operation_reference)
+                        .await,
+                )
+            });
+        Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
+            models::BatchOperationCreatedResult::new(key.to_string(), op_type),
+        ))
+    }
+
+    /// `POST /v2/decision-instances/deletion` (#3206) — mint a
+    /// `DELETE_DECISION_INSTANCE` batch over every decision evaluation with a
+    /// decision instance matching the filter (the `searchDecisionInstances`
+    /// predicate, [`decision_instance_matches`]) and delete each evaluation's
+    /// history through [`Self::delete_decision_instance_core`], the step behind
+    /// `DELETE /v2/decision-instances/{key}`.
+    async fn delete_decision_instances_batch_operation_impl(
+        &self,
+        body: &models::DecisionInstanceDeletionBatchOperationRequest,
+    ) -> Result<apis::decision_instance::DeleteDecisionInstancesBatchOperationResponse, ()> {
+        use apis::decision_instance::DeleteDecisionInstancesBatchOperationResponse as Resp;
+        let op_type = models::BatchOperationTypeEnum::DeleteDecisionInstance;
+        let evaluations: std::collections::BTreeSet<u64> = self
+            .store
+            .decision_instances()
+            .iter()
+            .filter(|row| decision_instance_matches(&body.filter, row))
+            .map(|row| row.decision_evaluation_key)
+            .collect();
+        let items = evaluations
+            .into_iter()
+            .map(|key| BatchItem {
+                item_key: key,
+                process_instance_key: None,
+            })
+            .collect();
+        let operation_reference = body.operation_reference;
+        let key = self.drive_process_instance_batch(
+            op_type,
+            items,
+            move |server, evaluation| async move {
+                server
+                    .delete_decision_instance_core(evaluation, operation_reference)
+                    .await
+                    .map_err(|(_, detail)| detail)
+            },
+        );
+        Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
+            models::BatchOperationCreatedResult::new(key.to_string(), op_type),
+        ))
+    }
+
     /// The shared batch-operation seam: mints a trackable batch of `op_type`
     /// over `items` and drives it to a terminal state in the background, applying
     /// `apply` to each item and recording a per-item `COMPLETED` / `FAILED`
@@ -39295,6 +40103,7 @@ async fn main() {
                 && let Some(handle) = server.engine.all().first().cloned()
             {
                 let store = server.store.clone();
+                let exporting = server.exporting.clone();
                 let health = snapshot_health::global();
                 health.start(std::time::Instant::now());
                 tokio::spawn(async move {
@@ -39357,7 +40166,12 @@ async fn main() {
                         // projected: bound compaction by the exporter watermark
                         // as well as the snapshot.
                         let watermark = covered.min(store.exported_position() as u64);
-                        let removed = seglog::compact(&shared, watermark);
+                        // A paused exporter (#3206) holds compaction back.
+                        let removed = if exporting.compaction_held() {
+                            0
+                        } else {
+                            seglog::compact(&shared, watermark)
+                        };
                         if removed > 0 {
                             tracing::debug!(
                                 "journal compaction removed {removed} sealed segment(s) (watermark {watermark})"
@@ -39403,6 +40217,7 @@ async fn main() {
                 let handles: Vec<DeepthiHandle> = server.engine.all().to_vec();
                 let store = server.store.clone();
                 let lean = varstore.is_some();
+                let exporting = server.exporting.clone();
                 let varstore = varstore.clone();
                 let health = snapshot_health::global();
                 health.start(std::time::Instant::now());
@@ -39587,7 +40402,12 @@ async fn main() {
                             .zip(var_position.iter())
                             .map(|(e, v)| (*e).min(*v))
                             .collect();
-                        let removed = seglog::compact_multi(&shared, &covered, &gate);
+                        // A paused exporter (#3206) holds compaction back.
+                        let removed = if exporting.compaction_held() {
+                            0
+                        } else {
+                            seglog::compact_multi(&shared, &covered, &gate)
+                        };
                         if removed > 0 {
                             tracing::debug!(
                                 "multi-partition journal compaction removed {removed} sealed segment(s) (exported {exported:?})"
@@ -43088,6 +43908,182 @@ struct WaitState {
     /// The discriminated wait-state details; the wait-state type is
     /// derived from it (`wait_state_type_of`), never stored alongside.
     details: models::WaitStateDetails,
+}
+
+/// Per-element statistics over element instance rows (#3206), ordered by
+/// element id: `active` counts active element instances without an incident,
+/// `incidents` active ones with an incident, `completed` / `canceled` the
+/// completed / terminated ones.
+fn element_statistics(
+    rows: &[readstore::ElementInstanceRow],
+) -> Vec<models::ProcessElementStatisticsResult> {
+    let mut by_element: std::collections::BTreeMap<&str, [i64; 4]> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        let counts = by_element.entry(row.element_id.as_str()).or_default();
+        let slot = match row.state {
+            readstore::ElementInstanceState::Active if row.has_incident => 2,
+            readstore::ElementInstanceState::Active => 0,
+            readstore::ElementInstanceState::Terminated => 1,
+            readstore::ElementInstanceState::Completed => 3,
+        };
+        counts[slot] += 1;
+    }
+    by_element
+        .into_iter()
+        .map(|(id, [active, canceled, incidents, completed])| {
+            models::ProcessElementStatisticsResult {
+                element_id: id.to_string(),
+                active,
+                canceled,
+                incidents,
+                completed,
+            }
+        })
+        .collect()
+}
+
+/// The process-instance filter a process-definition statistics query selects
+/// (#3206): the statistics filter is the process-instance filter subset, so it
+/// is carried over field for field (by its JSON shape), scoped to the path's
+/// process definition key.
+fn statistics_instance_filter(
+    filter: Option<&models::ProcessDefinitionStatisticsFilter>,
+    process_definition_key: &str,
+) -> Result<models::ProcessInstanceFilter, String> {
+    let mut json = match filter {
+        Some(f) => serde_json::to_value(f).map_err(|e| e.to_string())?,
+        None => serde_json::Value::Object(Default::default()),
+    };
+    if let Some(obj) = json.as_object_mut() {
+        obj.insert(
+            "processDefinitionKey".to_string(),
+            serde_json::Value::String(process_definition_key.to_string()),
+        );
+    }
+    serde_json::from_value(json).map_err(|e| format!("Invalid statistics filter: {e}"))
+}
+
+/// One offset page of an already-sorted statistics list (#3206): the shared
+/// positional window, with no cursors (statistics are not cursor-paged).
+fn offset_page<T>(
+    items: Vec<T>,
+    page: Option<&models::OffsetPagination>,
+) -> (models::SearchQueryPageResponse, Vec<T>) {
+    let request = page
+        .cloned()
+        .map(models::SearchQueryPageRequest::OffsetPagination);
+    let keyed: Vec<(u64, T)> = items
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| (i as u64, t))
+        .collect();
+    let page = query::paginate(keyed, request.as_ref());
+    let mut response = page.response;
+    response.start_cursor = types::Nullable::Null;
+    response.end_cursor = types::Nullable::Null;
+    (response, page.items)
+}
+
+/// Java's `String.hashCode` over UTF-16 code units — the `errorHashCode`
+/// Camunda reports for an incident error message (#3206).
+fn java_string_hash(s: &str) -> i32 {
+    s.encode_utf16()
+        .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(c)))
+}
+
+/// Maps a single-instance suspend/resume outcome onto a batch item outcome
+/// (#3206): success is `COMPLETED`, anything else a `FAILED` item carrying
+/// the rejection detail.
+fn transition_batch_outcome(outcome: TransitionInstanceOutcome) -> Result<(), String> {
+    match outcome {
+        TransitionInstanceOutcome::Ok => Ok(()),
+        TransitionInstanceOutcome::Conflict(d)
+        | TransitionInstanceOutcome::NotFound(d)
+        | TransitionInstanceOutcome::Unavailable(d)
+        | TransitionInstanceOutcome::Internal(d) => Err(d),
+    }
+}
+
+/// The 400 detail for a suspension/resumption batch whose filter requests a
+/// top-level `state` other than `required` through `$eq` (or a bare value) or
+/// `$in` (#3206, Camunda 8.10 parity). `$or` branches are not validated, as
+/// on Camunda; they are overridden by the batch's state policy instead.
+fn batch_state_filter_rejection(
+    filter: &models::ProcessInstanceFilter,
+    required: models::ProcessInstanceStateEnum,
+) -> Option<String> {
+    let requested: Vec<models::ProcessInstanceStateEnum> = match filter.state.as_ref()? {
+        models::ProcessInstanceStateFilterProperty::ProcessInstanceStateEnum(s) => vec![*s],
+        models::ProcessInstanceStateFilterProperty::AdvancedProcessInstanceStateFilter(a) => a
+            .dollar_eq
+            .iter()
+            .copied()
+            .chain(a.dollar_in.iter().flatten().copied())
+            .collect(),
+    };
+    requested
+        .iter()
+        .find(|s| **s != required)
+        .map(|s| format!("Batch operation only applies to {required} process instances, but the filter requests state {s}."))
+}
+
+/// The single decision-instance filter predicate, shared by
+/// `searchDecisionInstances` and the `DELETE_DECISION_INSTANCE` batch
+/// (`deleteDecisionInstancesBatchOperation`, #3206) so the two cannot drift.
+fn decision_instance_matches(
+    f: &models::DecisionInstanceFilter,
+    row: &readstore::DecisionInstanceRow,
+) -> bool {
+    query::match_decision_evaluation_instance_key(
+                        &f.decision_evaluation_instance_key,
+                        &row.eval_instance_key,
+                    ) && query::match_decision_instance_state(&f.state, &row.state)
+                        && f.evaluation_failure.as_ref().is_none_or(|want| {
+                            row.evaluation_failure.as_deref() == Some(want.as_str())
+                        })
+                        && f.decision_definition_id
+                            .as_ref()
+                            .is_none_or(|want| want == &row.decision_id)
+                        && f.decision_definition_name
+                            .as_ref()
+                            .is_none_or(|want| want == &row.decision_name)
+                        && f.decision_definition_version
+                            .is_none_or(|want| want == row.version)
+                        && f.decision_definition_type
+                            .as_ref()
+                            .is_none_or(|want| want.to_string() == row.decision_type)
+                        && f.tenant_id
+                            .as_ref()
+                            .is_none_or(|want| want == &row.tenant_id)
+                        && f.decision_evaluation_key
+                            .as_ref()
+                            .is_none_or(|want| want.0 == row.decision_evaluation_key.to_string())
+                        && f.process_definition_key
+                            .as_ref()
+                            .is_none_or(|want| want.0 == row.process_definition_key)
+                        && f.process_instance_key
+                            .as_ref()
+                            .is_none_or(|want| want.0 == row.instance_key.to_string())
+                        && query::match_decision_definition_key(
+                            &f.decision_definition_key,
+                            &row.decision_key.to_string(),
+                        )
+                        && query::match_element_instance_key(
+                            &f.element_instance_key,
+                            &row.element_instance_key.to_string(),
+                        )
+                        && query::match_decision_definition_key(
+                            &f.root_decision_definition_key,
+                            &row.root_decision_key.to_string(),
+                        )
+                        && query::match_decision_requirements_key(
+                            &f.decision_requirements_key,
+                            &row.decision_requirements_key.to_string(),
+                        )
+                        // The business id snapshotted at evaluation (a standalone
+                        // evaluation has none, so it matches as an absent value).
+                        && query::match_string_opt(&f.business_id, row.business_id.as_deref())
 }
 
 /// The items of the `DELETE_DECISION_INSTANCE` batch of a `deleteHistory`

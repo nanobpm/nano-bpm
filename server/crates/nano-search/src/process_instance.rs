@@ -547,6 +547,9 @@ pub enum ProcessInstanceStatePolicy {
     /// Process-instance cancellation batch: `state` is ignored and overridden to
     /// ACTIVE or SUSPENDED (`spec/process-instances.yaml:443-445`).
     LiveOnly,
+    /// Process-instance resumption batch (#3206): `state` is ignored and
+    /// overridden to SUSPENDED (only a suspended instance can be resumed).
+    SuspendedOnly,
     /// Process-instance deletion batch (#1948): only ENDED (COMPLETED or
     /// TERMINATED) instances are deletable, so that is enforced on top of the
     /// caller's `state` predicate — which is still honoured, so a
@@ -669,6 +672,9 @@ impl ProcessInstanceMatcher {
                 inst.state,
                 ProcessInstanceState::Active | ProcessInstanceState::Suspended
             ),
+            ProcessInstanceStatePolicy::SuspendedOnly => {
+                matches!(inst.state, ProcessInstanceState::Suspended)
+            }
             ProcessInstanceStatePolicy::EndedOnly => matches!(
                 inst.state,
                 ProcessInstanceState::Completed | ProcessInstanceState::Terminated
@@ -802,7 +808,9 @@ pub fn match_process_instance_group(
             )
         }
         // Overridden to ACTIVE by the caller; the supplied `state` is ignored.
-        ProcessInstanceStatePolicy::ActiveOnly | ProcessInstanceStatePolicy::LiveOnly => true,
+        ProcessInstanceStatePolicy::ActiveOnly
+        | ProcessInstanceStatePolicy::LiveOnly
+        | ProcessInstanceStatePolicy::SuspendedOnly => true,
     };
     // Call-activity hierarchy filters (C8 parity, #977): a bare parent key
     // enumerates direct children; `$exists:false` selects top-level instances.
