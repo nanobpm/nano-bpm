@@ -7,6 +7,7 @@ import {
   MARKETPLACE_QUERY_KEY,
   marketplaceBadgeQueryOptions,
   publishMarketplace,
+  serialisedFetch,
 } from "./marketplaceQuery.ts";
 import { MARKETPLACE_POLL_MS } from "./marketplace.ts";
 
@@ -131,4 +132,37 @@ test("a publish-cancelled GET still on the wire is never overlapped by a refresh
   assert.equal(obs.getCurrentResult().data, 0);
   unsub();
   qc.clear();
+});
+
+async function queuedBehindWire(opts: {
+  signal?: AbortSignal;
+  canStart?: () => boolean;
+}) {
+  let release: () => void = () => {};
+  const first = serialisedFetch(
+    () => new Promise<number>((r) => (release = () => r(1))),
+  );
+  let started = 0;
+  const queued = serialisedFetch(async () => ++started, opts);
+  return { first, queued, release: () => release(), started: () => started };
+}
+
+test("a queued GET cancelled by a later publish never starts (#3257)", async () => {
+  const ctl = new AbortController();
+  const q = await queuedBehindWire({ signal: ctl.signal });
+  ctl.abort();
+  q.release();
+  await q.first;
+  await assert.rejects(q.queued, { name: "AbortError" });
+  assert.equal(q.started(), 0);
+});
+
+test("a queued GET never starts once the tab is hidden while it waits (#3257)", async () => {
+  let visible = true;
+  const q = await queuedBehindWire({ canStart: () => visible });
+  visible = false;
+  q.release();
+  await q.first;
+  await assert.rejects(q.queued, { name: "AbortError" });
+  assert.equal(q.started(), 0);
 });

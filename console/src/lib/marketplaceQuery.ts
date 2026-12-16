@@ -34,21 +34,40 @@ export function countMarketplaceUpdates(data: GetMarketplaceResponse): number {
  */
 let wireFetch: Promise<unknown> | null = null;
 
+/** Live tab visibility: a hidden tab must never start a marketplace GET. */
+export function tabVisible(): boolean {
+  return typeof document === "undefined" || !document.hidden;
+}
+
 /**
  * Serialise listing GETs: wait for any request still on the wire (even one
  * whose query was cancelled) to settle, then start a fresh one, so at most one
  * marketplace GET is ever in flight and the result reflects post-wait state.
+ *
+ * Every start is re-checked AFTER the wait, since the world may have changed
+ * while queued: a fetch whose query was cancelled meanwhile (`signal`, e.g. a
+ * later `publishMarketplace`) or that may no longer start (`canStart`, e.g.
+ * the tab was hidden) rejects without issuing a GET, so obsolete or
+ * hidden-tab GETs never accumulate behind the gate.
  */
 export async function serialisedFetch<T>(
   fetchListing: () => Promise<T>,
+  opts: { signal?: AbortSignal; canStart?: () => boolean } = {},
 ): Promise<T> {
-  while (wireFetch) {
-    const prev = wireFetch;
-    await prev.then(
-      () => undefined,
-      () => undefined,
-    );
-    if (wireFetch === prev) wireFetch = null;
+  const { signal, canStart = () => true } = opts;
+  for (;;) {
+    while (wireFetch) {
+      const prev = wireFetch;
+      await prev.then(
+        () => undefined,
+        () => undefined,
+      );
+      if (wireFetch === prev) wireFetch = null;
+    }
+    if (signal?.aborted || !canStart()) {
+      throw new DOMException("marketplace fetch skipped", "AbortError");
+    }
+    if (!wireFetch) break;
   }
   const p = fetchListing();
   wireFetch = p;
@@ -72,7 +91,8 @@ export function marketplaceBadgeQueryOptions(
 ) {
   return {
     queryKey: MARKETPLACE_QUERY_KEY,
-    queryFn: () => serialisedFetch(fetchListing),
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      serialisedFetch(fetchListing, { signal, canStart: tabVisible }),
     enabled,
     refetchInterval: MARKETPLACE_POLL_MS,
     refetchIntervalInBackground: false,
