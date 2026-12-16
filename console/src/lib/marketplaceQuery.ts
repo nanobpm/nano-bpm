@@ -47,11 +47,30 @@ export function marketplaceBadgeQueryOptions(
   } as const;
 }
 
-/** Publish a listing the Extensions view just fetched into the shared query. */
+/**
+ * Whether the badge query may fetch at all: studio-only, and never while the
+ * tab is hidden. `refetchIntervalInBackground: false` only gates interval
+ * ticks, not the initial fetch, so visibility must also gate `enabled`.
+ */
+export function marketplaceBadgeEnabled(
+  isStudio: boolean,
+  hidden: boolean,
+): boolean {
+  return isStudio && !hidden;
+}
+
+/**
+ * Publish a listing the Extensions view just fetched into the shared query.
+ * A fresher listing supersedes any in-flight badge poll: that poll may have
+ * captured pre-update state, and its completion would otherwise overwrite this
+ * listing with stale data. Cancelling it (synchronously, before the write)
+ * discards its result.
+ */
 export function publishMarketplace(
   qc: QueryClient,
   data: GetMarketplaceResponse,
 ): void {
+  void qc.cancelQueries({ queryKey: MARKETPLACE_QUERY_KEY });
   qc.setQueryData(MARKETPLACE_QUERY_KEY, data);
 }
 

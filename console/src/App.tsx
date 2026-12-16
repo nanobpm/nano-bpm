@@ -37,7 +37,10 @@ import { isAssetIcon } from "./lib/appRailIcon";
 import { AppIcon } from "./components/AppIcon";
 import { setIntellisenseFromOverview } from "./lib/langIntellisense";
 import { IS_STUDIO, CONSOLE_PROFILE } from "./lib/profile";
-import { marketplaceBadgeQueryOptions } from "./lib/marketplaceQuery";
+import {
+  marketplaceBadgeEnabled,
+  marketplaceBadgeQueryOptions,
+} from "./lib/marketplaceQuery";
 import { useQuery } from "@tanstack/react-query";
 import { useProductTour } from "./lib/tour/useProductTour";
 import { TourContext } from "./lib/tour/tourContext";
@@ -574,10 +577,18 @@ export default function App() {
   // #1330 rules: a several-minute cadence, no poll while the tab is hidden, and
   // never a fetch stacked on an unfinished one. Studio-only: the operator
   // ("observe") build has no Extensions view, so it never polls npm.
+  const [docHidden, setDocHidden] = useState(
+    () => typeof document !== "undefined" && document.hidden,
+  );
+  useEffect(() => {
+    const onVis = () => setDocHidden(document.hidden);
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
   const { data: updateCount = 0 } = useQuery(
     marketplaceBadgeQueryOptions(
       async () => (await getMarketplace({ throwOnError: true })).data,
-      IS_STUDIO,
+      marketplaceBadgeEnabled(IS_STUDIO, docHidden),
     ),
   );
 

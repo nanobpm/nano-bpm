@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import {
   invalidateMarketplace,
+  marketplaceBadgeEnabled,
   MARKETPLACE_QUERY_KEY,
   marketplaceBadgeQueryOptions,
   publishMarketplace,
@@ -73,4 +74,27 @@ test("polling cadence is unchanged: 5 min, never in the background", () => {
   assert.equal(o.refetchInterval, MARKETPLACE_POLL_MS);
   assert.equal(MARKETPLACE_POLL_MS, 5 * 60_000);
   assert.equal(o.refetchIntervalInBackground, false);
+});
+
+test("a stale in-flight poll never overwrites a published post-update listing", async () => {
+  let release: () => void = () => {};
+  let gated = false;
+  const { qc, obs, unsub } = await badge(() => {
+    if (!gated) return Promise.resolve(listing(1));
+    return new Promise((r) => (release = () => r(listing(1))));
+  });
+  gated = true;
+  void qc.refetchQueries({ queryKey: MARKETPLACE_QUERY_KEY });
+  publishMarketplace(qc, listing(0));
+  release();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(obs.getCurrentResult().data, 0);
+  unsub();
+  qc.clear();
+});
+
+test("the badge query is disabled while the tab is hidden or outside studio", () => {
+  assert.equal(marketplaceBadgeEnabled(true, false), true);
+  assert.equal(marketplaceBadgeEnabled(true, true), false);
+  assert.equal(marketplaceBadgeEnabled(false, false), false);
 });
