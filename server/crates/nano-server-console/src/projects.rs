@@ -1340,14 +1340,46 @@ fn placeholder_in_credential_position(v: &str) -> bool {
     if !v.contains(REDACTED) {
         return false;
     }
-    // A token absent from `v` (and from the placeholder), so every
-    // occurrence after the swap is one we placed.
-    let mut token = String::from("x");
-    while v.contains(&token) {
-        token.push('x');
-    }
+    // A compact token absent from `v`, so every occurrence after the swap is
+    // one we placed. Shape `Z<n>Y`: no proper prefix equals a proper suffix,
+    // so no spurious match can straddle a token boundary. `n` is the smallest
+    // number not already used as `Z<n>Y` in `v` (one linear scan), so the
+    // token stays O(log len) long and the probe stays O(len) (#3160 review).
+    let token = unused_probe_token(v);
     let probe = v.replace(REDACTED, &token);
     redact_value(&probe).matches(&token).count() < probe.matches(&token).count()
+}
+
+/// Smallest `Z<n>Y` (decimal `n`) not occurring in `v`. At most one `n` per
+/// `Z` in `v` is taken, so a free one is found within `count('Z') + 1`.
+fn unused_probe_token(v: &str) -> String {
+    let b = v.as_bytes();
+    let mut used = std::collections::BTreeSet::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'Z' {
+            let mut j = i + 1;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1
+                && j < b.len()
+                && b[j] == b'Y'
+                && let Ok(n) = v[i + 1..j].parse::<u64>()
+                && v[i + 1..j] == n.to_string()
+            {
+                used.insert(n);
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    let mut n = 0u64;
+    while used.contains(&n) {
+        n = n.saturating_add(1);
+    }
+    format!("Z{n}Y")
 }
 
 /// Restores write-only secret values in a config submitted by the console
@@ -9847,6 +9879,27 @@ impl ProjectSupervisor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn placeholder_probe_stays_linear_and_collision_free() {
+        // #3160 review: a long `x` run plus many placeholders must not blow
+        // up the probe (the old growing-`x` token made it quadratic).
+        let v = format!(
+            "https://u:p@h/{}{}",
+            "x".repeat(100_000),
+            "***".repeat(100_000)
+        );
+        assert_eq!(super::unused_probe_token(&v), "Z0Y");
+        assert!(!super::placeholder_in_credential_position(&v));
+        // Tokens already in the value are skipped.
+        assert_eq!(super::unused_probe_token("Z0Y Z1Y Z01Y Z2"), "Z2Y");
+        assert!(super::placeholder_in_credential_position(
+            "https://***:***@h/Z0Y"
+        ));
+        assert!(!super::placeholder_in_credential_position(
+            "https://h/Z0Y/***"
+        ));
+    }
+
     /// #3085: a secret-named key only ever redacts to exactly `***`, so a new
     /// value with embedded asterisks is a real replacement, not a stale echo.
     #[test]
