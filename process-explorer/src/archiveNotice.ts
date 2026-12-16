@@ -30,13 +30,26 @@ function range(from: string | null, to: string | null): string {
 }
 
 /**
- * Describe what the archive part of an `include=archive` query covered, or
- * `null` when the page carries no archive notice (a hot-only query).
+ * Describe what the archive part of an `include=archive` query covered.
+ * `requested` is whether the query asked for the archive: `null` only when it
+ * did not. When it did but the page carries no `archive` field (a source that
+ * drops `include`, or a server too old to know it), the result fails closed to
+ * a warning that the list is hot-only — never silence under an active toggle.
  */
 export function archiveNotice(
+  requested: boolean,
   archive: ArchiveCompleteness | undefined,
 ): ArchiveNotice | null {
-  if (archive == null) return null;
+  if (!requested) return null;
+  if (archive == null) {
+    return {
+      tone: "warn",
+      title: "Archive not reported by this source: results are hot-only.",
+      details: [
+        "The archive was requested, but the response did not say what it covered.",
+      ],
+    };
+  }
   const details: string[] = [];
   if (!archive.available) {
     details.push(

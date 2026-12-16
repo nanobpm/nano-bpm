@@ -23,11 +23,18 @@ const complete: ArchiveCompleteness = {
 };
 
 test("a hot-only page has no notice", () => {
-  assert.equal(archiveNotice(undefined), null);
+  assert.equal(archiveNotice(false, undefined), null);
+  assert.equal(archiveNotice(false, complete), null);
+});
+
+test("archive requested but not reported fails closed to a hot-only warning", () => {
+  const n = archiveNotice(true, undefined)!;
+  assert.equal(n.tone, "warn");
+  assert.match(n.title, /hot-only/);
 });
 
 test("a complete archive read reads as complete with its coverage", () => {
-  const n = archiveNotice(complete)!;
+  const n = archiveNotice(true, complete)!;
   assert.equal(n.tone, "ok");
   assert.match(n.title, /complete/);
   assert.ok(n.details[0]!.includes("2 of 2"));
@@ -35,7 +42,7 @@ test("a complete archive read reads as complete with its coverage", () => {
 });
 
 test("truncated reads warn and name the budget", () => {
-  const n = archiveNotice({
+  const n = archiveNotice(true, {
     ...complete,
     complete: false,
     truncated: true,
@@ -46,7 +53,7 @@ test("truncated reads warn and name the budget", () => {
 });
 
 test("unavailable archive warns with the reason", () => {
-  const n = archiveNotice({
+  const n = archiveNotice(true, {
     ...complete,
     complete: false,
     available: false,
@@ -58,7 +65,7 @@ test("unavailable archive warns with the reason", () => {
 });
 
 test("unreadable segments and corrupt records are listed", () => {
-  const n = archiveNotice({
+  const n = archiveNotice(true, {
     ...complete,
     complete: false,
     unavailable: [{ file: "seg-1.jsonl", reason: "permission denied" }],
@@ -89,6 +96,6 @@ test("never presents a degraded read as complete even if complete is set", () =>
     },
   ];
   for (const d of degraded) {
-    assert.equal(archiveNotice({ ...complete, ...d })!.tone, "warn");
+    assert.equal(archiveNotice(true, { ...complete, ...d })!.tone, "warn");
   }
 });

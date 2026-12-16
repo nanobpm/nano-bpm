@@ -203,9 +203,12 @@ export default function Explorer({
   });
 
   const total = data?.total ?? 0;
-  // The archive completeness notice: only for an `include=archive` page, and a
-  // truncated or degraded archive read is never presented as complete.
-  const notice = filters.includeArchive ? archiveNotice(data?.archive) : null;
+  // The archive completeness notice: only for an `include=archive` page; a
+  // truncated, degraded or unreported archive read is never presented as complete.
+  const notice =
+    data == null
+      ? null
+      : archiveNotice(filters.includeArchive === true, data.archive);
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const rangeStart = total === 0 ? 0 : page * PAGE_SIZE + 1;
   const rangeEnd = Math.min(
