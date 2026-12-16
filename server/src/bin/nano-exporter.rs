@@ -556,9 +556,9 @@ impl ArchiveDir {
         });
         let slot = &mut *slot;
         if slot.writer.is_none() {
-            // Opening repairs the manifest tail, so read the watermark after
-            // it: a restarted exporter must still reject a batch older than
-            // one already durable from a previous run.
+            // Restore the durable node-time watermark: a restarted exporter
+            // must still reject a batch older than one already durable from
+            // a previous run.
             let w = DirArchive::open(&self.dir, partition, DEFAULT_SEGMENT_BYTES)?;
             slot.newest = durable_newest(&self.dir, partition)?;
             slot.writer = Some(w);
@@ -574,37 +574,58 @@ impl ArchiveDir {
             )));
         };
         writer.append(lines, at)?;
-        if archived_at.is_some() {
-            slot.newest = Some(slot.newest.map_or(at, |seen| seen.max(at)));
+        if archived_at.is_some() && slot.newest.is_none_or(|seen| at > seen) {
+            // Fail closed: if the watermark cannot be made durable the batch
+            // is not acknowledged (the node retries; `at == seen` is allowed).
+            persist_newest(&self.dir, partition, at)?;
+            slot.newest = Some(at);
         }
         Ok(())
     }
 }
 
-/// The newest `archivedAtMs` already durable in `partition`'s manifest, so
-/// the supersession watermark survives an exporter restart. An unreadable
-/// manifest line fails closed (an error, never an acknowledgement).
+/// The partition's node-time supersession watermark file. It records only
+/// node-stamped (`ARCHIVED_AT_HEADER`) archive times, never this host's
+/// clock used for headerless legacy batches, so a reopened partition applies
+/// exactly the watermark the running one did. It is a dotfile, so it is
+/// never listed or served as an archive file.
+fn watermark_path(dir: &std::path::Path, partition: u64) -> std::path::PathBuf {
+    dir.join(format!(".node-watermark-p{partition}"))
+}
+
+/// The durable node-time watermark (`None` when none was ever recorded). A
+/// small fixed-size read, independent of archive size; an unreadable value
+/// fails closed (an error, never an acknowledgement).
 fn durable_newest(dir: &std::path::Path, partition: u64) -> std::io::Result<Option<u64>> {
-    let path = dir.join(format!("manifest-p{partition}.ndjson"));
+    let path = watermark_path(dir, partition);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let mut newest: Option<u64> = None;
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let at = serde_json::from_str::<Value>(line)
-            .ok()
-            .and_then(|v| v.get("archivedAtMs").and_then(Value::as_u64))
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{}: manifest line without archivedAtMs", path.display()),
-                )
-            })?;
-        newest = Some(newest.map_or(at, |n| n.max(at)));
+    text.trim().parse::<u64>().map(Some).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{}: malformed node watermark", path.display()),
+        )
+    })
+}
+
+/// Durably records `at` as the node-time watermark (temp file, `fsync`,
+/// rename, directory `fsync` on unix) before the batch is acknowledged.
+fn persist_newest(dir: &std::path::Path, partition: u64, at: u64) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = watermark_path(dir, partition);
+    let tmp = dir.join(format!(".node-watermark-p{partition}.tmp"));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(at.to_string().as_bytes())?;
+        f.sync_all()?;
     }
-    Ok(newest)
+    std::fs::rename(&tmp, &path)?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 /// This host's clock, unix ms.
@@ -1619,6 +1640,32 @@ mod tests {
         ));
         ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
         assert_eq!(manifest_times(dir.path()).len(), 4);
+    }
+
+    /// #2678: a headerless (legacy, exporter-clock) batch never raises the
+    /// node-time watermark, neither while running nor after a restart, so an
+    /// exporter clock ahead of the node cannot 503 modern batches.
+    #[test]
+    fn a_legacy_batch_does_not_raise_the_reopened_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let line = vec![serde_json::json!({"k": 1}).to_string()];
+        ad.append(3, &line, Some(NODE_MS)).unwrap();
+        ad.append(3, &line, None).unwrap(); // stamped with this (later) clock
+        ad.append(3, &line, Some(NODE_MS + 1)).unwrap();
+        drop(ad);
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        ad.append(3, &line, Some(NODE_MS + 2)).unwrap();
+        assert!(matches!(
+            ad.append(3, &line, Some(NODE_MS)),
+            Err(AppendError::Superseded { seen, .. }) if seen == NODE_MS + 2
+        ));
+        assert!(
+            nano_server_storage::history_cold_remote::list_archive_dir(dir.path())
+                .unwrap()
+                .iter()
+                .all(|f| !f.name.contains("watermark"))
+        );
     }
 
     /// #2678: after a node clock rollback, an older-stamped batch is answered
