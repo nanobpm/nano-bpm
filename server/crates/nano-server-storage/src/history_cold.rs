@@ -2271,7 +2271,8 @@ mod tests {
         drop(a);
         let seg = segments_of(d.path()).pop().unwrap();
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        gz.write_all(format!("\n{}\n", record(2)).as_bytes()).unwrap();
+        gz.write_all(format!("\n{}\n", record(2)).as_bytes())
+            .unwrap();
         let member = gz.finish().unwrap();
         std::fs::OpenOptions::new()
             .append(true)
