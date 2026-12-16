@@ -7050,6 +7050,33 @@ where
 /// term (#2284).
 const DEPLOYMENT_LOG_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long one deployment-log reconcile pass may run before it is logged
+/// as stalled (#3284). The pass is not cancelled (a large set legitimately
+/// takes long, and a cancelled pass would only restart); it runs on its own
+/// loop, so a stall delays no resource-deletion finalize.
+const DEPLOYMENT_LOG_RECONCILE_STALL_WARN: Duration = Duration::from_secs(30);
+
+/// Awaits `fut`, logging a warning once if it is still running after
+/// `bound` (#3284), and returns its output. Returns whether it stalled
+/// alongside, so callers and tests can observe the bound.
+async fn warn_if_stalled<T>(
+    bound: Duration,
+    what: &str,
+    fut: impl std::future::Future<Output = T>,
+) -> (T, bool) {
+    let mut fut = std::pin::pin!(fut);
+    match tokio::time::timeout(bound, &mut fut).await {
+        Ok(out) => (out, false),
+        Err(_) => {
+            tracing::warn!(
+                bound_secs = bound.as_secs_f64(),
+                "{what} still running after its bound; still waiting"
+            );
+            (fut.await, true)
+        }
+    }
+}
+
 /// Bound on partition 0's read barrier before a reconcile pass (#2284): a
 /// barrier that cannot complete (leadership lost mid-pass, a stalled quorum)
 /// leaves the pass for the next tick instead of parking the reconciler.
@@ -22492,15 +22519,23 @@ impl ServerImpl {
                     .await;
             }
             // #3209 / spec/deployments.yaml: a public repeat of a deletion
-            // already draining succeeds without effect (no history batch).
-            // A repeat asking for history deletion still conflicts, via the
-            // begin below; internal copies never take this path.
-            if !delete_history
-                && let Some(kind) = owner
-                    .draining_deletion_kind_on_deploy_partition(resource_key)
-                    .await?
+            // still draining anywhere in the cluster succeeds without effect
+            // (no history batch); a repeat asking for history deletion
+            // conflicts (409, as Zeebe). #3284: decided here for every drain,
+            // including one only another partition still holds (partition 0
+            // already tombstoned), where the begin below would instead open
+            // no attempt and the deciding command 404. Internal copies never
+            // take this path.
+            if let Some(kind) = owner
+                .draining_deletion_kind_on_deploy_partition(resource_key)
+                .await?
             {
-                return Ok(kind);
+                if !delete_history {
+                    return Ok(kind);
+                }
+                let error =
+                    nanobpmn_engine_core::EngineError::ResourceDeletionDraining { resource_key };
+                return Err((error.problem_kind().status(), error.to_string()));
             }
             // Open the attempt on the deployment partition first (#2447): it
             // mints the attempt number every fence carries and fences
@@ -30042,23 +30077,58 @@ impl ServerImpl {
         self.spawn_background_reconcilers(DEPLOYMENT_LOG_RECONCILE_INTERVAL, reconcile_logs);
     }
 
-    /// Spawns the reconcile tick loop and, independently, the committed
-    /// fence-release retry loop (#2486 review), so a reconcile pass waiting
-    /// on the deploy pipeline can never hold back a retry after a target
-    /// recovers. The single production registration; tests drive it directly.
+    /// Spawns the deployment-log reconcile loop, the resource-deletion
+    /// reconcile loop and the committed fence-release retry loop, each
+    /// independent (#2486 review, #3284): a reconcile pass waiting on the
+    /// deploy pipeline, a lost quorum or a stalled journal can never hold
+    /// back a release retry, an attempt abort or a drained deletion's
+    /// finalize. The single production registration; tests drive it directly.
     fn spawn_background_reconcilers(
         &self,
         interval: std::time::Duration,
         reconcile_logs: bool,
-    ) -> [tokio::task::JoinHandle<()>; 2] {
+    ) -> [tokio::task::JoinHandle<()>; 3] {
+        let logs = reconcile_logs.then_some(|server: ServerImpl| async move {
+            warn_if_stalled(
+                DEPLOYMENT_LOG_RECONCILE_STALL_WARN,
+                "deployment-log reconcile pass",
+                server.reconcile_deployment_logs(),
+            )
+            .await;
+        });
+        self.spawn_background_reconcilers_with(interval, logs)
+    }
+
+    /// [`Self::spawn_background_reconcilers`] with the deployment-log pass
+    /// injected (#3284), so a test can park it and prove the deletion loops
+    /// never wait behind it.
+    fn spawn_background_reconcilers_with<F, Fut>(
+        &self,
+        interval: std::time::Duration,
+        deploy_logs: Option<F>,
+    ) -> [tokio::task::JoinHandle<()>; 3]
+    where
+        F: Fn(ServerImpl) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
         let server = self.clone();
-        let tick = tokio::spawn(async move {
+        let logs = tokio::spawn(async move {
+            let Some(pass) = deploy_logs else {
+                return;
+            };
             loop {
                 tokio::time::sleep(interval).await;
-                server.reconciler_tick(reconcile_logs).await;
+                pass(server.clone()).await;
             }
         });
-        [tick, self.spawn_release_retry_loop(interval)]
+        let server = self.clone();
+        let deletions = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                server.resource_deletion_reconcile_tick().await;
+            }
+        });
+        [logs, deletions, self.spawn_release_retry_loop(interval)]
     }
 
     /// The independent committed-fence-release retry loop (#2486): drains the
@@ -30077,17 +30147,14 @@ impl ServerImpl {
         })
     }
 
-    /// One pass of the background reconciler: the deployment-log reconcile
-    /// (which may await the deploy pipeline) and deletion-attempt recovery.
-    /// Committed fence releases are NOT delivered here (#2486): they run on
-    /// an independent loop gated on partition 0's durability barrier alone,
-    /// so neither a saturated pipeline nor a reconcile blocked on it can keep
-    /// creation fenced after quorum returns. That drain also clears the
-    /// leader-local owed-age gauge and clocks on a non-leader.
-    async fn reconciler_tick(&self, reconcile_logs: bool) {
-        if reconcile_logs {
-            self.reconcile_deployment_logs().await;
-        }
+    /// One pass of the resource-deletion reconciler: deletion-attempt
+    /// recovery and drained-deletion finalization. Committed fence releases
+    /// are NOT delivered here (#2486): they run on an independent loop gated
+    /// on partition 0's durability barrier alone. Neither step awaits the
+    /// deployment-log reconcile (#3284): it runs on its own loop, so a
+    /// stalled reconcile cannot delay a finalize. Each step is bounded
+    /// itself (`try_lock` on the pipeline, bounded probes and proposals).
+    async fn resource_deletion_reconcile_tick(&self) {
         // #2447: abort deletion attempts an owner left open.
         self.reconcile_resource_deletion_attempts().await;
         // #3209: finalize drained deletions (also the bootstrap/restore
