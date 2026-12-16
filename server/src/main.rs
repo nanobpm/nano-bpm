@@ -32041,7 +32041,7 @@ impl ServerImpl {
         operation_reference: Option<i64>,
     ) -> Result<(Arc<Vec<Event>>, Commit), (u16, String)> {
         let server = self.clone();
-        let proposal = tokio::spawn(async move {
+        let proposal = nano_server_storage::caller_scope::spawn(async move {
             server
                 .propose_partition_command_ref(
                     key,

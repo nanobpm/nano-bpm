@@ -3419,10 +3419,11 @@ pub(crate) async fn job_command_reply(commit: Commit) -> (u16, Option<Value>) {
     }
 }
 
-/// Detail of the `503` a job command gets when its write was not confirmed
-/// within [`job_ack_timeout`] (#3270).
-pub(crate) const JOB_COMMAND_ACK_TIMED_OUT: &str =
-    "The command was applied but its journal write was not confirmed in time; retry it.";
+/// Detail of the `503` a job command gets when its outcome (Raft commit, apply
+/// or journal durability) was not confirmed within [`job_ack_timeout`] (#3270).
+/// It must not claim the command was applied: a timed-out Raft proposal may
+/// not even be committed yet.
+pub(crate) const JOB_COMMAND_ACK_TIMED_OUT: &str = "The command's outcome was not confirmed in time (it may still complete or be rejected); retry it.";
 
 /// Default bound on a job command's durability wait (#3270).
 const DEFAULT_JOB_ACK_TIMEOUT: Duration = Duration::from_secs(30);
