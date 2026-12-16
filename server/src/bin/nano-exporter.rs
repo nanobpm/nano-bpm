@@ -540,7 +540,11 @@ struct PartitionSlot {
     /// remembered digest it overlaps, so an A→B→A update sequence stores
     /// the final A again instead of skipping it as a retry while B is the
     /// newest physical copy.
-    recent: std::collections::VecDeque<([u8; 32], Option<Vec<u64>>)>,
+    /// The `bool` records whether the stored copy carries a node-supplied
+    /// archive time: a node-stamped retry never reuses an exporter-stamped
+    /// copy (its host-clock time may predate the node's deletion-coverage
+    /// floor), it is appended again with the node's time.
+    recent: std::collections::VecDeque<([u8; 32], Option<Vec<u64>>, bool)>,
 }
 
 /// The instance keys of a batch's lines, sorted and deduplicated; `None`
@@ -673,16 +677,23 @@ impl ArchiveDir {
             )));
         };
         let digest = batch_digest(lines);
-        if !slot.recent.iter().any(|(d, _)| *d == digest) {
+        let node_stamped = archived_at.is_some();
+        // A stored copy satisfies a retry only if its timestamp provenance is
+        // at least as authoritative as the retry's.
+        if !slot
+            .recent
+            .iter()
+            .any(|(d, _, stamped)| *d == digest && (*stamped || !node_stamped))
+        {
             writer.append(lines, at)?;
             let keys = batch_instance_keys(lines);
             // The new copy supersedes every remembered snapshot of the same
             // instances: a later identical batch must be stored again.
-            slot.recent.retain(|(_, k)| !keys_overlap(k, &keys));
+            slot.recent.retain(|(_, k, _)| !keys_overlap(k, &keys));
             if slot.recent.len() >= RECENT_BATCH_DIGESTS {
                 slot.recent.pop_front();
             }
-            slot.recent.push_back((digest, keys));
+            slot.recent.push_back((digest, keys, node_stamped));
         }
         if archived_at.is_some() && slot.newest.is_none_or(|seen| at > seen) {
             // Fail closed: if the watermark cannot be made durable the batch
@@ -1970,6 +1981,27 @@ mod tests {
             ad.slot(3).lock().unwrap().recent.len(),
             RECENT_BATCH_DIGESTS
         );
+    }
+
+    /// #2678: a headerless (exporter-stamped) copy never satisfies a
+    /// node-stamped retry of the same content: the retry is stored again with
+    /// the node's archive time, while further retries of either provenance
+    /// are deduplicated against it.
+    #[test]
+    fn a_node_stamped_retry_does_not_reuse_an_exporter_stamped_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let a = vec![serde_json::json!({"format": 1, "instanceKey": 1}).to_string()];
+        ad.append(3, &a, None).unwrap();
+        ad.append(3, &a, None).unwrap();
+        assert_eq!(manifest_times(dir.path()).len(), 1);
+        ad.append(3, &a, Some(NODE_MS)).unwrap();
+        let times = manifest_times(dir.path());
+        assert_eq!(times.len(), 2);
+        assert!(times.contains(&NODE_MS));
+        ad.append(3, &a, Some(NODE_MS + 1)).unwrap();
+        ad.append(3, &a, None).unwrap();
+        assert_eq!(manifest_times(dir.path()).len(), 2);
     }
 
     /// #2678: a terminal instance updated A→B→A across captures stores the
