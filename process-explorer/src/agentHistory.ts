@@ -338,14 +338,99 @@ export function totals(items: readonly HistoryItem[], upTo: number): Totals {
 
 // --- Agent instances on the diagram -------------------------------------------------
 
-/** Statuses after which no more turns will arrive. */
+/** Statuses in which no turn is being produced (nano-bpm#3255).
+ *
+ *  `COMPLETED` is terminal, but the engine (like Camunda) only completes an
+ *  AgentInstance when its process instance is cleaned up, so a finished run
+ *  inside a still-running process rests at the worker-reported `IDLE` status
+ *  indefinitely (e.g. every earlier round of a convergence loop). `IDLE` means
+ *  "no job is working on this agent": nothing is in flight, so the explorer
+ *  shows it as settled. Its history is still refetched on live edges (see
+ *  `historyMayChange`): `IDLE` is not immutable, since settling a job can
+ *  discard pending turns and a run can resume and return to `IDLE` between
+ *  notifications. If a new
+ *  job resumes the agent, the worker moves it out of `IDLE` (THINKING, …); the
+ *  agent-instances query is still live, so the run turns active again. */
 const SETTLED: ReadonlySet<AgentInstanceStatusEnum> = new Set([
   "COMPLETED",
   "UNKNOWN",
+  "IDLE",
 ]);
 
 export function isAgentActive(status: AgentInstanceStatusEnum): boolean {
   return !SETTLED.has(status);
+}
+
+/** Statuses after which a run's history can no longer change. A subset of
+ *  `SETTLED`: `IDLE` reads as settled but its history may still change. */
+const HISTORY_FINAL: ReadonlySet<AgentInstanceStatusEnum> = new Set([
+  "COMPLETED",
+  "UNKNOWN",
+]);
+
+/** Whether `status` is final for history (`COMPLETED`/`UNKNOWN`). */
+function isHistoryFinal(status: AgentInstanceStatusEnum): boolean {
+  return HISTORY_FINAL.has(status);
+}
+
+/** Whether a run's history must be refetched once because its status just
+ *  became final (nano-bpm#3255). History and status are fetched independently,
+ *  so the cached history may predate the completion edge that the live-edge
+ *  filter (`historyMayChange`) will now skip: one refresh after observing the
+ *  final status, started after it and cancelling any older in-flight fetch,
+ *  seals the history at its final snapshot. `prev` is `undefined` when the
+ *  panel first observes the run (its first fetch already follows the status). */
+export function needsFinalRefresh(
+  prev: AgentInstanceStatusEnum | undefined,
+  next: AgentInstanceStatusEnum,
+): boolean {
+  return prev !== undefined && !isHistoryFinal(prev) && isHistoryFinal(next);
+}
+
+/** The slice of a React Query client that {@link refreshFinalHistory} uses. */
+export interface HistoryRefresher {
+  cancelQueries(filters: {
+    queryKey: unknown[];
+    exact: boolean;
+  }): Promise<void>;
+  invalidateQueries(filters: {
+    queryKey: unknown[];
+    exact: boolean;
+  }): Promise<void>;
+}
+
+/** Refetch one run's history after its status turned final (nano-bpm#3255).
+ *  Any in-flight fetch is cancelled first, explicitly: its snapshot may predate
+ *  completion, and `invalidateQueries({ cancelRefetch: true })` does NOT cancel
+ *  a pending first fetch of a query with no cached data — it reuses it. Since
+ *  live edges skip a final run's history, that stale response would stick. */
+export async function refreshFinalHistory(
+  qc: HistoryRefresher,
+  agentInstanceKey: string,
+): Promise<void> {
+  const filters = {
+    queryKey: [AGENT_HISTORY_KEY, agentInstanceKey],
+    exact: true,
+  };
+  await qc.cancelQueries(filters);
+  await qc.invalidateQueries(filters);
+}
+
+/** React Query key prefix of one run's history (`[AGENT_HISTORY_KEY, key]`). */
+export const AGENT_HISTORY_KEY = "agent-history";
+
+/** Live-edge filter (nano-bpm#3255): whether the query under `queryKey` may
+ *  change. Only an agent-history query (`[AGENT_HISTORY_KEY, agentInstanceKey]`)
+ *  of a known run in a final status (`COMPLETED`/`UNKNOWN`, not `IDLE`) is
+ *  excluded; every other query, and the history of
+ *  a run not (yet) in `instances`, may change. */
+export function historyMayChange(
+  queryKey: readonly unknown[],
+  instances: readonly AgentInstanceResult[] | undefined,
+): boolean {
+  if (queryKey[0] !== AGENT_HISTORY_KEY) return true;
+  const run = instances?.find((i) => i.agentInstanceKey === queryKey[1]);
+  return run === undefined || !isHistoryFinal(run.status);
 }
 
 export interface ElementAgents {
