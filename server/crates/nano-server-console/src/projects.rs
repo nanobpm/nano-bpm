@@ -1329,13 +1329,25 @@ fn merge_env_write_only(
 
 /// Whether `v` carries the redaction placeholder in a position redaction
 /// would rewrite (URL userinfo, credential query params) — i.e. it can be a
-/// redacted echo. A literal `***` elsewhere (`left***right`, a URL path) is an
-/// ordinary value and must stay writable verbatim (#3085). Probe: put a
-/// neutral token where each placeholder is; if redaction then emits a
-/// placeholder, a placeholder sat in a credential position.
+/// redacted echo. A literal `***` elsewhere (`left***right`, a URL path, a
+/// non-credential query param) is an ordinary value and must stay writable
+/// verbatim (#3085), even when the same value also carries fresh credentials
+/// that redaction would rewrite (#3160). Probe: put a unique neutral token
+/// where each placeholder is; a placeholder sat in a credential position iff
+/// redaction erases one of those tokens.
 fn placeholder_in_credential_position(v: &str) -> bool {
     use nano_server_runtime::secret_env::{REDACTED, redact_value};
-    v.contains(REDACTED) && redact_value(&v.replace(REDACTED, "x")).contains(REDACTED)
+    if !v.contains(REDACTED) {
+        return false;
+    }
+    // A token absent from `v` (and from the placeholder), so every
+    // occurrence after the swap is one we placed.
+    let mut token = String::from("x");
+    while v.contains(&token) {
+        token.push('x');
+    }
+    let probe = v.replace(REDACTED, &token);
+    redact_value(&probe).matches(&token).count() < probe.matches(&token).count()
 }
 
 /// Restores write-only secret values in a config submitted by the console
@@ -9912,6 +9924,12 @@ mod tests {
             "left***right",
             "https://gw.test/a***b",
             "https://gw.test/?note=a***",
+            // Fresh credentials plus a literal `***` elsewhere (#3160): the
+            // placeholder is not in a credential position, so this is a
+            // genuine replacement, not a stale echo.
+            "https://alice:fresh@gw.test/a***b",
+            "https://alice:fresh@gw.test/?note=a***",
+            "https://gw.test/?token=fresh&note=***",
         ] {
             let mut incoming = BTreeMap::from([("BANNER".to_string(), v.to_string())]);
             merge_env_write_only(&mut incoming, Some(&stored), prefix).unwrap();
@@ -9921,7 +9939,12 @@ mod tests {
             assert_eq!(incoming["NEW"], v);
         }
         // Placeholders in credential positions are still stale echoes.
-        for v in ["https://***@gw.test/v1", "https://gw.test/?token=***"] {
+        for v in [
+            "https://***@gw.test/v1",
+            "https://gw.test/?token=***",
+            "https://***@gw.test/a***b",
+            "https://gw.test/?token=***&note=***",
+        ] {
             let mut incoming = BTreeMap::from([("GW".to_string(), v.to_string())]);
             assert!(
                 merge_env_write_only(&mut incoming, None, prefix).is_err(),
