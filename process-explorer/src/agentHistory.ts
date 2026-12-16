@@ -369,7 +369,7 @@ const HISTORY_FINAL: ReadonlySet<AgentInstanceStatusEnum> = new Set([
 ]);
 
 /** Whether `status` is final for history (`COMPLETED`/`UNKNOWN`). */
-export function isHistoryFinal(status: AgentInstanceStatusEnum): boolean {
+function isHistoryFinal(status: AgentInstanceStatusEnum): boolean {
   return HISTORY_FINAL.has(status);
 }
 
@@ -384,9 +384,7 @@ export function needsFinalRefresh(
   prev: AgentInstanceStatusEnum | undefined,
   next: AgentInstanceStatusEnum,
 ): boolean {
-  return (
-    prev !== undefined && !HISTORY_FINAL.has(prev) && HISTORY_FINAL.has(next)
-  );
+  return prev !== undefined && !isHistoryFinal(prev) && isHistoryFinal(next);
 }
 
 /** React Query key prefix of one run's history (`[AGENT_HISTORY_KEY, key]`). */
@@ -403,7 +401,7 @@ export function historyMayChange(
 ): boolean {
   if (queryKey[0] !== AGENT_HISTORY_KEY) return true;
   const run = instances?.find((i) => i.agentInstanceKey === queryKey[1]);
-  return run === undefined || !HISTORY_FINAL.has(run.status);
+  return run === undefined || !isHistoryFinal(run.status);
 }
 
 export interface ElementAgents {
