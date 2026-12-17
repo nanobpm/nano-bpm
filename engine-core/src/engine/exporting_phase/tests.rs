@@ -46,6 +46,15 @@ fn aggregate_is_single_phase_only_when_unanimous() {
 }
 
 #[test]
+fn next_hold_lifts_on_resume_and_never_moves_forward_while_paused() {
+    assert_eq!(next_hold(ExportingPhase::Exporting, Some(3), 9), None);
+    assert_eq!(next_hold(ExportingPhase::Paused, None, 9), Some(9));
+    assert_eq!(next_hold(ExportingPhase::SoftPaused, None, 9), Some(9));
+    assert_eq!(next_hold(ExportingPhase::Paused, Some(3), 9), Some(3));
+    assert_eq!(next_hold(ExportingPhase::SoftPaused, Some(3), 9), Some(3));
+}
+
+#[test]
 fn compaction_watermark_never_exceeds_hold() {
     assert_eq!(compaction_watermark(10, None), 10);
     assert_eq!(compaction_watermark(10, Some(4)), 4);
