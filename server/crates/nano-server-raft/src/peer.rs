@@ -1199,11 +1199,16 @@ impl PeerLink {
     /// would reject the oversized frame, so it is answered here with a 413
     /// and nothing is sent. A non-2xx slice reply ends the transfer with that
     /// reply; the caller's retry starts a fresh transfer.
+    ///
+    /// `step_limit` bounds each frame's reply (one slice at a time), so the
+    /// whole transfer's deadline scales with its size while a stalled peer
+    /// still fails within one step; `None` uses the default request timeout.
     pub async fn install_deployment_sized(
         &self,
         events: Vec<nanobpmn_engine_core::Event>,
         operation_reference: Option<i64>,
         cap: usize,
+        step_limit: Option<Duration>,
     ) -> Result<PeerResult, PeerError> {
         use nano_falcon_protocol::install_transfer::{SLICE_ENVELOPE_BYTES, slice_json};
         let whole = ClientFrame::InstallDeployment {
@@ -1217,8 +1222,15 @@ impl PeerLink {
         let ClientFrame::InstallDeployment { events, .. } = whole else {
             return Err(PeerError::NotSent);
         };
+        let step = step_limit.unwrap_or_else(request_timeout);
         if frame_len <= cap {
-            return self.install_deployment(events, operation_reference).await;
+            return self
+                .request_within(step, |corr| ClientFrame::InstallDeployment {
+                    corr,
+                    events,
+                    operation_reference,
+                })
+                .await;
         }
         let too_large = |why: &str| PeerResult {
             status: 413,
@@ -1246,7 +1258,7 @@ impl PeerLink {
         };
         for (seq, bytes) in slices.into_iter().enumerate() {
             reply = self
-                .request(|corr| ClientFrame::InstallDeploymentSlice {
+                .request_within(step, |corr| ClientFrame::InstallDeploymentSlice {
                     corr,
                     transfer,
                     seq: seq as u64,

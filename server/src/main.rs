@@ -2615,6 +2615,10 @@ pub struct ServerImpl {
     /// by the `/cluster` acceptor and by the install sender (#3166).
     #[cfg(test)]
     cluster_ws_cap_for_test: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only delay (ms) before each received install slice is handled,
+    /// standing in for a slow peer (#3166 review).
+    #[cfg(test)]
+    install_slice_delay_ms_for_test: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
     fail_partition_install_for_test: Arc<std::sync::atomic::AtomicU64>,
     /// Test-only pause point inside [`ServerImpl::replica_engine_for`] (#2275):
@@ -3349,6 +3353,8 @@ impl ServerImpl {
             )),
             #[cfg(test)]
             cluster_ws_cap_for_test: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            install_slice_delay_ms_for_test: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             fail_partition_install_for_test: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
@@ -25112,11 +25118,20 @@ impl ServerImpl {
         last: bool,
         operation_reference: Option<i64>,
     ) -> Result<(), (u16, String)> {
+        #[cfg(test)]
+        {
+            let ms = self
+                .install_slice_delay_ms_for_test
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if ms != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
+        }
         let done = self
             .install_transfers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .accept(transfer, seq, bytes, last)
+            .accept(transfer, seq, bytes, last, std::time::Instant::now())
             .map_err(|e| match e {
                 nano_falcon_protocol::install_transfer::SliceError::TooLarge { .. } => {
                     (413, e.to_string())
@@ -25406,6 +25421,7 @@ impl ServerImpl {
                             deployed.clone(),
                             operation_reference,
                             self.cluster_ws_cap(),
+                            None,
                         )
                         .await
                     {
@@ -25587,30 +25603,38 @@ impl ServerImpl {
                      peer lacks identity-revision-v1; upgrade every peer to sync identity state"
                 ));
             }
-            // #3166: the whole state is ONE `IdentityChanged` record, so it
-            // is sliced when it outgrows the cluster frame cap.
-            let reply = match link
-                .install_deployment_sized(events, None, self.cluster_ws_cap())
-                .await
-            {
-                Ok(reply) => reply,
-                Err(e) => {
-                    if identity_sync_retires_link(&e) {
-                        self.peers.drop_link_if_same(node, &link).await;
-                    }
-                    return Err(e.to_string());
-                }
-            };
-            identity_sync_reply_outcome(reply.status)
+            Ok(link)
         };
-        let outcome = tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, attempt).await;
-        match outcome {
-            Ok(outcome) => outcome,
+        let link = match tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, attempt).await {
+            Ok(Ok(link)) => link,
+            Ok(Err(e)) => return Err(e),
             Err(_) => {
                 if let Some(link) = used.as_ref() {
                     self.peers.drop_link_if_same(node, link).await;
                 }
-                Err(format!("timed out after {IDENTITY_SYNC_ATTEMPT_LIMIT:?}"))
+                return Err(format!("timed out after {IDENTITY_SYNC_ATTEMPT_LIMIT:?}"));
+            }
+        };
+        // #3166: the whole state is ONE `IdentityChanged` record, so it is
+        // sliced when it outgrows the cluster frame cap. The deadline is
+        // progress-aware (review): EACH frame's reply is bounded by
+        // `IDENTITY_SYNC_ATTEMPT_LIMIT`, not the whole transfer, so a large
+        // healthy transfer completes while a stalled peer still fails fast.
+        match link
+            .install_deployment_sized(
+                events,
+                None,
+                self.cluster_ws_cap(),
+                Some(IDENTITY_SYNC_ATTEMPT_LIMIT),
+            )
+            .await
+        {
+            Ok(reply) => identity_sync_reply_outcome(reply.status),
+            Err(e) => {
+                if identity_sync_retires_link(&e) {
+                    self.peers.drop_link_if_same(node, &link).await;
+                }
+                Err(e.to_string())
             }
         }
     }
@@ -25689,6 +25713,7 @@ impl ServerImpl {
                                 batches[batch_idx].clone(),
                                 None,
                                 server.cluster_ws_cap(),
+                                None,
                             )
                             .await
                         {

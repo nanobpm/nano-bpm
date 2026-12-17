@@ -1760,13 +1760,31 @@ async fn non_raft_identity_change_is_redelivered_until_acknowledged() {
 /// is now sliced and reassembled atomically, so the peer converges.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn non_raft_identity_sync_above_the_frame_cap_converges() {
-    const CAP: usize = 64 * 1024;
+    identity_sync_above_the_frame_cap_converges(64 * 1024, 0, 200).await;
+}
+
+/// #3166 review: a healthy but slow multi-slice transfer whose TOTAL time
+/// exceeds `IDENTITY_SYNC_ATTEMPT_LIMIT` (each slice well inside it) must
+/// still converge. A whole-transfer deadline timed it out and restarted it
+/// forever; the deadline is now per slice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_multi_slice_identity_sync_converges() {
+    identity_sync_above_the_frame_cap_converges(8 * 1024, 300, 600).await;
+}
+
+async fn identity_sync_above_the_frame_cap_converges(
+    cap: usize,
+    slice_delay_ms: u64,
+    polls: usize,
+) {
     let (n0, n1) = crate::subscription_placement_tests::two_node_cluster().await;
     assert!(!n0.deploys_through_raft(), "precondition: no Raft");
     for node in [&n0, &n1] {
         node.cluster_ws_cap_for_test
-            .store(CAP, std::sync::atomic::Ordering::SeqCst);
+            .store(cap, std::sync::atomic::Ordering::SeqCst);
     }
+    n1.install_slice_delay_ms_for_test
+        .store(slice_delay_ms, std::sync::atomic::Ordering::SeqCst);
     // Every live copy to node 1 is lost, so only the whole-state sync can
     // bring it up to date.
     n0.peers
@@ -1800,8 +1818,16 @@ async fn non_raft_identity_sync_above_the_frame_cap_converges() {
         .await
         .expect("reads");
     assert!(
-        sync_bytes > CAP,
+        sync_bytes > cap,
         "precondition: the whole-state sync ({sync_bytes} B) exceeds the frame cap"
+    );
+    let min_slices = u64::try_from(sync_bytes / cap).unwrap_or(u64::MAX);
+    assert!(
+        slice_delay_ms == 0
+            || u128::from(min_slices.saturating_mul(slice_delay_ms))
+                > crate::IDENTITY_SYNC_ATTEMPT_LIMIT.as_millis(),
+        "precondition: the slow transfer ({min_slices}+ slices x {slice_delay_ms} ms) outlasts \
+         one whole-transfer attempt limit"
     );
     let users_on = |node: &ServerImpl, p: u64| {
         let handle = node.engine_handle_for(p).expect("hosted");
@@ -1815,7 +1841,7 @@ async fn non_raft_identity_sync_above_the_frame_cap_converges() {
     assert_eq!(users_on(&n1, 1).await, 0, "precondition: node 1 missed it");
     n0.peers.drop_link(1).await;
     let mut converged = false;
-    for _ in 0..200 {
+    for _ in 0..polls {
         if users_on(&n1, 1).await == USERS && users_on(&n1, 3).await == USERS {
             converged = true;
             break;
@@ -1847,7 +1873,7 @@ async fn oversized_install_to_a_peer_without_transfer_support_is_refused_unsent(
         revision: 0,
     }];
     let reply = link
-        .install_deployment_sized(events, None, 16)
+        .install_deployment_sized(events, None, 16, None)
         .await
         .expect("answered without sending");
     assert_eq!(reply.status, 413, "{:?}", reply.body);
