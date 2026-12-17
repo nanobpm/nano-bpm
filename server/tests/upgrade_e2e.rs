@@ -666,6 +666,50 @@ fn kill_and_await_reelection(c: &mut Cluster, id: usize) {
     );
 }
 
+/// The member every live node reports as partition 0's leader, if they agree.
+fn partition0_leader(c: &Cluster) -> Option<usize> {
+    let mut seen = None;
+    for j in (0..NODES).filter(|&j| c.members[j].child.is_some()) {
+        let leader = usize::try_from(raft_status(c, j)?.first()?.0).ok()?;
+        if seen.is_some_and(|s| s != leader) {
+            return None;
+        }
+        seen = Some(leader);
+    }
+    seen
+}
+
+/// Makes partition 0's leader a member running [`Bin::New`] while an old
+/// member stays in the cluster: when an old member leads it, that member is
+/// crashed until the upgraded peers elect one of their own, then restarted on
+/// the old binary (it rejoins as a follower of the stable new leader).
+fn ensure_partition0_led_by_new(c: &mut Cluster) {
+    let runs_new =
+        |c: &Cluster, j: usize| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::New);
+    let mut leader = None;
+    wait_for(
+        "every live member to agree on partition 0's leader",
+        Duration::from_secs(60),
+        || {
+            leader = partition0_leader(c);
+            leader.is_some()
+        },
+        c,
+    );
+    let Some(old) = leader.filter(|&l| !runs_new(c, l)) else {
+        return;
+    };
+    kill_and_await_reelection(c, old);
+    c.start(old, Bin::Old);
+    wait_ready(c, old);
+    wait_for(
+        "an upgraded member to lead partition 0 with the old member back",
+        Duration::from_secs(60),
+        || partition0_leader(c).is_some_and(|l| runs_new(c, l)),
+        c,
+    );
+}
+
 /// Checks one boot log (#2116): the node's first clock tick happened while its
 /// Raft registry was still empty — before [`FIRST_REGISTRATION_LOG`] — and took
 /// the Raft path. A build without the #2054 fix ticks that window through the
@@ -2269,6 +2313,12 @@ fn adhoc_script_tools_survive_a_real_rolling_upgrade() {
         let old_left =
             (0..NODES).any(|j| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::Old));
         if old_left {
+            // The capability fence runs where partition 0 accepts writes: a
+            // deployment through an upgraded member is forwarded to the
+            // partition-0 leader, and an old leader would parse (and journal)
+            // the script as a plain service-task tool instead of fencing it.
+            // Pin the probe to an upgraded partition-0 leader.
+            ensure_partition0_led_by_new(&mut c);
             // A definite (non-5xx) answer from the upgraded member: the
             // script-tool deployment must be refused, naming the capability.
             let mut answer = None;
