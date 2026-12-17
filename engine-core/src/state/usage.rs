@@ -230,23 +230,29 @@ impl UsageTotals {
     }
 
     /// One page of these totals for a transport-bounded peer reply (#3357
-    /// review). The first page (`after == None`) carries every tenant's counts
-    /// plus the coverage flags; every page carries the assignees strictly
-    /// after the `(tenant, assignee)` cursor, in order.
+    /// review). Every page carries the coverage flags; tenants and their
+    /// assignees are paged together by one `(tenant, assignee)` cursor, so
+    /// neither many tenants nor many assignees can outgrow a page.
+    ///
+    /// A tenant's counts travel on the page that first opens it, together
+    /// with at least its first assignee (if it has any), so the cursor always
+    /// names the last item sent: `(tenant, assignee)`, or `(tenant, "")` for a
+    /// tenant without assignees whose counts were sent. A page resumed at the
+    /// cursor's tenant never re-sends its counts.
     ///
     /// The budget is charged with the **complete encoded page**: the exact
     /// JSON-escaped size of every string ([`json_str_len`]), the per-tenant
     /// and envelope overhead, and the cursor the page will return. A page
-    /// fills up to `budget_bytes`; its first assignee may take it up to
+    /// fills up to `budget_bytes`; its first item may take it up to
     /// `hard_limit_bytes` (so paging always progresses), and a page that
     /// cannot carry even one item within `hard_limit_bytes` is an
     /// [`OversizedUsagePage`] error, never an oversized reply. Skipping the
     /// already-sent prefix is a B-tree range seek, not a rescan.
     ///
-    /// Returns the page and the cursor of the next one (`None` once every
-    /// assignee was sent). [`Self::merge`]-ing every page in order rebuilds
-    /// `self` exactly: later pages add no counts, and the coverage fields
-    /// merge idempotently.
+    /// Returns the page and the cursor of the next one (`None` once
+    /// everything was sent). [`Self::merge`]-ing every page in order rebuilds
+    /// `self` exactly: each tenant's counts are sent once, and the coverage
+    /// fields merge idempotently.
     pub fn assignee_page(
         &self,
         after: Option<&(String, String)>,
@@ -260,17 +266,6 @@ impl UsageTotals {
             coverage_starts_at: self.coverage_starts_at,
         };
         let mut used = PAGE_ENVELOPE_BYTES;
-        if after.is_none() {
-            for (tenant, bucket) in &self.tenants {
-                used = used.saturating_add(tenant_entry_cost(tenant));
-                let into = page.tenants.entry(tenant.clone()).or_default();
-                into.process_instances = bucket.process_instances;
-                into.decision_instances = bucket.decision_instances;
-            }
-        }
-        if used > hard_limit_bytes {
-            return Err(OversizedUsagePage { bytes: used });
-        }
         let mut sent_any = false;
         let mut last: Option<(String, String)> = None;
         let tenant_lo = match after {
@@ -278,22 +273,36 @@ impl UsageTotals {
             None => Unbounded,
         };
         for (tenant, bucket) in self.tenants.range::<str, _>((tenant_lo, Unbounded)) {
-            let assignees = match after {
+            // Counts were already sent for the cursor's own tenant.
+            let resumed = matches!(after, Some((t, _)) if t == tenant);
+            let mut assignees = match after {
                 Some((t, a)) if t == tenant => bucket
                     .assignees
                     .range::<str, _>((Excluded(a.as_str()), Unbounded)),
                 _ => bucket.assignees.range::<str, _>((Unbounded, Unbounded)),
             };
-            for assignee in assignees {
-                // The tenant key this assignee may open, its own string plus
-                // a separator, and the cursor this page returns if it ends here.
+            let mut next_assignee = assignees.next();
+            if resumed && next_assignee.is_none() {
+                continue;
+            }
+            loop {
+                // The item: the tenant entry if this page opens it, plus the
+                // next assignee if any; and the cursor if the page ends here.
                 let opens_tenant = !page.tenants.contains_key(tenant);
-                let mut cost = json_str_len(assignee).saturating_add(1);
+                let mut cost = 0usize;
                 if opens_tenant {
-                    cost = cost.saturating_add(tenant_entry_cost(tenant));
+                    cost = tenant_entry_cost(tenant);
+                }
+                let assignee_str = next_assignee.map_or("", |a| a.as_str());
+                if next_assignee.is_some() {
+                    cost = cost
+                        .saturating_add(json_str_len(assignee_str))
+                        .saturating_add(1);
+                } else if !opens_tenant {
+                    break;
                 }
                 let cursor = json_str_len(tenant)
-                    .saturating_add(json_str_len(assignee))
+                    .saturating_add(json_str_len(assignee_str))
                     .saturating_add(CURSOR_OVERHEAD_BYTES);
                 let total = used.saturating_add(cost).saturating_add(cursor);
                 let limit = if sent_any {
@@ -309,12 +318,22 @@ impl UsageTotals {
                 }
                 used = used.saturating_add(cost);
                 sent_any = true;
-                page.tenants
-                    .entry(tenant.clone())
-                    .or_default()
-                    .assignees
-                    .insert(assignee.clone());
-                last = Some((tenant.clone(), assignee.clone()));
+                let into = page.tenants.entry(tenant.clone()).or_default();
+                if opens_tenant && !resumed {
+                    into.process_instances = bucket.process_instances;
+                    into.decision_instances = bucket.decision_instances;
+                }
+                last = Some((tenant.clone(), assignee_str.to_owned()));
+                match next_assignee {
+                    Some(a) => {
+                        into.assignees.insert(a.clone());
+                        next_assignee = assignees.next();
+                        if next_assignee.is_none() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
             }
         }
         Ok((page, None))
@@ -382,11 +401,11 @@ mod tests {
             let (page, next) = totals
                 .assignee_page(after.as_ref(), budget, hard)
                 .expect("every assignee fits the hard limit");
-            if pages > 0 {
-                assert_eq!(page.overall().process_instances, 0);
-                assert_eq!(page.overall().decision_instances, 0);
-            }
-            let sent = page.overall().assignees.len();
+            let sent = page
+                .tenants
+                .values()
+                .map(|b| b.assignees.len().max(1))
+                .sum::<usize>();
             assert!(sent >= 1 || next.is_none(), "every page progresses");
             #[cfg(feature = "serde")]
             {
@@ -398,7 +417,7 @@ mod tests {
             }
             merged.merge(&page);
             pages += 1;
-            assert!(pages <= 2000, "paging terminates");
+            assert!(pages <= 20_000, "paging terminates");
             match next {
                 Some(c) => after = Some(c),
                 None => return merged,
@@ -462,6 +481,30 @@ mod tests {
             .assignee_page(next.as_ref(), 0, 4000)
             .expect_err("6 KB escaped assignee over a 4 KB limit");
         assert!(err.bytes > 4000);
+    }
+
+    /// #3357 adversarial review: tenant counts are paged by the same cursor,
+    /// so a node with many (or long-named) tenants still answers under a
+    /// small hard limit, and every tenant's counts arrive exactly once.
+    #[test]
+    fn many_tenants_page_under_a_small_hard_limit() {
+        let mut ledger = UsageLedger::default();
+        for i in 0..3000 {
+            let tenant = format!("tenant-{i:05}-{}", "x".repeat(i % 50));
+            ledger.record(1, &tenant, UsageRecord::ProcessInstance);
+            if i % 4 == 0 {
+                ledger.record(1, &tenant, UsageRecord::Assignee(format!("u{i}")));
+                ledger.record(1, &tenant, UsageRecord::Assignee(format!("v{i}")));
+            }
+            if i % 7 == 0 {
+                ledger.record(1, &tenant, UsageRecord::DecisionInstance);
+            }
+        }
+        let totals = ledger.totals(0, u64::MAX);
+        assert!(totals.assignee_page(None, 0, 4096).is_ok());
+        for budget in [0usize, 600, 4096] {
+            assert_eq!(page_all(&totals, budget, 4096), totals, "budget {budget}");
+        }
     }
 
     #[test]
