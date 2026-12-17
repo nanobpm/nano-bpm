@@ -364,3 +364,135 @@ test("a deletion clears instance details without a live subscription", async () 
   );
   await m.unmount();
 });
+
+test("a deletion during a pending initial fetch refetches after it settles", async () => {
+  // The in-flight fetch read the server before the deletion; reusing it would
+  // leave the pre-deletion XML cached forever.
+  const qc = newClient();
+  let calls = 0;
+  let release: (v: string) => void = () => {};
+  const key = [keys.PROCESS_XML_QUERY_KEY, version.key];
+  const first = qc.fetchQuery({
+    queryKey: key,
+    queryFn: () => {
+      calls++;
+      return calls === 1
+        ? new Promise<string>((r) => (release = r))
+        : Promise.resolve("after");
+    },
+  });
+  // Mount an observer so invalidation refetches the active query.
+  const { QueryObserver } = await import("@tanstack/react-query");
+  const obs = new QueryObserver(qc, {
+    queryKey: key,
+    queryFn: () => Promise.resolve("after"),
+  });
+  const unsub = obs.subscribe(() => {});
+  const refresh = del.refreshAfterDeletion(qc);
+  release("before");
+  await first;
+  await refresh;
+  assert.equal(qc.getQueryData(key), "after", "post-deletion data, not stale");
+  unsub();
+});
+
+test("focus restoration survives names with line breaks", async () => {
+  const m = mount();
+  let setWide: (w: boolean) => void = () => {};
+  const label = "Delete Or\nder v2";
+  function Host() {
+    const [open, setOpen] = useState(false);
+    const [wide, sw] = useState(true);
+    setWide = sw;
+    return createElement(
+      "div",
+      null,
+      createElement(
+        "button",
+        {
+          key: wide ? "wide" : "narrow",
+          id: wide ? "wide" : "narrow",
+          "aria-label": label,
+          onClick: () => setOpen(true),
+        },
+        "Open",
+      ),
+      open &&
+        createElement(ui.Modal, {
+          title: "T",
+          onClose: () => setOpen(false),
+          children: createElement(
+            "button",
+            { onClick: () => setOpen(false) },
+            "Close",
+          ),
+        }),
+    );
+  }
+  await m.render(createElement(Host));
+  const wide = document.getElementById("wide") as unknown as HTMLElement;
+  wide.focus();
+  await act(async () => wide.click());
+  await act(async () => setWide(false));
+  await act(async () =>
+    byText(m.el as unknown as Element, "button", "Close").click(),
+  );
+  assert.equal(document.activeElement, document.getElementById("narrow"));
+  await m.unmount();
+});
+
+test("with no mounted twin, focus falls back to the view's stable control", async () => {
+  // Explorer's narrow detail-only view has no filter controls, only its
+  // "Instances" button (data-focus-fallback).
+  const m = mount();
+  let setWide: (w: boolean) => void = () => {};
+  function Host() {
+    const [open, setOpen] = useState(false);
+    const [wide, sw] = useState(true);
+    setWide = sw;
+    return createElement(
+      "div",
+      null,
+      wide
+        ? createElement(
+            "button",
+            {
+              id: "wide",
+              "aria-label": "Delete",
+              onClick: () => setOpen(true),
+            },
+            "Open",
+          )
+        : createElement(
+            "span",
+            null,
+            createElement(
+              "button",
+              { id: "back", "data-focus-fallback": "" },
+              "← Instances",
+            ),
+          ),
+      open &&
+        createElement(ui.Modal, {
+          title: "T",
+          onClose: () => setOpen(false),
+          children: createElement(
+            "button",
+            { onClick: () => setOpen(false) },
+            "Close",
+          ),
+        }),
+    );
+  }
+  await m.render(createElement(Host));
+  const wide = document.getElementById("wide") as unknown as HTMLElement;
+  wide.focus();
+  await act(async () => wide.click());
+  await act(async () => setWide(false));
+  assert.equal(wide.isConnected, false, "the opener unmounted");
+  await act(async () =>
+    byText(m.el as unknown as Element, "button", "Close").click(),
+  );
+  assert.equal(document.activeElement, document.getElementById("back"));
+  await m.unmount();
+});

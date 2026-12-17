@@ -381,12 +381,22 @@ export function Badge({
   );
 }
 
-const attrEsc = (v: string) => v.replace(/["\\]/g, "\\$&");
+/** Escape a value for a double-quoted CSS attribute selector: quotes,
+ *  backslashes and every control character (newlines are valid in names). */
+export const attrEsc = (v: string) =>
+  typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(v)
+    : v.replace(/["\\]/g, "\\$&").replace(
+        // eslint-disable-next-line no-control-regex
+        /[\u0000-\u001f\u007f]/g,
+        (c) => `\\${c.charCodeAt(0).toString(16)} `,
+      );
 
 /** Return focus to the dialog's opener. When the opener has since unmounted
  *  (e.g. responsive controls re-rendered across a breakpoint), focus its
  *  mounted equivalent — same `data-focus-key` (or `aria-label`) — so focus
- *  never falls to <body>. The first match wins, so twins must carry a
+ *  never falls to <body>; with no twin, focus the view's `data-focus-fallback`
+ *  control (the narrow detail view's "Instances" button). The first match wins, so twins must carry a
  *  unique key/label (the delete openers' labels include name + version). */
 export function restoreFocus(opener: HTMLElement | null): void {
   if (!opener || typeof document === "undefined") return;
@@ -402,7 +412,11 @@ export function restoreFocus(opener: HTMLElement | null): void {
       ? `${opener.tagName.toLowerCase()}[aria-label="${attrEsc(label)}"]`
       : null;
   const twin = sel ? document.querySelector<HTMLElement>(sel) : null;
-  twin?.focus?.();
+  // No twin (e.g. the layout switched to a view without the opener's control):
+  // fall back to the view's declared stable control, never <body>.
+  const target =
+    twin ?? document.querySelector<HTMLElement>("[data-focus-fallback]");
+  target?.focus?.();
 }
 
 /** The console's shared centered dialog: a backdrop that closes on click, a

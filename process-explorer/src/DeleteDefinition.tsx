@@ -26,6 +26,7 @@ import {
   useQueryClient,
   type QueryClient,
 } from "@tanstack/react-query";
+import { invalidateAfterChange } from "./dataSource";
 import type { ProcessDefinitionVersion } from "./gen";
 import {
   useExplorerData,
@@ -275,15 +276,13 @@ export const DELETION_REFRESH_KEYS = [
   PROCESS_XML_QUERY_KEY,
 ] as const;
 
-/** Invalidate every query a deletion can make stale (`DELETION_REFRESH_KEYS`). */
+/** Invalidate every query a deletion can make stale (`DELETION_REFRESH_KEYS`).
+ *  A query whose fetch is in flight is refetched after it settles, never
+ *  reused: that fetch may have read the server before the deletion. */
 export async function refreshAfterDeletion(
   queryClient: QueryClient,
 ): Promise<void> {
-  await Promise.all(
-    DELETION_REFRESH_KEYS.map((key) =>
-      queryClient.invalidateQueries({ queryKey: [key] }),
-    ),
-  );
+  await invalidateAfterChange(queryClient, DELETION_REFRESH_KEYS);
 }
 
 /** The version a delete dialog is open for, captured when it opened, so the

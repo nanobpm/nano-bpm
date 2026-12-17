@@ -531,7 +531,11 @@ function ExplorerBody({
       return (
         <div className="flex h-full min-w-0 flex-col">
           <header className="flex shrink-0 items-center gap-2 border-b border-edge px-4 py-3">
-            <Button size="sm" onClick={() => setSelected(null)}>
+            <Button
+              size="sm"
+              data-focus-fallback=""
+              onClick={() => setSelected(null)}
+            >
               ← Instances
             </Button>
           </header>
