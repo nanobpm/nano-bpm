@@ -252,6 +252,9 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 instance
                     .agent_instances
                     .insert(agent_instance.agent_instance_key, agent_instance.clone());
+                state
+                    .agent_instance_owners
+                    .insert(agent_instance.agent_instance_key, *instance_key);
             }
         }
 
@@ -270,6 +273,9 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 instance
                     .agent_instances
                     .insert(agent_instance.agent_instance_key, agent_instance.clone());
+                state
+                    .agent_instance_owners
+                    .insert(agent_instance.agent_instance_key, *instance_key);
             }
         }
 
