@@ -14959,6 +14959,8 @@ fn project_event(
         | Event::RaftEntryApplied { .. }
         // Replicated lenient-completion mode (#1661): engine-internal config.
         | Event::LenientCompletionSet { .. }
+        // Replicated exporting phase (#3276): host exporter control.
+        | Event::ExportingPhaseSet { .. }
         // A retained call-activity release (#2118): engine-internal; the
         // child's variables are projected from its own variable events.
         | Event::CallReleaseOutputsRetained { .. }
