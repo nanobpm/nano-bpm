@@ -9881,8 +9881,11 @@ impl ServerImpl {
                 ),
             ));
         }
+        // Durable-aware (#3407 review): a success here completes a deferred
+        // `deleteHistory` cleanup, so a write a restart would lose must fail
+        // (503) rather than strand the history behind a cleared deferral.
         let (_events, commit) = self
-            .apply_partition_command_ref(
+            .apply_partition_command_durable_ref(
                 instance_key,
                 Command::DeleteProcessInstanceHistory { instance_key },
                 operation_reference,

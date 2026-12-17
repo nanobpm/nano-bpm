@@ -286,6 +286,14 @@ async fn deletion_funnels_fail_when_the_journal_write_is_not_durable() {
     let server = build_server_in_memory(journals, topology);
     deploy(&server, model("nondurable", false, "e")).await;
     let def = definition_key(&server, "nondurable", 1).await;
+    let ended = create(&server, "nondurable").await;
+    eventually("the instance completes", || {
+        server
+            .store
+            .process_instance(ended)
+            .is_some_and(|r| r.state == ProcessInstanceState::Completed)
+    })
+    .await;
     for p in 0..2u64 {
         server
             .engine_handle_for(p)
@@ -324,6 +332,14 @@ async fn deletion_funnels_fail_when_the_journal_write_is_not_durable() {
         )
         .await
         .expect_err("a non-durable deployment-partition write must not succeed");
+    assert_eq!(err.0, 503, "{err:?}");
+    // #3407 review: a history deletion (the deferred cleanup batch's item,
+    // local or forwarded) must not report success on a lost write, or the
+    // deferral completes and a restart restores the history.
+    let err = server
+        .delete_process_instance_history_local(ended, None)
+        .await
+        .expect_err("a non-durable history deletion must not succeed");
     assert_eq!(err.0, 503, "{err:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
