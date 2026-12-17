@@ -418,6 +418,10 @@ export interface PagesSurface {
    * How every dataGrid lays out (nanobpm/nano-ide#572). "auto": a table, flipping to a stacked card list below the mobile breakpoint. "cards": the card list at every width, so wide grids are never clipped by a fixed-max-width shell.
    */
   gridLayout?: "auto" | "cards";
+  /**
+   * App-wide default page-width cap (nanobpm/nano-ide#699); a page overrides it with `layout.width`. "narrow": 64rem (the default). "wide": 96rem. "full": uncapped. Same vocabulary as PAGE_WIDTHS in @nanobpm/nano-app-schema.
+   */
+  pageWidth?: "narrow" | "wide" | "full";
 }
 /**
  * An app-authored action handler override (ADR 0055 §3): binds a route to a handler module that default-exports an ActionHandler.

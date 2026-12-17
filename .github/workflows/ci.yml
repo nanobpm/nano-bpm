@@ -77,6 +77,7 @@ jobs:
       parityruntime: ${{ steps.filter.outputs.parityruntime }}
       paritycoverage: ${{ steps.filter.outputs.paritycoverage }}
       code: ${{ steps.filter.outputs.code }}
+      consoletls: ${{ steps.filter.outputs.consoletls }}
       site: ${{ steps.filter.outputs.site }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -160,6 +161,8 @@ jobs:
               - 'engine-core/**'
               - 'engine-wasm/**'
               - 'read-model/**'
+              - 'server/crates/nano-document-store/**'
+              - 'server/crates/nano-secret-eq/**'
               - 'Makefile'
               - 'scripts/wasm-cc-env.sh'
               - 'scripts/engine-parity.mjs'
@@ -199,6 +202,8 @@ jobs:
               - 'engine-core/**'
               - 'engine-wasm/**'
               - 'read-model/**'
+              - 'server/crates/nano-document-store/**'
+              - 'server/crates/nano-secret-eq/**'
               - 'Makefile'
               - 'scripts/wasm-cc-env.sh'
               - '.github/actions/engine-wasm-pkg/**'
@@ -251,6 +256,8 @@ jobs:
               - 'engine-core/**'
               - 'engine-wasm/**'
               - 'read-model/**'
+              - 'server/crates/nano-document-store/**'
+              - 'server/crates/nano-secret-eq/**'
               - 'Makefile'
               - 'scripts/wasm-cc-env.sh'
               - '.github/actions/engine-wasm-pkg/**'
@@ -276,6 +283,8 @@ jobs:
               - 'engine-core/**'
               - '.github/actions/engine-wasm-pkg/**'
               - 'read-model/**'
+              - 'server/crates/nano-document-store/**'
+              - 'server/crates/nano-secret-eq/**'
               - 'spec/**'
               - 'Makefile'
               - 'scripts/**'
@@ -323,6 +332,15 @@ jobs:
               - '!spec-app/**'
               - '!docs/**/*.md'
               - '!USERGUIDE.md'
+            # The console login TLS e2e suite (#2855): `code` excludes console/**,
+            # so this filter re-adds the suite's own files to its gate (and to
+            # server-build's, which produces the binary it runs).
+            consoletls:
+              - 'console/e2e-tls/**'
+              - 'console/playwright.tls.config.ts'
+              # The suite's Playwright runner is installed from these.
+              - 'console/package.json'
+              - 'console/package-lock.json'
       - name: Guard landing.html removal while still referenced by include_str!
         run: |
           set -euo pipefail
@@ -672,7 +690,7 @@ jobs:
         run: node --test scripts/docs-env-drift.test.mjs
       - name: Nano response extensions are an explicit, documented allowance (#3212)
         # Derived from spec-patches/patches.yaml; strict schema validators get
-        # it from scripts/nano-response-extensions.mjs.
+        # it from scripts/nano-response-extensions.mjs (--apply-to-spec, #3232).
         run: |
           npm ci --prefix scripts --no-audit --no-fund --ignore-scripts
           node --test scripts/nano-response-extensions.test.mjs
@@ -680,6 +698,10 @@ jobs:
         # with-fmt-stubs.sh must provide the codegen stubs, remove only the ones
         # it created (even on failure), and defer to an outer owner.
         run: node --test scripts/with-fmt-stubs.test.mjs
+      - name: with-codegen-stubs.sh keeps the tree clean (#3390)
+        # Stubs, console/dist placeholder and server/Cargo.lock are restored and
+        # the exit status kept; the live cargo check runs in server (clippy).
+        run: node --test scripts/with-codegen-stubs.test.mjs
       - name: Rust toolchain pin (every workflow uses rust-toolchain.toml)
         # Fails if any workflow installs an unpinned/other Rust toolchain
         # (`@stable` let Rust 1.99 break clippy + the armv6 release link).
@@ -1775,7 +1797,8 @@ jobs:
     name: server (clippy)
     runs-on: ubuntu-24.04
     needs: changes
-    if: *code_gate
+    # Also on the console login TLS e2e suite's files (#2855), so `server (clippy + test)` gates every member unconditionally.
+    if: &console_tls_gate ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.consoletls == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
@@ -1835,6 +1858,11 @@ jobs:
       # resolved cargo-xwin version.
       - name: cargo-xwin CRT/SDK (cached)
         uses: ./.github/actions/xwin-cache
+      - name: Server crates check in a fresh clone without codegen (#3390)
+        # Runs BEFORE `make generate`, on the clean checkout: the wrapper must
+        # type-check a non-generated member, refuse a generated-dependent one
+        # naming `make generate`, and leave `git status` clean.
+        run: NANO_CODEGEN_STUBS_LIVE=1 node --test scripts/with-codegen-stubs.test.mjs
       - name: Restore the cached openapi-generator JAR (#1684)
         uses: ./.github/actions/openapi-generator-cache
       - name: Generate REST layer + stub impls
@@ -1875,7 +1903,8 @@ jobs:
     name: server (build test archive)
     runs-on: ubuntu-24.04
     needs: changes
-    if: *code_gate
+    # Also on the console login TLS e2e suite's own files (#2855): it runs the binary built here.
+    if: *console_tls_gate
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
@@ -1981,7 +2010,8 @@ jobs:
     name: server (test)
     runs-on: ubuntu-24.04
     needs: [changes, server-build]
-    if: *code_gate
+    # Also on the console login TLS e2e suite's files (#2855), so `server (clippy + test)` gates every member unconditionally.
+    if: *console_tls_gate
     env:
       # Pinned MinIO module version for the S3 archive end-to-end tests.
       MINIO_VERSION: v0.0.0-20260212201848-7aac2a2c5b7c
@@ -2112,6 +2142,88 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  console-login-e2e:
+    name: server (console login TLS e2e)
+    # Console login in real Chromium over TLS, behind Caddy, against a mock
+    # OIDC provider on another site (#2855): __Host-/Secure/SameSite cookies,
+    # the cross-site callback, forged state and provenance, session expiry, and
+    # NANOBPM_TRUSTED_PROXIES. Runs the gateway binary from the server-build
+    # archive, so it needs no compiler. A member of `server (clippy + test)`.
+    runs-on: ubuntu-24.04
+    needs: [changes, server-build]
+    # Server code changes (the `code` filter) or the suite's own files (the
+    # `consoletls` filter, since `code` excludes console/**): the binary under
+    # test comes from server-build, which runs on the same gate.
+    if: *console_tls_gate
+    env:
+      CADDY_VERSION: 2.10.2
+      CADDY_SHA256: 5c218bc34c9197369263da7e9317a83acdbd80ef45d94dca5eff76e727c67cdd
+    defaults:
+      run:
+        working-directory: console
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-tests-archive
+          path: ${{ runner.temp }}
+      - name: Extract the gateway binary
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/server-archive"
+          tar --zstd -xf "$RUNNER_TEMP/server-tests.tar.zst" -C "$RUNNER_TEMP/server-archive"
+          bin="$(find "$RUNNER_TEMP/server-archive" -type f -name nanobpm-gateway-rest-server -perm -u+x | head -n 1)"
+          test -n "$bin" || { echo "nanobpm-gateway-rest-server not in the archive"; exit 1; }
+          echo "NANO_GATEWAY_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Cache Caddy
+        id: caddy-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/caddy-bin
+          key: caddy-${{ runner.os }}-${{ env.CADDY_VERSION }}
+      - name: Fetch Caddy
+        if: steps.caddy-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.cache/caddy-bin
+          curl --retry 5 --retry-all-errors --fail -sSL -o "$RUNNER_TEMP/caddy.tgz" \
+            "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
+          echo "${CADDY_SHA256}  $RUNNER_TEMP/caddy.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/caddy.tgz" -C ~/.cache/caddy-bin caddy
+      - name: Point at Caddy
+        run: echo "CADDY_BIN=$HOME/.cache/caddy-bin/caddy" >> "$GITHUB_ENV"
+      - name: Install (locked)
+        # No engine-wasm/pkg here: the suite drives the gateway's own login
+        # pages, not the SPA, so the `file:` engine dep is never loaded.
+        run: npm ci --ignore-scripts
+      - name: Cache Playwright browsers
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('console/package-lock.json') }}
+      - name: Install Chromium
+        run: npx playwright install chromium
+      - name: Console login TLS e2e
+        run: npm run test:e2e:tls
+      - name: Upload trace on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-traces-console-login-tls
+          path: console/test-results-tls/
+          retention-days: 7
+      - name: Upload JUnit on failure
+        # Read by the intermittent-test watcher (#2528); `junit*` by name.
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-console-login-tls
+          path: console/junit-results/
+          retention-days: 7
+
   server-security-e2e:
     name: server (security e2e)
     # Live-browser + TLS-proxy validation of the `basic` provider (#2572): the
@@ -2172,12 +2284,14 @@ jobs:
   server:
     name: server (clippy + test)
     runs-on: ubuntu-24.04
-    needs: [changes, server-clippy, server-build, server-test, server-security-e2e]
+    needs: [changes, server-clippy, server-build, server-test, console-login-e2e, server-security-e2e]
     # always(): a failed/cancelled/skipped member must FAIL this required check,
     # not skip it (a skipped required check counts as satisfied). The gate is
     # skipped only when `changes` SUCCEEDED and said no code changed — a failed
     # or cancelled `changes` still runs it (and it fails, members skipped).
-    if: ${{ always() && (needs.changes.result != 'success' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true') }}
+    # Also on a TLS-suite-only change (`consoletls`), so a failing console
+    # login TLS e2e fails this required check rather than skipping it.
+    if: ${{ always() && (needs.changes.result != 'success' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.consoletls == 'true') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2188,7 +2302,7 @@ jobs:
         # Self-tested by scripts/ci-needs-gate.test.mjs.
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test server-security-e2e
+        run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test console-login-e2e server-security-e2e
 
   console:
     name: console (typecheck + test)

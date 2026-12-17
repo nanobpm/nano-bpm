@@ -93,6 +93,18 @@ pub fn apply(state: &mut State, event: &Event) {
             tombstone,
             ..
         } => resource::apply_release_acked(state, *resource_key, *target, *through, *tombstone),
+        Event::HistoryCleanupDeferral {
+            resource_key,
+            pending,
+            ..
+        } => {
+            state.resource_deletion_deferred_history_used = true;
+            if *pending {
+                state.deferred_history_cleanups.insert(*resource_key);
+            } else {
+                state.deferred_history_cleanups.remove(resource_key);
+            }
+        }
         Event::ResourceDeletionDraining {
             resource_key,
             kind,

@@ -118,6 +118,8 @@ impl Engine {
         snapshot.state.rebuild_message_expiry_indexes();
         // And the armed-timer due index (#3215).
         snapshot.state.rebuild_armed_timer_index();
+        // And the element-instance resource index (#3349).
+        snapshot.state.rebuild_element_resource_index();
         Self {
             state: snapshot.state,
             spill_index: Default::default(),
@@ -314,14 +316,12 @@ impl Engine {
                 continue;
             }
             event.advance_allocator(self.partition_id, &mut self.next_local);
+            self.stranded_before_apply(&event);
             state::apply(&mut self.state, &event);
             self.drain_watch.forget_counts();
             self.spill_index
                 .note_event(&event, self.state.instances.len());
-            if let Some(instance_key) = event.instance_key() {
-                self.stranded_watch
-                    .touch(instance_key, &self.state.instances);
-            }
+            self.stranded_after_apply(&event);
         }
     }
 
@@ -709,10 +709,27 @@ impl Engine {
     /// Restores previously [spilled](Engine::spill_variables) variables into hot
     /// state. A no-op if the instance is gone. Idempotent with respect to the
     /// spilled flag (clears it regardless).
+    ///
+    /// #3397: any variable written into the placeholder while the instance was
+    /// spilled (a call-activity output mapping, a correlated message's
+    /// variables, `SetVariables`) is **newer** than the spilled payload, so it
+    /// is merged over the restored set rather than discarded — the newest value
+    /// wins. A clean placeholder (the common case) keeps the restored `Arc`
+    /// unchanged.
     pub fn rehydrate_variables(&mut self, key: Key, variables: Arc<BTreeMap<String, Value>>) {
         self.spill_index.touch(key);
         if let Some(instance) = self.state.instances.get_mut(&key) {
-            instance.variables = variables;
+            let written_while_spilled = std::mem::take(&mut instance.variables);
+            instance.variables = if !instance.variables_spilled || written_while_spilled.is_empty()
+            {
+                variables
+            } else {
+                let mut merged = Arc::unwrap_or_clone(variables);
+                for (name, value) in written_while_spilled.iter() {
+                    merged.insert(name.clone(), value.clone());
+                }
+                Arc::new(merged)
+            };
             instance.variables_spilled = false;
         }
     }
@@ -1333,6 +1350,14 @@ impl Engine {
         let conditional_subscriptions = drain_owned(&mut self.state.conditional_subscriptions, key);
         let user_tasks = drain_owned(&mut self.state.user_tasks, key);
         let incidents = drain_owned(&mut self.state.incidents, key);
+        self.state
+            .forget_element_resources(crate::state::element_index::RemovedResources {
+                jobs: &jobs,
+                timers: &timers,
+                message_subscriptions: &message_subscriptions,
+                signal_subscriptions: &signal_subscriptions,
+                conditional_subscriptions: &conditional_subscriptions,
+            });
 
         if self.state.instances.contains_key(&key) {
             self.forget_stranded(key);
@@ -1420,6 +1445,10 @@ impl Engine {
         // removing key by key (#2840: per-key B-tree removal was ~half of the
         // actor-side capture at a 300k backlog).
         let instances = std::mem::take(&mut state.instances);
+        // The element-resource index (#3349) is serde-skipped: drop it in one
+        // operation instead of a B-tree deletion per lifted record, and rebuild
+        // it below from only what stays in the control half.
+        state.element_resources = Default::default();
         let keys: Vec<Key> = instances.keys().copied().collect();
         // Group every owned-entity map by owning instance in ONE pass each, so
         // decomposition is linear in (instances + entities) — a per-instance
@@ -1474,6 +1503,7 @@ impl Engine {
                 incidents,
             });
         }
+        state.rebuild_element_resource_index();
         (state, out)
     }
 }

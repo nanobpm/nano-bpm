@@ -24,6 +24,11 @@
 //!    member's data is refused by the cluster with a clear error instead of
 //!    silently misapplying the post-latch log.
 //!
+//! `adhoc_script_tools_survive_a_real_rolling_upgrade` (#3177) runs the same
+//! phases for `adhoc-script-tools-v1` with ad-hoc script-tool traffic: the
+//! deployment is fenced while an old member remains, a script tool evaluates
+//! after the upgrade, and its scope state survives snapshot recovery.
+//!
 //! Ignored by default: it needs the old binary. Run it through
 //! `scripts/upgrade-harness.sh run <outdir>` (nightly workflow
 //! `upgrade-harness-nightly.yml`).
@@ -69,6 +74,7 @@ fn envelope_field() -> &'static str {
         "message-correlation-ack-v1" => "remote_buffered_delivery",
         "message-correlation-ack-v2" => "message_correlation_ack_v2",
         "start-dispatch-ack-v1" => "start_dispatch_ack",
+        "adhoc-script-tools-v1" => "adhoc_script_tools",
         other => panic!("unsupported NANO_UPGRADE_FEATURE {other:?}"),
     }
 }
@@ -656,6 +662,59 @@ fn kill_and_await_reelection(c: &mut Cluster, id: usize) {
                 })
             })
         },
+        c,
+    );
+}
+
+/// The member every live node reports as partition 0's leader, if they agree.
+fn partition0_leader(c: &Cluster) -> Option<usize> {
+    let mut seen = None;
+    for j in (0..NODES).filter(|&j| c.members[j].child.is_some()) {
+        let leader = usize::try_from(raft_status(c, j)?.first()?.0).ok()?;
+        if seen.is_some_and(|s| s != leader) {
+            return None;
+        }
+        seen = Some(leader);
+    }
+    seen
+}
+
+/// Makes partition 0's leader a member running [`Bin::New`] while the single
+/// remaining old member stays in the cluster: when it leads, it is crashed so
+/// the (all-upgraded) survivors elect one of their own, then restarted on the
+/// old binary (it rejoins as a follower of the stable new leader). Callers must
+/// have exactly one old member left, or the re-election could pick another
+/// old member.
+fn ensure_partition0_led_by_new(c: &mut Cluster) {
+    let old_members = (0..NODES)
+        .filter(|&j| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::Old))
+        .count();
+    assert_eq!(
+        old_members, 1,
+        "ensure_partition0_led_by_new needs exactly one old member to guarantee an upgraded leader"
+    );
+    let runs_new =
+        |c: &Cluster, j: usize| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::New);
+    let mut leader = None;
+    wait_for(
+        "every live member to agree on partition 0's leader",
+        Duration::from_secs(60),
+        || {
+            leader = partition0_leader(c);
+            leader.is_some()
+        },
+        c,
+    );
+    let Some(old) = leader.filter(|&l| !runs_new(c, l)) else {
+        return;
+    };
+    kill_and_await_reelection(c, old);
+    c.start(old, Bin::Old);
+    wait_ready(c, old);
+    wait_for(
+        "an upgraded member to lead partition 0 with the old member back",
+        Duration::from_secs(60),
+        || partition0_leader(c).is_some_and(|l| runs_new(c, l)),
         c,
     );
 }
@@ -1341,8 +1400,15 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
         "the old binary exited successfully on post-latch data\n{}",
         tail(&old_log)
     );
+    // Either refusal is correct downgrade protection: a journal carrying a
+    // record the old binary cannot decode fails closed on replay, while a
+    // journal it CAN still read (this scenario deploys only `demo`, so e.g.
+    // the `adhoc-script-tools-v1` cell leaves no undecodable record) is
+    // refused by the committed-cluster-version check (#2404).
     assert!(
-        old_log.contains("cannot replay") && old_log.contains("fail-closed"),
+        (old_log.contains("cannot replay") && old_log.contains("fail-closed"))
+            || (old_log.contains("committed cluster version")
+                && old_log.contains("downgrading is not supported")),
         "the old binary did not refuse post-latch data with a clear error\n{}",
         tail(&old_log)
     );
@@ -1391,35 +1457,37 @@ fn straight_through_bpmn(id: &str) -> String {
 /// Deploys one named resource through `via` as multipart, retrying transient
 /// errors (a leader election after a member swap) until it is accepted.
 fn deploy_resource(c: &Cluster, via: usize, filename: &str, content: &str) {
+    wait_for(
+        &format!("deployment of {filename} through node {via}"),
+        Duration::from_secs(90),
+        || deploy_attempt(c, via, filename, content).is_some_and(|(status, _)| status == 200),
+        c,
+    );
+}
+
+/// One multipart deployment attempt through `via`: the HTTP status and the
+/// whole raw response, or `None` when the member did not answer.
+fn deploy_attempt(c: &Cluster, via: usize, filename: &str, content: &str) -> Option<(u16, String)> {
     let boundary = "----nanoUpgradeBoundary";
     let body = format!(
         "--{boundary}\r\nContent-Disposition: form-data; name=\"resources\"; \
          filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n\
          --{boundary}--\r\n"
     );
-    wait_for(
-        &format!("deployment of {filename} through node {via}"),
-        Duration::from_secs(90),
-        || {
-            let Ok(mut s) = TcpStream::connect(("127.0.0.1", c.port(via))) else {
-                return false;
-            };
-            let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
-            let req = format!(
-                "POST /v2/deployments HTTP/1.1\r\nHost: localhost\r\n\
-                 Content-Type: multipart/form-data; boundary={boundary}\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            if s.write_all(req.as_bytes()).is_err() {
-                return false;
-            }
-            let mut raw = Vec::new();
-            let _ = s.read_to_end(&mut raw);
-            String::from_utf8_lossy(&raw).split_whitespace().nth(1) == Some("200")
-        },
-        c,
+    let mut s = TcpStream::connect(("127.0.0.1", c.port(via))).ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+    let req = format!(
+        "POST /v2/deployments HTTP/1.1\r\nHost: localhost\r\n\
+         Content-Type: multipart/form-data; boundary={boundary}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
     );
+    s.write_all(req.as_bytes()).ok()?;
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let raw = String::from_utf8_lossy(&raw).into_owned();
+    let status = raw.split_whitespace().nth(1)?.parse().ok()?;
+    Some((status, raw))
 }
 
 /// Creates instances of `process` through `via` until the created keys cover
@@ -1989,6 +2057,405 @@ fn start_dispatch_latch_survives_a_real_rolling_upgrade() {
     c.assert_no_divergence("after the latch");
     assert_latch_ordering(&c, &barrier);
     assert_starts_exactly_once(&mut c, published);
+}
+
+/// Process id of the ad-hoc script-tool probe (#3177).
+const SCRIPT_TOOLS_PROCESS: &str = "upg_script_tools";
+/// Job type of the probe's AI Agent container (the agent job).
+const SCRIPT_TOOLS_AGENT: &str = "upg-script-tools-agent";
+/// Job type of the probe's `Hold` tool step, which keeps a seeded script-tool
+/// path (and its scope) live across snapshot recovery.
+const SCRIPT_TOOLS_HOLD: &str = "upg-script-tools-hold";
+
+/// An AI Agent ad-hoc container (agent job type [`SCRIPT_TOOLS_AGENT`]) with
+/// one inline-FEEL script-task tool `Script` (#2906) chained to a service
+/// task `Hold` (job type [`SCRIPT_TOOLS_HOLD`]), with DI. Its instances park
+/// on the agent job; a turn that activates `Script` with a
+/// `toolCall {id, a, b}` evaluates `3 * (a + b)` into the path's scope, then
+/// parks on `Hold` with that seeded path scope live; completing `Hold` ends
+/// the path and collects `{id, content}` into `toolCallResults`.
+fn script_tools_bpmn() -> String {
+    let id = SCRIPT_TOOLS_PROCESS;
+    let agent = SCRIPT_TOOLS_AGENT;
+    let hold = SCRIPT_TOOLS_HOLD;
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="defs-{id}" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="{id}" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:adHocSubProcess id="AI_Agent">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="{agent}" />
+        <zeebe:adHoc outputCollection="toolCallResults" outputElement="={{id: toolCall.id, content: toolCallResult}}" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>f1</bpmn:incoming>
+      <bpmn:outgoing>f2</bpmn:outgoing>
+      <bpmn:scriptTask id="Script">
+        <bpmn:extensionElements>
+          <zeebe:script expression="=3 * (inputA + inputB)" resultVariable="toolCallResult" />
+          <zeebe:ioMapping>
+            <zeebe:input source="=toolCall.a" target="inputA" />
+            <zeebe:input source="=toolCall.b" target="inputB" />
+          </zeebe:ioMapping>
+        </bpmn:extensionElements>
+        <bpmn:outgoing>s1</bpmn:outgoing>
+      </bpmn:scriptTask>
+      <bpmn:serviceTask id="Hold">
+        <bpmn:extensionElements><zeebe:taskDefinition type="{hold}" /></bpmn:extensionElements>
+        <bpmn:incoming>s1</bpmn:incoming>
+      </bpmn:serviceTask>
+      <bpmn:sequenceFlow id="s1" sourceRef="Script" targetRef="Hold" />
+    </bpmn:adHocSubProcess>
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="AI_Agent" />
+    <bpmn:sequenceFlow id="f2" sourceRef="AI_Agent" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-{id}">
+    <bpmndi:BPMNPlane id="pl-{id}" bpmnElement="{id}">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="AI_Agent_di" bpmnElement="AI_Agent" isExpanded="true"><dc:Bounds x="200" y="100" width="300" height="200" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Script_di" bpmnElement="Script"><dc:Bounds x="230" y="160" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Hold_di" bpmnElement="Hold"><dc:Bounds x="370" y="160" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="s1_di" bpmnElement="s1"><di:waypoint x="330" y="200" /><di:waypoint x="370" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="570" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="200" /><di:waypoint x="200" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="500" y="200" /><di:waypoint x="570" y="200" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#
+    )
+}
+
+/// Activates up to 32 agent jobs of the script-tool probe through `via`
+/// (short lease, so an unanswered job is re-activatable later). Returns
+/// `(jobKey, toolCallResults)` per job; empty on a transient error.
+fn activate_agent_jobs(c: &Cluster, via: usize) -> Vec<(String, serde_json::Value)> {
+    activate_jobs(c, via, SCRIPT_TOOLS_AGENT, "toolCallResults")
+}
+
+/// Activates up to 32 `job_type` jobs through `via` (short lease, so an
+/// unanswered job is re-activatable later). Returns `(jobKey, variables[var])`
+/// per job; empty on a transient error.
+fn activate_jobs(
+    c: &Cluster,
+    via: usize,
+    job_type: &str,
+    var: &str,
+) -> Vec<(String, serde_json::Value)> {
+    let body = format!(
+        r#"{{"type":"{job_type}","worker":"upgrade-harness","timeout":3000,"maxJobsToActivate":32}}"#
+    );
+    let Some((200, resp)) = request(c.port(via), "POST", "/v2/jobs/activation", Some(&body)) else {
+        return Vec::new();
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&resp) else {
+        return Vec::new();
+    };
+    v["jobs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|j| {
+            let key = match &j["jobKey"] {
+                serde_json::Value::String(k) => k.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => return None,
+            };
+            Some((key, j["variables"][var].clone()))
+        })
+        .collect()
+}
+
+/// Whether `results` (an agent job's `toolCallResults`) holds the script
+/// tool's evaluated output for `toolCall {id: "call-1", a: 3, b: 5}`.
+fn holds_script_result(results: &serde_json::Value) -> bool {
+    results.as_array().is_some_and(|rs| {
+        rs.iter()
+            .any(|r| r["id"] == "call-1" && r["content"].as_f64() == Some(24.0))
+    })
+}
+
+/// Starts one agent turn on each of `n` parked script-tool probe instances:
+/// every first-turn agent job (empty `toolCallResults`) is completed with an
+/// ad-hoc result activating the script tool `Script`; then waits until `n`
+/// distinct `Hold` jobs are activatable carrying the script's evaluated
+/// `toolCallResult`. Proves a script tool evaluates inline on the cluster and
+/// leaves each seeded tool path live (parked on `Hold`) for the snapshot.
+///
+/// Termination keys only on the observed `Hold` jobs, never on a successful
+/// completion response: a completion that commits but whose response is lost
+/// still produces its `Hold` job.
+fn start_script_tool_turns(c: &Cluster, n: usize) {
+    let complete = r#"{"result":{"type":"adHocSubProcess","activateElements":[{"elementId":"Script","variables":{"toolCall":{"id":"call-1","a":3,"b":5},"toolCallResult":""}}]}}"#;
+    let mut held = std::collections::BTreeSet::new();
+    let mut via = 0;
+    wait_for(
+        &format!("{n} script-tool paths to evaluate and park on Hold"),
+        Duration::from_secs(180),
+        || {
+            for (key, results) in activate_agent_jobs(c, via) {
+                if results.as_array().is_some_and(Vec::is_empty) {
+                    let path = format!("/v2/jobs/{key}/completion");
+                    let _ = request(c.port(via), "POST", &path, Some(complete));
+                }
+            }
+            for (key, result) in activate_jobs(c, via, SCRIPT_TOOLS_HOLD, "toolCallResult") {
+                if result.as_f64() == Some(24.0) {
+                    held.insert(key);
+                }
+            }
+            via = (via + 1) % NODES;
+            held.len() >= n
+        },
+        c,
+    );
+}
+
+/// After recovery: completes every parked `Hold` job (whose `toolCallResult`
+/// must still be the script's output, i.e. the seeded path scope survived),
+/// then waits until `n` re-emitted agent jobs carry the collected result,
+/// which the container's `outputElement` reads from that recovered path
+/// scope. Termination keys on the evaluated agent jobs only, so a lost
+/// completion response cannot wedge the wait.
+fn finish_held_script_tools(c: &Cluster, n: usize, phase: &str) {
+    let mut evaluated = std::collections::BTreeSet::new();
+    let mut via = 0;
+    wait_for(
+        &format!("{n} held script-tool paths to finish {phase}"),
+        Duration::from_secs(180),
+        || {
+            for (key, result) in activate_jobs(c, via, SCRIPT_TOOLS_HOLD, "toolCallResult") {
+                assert_eq!(
+                    result.as_f64(),
+                    Some(24.0),
+                    "a held script-tool path lost its scope {phase} (job {key})\n{}",
+                    tail(&c.all_logs())
+                );
+                let path = format!("/v2/jobs/{key}/completion");
+                let _ = request(c.port(via), "POST", &path, Some("{}"));
+            }
+            for (key, results) in activate_agent_jobs(c, via) {
+                if holds_script_result(&results) {
+                    evaluated.insert(key);
+                }
+            }
+            via = (via + 1) % NODES;
+            evaluated.len() >= n
+        },
+        c,
+    );
+}
+
+/// #3177: ad-hoc script tools (#2906, `adhoc-script-tools-v1`) on a real
+/// 3-node, RF=3 mixed-binary cluster, rolled from a build that predates the
+/// capability onto HEAD:
+///
+/// 1. **fencing** — while any member runs the old binary, a deployment
+///    carrying a script-task ad-hoc tool is refused (it would wedge the old
+///    member's apply) and nothing diverges;
+/// 2. **replay across the upgrade** — once every member runs HEAD the
+///    deployment is accepted, the leader marks entries `adhoc_script_tools`,
+///    a script tool evaluates inline on every partition and its path parks
+///    on `Hold` with the result in its seeded scope, and the raw Raft logs
+///    order every
+///    pre-upgrade entry before the first marked one;
+/// 3. **snapshot recovery** — every member in turn is restarted from a forced
+///    journal snapshot plus a tail, holding the live seeded tool paths, and
+///    rejoins with its log matching the leader prefix and fresh digest claims
+///    on every partition; the held paths then finish from their recovered
+///    scope and the result reaches the agent's `toolCallResults`;
+/// 4. **rollback refusal** — the old binary on post-upgrade data exits
+///    instead of applying it, and an old replacement member is refused at the
+///    join handshake.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn adhoc_script_tools_survive_a_real_rolling_upgrade() {
+    if feature() != "adhoc-script-tools-v1" {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs an old build \
+             lacking adhoc-script-tools-v1)",
+            feature()
+        );
+        return;
+    }
+    assert_old_binary_predates_feature();
+    let mut c = Cluster::new("script-tools");
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
+
+    // ---- Phase 1: rolling upgrade; a script-tool deployment is fenced while
+    // an old member remains.
+    let mut barrier = vec![0u64; PARTITIONS as usize];
+    for id in 0..NODES {
+        if id + 1 == NODES {
+            drive_until_covered(
+                &mut c,
+                &mut keys,
+                "the pre-upgrade workload",
+                |d, p, applied| raft_items(d, p).iter().any(|i| i.index <= applied),
+            );
+        }
+        kill_and_await_reelection(&mut c, id);
+        if id + 1 == NODES {
+            for (p, b) in barrier.iter_mut().enumerate() {
+                *b = c
+                    .members
+                    .iter()
+                    .flat_map(|m| raft_items(&m.data, p as u64))
+                    .map(|i| i.index)
+                    .max()
+                    .unwrap_or_default();
+            }
+        }
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        keys.extend(create_instances(&c, id, 2));
+        assert_visible_everywhere(&mut c, &keys);
+        let old_left = (0..NODES)
+            .filter(|&j| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::Old))
+            .count();
+        // Probe once exactly one old member remains: crashing that sole old
+        // member (if it leads partition 0) leaves only upgraded voters, so the
+        // re-election is guaranteed to land on an upgraded member. With two
+        // old members left, crashing the old leader can elect the other one.
+        if old_left == 1 {
+            // The capability fence runs where partition 0 accepts writes: a
+            // deployment through an upgraded member is forwarded to the
+            // partition-0 leader, and an old leader would parse (and journal)
+            // the script as a plain service-task tool instead of fencing it.
+            // Pin the probe to an upgraded partition-0 leader.
+            ensure_partition0_led_by_new(&mut c);
+            // A definite answer from the upgraded member: the script-tool
+            // deployment must be refused, naming the capability. The fence
+            // answers 503 (DEPLOY_MODEL_CAPABILITY_UNAVAILABLE), so a 5xx that
+            // names the capability is definite; other 5xx are retried.
+            let mut answer = None;
+            wait_for(
+                &format!("a definite answer to a mixed-cluster script-tool deploy via node {id}"),
+                Duration::from_secs(90),
+                || {
+                    answer = deploy_attempt(&c, id, "script-tools.bpmn", &script_tools_bpmn())
+                        .filter(|(status, raw)| {
+                            *status < 500 || raw.contains("adhoc-script-tools-v1")
+                        });
+                    answer.is_some()
+                },
+                &c,
+            );
+            let (status, raw) = answer.expect("answered");
+            assert_ne!(
+                status, 200,
+                "a script-tool deployment was accepted while an old member is present\n{raw}"
+            );
+            assert!(
+                raw.contains("adhoc-script-tools-v1"),
+                "the mixed-cluster refusal does not name adhoc-script-tools-v1 ({status})\n{raw}"
+            );
+            assert_eq!(
+                c.latch_refusals(),
+                0,
+                "latch recorded while an old member is present\n{}",
+                tail(&c.all_logs())
+            );
+            assert!(
+                !c.members
+                    .iter()
+                    .any(|m| journal_mentions(&m.data, SCRIPT_TOOLS_PROCESS)),
+                "a refused script-tool deployment reached a journal\n{}",
+                tail(&c.all_logs())
+            );
+        }
+        c.assert_no_divergence(&format!("after upgrading node {id}"));
+    }
+
+    // ---- Phase 2: fully upgraded. The deployment is accepted (retried until
+    // the leaders see every member advertise the capability), and a script
+    // tool evaluates on every partition.
+    deploy_resource(&c, 0, "script-tools.bpmn", &script_tools_bpmn());
+    let probes = create_on_every_partition(&c, 1, SCRIPT_TOOLS_PROCESS);
+    keys.extend(probes.iter().cloned());
+    assert_visible_everywhere(&mut c, &keys);
+    start_script_tool_turns(&c, probes.len());
+    drive_until_covered(
+        &mut c,
+        &mut keys,
+        "the post-upgrade workload",
+        |d, p, applied| {
+            raft_items(d, p)
+                .iter()
+                .any(|i| i.stamped && i.index <= applied)
+        },
+    );
+    c.assert_no_divergence("after the script-tool turns");
+
+    // ---- Phase 3: snapshot recovery of every member, with script-tool
+    // scope state in the snapshot.
+    for id in 0..NODES {
+        let checkpoint = force_journal_snapshot(&c, id);
+        let applied_at_checkpoint = raft_status(&c, id).expect("node answers /debug/raft");
+        grow_tail_past_checkpoint(&c, id, &checkpoint, &applied_at_checkpoint, &mut keys);
+        let before = log_heads(&c);
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        assert_recovered_from_checkpoint(&c, id, &checkpoint);
+        keys.extend(create_instances(&c, (id + 1) % NODES, PARTITIONS as usize));
+        assert_restarted_matches_prefix(&c, id);
+        // Every partition and member holds a fresh, locally applied digest
+        // claim, so the no-divergence check below compares restored state.
+        assert_fresh_digest_claims(&c, &before, id, &mut keys);
+        assert_visible_everywhere(&mut c, &keys);
+        c.assert_no_divergence(&format!("after snapshot recovery of node {id}"));
+    }
+    finish_held_script_tools(&c, probes.len(), "after every member's snapshot recovery");
+
+    // ---- Phase 4: rollback refusal.
+    c.kill(2);
+    c.start(2, Bin::Old);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let status = loop {
+        if let Some(status) = c.exited(2) {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the old binary kept running on post-upgrade script-tool data\n{}",
+            tail(&c.log_of_boot(2, c.last_boot(2)))
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let old_log = c.log_of_boot(2, c.last_boot(2));
+    assert!(
+        !status.success(),
+        "the old binary exited successfully on post-upgrade script-tool data\n{}",
+        tail(&old_log)
+    );
+    assert!(
+        old_log.contains("cannot replay") && old_log.contains("fail-closed"),
+        "the old binary did not refuse post-upgrade script-tool data with a clear error\n{}",
+        tail(&old_log)
+    );
+    assert_latch_ordering(&c, &barrier);
+    std::fs::remove_dir_all(&c.members[2].data).unwrap();
+    let before = c.latch_refusals();
+    c.start(2, Bin::Old);
+    wait_for(
+        "the upgraded members to refuse an old replacement member",
+        Duration::from_secs(60),
+        || c.latch_refusals() > before,
+        &c,
+    );
+    keys.extend(create_instances(&c, 0, 2));
+    c.kill(2);
+    c.assert_no_divergence("after the rollback attempts");
 }
 
 /// #2691 defect class: the latch precondition must recognise a binary that

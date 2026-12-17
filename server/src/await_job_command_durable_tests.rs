@@ -1,0 +1,287 @@
+//! #3270: bounded job-command durability waits (`await_job_command_durable`).
+
+use std::sync::Arc;
+
+use tokio::sync::oneshot;
+
+use super::{Commit, await_job_command_durable};
+
+#[tokio::test]
+async fn acked_or_ready_write_is_durable() {
+    let (tx, rx) = oneshot::channel();
+    tx.send(()).unwrap();
+    assert!(
+        await_job_command_durable(Commit::from_ack(rx))
+            .await
+            .is_ok()
+    );
+    assert!(await_job_command_durable(Commit::ready()).await.is_ok());
+}
+
+/// #3189 defect class: a vanished writer or a write that never reached it
+/// must yield the retryable 503 body, never a success.
+#[tokio::test]
+async fn unacknowledged_write_is_a_503() {
+    let (tx, rx) = oneshot::channel::<()>();
+    drop(tx);
+    for commit in [Commit::from_ack(rx), Commit::failed()] {
+        let problem = await_job_command_durable(commit).await.unwrap_err();
+        assert_eq!(problem.status, 503);
+        assert_eq!(problem.detail, crate::falcon::JOB_COMMAND_NOT_DURABLE);
+    }
+}
+
+/// #3270 (Raft path): a job-command proposal that never finishes (its
+/// apply waits on a wedged journal writer) is answered with a retryable
+/// 503 within the bound, and the detached proposal keeps running so it
+/// still owns its eventual completion.
+#[tokio::test(start_paused = true)]
+async fn stalled_raft_proposal_is_a_bounded_503_and_keeps_running() {
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let proposal = tokio::spawn(async move {
+        let _ = release_rx.await;
+        let _ = done_tx.send(());
+        Ok::<u8, (u16, String)>(7)
+    });
+    let before = crate::metrics::job_ack_timeouts();
+    let err = super::bound_job_proposal(proposal, std::time::Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, 503);
+    assert_eq!(err.1, crate::falcon::JOB_COMMAND_ACK_TIMED_OUT);
+    assert!(crate::metrics::job_ack_timeouts() > before);
+    release_tx.send(()).unwrap();
+    done_rx
+        .await
+        .expect("the detached proposal must run to completion");
+}
+
+#[tokio::test]
+async fn finished_raft_proposal_passes_through() {
+    let ok = tokio::spawn(async { Ok::<u8, (u16, String)>(7) });
+    assert_eq!(
+        super::bound_job_proposal(ok, std::time::Duration::from_secs(1)).await,
+        Ok(7)
+    );
+    let rejected = tokio::spawn(async { Err::<u8, _>((409, "x".to_string())) });
+    assert_eq!(
+        super::bound_job_proposal(rejected, std::time::Duration::from_secs(1)).await,
+        Err((409, "x".to_string()))
+    );
+}
+
+/// #3270: the durability gate a routing task holds (a `tee`d half) still
+/// sees an ack that lands AFTER the reply's bounded wait timed out, so a
+/// late-durable completion still routes its off-partition follow-ups.
+#[tokio::test(start_paused = true)]
+async fn routing_gate_sees_an_ack_after_the_reply_deadline() {
+    let (tx, rx) = oneshot::channel::<()>();
+    let (reply, gate) = Commit::from_ack(rx).tee();
+    let problem = await_job_command_durable(reply).await.unwrap_err();
+    assert_eq!(problem.detail, crate::falcon::JOB_COMMAND_ACK_TIMED_OUT);
+    tx.send(()).unwrap();
+    assert!(gate.wait_durable().await);
+}
+
+/// #3270: a REST job command whose write is never answered (a wedged
+/// writer) is answered with a retryable 503 within the bound instead of
+/// hanging its request forever.
+#[tokio::test(start_paused = true)]
+async fn unanswered_write_is_a_bounded_503() {
+    let (_held_tx, rx) = oneshot::channel::<()>();
+    let problem = await_job_command_durable(Commit::from_ack(rx))
+        .await
+        .unwrap_err();
+    assert_eq!(problem.status, 503);
+    assert_eq!(problem.detail, crate::falcon::JOB_COMMAND_ACK_TIMED_OUT);
+}
+
+/// Structural guard: no REST job-command handler (complete / fail /
+/// throwError, on either the Raft or the direct path) may gate its success
+/// reply on the fail-open `Commit::wait`.
+#[test]
+fn rest_job_command_handlers_never_use_fail_open_wait() {
+    let src = include_str!("main.rs");
+    // The needles are assembled with `concat!` so this test's own source
+    // never contains them verbatim: `find` must hit the real declaration
+    // (indented inside the impl block), not a literal in this array.
+    let names = [
+        concat!("\n    async fn complete_", "job_impl("),
+        concat!("\n    async fn fail_", "job_impl("),
+        concat!("\n    async fn throw_", "job_error_impl("),
+    ];
+    for name in names {
+        assert_eq!(
+            src.matches(name).count(),
+            1,
+            "{name} must be declared exactly once"
+        );
+        let start = src.find(name).unwrap();
+        let rest = &src[start + name.len()..];
+        let end = rest.find("\n    async fn ").unwrap();
+        let body = &rest[..end];
+        let wait = concat!("commit", ".wait()");
+        assert!(
+            !body.contains(wait),
+            "{name} uses the fail-open Commit::wait"
+        );
+        assert!(
+            body.contains("await_job_command_durable(commit)"),
+            "{name} must gate its reply on await_job_command_durable"
+        );
+        assert!(
+            !body.contains("spawn_routing_if_needed("),
+            "{name} must gate routing with route_after_durable before its bounded wait (#3270)"
+        );
+        // Post-durability effects (settlement accounting, long-poll wakes)
+        // must ride on the writer's ack, not on the request future, so a
+        // reply timeout cannot drop them (#3270).
+        for effect in [
+            concat!("self.signal_jobs", "_available"),
+            concat!("self.note_job", "_completion("),
+            concat!("self.job", "_statistics"),
+            concat!("self.observe_job", "_sojourn("),
+            concat!("self.record_adhoc", "_events("),
+        ] {
+            assert!(
+                !body.contains(effect),
+                "{name} runs {effect} on the request future; attach it with run_after_durable / on_durable"
+            );
+        }
+        assert!(
+            !body.contains(concat!(".propose_partition", "_command(")),
+            "{name} must propose through propose_job_command_bounded (#3270)"
+        );
+    }
+}
+
+/// #3270: a write that turns durable AFTER the reply's bounded wait timed out
+/// still runs its post-durability effects (accounting, long-poll wake) —
+/// exactly once — because they ride on the writer's ack, not the request.
+#[tokio::test(start_paused = true)]
+async fn late_durable_write_runs_its_effects_exactly_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = oneshot::channel::<()>();
+    let counted = Arc::clone(&runs);
+    let reply = super::run_after_durable(Commit::from_ack(rx), move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    let problem = await_job_command_durable(reply).await.unwrap_err();
+    assert_eq!(problem.detail, crate::falcon::JOB_COMMAND_ACK_TIMED_OUT);
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "not durable yet");
+    tx.send(()).unwrap();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        1,
+        "effects must run exactly once"
+    );
+}
+
+/// The effects of a write that never becomes durable (writer gone) never run,
+/// and those of an already-durable write run once.
+#[tokio::test]
+async fn effects_follow_durability_only() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = oneshot::channel::<()>();
+    drop(tx);
+    for commit in [Commit::from_ack(rx), Commit::failed()] {
+        let counted = Arc::clone(&runs);
+        let reply = super::run_after_durable(commit, move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(await_job_command_durable(reply).await.is_err());
+    }
+    let counted = Arc::clone(&runs);
+    let reply = super::run_after_durable(Commit::ready(), move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    assert!(await_job_command_durable(reply).await.is_ok());
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+/// #3270 review: a detached Raft proposal's output is dropped by Tokio after a
+/// caller timeout, so it must carry a settled receipt (never a Pending commit,
+/// which panics on drop in debug), and its effects run once, on durability.
+#[tokio::test]
+async fn settled_job_proposal_yields_a_droppable_receipt_after_its_effects() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&ran);
+    let effects: super::JobEffects = Box::new(move |_| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let task = tokio::spawn(super::settle_job_proposal(
+        Ok((Arc::new(Vec::new()), Commit::from_ack(rx))),
+        Some(effects),
+    ));
+    tokio::task::yield_now().await;
+    assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+    tx.send(()).unwrap();
+    let (_, receipt) = task.await.unwrap().unwrap();
+    assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Dropping the receipt unwaited must not trip the #1855 drop bomb.
+    drop(receipt);
+}
+
+/// A write whose writer vanished unacknowledged is a 503 with no effects.
+#[tokio::test]
+async fn unacknowledged_job_proposal_is_a_503_without_effects() {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    drop(tx);
+    let effects: super::JobEffects = Box::new(|_| panic!("effects must not run"));
+    let out = super::settle_job_proposal(
+        Ok((Arc::new(Vec::new()), Commit::from_ack(rx))),
+        Some(effects),
+    )
+    .await;
+    assert_eq!(out.err().map(|(s, _)| s), Some(503));
+}
+
+/// #3270 review: stream settlements carry their accounting and wakes on the
+/// write's durability (both the Raft and the direct path), never on the
+/// Falcon reply, so a late-durable write still settles exactly once.
+#[test]
+fn stream_job_commands_settle_on_durability_not_on_the_reply() {
+    let main = include_str!("main.rs");
+    for name in [
+        "complete_job_for_stream_with_lease(",
+        "fail_job_for_stream_with_lease(",
+        "throw_error_for_stream_with_lease(",
+    ] {
+        let start = main.find(&format!("pub(crate) async fn {name}")).unwrap();
+        let rest = &main[start + 10..];
+        let body = &rest[..rest
+            .find("\n    pub(crate) async fn ")
+            .or_else(|| rest.find("\n    fn "))
+            .unwrap()];
+        assert!(
+            body.contains("Some(self.stream_job_effects("),
+            "{name} Raft path must attach stream_job_effects"
+        );
+        assert!(
+            body.contains("self.settle_stream_direct("),
+            "{name} direct path must attach stream_job_effects"
+        );
+        assert!(!body.contains(", None, None)"), "{name} drops its effects");
+    }
+    let falcon = include_str!("falcon.rs");
+    let start = falcon.find("fn pipeline_job_command(").unwrap();
+    let body = &falcon[start..start + falcon[start..].find("\n}\n").unwrap()];
+    assert!(!body.contains(concat!("note_job_", "completion")));
+    assert!(!body.contains(concat!("signal_jobs_", "available")));
+}

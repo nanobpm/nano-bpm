@@ -2,12 +2,20 @@
 // strict response-schema validation, derived from spec-patches/patches.yaml
 // and documented in docs/camunda-compatibility.md.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { loadResponseExtensions, responseExtensions } from './nano-response-extensions.mjs';
+import { parse } from 'yaml';
+
+import {
+  applyToSpec,
+  extensionEdits,
+  loadResponseExtensions,
+  responseExtensions,
+} from './nano-response-extensions.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -45,4 +53,62 @@ test('docs/camunda-compatibility.md lists every response extension', () => {
       assert.match(section, new RegExp(`\\| \`${schema}\` \\| \`${field}\` \\|`), `${schema}.${field}`);
     }
   }
+});
+
+// #3232: camunda/api-test-generator validates through camunda/assert-json-body,
+// which has no allowance input; it flags every field its spec-derived
+// responses.json lacks. The allowance therefore reaches it as a spec with the
+// extensions declared (extract from it), checked here against the real spec.
+const SPEC = join(ROOT, 'spec');
+
+function specFiles(dir) {
+  return readdirSync(dir).filter((f) => f.endsWith('.yaml'));
+}
+
+test('--apply-to-spec declares exactly the extensions (and their schemas) and nothing else', () => {
+  const out = join(mkdtempSync(join(tmpdir(), 'nano-ext-')), 'spec');
+  applyToSpec(SPEC, out);
+  const expected = new Map();
+  for (const { file, path, key } of extensionEdits(parse(readFileSync(join(ROOT, 'spec-patches', 'patches.yaml'), 'utf8')))) {
+    expected.set(file, [...(expected.get(file) ?? []), [...path, key]]);
+  }
+  for (const file of specFiles(SPEC)) {
+    const before = parse(readFileSync(join(SPEC, file), 'utf8'));
+    const after = parse(readFileSync(join(out, file), 'utf8'));
+    for (const path of expected.get(file) ?? []) {
+      let node = after;
+      for (const k of path) node = node?.[k];
+      assert.ok(node, `${file}: ${path.join('.')} declared`);
+      // Remove it again: what remains must equal upstream exactly.
+      let parent = after;
+      for (const k of path.slice(0, -1)) parent = parent[k];
+      delete parent[path.at(-1)];
+    }
+    assert.deepEqual(after, before, `${file} is otherwise unchanged`);
+  }
+  const all = [...expected.values()].flat().map((p) => p.at(-1));
+  for (const field of ['processCompleted', 'nano', 'NanoEngineInfo', 'jobLease', 'fetchedVariables']) {
+    assert.ok(all.includes(field), field);
+  }
+});
+
+test('extensionEdits follows local $refs to overlay-defined schemas only', () => {
+  const edits = extensionEdits([
+    { file: 'a.yaml', target: 'components.schemas', merge: { Inner: { $ref: '#/components/schemas/Deep' }, Deep: { type: 'string' }, Unused: {} } },
+    { file: 'a.yaml', target: 'components.schemas.FooResponse.properties', merge: { x: { $ref: '#/components/schemas/Inner' }, y: { $ref: '#/components/schemas/Upstream' } } },
+    { file: 'a.yaml', target: 'components.schemas.FooRequest.properties', merge: { z: { $ref: '#/components/schemas/Unused' } } },
+  ]);
+  assert.deepEqual(edits.map((e) => e.key), ['x', 'y', 'Inner', 'Deep']);
+});
+
+test('--apply-to-spec refuses an extension that upstream already declares', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nano-ext-'));
+  cpSync(join(SPEC, 'cluster.yaml'), join(dir, 'in', 'cluster.yaml'));
+  assert.throws(
+    () =>
+      applyToSpec(join(dir, 'in'), join(dir, 'out'), [
+        { file: 'cluster.yaml', target: 'components.schemas.TopologyResponse.properties', merge: { brokers: {} } },
+      ]),
+    /already upstream/,
+  );
 });

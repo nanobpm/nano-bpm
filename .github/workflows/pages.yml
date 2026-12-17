@@ -29,6 +29,8 @@ on:
       - 'engine-core/**'
       - '.github/actions/engine-wasm-pkg/**'
       - 'read-model/**'
+      - 'server/crates/nano-document-store/**'
+      - 'server/crates/nano-secret-eq/**'
       - 'spec/**'
       - 'Makefile'
       - 'scripts/**'

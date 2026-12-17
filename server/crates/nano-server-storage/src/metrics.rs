@@ -61,6 +61,9 @@ struct Metrics {
     /// Time a caller spends awaiting its commit's durability (queueing behind
     /// other commits + the fsync itself). The closed-loop latency clients feel.
     commit_wait_seconds: Histogram,
+    /// Job-command durability waits that hit their bound (#3270): each one is
+    /// a reply answered `503` because the writer did not confirm in time.
+    job_ack_timeouts_total: IntCounter,
     /// Group-commits performed (i.e. number of fsyncs).
     commits_total: IntCounter,
     /// Individual durable writes acknowledged (sum of all batch sizes).
@@ -549,6 +552,12 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .buckets(latency_buckets),
     )
     .expect("valid histogram opts");
+
+    let job_ack_timeouts_total = IntCounter::new(
+        "nanobpm_job_ack_timeouts_total",
+        "Job-command durability waits that timed out and were answered 503 (#3270).",
+    )
+    .expect("valid counter opts");
 
     let commits_total = IntCounter::new(
         "nanobpm_journal_commits_total",
@@ -1203,6 +1212,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(raft_snapshot_file_bytes.clone())))
         .and(registry.register(Box::new(raft_divergence_total.clone())))
         .and(registry.register(Box::new(commit_wait_seconds.clone())))
+        .and(registry.register(Box::new(job_ack_timeouts_total.clone())))
         .and(registry.register(Box::new(commits_total.clone())))
         .and(registry.register(Box::new(writes_total.clone())))
         .and(registry.register(Box::new(bytes_total.clone())))
@@ -1303,6 +1313,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         raft_snapshot_file_bytes,
         raft_divergence_total,
         commit_wait_seconds,
+        job_ack_timeouts_total,
         commits_total,
         writes_total,
         bytes_total,
@@ -1434,6 +1445,16 @@ pub fn set_resource_deletion_release_oldest_owed(age: Duration) {
 /// Records how long a caller waited for its commit to become durable.
 pub fn record_commit_wait(wait: Duration) {
     METRICS.commit_wait_seconds.observe(wait.as_secs_f64());
+}
+
+/// Counts one job-command durability wait that hit its bound (#3270).
+pub fn record_job_ack_timeout() {
+    METRICS.job_ack_timeouts_total.inc();
+}
+
+/// Job-command durability waits that timed out since boot (#3270).
+pub fn job_ack_timeouts() -> u64 {
+    METRICS.job_ack_timeouts_total.get()
 }
 
 /// Records the wall time of one Raft-log `sync_all()` barrier. The recovery
@@ -2270,6 +2291,12 @@ pub fn record_stream_frame_processing(elapsed: Duration) {
     METRICS
         .stream_frame_processing_seconds
         .observe(elapsed.as_secs_f64());
+}
+
+/// Cumulative number of stream frames whose processing time was recorded
+/// (#3115: lets tests assert every return path of the frame handler records).
+pub fn stream_frame_processing_count() -> u64 {
+    METRICS.stream_frame_processing_seconds.get_sample_count()
 }
 
 /// Records a process instance create (by protocol: "rest" or "stream").

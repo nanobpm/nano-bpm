@@ -1746,6 +1746,15 @@ fn adhoc_inner_sequence_flow_chains_to_the_follow_up_tool() {
         "toolA's outgoing inner flow to toolB must be taken (issue #1154), \
          got {chain_events:?}"
     );
+    // #3241: the inner flow's BPMN id rides on the event.
+    assert!(
+        chain_events.iter().any(|e| matches!(
+            e,
+            Event::SequenceFlowTaken { from, flow_id: Some(id), .. }
+                if from == "toolA" && id == "chain"
+        )),
+        "the taken inner flow must carry its id, got {chain_events:?}"
+    );
 
     // The agent job must NOT re-emit while the chain is still running: the
     // container is a single active path (now at toolB), not drained.
@@ -6136,6 +6145,7 @@ fn adhoc_tool_boundary_legacy_outgoing_flow_still_runs_handler() {
             .expect("retained boundary element");
         assert!(tmo.outgoing.is_empty());
         tmo.outgoing.push(crate::model::SequenceFlow {
+            id: None,
             to: flow.to.clone(),
             condition: flow.condition.clone(),
             is_default: false,

@@ -6234,83 +6234,74 @@ fn problem(title: &str, status: u16, detail: String) -> models::ProblemDetail {
 /// `falcon::job_command_reply` — so the arms cannot drift back to the
 /// fail-open `Commit::wait` (which resolves when the writer vanishes unacked).
 async fn await_job_command_durable(commit: Commit) -> Result<(), models::ProblemDetail> {
-    if commit.wait_durable().await {
-        Ok(())
-    } else {
-        Err(rejection(
-            ProblemKind::Unavailable,
-            crate::falcon::JOB_COMMAND_NOT_DURABLE.to_string(),
-        ))
+    crate::falcon::await_job_ack(commit, crate::falcon::job_ack_timeout())
+        .await
+        .map_err(|detail| rejection(ProblemKind::Unavailable, detail.to_string()))
+}
+
+/// Awaits a detached Raft job-command proposal for at most `limit` (#3270).
+/// The task keeps running past the deadline (it owns completion); the caller
+/// gets the retryable `503`. A panicked proposal task is a retryable `503` too.
+async fn bound_job_proposal<T>(
+    proposal: tokio::task::JoinHandle<Result<T, (u16, String)>>,
+    limit: std::time::Duration,
+) -> Result<T, (u16, String)> {
+    match tokio::time::timeout(limit, proposal).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(join)) => Err((
+            503,
+            format!("job command proposal failed: {join}; retry it."),
+        )),
+        Err(_) => Err((503, crate::falcon::note_job_ack_timeout(limit).to_string())),
     }
+}
+
+/// The post-durability effects of a REST job command (#3270): settlement
+/// accounting and activation / long-poll notifications, given the command's
+/// events. They run on a continuation of the writer's ack, never on the
+/// request future.
+type JobEffects = Box<dyn FnOnce(&[Event]) + Send + 'static>;
+
+/// Attaches `effects` to the writer's ack (#3270): they run exactly once, on a
+/// detached task, when — and only when — the write behind `commit` becomes
+/// durable, however late. Returns the commit the request awaits with its
+/// bounded reply wait, which turns durable only once the effects ran. A reply
+/// that times out (503) cuts short only the client answer, never the effects
+/// of a write that turns durable afterwards.
+fn run_after_durable(commit: Commit, effects: impl FnOnce() + Send + 'static) -> Commit {
+    // The caller's half resolves only AFTER the effects ran, so a 204 reply
+    // always observes them; a 503 timeout merely stops watching.
+    let (done, observed) = tokio::sync::oneshot::channel();
+    nano_server_storage::caller_scope::spawn(async move {
+        if commit.wait_durable().await {
+            effects();
+            let _ = done.send(());
+        }
+    });
+    Commit::from_ack(observed)
+}
+
+/// The tail of a detached Raft job proposal (#3270): awaits the applied
+/// write's durability and runs `on_durable` INSIDE the detached owner, then
+/// yields a settled (`Ready`) receipt. After a caller timeout Tokio drops the
+/// task's output; a Pending `Commit` there would trip the #1855 drop bomb and
+/// strand its effects, so the output must never carry one.
+async fn settle_job_proposal(
+    outcome: JobStreamOutcome,
+    on_durable: Option<JobEffects>,
+) -> JobStreamOutcome {
+    let (events, commit) = outcome?;
+    if !commit.wait_durable().await {
+        return Err((503, crate::falcon::JOB_COMMAND_NOT_DURABLE.to_string()));
+    }
+    if let Some(effects) = on_durable {
+        effects(&events);
+    }
+    Ok((events, Commit::ready()))
 }
 
 #[cfg(test)]
-mod await_job_command_durable_tests {
-    use tokio::sync::oneshot;
-
-    use super::{Commit, await_job_command_durable};
-
-    #[tokio::test]
-    async fn acked_or_ready_write_is_durable() {
-        let (tx, rx) = oneshot::channel();
-        tx.send(()).unwrap();
-        assert!(
-            await_job_command_durable(Commit::from_ack(rx))
-                .await
-                .is_ok()
-        );
-        assert!(await_job_command_durable(Commit::ready()).await.is_ok());
-    }
-
-    /// #3189 defect class: a vanished writer or a write that never reached it
-    /// must yield the retryable 503 body, never a success.
-    #[tokio::test]
-    async fn unacknowledged_write_is_a_503() {
-        let (tx, rx) = oneshot::channel::<()>();
-        drop(tx);
-        for commit in [Commit::from_ack(rx), Commit::failed()] {
-            let problem = await_job_command_durable(commit).await.unwrap_err();
-            assert_eq!(problem.status, 503);
-            assert_eq!(problem.detail, crate::falcon::JOB_COMMAND_NOT_DURABLE);
-        }
-    }
-
-    /// Structural guard: no REST job-command handler (complete / fail /
-    /// throwError, on either the Raft or the direct path) may gate its success
-    /// reply on the fail-open `Commit::wait`.
-    #[test]
-    fn rest_job_command_handlers_never_use_fail_open_wait() {
-        let src = include_str!("main.rs");
-        // The needles are assembled with `concat!` so this test's own source
-        // never contains them verbatim: `find` must hit the real declaration
-        // (indented inside the impl block), not a literal in this array.
-        let names = [
-            concat!("\n    async fn complete_", "job_impl("),
-            concat!("\n    async fn fail_", "job_impl("),
-            concat!("\n    async fn throw_", "job_error_impl("),
-        ];
-        for name in names {
-            assert_eq!(
-                src.matches(name).count(),
-                1,
-                "{name} must be declared exactly once"
-            );
-            let start = src.find(name).unwrap();
-            let rest = &src[start + name.len()..];
-            let end = rest.find("\n    async fn ").unwrap();
-            let body = &rest[..end];
-            let wait = concat!("commit", ".wait()");
-            assert!(
-                !body.contains(wait),
-                "{name} uses the fail-open Commit::wait"
-            );
-            assert!(
-                body.contains("await_job_command_durable(commit)"),
-                "{name} must gate its reply on await_job_command_durable"
-            );
-        }
-    }
-}
+mod await_job_command_durable_tests;
 
 fn rejection(kind: ProblemKind, detail: String) -> models::ProblemDetail {
     problem(kind.title(), kind.status(), detail)
@@ -10338,27 +10329,32 @@ impl ServerImpl {
         );
         if self.raft_replicated() {
             let metadata = self.job_worker_metadata(job_key).await;
+            // Settlement accounting + long-poll wake run once the write is
+            // durable, even after a 503 reply timeout (#3270).
+            let server = self.clone();
+            let on_durable: JobEffects = Box::new(move |events: &[Event]| {
+                if settles_a_job(events) {
+                    server.note_job_completion("rest");
+                    if let Some((job_type, worker)) = metadata {
+                        server
+                            .job_statistics
+                            .record_completed(job_type, worker, now_millis());
+                    }
+                }
+                server.signal_jobs_available();
+            });
             // REST complete is not the stream CompleteJob path: do not record the
             // stream-completion diagnostic (`record_stream_outcome = false`). #1306.
             return Ok(
                 match self
-                    .propose_partition_command(job_key, command, false)
+                    .propose_job_command_bounded(job_key, command, false, None, Some(on_durable))
                     .await
                 {
-                    Ok((events, commit)) => {
+                    Ok((_, commit)) => {
                         // A success reply must imply a journaled event (#3189).
                         if let Err(problem) = await_job_command_durable(commit).await {
                             return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem));
                         }
-                        let metadata = metadata.filter(|_| settles_a_job(&events));
-                        if settles_a_job(&events) {
-                            self.note_job_completion("rest");
-                        }
-                        if let Some((job_type, worker)) = metadata {
-                            self.job_statistics
-                                .record_completed(job_type, worker, now_millis());
-                        }
-                        self.signal_jobs_available();
                         Resp::Status204_TheJobWasCompletedSuccessfully
                     }
                     Err((404, detail)) => Resp::Status404_TheJobWithTheGivenKeyWasNotFound(
@@ -10405,39 +10401,46 @@ impl ServerImpl {
         let completed_meta = engine_meta.unwrap_or((None, None));
         match result {
             Ok((events, commit)) => {
-                // An idempotent settlement replay (#1181) settles nothing: it is
-                // answered 204 but not counted twice.
-                if settles_a_job(&events) {
-                    // Record REST job completion (drain-side; also feeds the drain guard).
-                    self.note_job_completion("rest");
-                    // Job-statistics (epic #903 / #907): a completed job, attributed to
-                    // the worker that held it (captured before the command dropped it).
-                    self.job_statistics.record_completed(
-                        completed_meta
-                            .0
-                            .clone()
-                            .unwrap_or_else(|| job_completed_type_from_events(&events)),
-                        completed_meta.1.clone(),
-                        now_millis(),
-                    );
-                }
                 // REST API: await durability before replying. A `204` must imply
                 // a journaled event (#3189): a write whose writer vanished
                 // unacknowledged is a retryable 503, never a success. (The
                 // stream path, `falcon::job_command_reply`, holds the same rule.)
+                // Completing a job may advance the token into an off-partition
+                // message catch: route the resulting subscription open/correlate.
+                // Routing is gated on durability by its own detached task, set up
+                // BEFORE the bounded reply wait (#3270): a write that turns
+                // durable after the 503 deadline still routes (an idempotent
+                // retry emits no events, so it could not). The completion request
+                // carries no `operationReference` in the synced spec.
+                let (commit, _routing) = self.route_after_durable(&events, commit, None);
+                // Accounting and long-poll wake ride on the writer's ack, so a
+                // write durable only after the 503 deadline still settles (#3270).
+                let server = self.clone();
+                let commit = run_after_durable(commit, move || {
+                    // An idempotent settlement replay (#1181) settles nothing: it
+                    // is answered 204 but not counted twice.
+                    if settles_a_job(&events) {
+                        // Record REST job completion (drain-side; also feeds the drain guard).
+                        server.note_job_completion("rest");
+                        // Job-statistics (epic #903 / #907): a completed job, attributed
+                        // to the worker that held it (captured before the command dropped it).
+                        server.job_statistics.record_completed(
+                            completed_meta
+                                .0
+                                .unwrap_or_else(|| job_completed_type_from_events(&events)),
+                            completed_meta.1,
+                            now_millis(),
+                        );
+                    }
+                    server.observe_job_sojourn(&events, now_millis());
+                    server.record_adhoc_events(&events);
+                    // Completing a job may advance the token onto a following service
+                    // task, creating a new activatable job: wake any long-pollers.
+                    server.signal_jobs_available();
+                });
                 if let Err(problem) = await_job_command_durable(commit).await {
                     return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem));
                 }
-                // Completing a job may advance the token into an off-partition
-                // message catch: route the resulting subscription open/correlate.
-                // The completion request carries no `operationReference` in the
-                // synced spec, so the routed follow-ups are unreferenced too.
-                self.spawn_routing_if_needed(&events, None);
-                self.observe_job_sojourn(&events, now_millis());
-                self.record_adhoc_events(&events);
-                // Completing a job may advance the token onto a following service
-                // task, creating a new activatable job: wake any long-pollers.
-                self.signal_jobs_available();
                 Ok(Resp::Status204_TheJobWasCompletedSuccessfully)
             }
             Err(EngineError::JobNotFound { job_key }) => {
@@ -10584,6 +10587,23 @@ impl ServerImpl {
         }
         if self.raft_replicated() {
             let metadata = self.job_worker_metadata(job_key).await;
+            // Settlement accounting + long-poll wakes run once the write is
+            // durable, even after a 503 reply timeout (#3270).
+            let server = self.clone();
+            let on_durable: JobEffects = Box::new(move |events: &[Event]| {
+                if settles_a_job(events) {
+                    server.note_job_completion("rest");
+                    if let Some((job_type, worker)) = metadata {
+                        server
+                            .job_statistics
+                            .record_failed(job_type, worker, now_millis());
+                    }
+                }
+                server.signal_jobs_available();
+                for delay in backoff_wake_delays_remaining(events, now_millis()) {
+                    server.signal_jobs_available_in(delay);
+                }
+            });
             let command = job_command_with_lease(
                 Command::fail_job_with_variables(
                     job_key,
@@ -10597,24 +10617,14 @@ impl ServerImpl {
             // REST fail is not the stream CompleteJob path (`record_stream_outcome = false`). #1306.
             return Ok(
                 match self
-                    .propose_partition_command(job_key, command, false)
+                    .propose_job_command_bounded(job_key, command, false, None, Some(on_durable))
                     .await
                 {
-                    Ok((events, commit)) => {
+                    Ok((_, commit)) => {
                         // A success reply must imply a journaled event (#3189).
                         if let Err(problem) = await_job_command_durable(commit).await {
                             return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem));
                         }
-                        let metadata = metadata.filter(|_| settles_a_job(&events));
-                        if settles_a_job(&events) {
-                            self.note_job_completion("rest");
-                        }
-                        if let Some((job_type, worker)) = metadata {
-                            self.job_statistics
-                                .record_failed(job_type, worker, now_millis());
-                        }
-                        self.signal_jobs_available();
-                        self.signal_jobs_available_after_backoff(retries, retry_back_off);
                         Resp::Status204_TheJobIsFailed
                     }
                     Err((404, detail)) => Resp::Status404_TheJobWithTheGivenJobKeyIsNotFound(
@@ -10665,31 +10675,36 @@ impl ServerImpl {
         let failed_meta = engine_meta.unwrap_or((None, None));
         match result {
             Ok((events, commit)) => {
-                // An idempotent settlement replay (#1181) settles nothing.
-                let settled = settles_a_job(&events);
-                // Record REST job completion (fail also completes the job lifecycle;
-                // drain-side, so it feeds the drain guard too).
-                if settled {
-                    self.note_job_completion("rest");
-                }
-                // Job-statistics (epic #903 / #907): a failed job, attributed to
-                // the worker that held it (captured before the command dropped it).
-                if let Some(job_type) = failed_meta.0.clone().filter(|_| settled) {
-                    self.job_statistics.record_failed(
-                        job_type,
-                        failed_meta.1.clone(),
-                        now_millis(),
-                    );
-                }
+                // Accounting and long-poll wakes ride on the writer's ack, so a
+                // write durable only after the 503 deadline still settles (#3270).
+                let server = self.clone();
+                let commit = run_after_durable(commit, move || {
+                    // An idempotent settlement replay (#1181) settles nothing.
+                    let settled = settles_a_job(&events);
+                    // Record REST job completion (fail also completes the job
+                    // lifecycle; drain-side, so it feeds the drain guard too).
+                    if settled {
+                        server.note_job_completion("rest");
+                    }
+                    // Job-statistics (epic #903 / #907): a failed job, attributed to
+                    // the worker that held it (captured before the command dropped it).
+                    if let Some(job_type) = failed_meta.0.filter(|_| settled) {
+                        server
+                            .job_statistics
+                            .record_failed(job_type, failed_meta.1, now_millis());
+                    }
+                    // Failing with retries left returns the job to the activatable
+                    // pool, so wake any long-pollers — again once a `retryBackOff`
+                    // has elapsed (#933).
+                    server.signal_jobs_available();
+                    for delay in backoff_wake_delays_remaining(&events, now_millis()) {
+                        server.signal_jobs_available_in(delay);
+                    }
+                });
                 // A success reply must imply a journaled event (#3189).
                 if let Err(problem) = await_job_command_durable(commit).await {
                     return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem));
                 }
-                // Failing with retries left returns the job to the activatable
-                // pool, so wake any long-pollers — again once a `retryBackOff`
-                // has elapsed (#933).
-                self.signal_jobs_available();
-                self.signal_jobs_available_after_backoff(retries, retry_back_off);
                 Ok(Resp::Status204_TheJobIsFailed)
             }
             Err(EngineError::JobNotFound { job_key }) => {
@@ -10789,6 +10804,24 @@ impl ServerImpl {
         let stat_error_message = error_message.clone();
         if self.raft_replicated() {
             let metadata = self.job_worker_metadata(job_key).await;
+            // Settlement accounting + long-poll wake run once the write is
+            // durable, even after a 503 reply timeout (#3270).
+            let server = self.clone();
+            let on_durable: JobEffects = Box::new(move |events: &[Event]| {
+                if settles_a_job(events) {
+                    server.note_job_completion("rest");
+                    if let Some((job_type, worker)) = metadata {
+                        server.job_statistics.record_error(
+                            job_type,
+                            worker,
+                            stat_error_code,
+                            stat_error_message,
+                            now_millis(),
+                        );
+                    }
+                }
+                server.signal_jobs_available();
+            });
             let command = job_command_with_lease(
                 Command::throw_job_error_with(job_key, body_error_code, error_message, variables),
                 lease_token,
@@ -10796,28 +10829,14 @@ impl ServerImpl {
             // REST throw-error is not the stream CompleteJob path (`record_stream_outcome = false`). #1306.
             return Ok(
                 match self
-                    .propose_partition_command(job_key, command, false)
+                    .propose_job_command_bounded(job_key, command, false, None, Some(on_durable))
                     .await
                 {
-                    Ok((events, commit)) => {
+                    Ok((_, commit)) => {
                         // A success reply must imply a journaled event (#3189).
                         if let Err(problem) = await_job_command_durable(commit).await {
                             return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem));
                         }
-                        let metadata = metadata.filter(|_| settles_a_job(&events));
-                        if settles_a_job(&events) {
-                            self.note_job_completion("rest");
-                        }
-                        if let Some((job_type, worker)) = metadata {
-                            self.job_statistics.record_error(
-                                job_type,
-                                worker,
-                                stat_error_code,
-                                stat_error_message,
-                                now_millis(),
-                            );
-                        }
-                        self.signal_jobs_available();
                         Resp::Status204_AnErrorIsThrownForTheJob
                     }
                     Err((404, detail)) => {
@@ -10872,26 +10891,31 @@ impl ServerImpl {
         let error_meta = engine_meta.unwrap_or((None, None));
         match result {
             Ok((events, commit)) => {
+                // Accounting and long-poll wake ride on the writer's ack, so a
+                // write durable only after the 503 deadline still settles (#3270).
+                let server = self.clone();
+                let commit = run_after_durable(commit, move || {
+                    // Job-statistics (epic #903 / #907): a thrown BPMN business
+                    // error, feeding `/v2/jobs/statistics/errors`, attributed to the
+                    // worker that held the job (captured before the command dropped
+                    // it). An idempotent settlement replay (#1181) settles nothing.
+                    if let Some(job_type) = error_meta.0.filter(|_| settles_a_job(&events)) {
+                        server.job_statistics.record_error(
+                            job_type,
+                            error_meta.1,
+                            stat_error_code,
+                            stat_error_message,
+                            now_millis(),
+                        );
+                    }
+                    // A caught error can route the token onto a following service
+                    // task, creating a new activatable job: wake any long-pollers.
+                    server.signal_jobs_available();
+                });
                 // A success reply must imply a journaled event (#3189).
                 if let Err(problem) = await_job_command_durable(commit).await {
                     return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem));
                 }
-                // Job-statistics (epic #903 / #907): a thrown BPMN business error,
-                // feeding `/v2/jobs/statistics/errors`, attributed to the worker
-                // that held the job (captured before the command dropped it). An
-                // idempotent settlement replay (#1181) settles nothing.
-                if let Some(job_type) = error_meta.0.clone().filter(|_| settles_a_job(&events)) {
-                    self.job_statistics.record_error(
-                        job_type,
-                        error_meta.1.clone(),
-                        stat_error_code,
-                        stat_error_message,
-                        now_millis(),
-                    );
-                }
-                // A caught error can route the token onto a following service
-                // task, creating a new activatable job: wake any long-pollers.
-                self.signal_jobs_available();
                 Ok(Resp::Status204_AnErrorIsThrownForTheJob)
             }
             Err(EngineError::JobNotFound { job_key }) => Ok(
@@ -17855,9 +17879,10 @@ impl ServerImpl {
     }
 
     /// `getProcessInstanceSequenceFlows` (#3206): the sequence flows the
-    /// instance took, projected from `SequenceFlowTaken` as `(source, target)`
-    /// pairs and resolved to flow ids from the definition XML
-    /// ([`sequence_flow_ids`]). An unknown instance yields an empty list.
+    /// instance took, projected from `SequenceFlowTaken` by flow id (#3241),
+    /// or for a legacy event without one as a `(source, target)` pair
+    /// resolved from the definition XML ([`sequence_flow_ids`]). An unknown
+    /// instance yields an empty list.
     pub(crate) async fn get_process_instance_sequence_flows_impl(
         &self,
         path_params: &models::GetProcessInstanceSequenceFlowsPathParams,
@@ -17877,7 +17902,8 @@ impl ServerImpl {
                 models::ProcessInstanceSequenceFlowsQueryResult { items: Vec::new() },
             ));
         };
-        let taken = self.store.sequence_flows_taken(key);
+        let taken_ids = self.store.sequence_flow_ids_taken(key);
+        let taken_pairs = self.store.sequence_flows_taken(key);
         let xml = instance
             .process_definition_key
             .parse::<u64>()
@@ -17887,7 +17913,7 @@ impl ServerImpl {
             .unwrap_or_default();
         let root =
             readstore::RootResolver::new(|k| self.store.process_instance(k)).root_of_row(&instance);
-        let items = sequence_flow_ids(&xml, &taken)
+        let items = sequence_flow_ids(&xml, &taken_ids, &taken_pairs)
             .into_iter()
             .map(|flow_id| models::ProcessInstanceSequenceFlowResult {
                 sequence_flow_id: flow_id.clone(),
@@ -18131,15 +18157,48 @@ impl ServerImpl {
         decision_evaluation_key: u64,
         operation_reference: Option<i64>,
     ) -> Result<(), (u16, String)> {
+        self.delete_decision_instance_resolving(decision_evaluation_key, operation_reference, true)
+            .await
+    }
+
+    /// [`Self::delete_decision_instance_core`] with explicit control of the
+    /// by-key miss (#3140). With `fan_out`, a gateway holding no row of the
+    /// evaluation first forwards to the key's partition owner and, when that
+    /// owner answers 404, asks every peer to resolve the exact key from its
+    /// own archive-aware read model — a legacy (pre-#1292)
+    /// archived evaluation key is a root decision-definition key minted on the
+    /// deployment partition, so `read_route` names the wrong node. Every
+    /// forward it sends carries `no_fan_out`, and a receiver of such a frame
+    /// (and every inbound by-key frame, marker or not, since an older peer
+    /// ignores the marker) calls this with `fan_out = false`: it resolves from its own read model
+    /// and answers 404 on a miss, so the fan-out is never recursive.
+    pub(crate) async fn delete_decision_instance_resolving(
+        &self,
+        decision_evaluation_key: u64,
+        operation_reference: Option<i64>,
+        fan_out: bool,
+    ) -> Result<(), (u16, String)> {
         // Resolve the owning process instance from the read model so the deletion
         // event is journaled on the shard that holds the rows. No rows => 404.
         // An indexed lookup (#2478), never a decision-table scan; archive-aware
         // (#2478 review) so an evaluation of a retention-pruned instance is
         // still deletable. An unreadable archive is a 503, never a 404.
-        let rows = self
-            .store
-            .try_decision_instances_by_evaluation_key(decision_evaluation_key)
-            .map_err(|e| (503, format!("terminal archive unreadable: {e}")))?;
+        let read = || {
+            self.store
+                .try_decision_instances_by_evaluation_key(decision_evaluation_key)
+                .map_err(|e| (503, format!("terminal archive unreadable: {e}")))
+        };
+        // #3140 review: a lookup is only complete once every owned partition
+        // is applied through a leader-confirmed position and projected — else
+        // committed but unprojected history reads as a 404 (a miss) or, for a
+        // legacy key shared by several instances, as a partial owner set whose
+        // deletion reports success while another instance's history survives.
+        // So fence before EVERY read, hit or miss; a failed fence is a 503.
+        self.raft_fenced_read_model_projection(
+            self.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT),
+        )
+        .await?;
+        let rows = read()?;
         // #2478 review: legacy (pre-#1292) archived rows of several process
         // instances can share one root-definition-keyed evaluation key, so
         // delete the evaluation under EVERY owning instance, never only the
@@ -18149,25 +18208,89 @@ impl ServerImpl {
         instance_keys.sort_unstable();
         instance_keys.dedup();
         if instance_keys.is_empty() {
+            let not_found = || {
+                (
+                    404,
+                    format!("No decision instance for evaluation key '{decision_evaluation_key}'."),
+                )
+            };
+            if !fan_out {
+                return Err(not_found());
+            }
             // #2478 review: only a partition's static owner projects its rows,
             // so a gateway that does not host the evaluation's partition (the
             // evaluation key is minted on it) has none. Forward the by-key
-            // deletion there, letting the owner resolve the instance from its
-            // own read model, rather than answering a false 404.
-            if let Some(node) = self.read_route(decision_evaluation_key) {
-                return self
+            // deletion there first — the common, modern-key case, one hop.
+            let routed = self.read_route(decision_evaluation_key);
+            let mut deleted = false;
+            // The routed probe's own success, kept apart from `deleted` so a
+            // peer's success never suppresses the routed node's retry.
+            let mut routed_deleted = false;
+            if let Some(node) = routed {
+                match self
                     .forward_decision_instance_deletion(
                         node,
                         None,
                         decision_evaluation_key,
                         operation_reference,
                     )
-                    .await;
+                    .await
+                {
+                    Ok(()) => {
+                        deleted = true;
+                        routed_deleted = true;
+                    }
+                    Err((404, _)) => {}
+                    Err(e) => return Err(e),
+                }
             }
-            return Err((
-                404,
-                format!("No decision instance for evaluation key '{decision_evaluation_key}'."),
-            ));
+            if self.engine.peer_nodes().is_empty() {
+                return if deleted { Ok(()) } else { Err(not_found()) };
+            }
+            // #3140: a legacy archived key routes to the deployment partition,
+            // not the evaluation's owner. Ask EVERY peer (the routed one
+            // included: its read model may have projected the row since the
+            // probe) to resolve the exact key from its own archive-aware read
+            // model. No listing is used: the filtered-batch listing never
+            // selects a root-key alias, which is exactly a legacy key. Each
+            // forward carries `no_fan_out`, so no receiver fans out again.
+            // Discovery continues even after a routed success (#3140 review):
+            // a legacy key can be held by SEVERAL nodes, and one holder's
+            // deletion is scoped to its own owning instances. The routed
+            // node is skipped only when ITS OWN probe deleted — never because
+            // another peer did.
+            for node in self.engine.peer_nodes() {
+                if skip_routed_retry(routed_deleted, Some(node) == routed) {
+                    continue;
+                }
+                match self
+                    .forward_decision_instance_deletion(
+                        node,
+                        None,
+                        decision_evaluation_key,
+                        operation_reference,
+                    )
+                    .await
+                {
+                    Ok(()) => deleted = true,
+                    Err((404, _)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            // A local row may have been projected after the miss; legacy
+            // keys can be held on several nodes, so delete it here too.
+            match Box::pin(self.delete_decision_instance_resolving(
+                decision_evaluation_key,
+                operation_reference,
+                false,
+            ))
+            .await
+            {
+                Ok(()) => deleted = true,
+                Err((404, _)) => {}
+                Err(e) => return Err(e),
+            }
+            return if deleted { Ok(()) } else { Err(not_found()) };
         }
         for instance_key in instance_keys {
             self.delete_decision_instance_of(
@@ -18246,11 +18369,29 @@ impl ServerImpl {
                 ),
             ));
         }
+        // #3140 review: a by-key probe's 404 is trusted only from a peer that
+        // fences its miss; an older peer's unfenced miss could hide history.
+        if instance_key.is_none()
+            && !link.supports(
+                nano_falcon_protocol::cluster_join::FEATURE_FENCED_DECISION_KEY_RESOLUTION,
+            )
+        {
+            return Err((
+                503,
+                format!(
+                    "decision-instance deletion unavailable: node {node} cannot resolve an \
+                     evaluation key behind a read fence yet (rolling upgrade in progress)"
+                ),
+            ));
+        }
         match link
             .delete_decision_instance(
                 decision_evaluation_key.to_string(),
                 instance_key.map(|k| k.to_string()).unwrap_or_default(),
                 operation_reference,
+                // #3140: a forwarded deletion never fans out again on the
+                // receiver; only the gateway that took the REST call does.
+                true,
             )
             .await
         {
@@ -22309,8 +22450,10 @@ impl ServerImpl {
         };
         for holder in holders {
             let res = match holder {
+                // The holder set was enumerated cluster-wide: resolve locally
+                // only, never re-discover (#3140).
                 None => {
-                    self.delete_decision_instance_core(key, operation_reference)
+                    self.delete_decision_instance_resolving(key, operation_reference, false)
                         .await
                 }
                 Some(node) => {
@@ -32570,14 +32713,52 @@ impl ServerImpl {
         record_stream_outcome: bool,
         operation_reference: Option<i64>,
     ) -> Result<Commit, (u16, String)> {
-        self.propose_partition_command_ref(
+        self.propose_job_command_bounded(
             job_key,
             command,
             record_stream_outcome,
             operation_reference,
+            None,
         )
         .await
         .map(|(_, commit)| commit)
+    }
+
+    /// THE Raft job-command propose (#3270): every job-lifecycle command
+    /// (complete / fail / throwError, REST and stream) proposes through here.
+    /// The state-machine apply awaits the journal commit, so a wedged writer
+    /// would otherwise hang the proposal — and the caller — forever. The
+    /// proposal runs on a detached task that owns its eventual completion
+    /// (apply, and any routing the apply drives), and the caller waits at most
+    /// [`crate::falcon::job_ack_timeout`]; past that it gets the same
+    /// retryable `503`, WARN and counter as a direct-path ack timeout. A retry
+    /// after a late apply is answered by the idempotent settlement replay
+    /// (#1181). `on_durable` (REST callers) runs on that detached task once the
+    /// applied write is durable, so a late apply still settles its accounting
+    /// and wakes long-pollers.
+    async fn propose_job_command_bounded(
+        &self,
+        key: Key,
+        command: Command,
+        record_stream_outcome: bool,
+        operation_reference: Option<i64>,
+        on_durable: Option<JobEffects>,
+    ) -> Result<(Arc<Vec<Event>>, Commit), (u16, String)> {
+        let server = self.clone();
+        let proposal = nano_server_storage::caller_scope::spawn(async move {
+            let outcome = server
+                .propose_partition_command_ref(
+                    key,
+                    command,
+                    record_stream_outcome,
+                    operation_reference,
+                )
+                .await;
+            // The effects ride on the detached proposal, so they still run when
+            // the caller's bounded wait gave up first (#3270).
+            settle_job_proposal(outcome, on_durable).await
+        });
+        bound_job_proposal(proposal, crate::falcon::job_ack_timeout()).await
     }
 
     /// `record_stream_outcome` gates the `stream_complete_outcome_total`
@@ -32825,7 +33006,15 @@ impl ServerImpl {
         if self.raft_replicated() {
             // The stream CompleteJob path owns the stream-completion diagnostic
             // (`record_stream_outcome = true`). #1306.
-            return self.propose_partition_command(job_key, command, true).await;
+            return self
+                .propose_job_command_bounded(
+                    job_key,
+                    command,
+                    true,
+                    None,
+                    Some(self.stream_job_effects()),
+                )
+                .await;
         }
         let result = self.apply_job_command_direct(job_key, command).await;
         let result = self.gate_stream_routing(result);
@@ -32833,7 +33022,40 @@ impl ServerImpl {
             self.observe_job_sojourn(events, now_millis());
             self.record_adhoc_events(events);
         }
-        Self::map_job_events(result)
+        self.settle_stream_direct(Self::map_job_events(result))
+    }
+
+    /// THE post-durability effects of a stream job command (#3270): settlement
+    /// accounting (an idempotent replay, #1181, settles nothing and is not
+    /// counted), the long-poll wake and, for a `FailJob` with a `retryBackOff`,
+    /// the backoff wake. The wake is scheduled for the *remaining* time to the
+    /// event's absolute `retry_backoff_until` (fixed at apply time), not a fresh
+    /// full backoff from durability, so a slow journal never pushes the wake past
+    /// the job's eligibility (#3274 review). They ride on the write's durability — the Raft detached
+    /// proposal or the direct commit — never on the reply, so a write that turns
+    /// durable after a 503 timeout still settles; [`crate::falcon`] runs none.
+    fn stream_job_effects(&self) -> JobEffects {
+        let server = self.clone();
+        Box::new(move |events: &[Event]| {
+            if settles_a_job(events) {
+                server.note_job_completion("stream");
+            }
+            server.signal_jobs_available();
+            for delay in backoff_wake_delays_remaining(events, now_millis()) {
+                server.signal_jobs_available_in(delay);
+            }
+        })
+    }
+
+    /// Attaches [`Self::stream_job_effects`] to a direct-path stream outcome's
+    /// commit (#3270).
+    fn settle_stream_direct(&self, outcome: JobStreamOutcome) -> JobStreamOutcome {
+        outcome.map(|(events, commit)| {
+            let effects = self.stream_job_effects();
+            let applied = Arc::clone(&events);
+            let commit = run_after_durable(commit, move || effects(&applied));
+            (events, commit)
+        })
     }
 
     /// Routes the cross-partition follow-ups of a pipelined (group-commit)
@@ -32895,23 +33117,22 @@ impl ServerImpl {
             ),
             lease_token,
         );
-        let outcome = if self.raft_replicated() {
-            self.propose_partition_command(
-                job_key, command,
+        if self.raft_replicated() {
+            self.propose_job_command_bounded(
+                job_key,
+                command,
                 // `stream_complete_outcome_total` is a CompleteJob-only
                 // diagnostic (metrics.rs); a FailJob outcome must not be
                 // recorded as a CompleteJob outcome. #1306.
                 false,
+                None,
+                Some(self.stream_job_effects()),
             )
             .await
         } else {
             let result = self.apply_job_command_direct(job_key, command).await;
-            Self::map_job_events(self.gate_stream_routing(result))
-        };
-        if outcome.is_ok() {
-            self.signal_jobs_available_after_backoff(retries, retry_back_off);
+            self.settle_stream_direct(Self::map_job_events(self.gate_stream_routing(result)))
         }
-        outcome
     }
 
     /// Stream `ThrowError`. Returns the [`Commit`] for off-path pipelining; see
@@ -32926,7 +33147,7 @@ impl ServerImpl {
     ) -> JobStreamOutcome {
         if self.raft_replicated() {
             return self
-                .propose_partition_command(
+                .propose_job_command_bounded(
                     job_key,
                     job_command_with_lease(
                         Command::throw_job_error_with(
@@ -32941,6 +33162,8 @@ impl ServerImpl {
                     // diagnostic (metrics.rs); a ThrowError outcome must not be
                     // recorded as a CompleteJob outcome. #1306.
                     false,
+                    None,
+                    Some(self.stream_job_effects()),
                 )
                 .await;
         }
@@ -32953,7 +33176,7 @@ impl ServerImpl {
                 ),
             )
             .await;
-        Self::map_job_events(self.gate_stream_routing(result))
+        self.settle_stream_direct(Self::map_job_events(self.gate_stream_routing(result)))
     }
 
     /// Activates up to `max_jobs` of `job_type` for `worker` and returns the
@@ -33760,22 +33983,12 @@ impl ServerImpl {
         self.dispatch_wake.notify_one();
     }
 
-    /// Re-signals job availability once a failed job's Camunda 8 v2
-    /// `retryBackOff` (#933) has elapsed. The engine defers re-activation by the
-    /// backoff, but nothing journals a "backoff elapsed" event, so a long-poller
-    /// parked on [`jobs_available`](Self::jobs_available) would otherwise sleep
-    /// past it. A no-op when no backoff applies (no retries left, or a
-    /// non-positive backoff — those were already signalled immediately).
-    pub(crate) fn signal_jobs_available_after_backoff(&self, retries: i32, retry_back_off: i64) {
-        let Some(delay) = backoff_wake_delay(retries, retry_back_off) else {
-            return;
-        };
-        self.signal_jobs_available_in(delay);
-    }
-
-    /// Schedules one job-availability re-signal `delay` from now (the wake half
-    /// of [`signal_jobs_available_after_backoff`](Self::signal_jobs_available_after_backoff),
-    /// split out so boot recovery can re-arm a persisted backoff deadline).
+    /// Schedules one job-availability re-signal `delay` from now. The engine
+    /// defers a failed job's re-activation by its `retryBackOff` (#933), but
+    /// nothing journals a "backoff elapsed" event, so a long-poller parked on
+    /// [`jobs_available`](Self::jobs_available) would otherwise sleep past it;
+    /// callers derive `delay` from the journaled deadline
+    /// ([`backoff_wake_delays_remaining`]), as boot recovery does.
     fn signal_jobs_available_in(&self, delay: Duration) {
         let jobs_available = self.jobs_available.clone();
         let dispatch_wake = self.dispatch_wake.clone();
@@ -36777,13 +36990,61 @@ fn optional_lease_token(token: &Option<types::Nullable<String>>) -> Option<Strin
     }
 }
 
-/// When a failed job's `retryBackOff` (#933) defers its re-activation, the
-/// delay after which job availability must be re-signalled. `None` when the
-/// job is retryable immediately (non-positive backoff) or parks (no retries).
-fn backoff_wake_delay(retries: i32, retry_back_off: i64) -> Option<Duration> {
-    let ms = u64::try_from(retry_back_off).ok().filter(|&ms| ms > 0)?;
-    // A millisecond of slack so the woken poll's clock is past the deadline.
-    (retries > 0).then(|| Duration::from_millis(ms.saturating_add(1)))
+/// The backoff wakes owed by `events` at `now` (ms): for each `JobFailed` that
+/// returned its job with retries left and a `retry_backoff_until` deadline, the
+/// time remaining to that absolute deadline plus a millisecond of slack, so the
+/// woken poll's clock is past the deadline. A deadline already passed — e.g. the write turned
+/// durable after the backoff elapsed — wakes after just the slack.
+fn backoff_wake_delays_remaining(events: &[Event], now: u64) -> Vec<Duration> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::JobFailed {
+                retries,
+                retry_backoff_until: Some(until),
+                ..
+            } if *retries > 0 => Some(Duration::from_millis(
+                until.saturating_sub(now).saturating_add(1),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod backoff_wake_delays_remaining_tests {
+    use super::*;
+
+    fn failed(retries: i32, until: Option<u64>) -> Event {
+        Event::JobFailed {
+            job_key: 1,
+            instance_key: 2,
+            retries,
+            worker: None,
+            error_message: None,
+            retry_backoff_until: until,
+        }
+    }
+
+    /// #3274 review: a 10 s backoff applied at t=0 whose ack turns durable at
+    /// t=5 s must wake at the 10 s deadline (5 s remaining), not at 15 s.
+    #[test]
+    fn delayed_ack_wakes_at_the_absolute_deadline() {
+        let delays = backoff_wake_delays_remaining(&[failed(2, Some(10_000))], 5_000);
+        assert_eq!(delays, vec![Duration::from_millis(5_001)]);
+    }
+
+    #[test]
+    fn deadline_already_passed_wakes_after_slack_only() {
+        let delays = backoff_wake_delays_remaining(&[failed(1, Some(10_000))], 20_000);
+        assert_eq!(delays, vec![Duration::from_millis(1)]);
+    }
+
+    #[test]
+    fn no_wake_without_deadline_or_retries() {
+        let events = [failed(2, None), failed(0, Some(10_000))];
+        assert!(backoff_wake_delays_remaining(&events, 0).is_empty());
+    }
 }
 
 /// Whether `command` is drain-side work (activation or a job settlement) for the
@@ -42624,13 +42885,17 @@ async fn main() {
         // Marker so served documents advertise https to remote clients.
         // Added after the companion cloned `app`: it stays plaintext-only.
         let app = app.layer(axum::Extension(nano_server_net::NativeTlsListener));
+        // Outermost: exposes the connection's verified client certificate
+        // (#2630) to the gate's `client-cert` provider, and its peer address
+        // as the `ConnectInfo<PeerAddr>` every handler reads.
+        let app = nano_server_net::with_tls_peer(app);
         #[allow(
             clippy::expect_used,
             reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
         )]
         axum::serve(
             tls_listener,
-            app.into_make_service_with_connect_info::<PeerAddr>(),
+            app.into_make_service_with_connect_info::<nano_server_net::TlsPeer>(),
         )
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
@@ -44539,37 +44804,43 @@ fn wait_state_statistics<'a>(
         .collect()
 }
 
-/// The ids of the `sequenceFlow`s in `xml` whose `(sourceRef, targetRef)` is
-/// one of `taken`, in document order, each once (#3206). The engine journals a
-/// taken flow as its `(source, target)` element ids, so the flow id is
-/// resolved from the definition here. Unparseable XML yields no ids.
-fn sequence_flow_ids(xml: &str, taken: &[(String, String)]) -> Vec<String> {
+/// The ids of the taken `sequenceFlow`s, each once: those in `xml` recorded by
+/// id in `flow_ids` (#3241) or, for a legacy event that journaled only its
+/// endpoints, whose `(sourceRef, targetRef)` is one of `pairs` (#3206), in
+/// document order; then any recorded id the XML does not hold. Unparseable
+/// XML resolves no pairs.
+fn sequence_flow_ids(xml: &str, flow_ids: &[String], pairs: &[(String, String)]) -> Vec<String> {
     use nanobpmn_engine_core::xml;
-    let Ok(tokens) = xml::tokenize(xml) else {
-        return Vec::new();
-    };
-    let taken: std::collections::HashSet<(&str, &str)> = taken
+    let recorded: std::collections::HashSet<&str> = flow_ids.iter().map(String::as_str).collect();
+    let pairs: std::collections::HashSet<(&str, &str)> = pairs
         .iter()
         .map(|(s, t)| (s.as_str(), t.as_str()))
         .collect();
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut ids: Vec<String> = Vec::new();
-    for token in &tokens {
-        let xml::Token::Start { name, attrs, .. } = token else {
+    for token in xml::tokenize(xml).unwrap_or_default() {
+        let xml::Token::Start { name, attrs, .. } = &token else {
             continue;
         };
         if xml::local_name(name) != "sequenceFlow" {
             continue;
         }
-        let (Some(id), Some(source), Some(target)) = (
-            xml::attr(attrs, "id"),
-            xml::attr(attrs, "sourceRef"),
-            xml::attr(attrs, "targetRef"),
-        ) else {
+        let Some(id) = xml::attr(attrs, "id") else {
             continue;
         };
-        if taken.contains(&(source, target)) && seen.insert(id) {
+        let by_pair = matches!(
+            (xml::attr(attrs, "sourceRef"), xml::attr(attrs, "targetRef")),
+            (Some(source), Some(target)) if pairs.contains(&(source, target))
+        );
+        if (recorded.contains(id) || by_pair) && seen.insert(id.to_string()) {
             ids.push(id.to_string());
+        }
+    }
+    // A recorded id the current XML no longer holds (the instance migrated
+    // away from the definition in force when it took the flow) still counts.
+    for id in flow_ids {
+        if seen.insert(id.clone()) {
+            ids.push(id.clone());
         }
     }
     ids
@@ -45382,5 +45653,28 @@ mod create_placement_tests {
         assert!(!CreatePlacement::Local.pinned_to(Some(2)).may_forward());
         assert!(CreatePlacement::Cluster.pinned_to(None).may_forward());
         assert!(!CreatePlacement::Local.pinned_to(None).may_forward());
+    }
+}
+
+/// #3140 review: during rowless by-key discovery, the routed node is skipped
+/// only when ITS OWN routed probe deleted. A peer's success must never
+/// suppress the routed node's retry: a row projected there after the first
+/// probe would otherwise survive a 204.
+fn skip_routed_retry(routed_probe_deleted: bool, is_routed_node: bool) -> bool {
+    routed_probe_deleted && is_routed_node
+}
+
+#[cfg(test)]
+mod skip_routed_retry_tests {
+    use super::skip_routed_retry;
+
+    #[test]
+    fn routed_node_is_retried_unless_its_own_probe_deleted() {
+        // Routed probe 404'd (a peer may have succeeded): retry it.
+        assert!(!skip_routed_retry(false, true));
+        // Routed probe deleted: skip only the routed node.
+        assert!(skip_routed_retry(true, true));
+        assert!(!skip_routed_retry(true, false));
+        assert!(!skip_routed_retry(false, false));
     }
 }
