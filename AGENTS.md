@@ -495,10 +495,14 @@ fresh mtimes, so Make would skip regenerating them on a branch whose spec differ
 clone fresh do not, and hit these traps:
 
 - **Fresh-clone quick reference.** `make fmt` / `make fmt-check` need no setup
-  (they stub codegen themselves). Anything that *compiles* `server/` (tests,
-  `cargo check`, clippy) or `engine-wasm` tests needs `make generate` first
-  (requires Java and uv; `make bootstrap` runs it plus the `console/dist`
-  stub). `read-model` tests need `--all-features`
+  (they stub codegen themselves). For anything that *compiles* `server/`
+  (tests, `cargo check`, clippy) or `engine-wasm` tests, the normal first step
+  is `make bootstrap`: `make generate` (Java and uv are installed on every
+  worker host and it runs in the agent sandbox) plus a placeholder
+  `console/dist` when the frontend is unbuilt. Do not improvise around it. The
+  fast path for a single non-generated server crate is
+  `scripts/with-codegen-stubs.sh` (see *Checking a server crate in a fresh
+  clone* below). `read-model` tests need `--all-features`
   (`cd read-model && cargo test --all-features`).
 
 - **`scripts/*.test.mjs` needs `cd scripts && npm ci` first.** The scripts
@@ -518,11 +522,6 @@ clone fresh do not, and hit these traps:
   a broken dependency. `make generate` also writes `server/src/stub_impls.rs`;
   never hand-edit it. The delegation source of truth is the `OVERRIDES` table in
   `scripts/gen-stub-server.py`.
-- **Iterating on `nano-server-storage` (or another `server/crates/*` member)
-  without codegen:** its own deps (`engine-core`, `read-model`) don't need the
-  generated crates. Temporarily append an empty `[workspace]` table to its
-  `Cargo.toml`, build/test, then revert that edit and delete the stray
-  `Cargo.lock` before committing.
 - **`--features serde` is `engine-core`-only.** Without it, the golden drift
   guard and the serde-gated tests compile to nothing and silently pass.
   `nano-server-storage` has no `serde` feature (it enables serde on
@@ -533,8 +532,35 @@ clone fresh do not, and hit these traps:
   ``no associated function `get` found for struct `Assets` `` — a missing
   artifact, not a code error. Build the frontend
   (`cd console && npm install && npm run build`) or, when you only need
-  clippy/tests to compile, stub it:
-  `mkdir -p console/dist && echo stub > console/dist/index.html`.
+  check/clippy/test builds to compile, use the documented placeholder: `make
+  bootstrap` writes one when `console/dist/index.html` is missing, and
+  `scripts/with-codegen-stubs.sh` creates one for the duration of its command
+  and removes it afterwards. A binary built against the placeholder serves a
+  placeholder page instead of the console.
+
+### Checking a server crate in a fresh clone
+
+To `cargo check` / `test` / `clippy` one `server/` member without running
+`make generate`, run it through the wrapper (from the repo root):
+
+```bash
+scripts/with-codegen-stubs.sh cargo check --manifest-path server/Cargo.toml -p nano-server-net
+```
+
+It creates the missing parse-only codegen stubs (never clobbering real files)
+and a placeholder `console/dist`, runs the command, then removes exactly what
+it created and restores `server/Cargo.lock` if cargo rewrote it. The command's
+exit code is kept, and `git status` stays clean. Never hand-run
+`fmt-stub-codegen.sh` for a build or add a temporary `[workspace]` table to a
+member crate: both leave a dirty lockfile behind.
+
+The stubs are empty, so crates that depend on generated code cannot
+type-check against them. The wrapper refuses such a `-p` target with an error
+naming `make generate`. The list is derived from `cargo metadata`; print it
+with `scripts/with-codegen-stubs.sh --list-generated-dependents`. Today it is
+the `nanobpm-gateway-rest-server` binary crate (`server/` itself),
+`nanobpmn-search` and `nanobpmn-agent-command`. For those, run
+`make bootstrap` first. CI guard: `scripts/with-codegen-stubs.test.mjs`.
 
 ### Host footguns
 
