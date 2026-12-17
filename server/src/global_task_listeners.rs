@@ -273,7 +273,11 @@ impl ServerImpl {
             self.engine.partition_count() as u64,
         )?;
         let key = nanobpmn_engine_core::compose_key(p, 0);
-        let (events, _commit) = self.apply_partition_command(key, command).await?;
+        // Durable funnel: a non-Raft write whose journal writer vanished
+        // unacknowledged is a 503, never a success that is then fanned out.
+        let (events, _commit) = self
+            .apply_partition_command_durable_ref(key, command, None)
+            .await?;
         let mut applied = None;
         for e in events.iter() {
             match e {

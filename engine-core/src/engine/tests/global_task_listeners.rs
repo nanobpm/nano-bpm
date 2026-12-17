@@ -293,3 +293,69 @@ fn global_listeners_survive_snapshot_restore() {
         engine.global_task_listeners()
     );
 }
+
+/// #3363 review: an initial assignee stripped at creation (an assigning
+/// global existed) must still be assigned when that global is deleted while
+/// the creating chain runs — the empty assigning chain falls back to a direct
+/// `UserTaskAssigned`, never silently dropping the assignee.
+#[test]
+fn initial_assignee_survives_assigning_global_deleted_mid_creating_chain() {
+    let mut engine = Engine::new();
+    let def = ProcessBuilder::new("p")
+        .start_event("s")
+        .user_task_with(
+            "ut",
+            crate::model::UserTaskProps {
+                assignee: Some("alice".to_string()),
+                ..Default::default()
+            },
+        )
+        .end_event("e")
+        .connect("s", "ut")
+        .connect("ut", "e")
+        .build()
+        .unwrap();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    create(
+        &mut engine,
+        global("c", "creator", &[G::Creating], 0, false),
+    );
+    create(
+        &mut engine,
+        global("a", "assigner", &[G::Assigning], 0, false),
+    );
+    let created = engine.apply_command(Command::create_instance("p")).unwrap();
+    let (_, job_type, _) = listener_job(&created).unwrap();
+    assert_eq!(job_type, "creator");
+    engine
+        .apply_command(Command::DeleteGlobalTaskListener {
+            id: "a".into(),
+            distributed: false,
+        })
+        .unwrap();
+    let next = complete_one(&mut engine, "creator");
+    assert!(
+        listener_job(&next).is_none(),
+        "assigning chain should be empty"
+    );
+    assert!(
+        next.iter().any(|e| matches!(
+            e,
+            Event::UserTaskAssigned { assignee: Some(a), .. } if a == "alice"
+        )),
+        "initial assignee lost: {next:?}"
+    );
+}
+
+/// The literal-quoting check must match the job resolver's expression
+/// detection, which ignores leading whitespace (#3363 review).
+#[test]
+fn literal_job_type_with_leading_whitespace_before_eq_is_quoted() {
+    for raw in ["=x", " =x", "\t=x"] {
+        let l = global("g", raw, &[G::Creating], 0, false);
+        let tl = l.to_task_listener(T::Creating);
+        assert!(tl.job_type.starts_with("=\""), "{raw:?} -> {}", tl.job_type);
+    }
+    let l = global("g", "plain", &[G::Creating], 0, false);
+    assert_eq!(l.to_task_listener(T::Creating).job_type, "plain");
+}

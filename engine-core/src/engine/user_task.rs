@@ -399,6 +399,16 @@ impl Engine {
                         &first,
                         None,
                     ));
+                } else {
+                    // The assigning chain emptied while the creating chain ran
+                    // (a global assigning listener was deleted mid-chain): the
+                    // captured initial assignee must not be lost, so assign it
+                    // directly, as creation would have with no listener.
+                    events.push(Event::UserTaskAssigned {
+                        user_task_key,
+                        instance_key,
+                        assignee: Some(initial).filter(|a| !a.is_empty()),
+                    });
                 }
             }
         }

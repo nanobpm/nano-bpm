@@ -143,10 +143,11 @@ impl GlobalTaskListener {
     }
 
     /// The listener as a chain entry. The job type is a literal: it is quoted
-    /// as a FEEL string when it starts with `=` so the job resolver never
+    /// as a FEEL string when it starts with `=` (after leading whitespace,
+    /// matching the job resolver's expression detection) so the job resolver never
     /// evaluates it as an expression.
     pub fn to_task_listener(&self, event: TaskListenerEventType) -> TaskListener {
-        let job_type = if self.job_type.starts_with('=') {
+        let job_type = if self.job_type.trim_start().starts_with('=') {
             let escaped = self.job_type.replace('\\', "\\\\").replace('"', "\\\"");
             format!("=\"{escaped}\"")
         } else {
