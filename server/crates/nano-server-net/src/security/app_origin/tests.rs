@@ -820,3 +820,39 @@ async fn handoff_mints_only_for_console_origin_provenance() {
         assert!(location(&r).contains("/redeem?token="), "{site}");
     }
 }
+
+#[tokio::test]
+async fn console_origin_app_view_pass_through_is_never_cacheable() {
+    use axum::routing::any;
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(1_000)));
+    let apps = Arc::new(AppSessions::new(
+        AppOrigin::parse("https://apps.example.com").unwrap(),
+        console,
+    ));
+    let app = axum::Router::new()
+        .route(
+            "/console/app-view/{name}/{*rest}",
+            any(|| async {
+                (
+                    [(header::CACHE_CONTROL, "public, max-age=3600")],
+                    "app code",
+                )
+            }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            OriginGuard {
+                apps,
+                serves_app_view: true,
+            },
+            origin_guard,
+        ));
+    // A non-browser client passes through on the console origin, but the
+    // app's public Cache-Control is overridden.
+    let cli = Request::get("/console/app-view/acme/app.js")
+        .header(header::HOST, CONSOLE_HOST)
+        .body(Body::empty())
+        .unwrap();
+    let r = send(&app, cli).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
+}

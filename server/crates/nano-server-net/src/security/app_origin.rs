@@ -843,6 +843,12 @@ pub async fn origin_guard(
             super::console_login::query_encode(&target)
         ));
     }
+    // A pass-through app-view response on the console origin must never be
+    // stored by a shared cache: a cached copy could later be served to a
+    // browser on the console origin without this redirect running.
+    if path.starts_with(APP_VIEW_PREFIX) && guard.serves_app_view {
+        return no_store(next.run(req).await);
+    }
     next.run(req).await
 }
 
