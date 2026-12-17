@@ -180,27 +180,32 @@ pub fn remote_agentic_allowed(
 }
 
 /// Whether the gateway admitted this request on a credential it verified: the
-/// principal is a client or user, it came from a verified client certificate
-/// (the `client-cert` provider, #2630, which only a TLS-verified leaf can
-/// produce) or the request carries an `Authorization` header (so
+/// principal is a client or user minted by a credential-verifying provider
+/// (never a cookie-session provider: the console session or an app session,
+/// which do not check `Authorization`), it came from a verified client
+/// certificate (the `client-cert` provider, #2630, which only a TLS-verified
+/// leaf can produce) or the request carries an `Authorization` header (so
 /// [`is_self_authenticating_request`] did not exempt it and the chain checked
-/// it), and no console session cookie (so the principal cannot have come from
-/// the session provider).
+/// it), and no session cookie of either kind (so the principal cannot have
+/// come from a session provider that claimed first).
 pub fn has_gateway_credentials(
     principal: Option<&nano_server_net::security::Principal>,
     headers: &axum::http::HeaderMap,
 ) -> bool {
-    use nano_server_net::security::PrincipalKind;
-    let credentialed_kind =
-        principal.is_some_and(|p| matches!(p.kind, PrincipalKind::Client | PrincipalKind::User));
-    let has_session_cookie = nano_server_net::security::session::cookie_value(
-        headers,
-        nano_server_net::security::session::SESSION_COOKIE,
-    )
-    .is_some();
-    let cert_principal =
-        principal.is_some_and(|p| p.provider == nano_server_net::security::client_cert::NAME);
-    credentialed_kind
+    use nano_server_net::security::{PrincipalKind, app_origin, client_cert, session};
+    /// Providers that authenticate from a cookie, never from `Authorization`.
+    const SESSION_PROVIDERS: [&str; 2] = [session::NAME, app_origin::NAME];
+    /// Cookies whose presence means a session provider may have claimed.
+    const SESSION_COOKIES: [&str; 2] = [session::SESSION_COOKIE, app_origin::APP_COOKIE];
+    let credentialed = principal.is_some_and(|p| {
+        matches!(p.kind, PrincipalKind::Client | PrincipalKind::User)
+            && !SESSION_PROVIDERS.contains(&p.provider.as_str())
+    });
+    let has_session_cookie = SESSION_COOKIES
+        .iter()
+        .any(|c| session::cookie_value(headers, c).is_some());
+    let cert_principal = principal.is_some_and(|p| p.provider == client_cert::NAME);
+    credentialed
         && (cert_principal || headers.contains_key(axum::http::header::AUTHORIZATION))
         && !has_session_cookie
 }
@@ -931,6 +936,29 @@ mod tests {
             .with_method(&get)
             .with_client_cert(&der);
         assert!(!is_self_authenticating_request(&parts));
+    }
+
+    /// Issue #2854 review: an app session (cookie `nano_app`, provider
+    /// `app-session`) never verifies `Authorization`, so it must not qualify
+    /// for the remote `/agentic` header-credential exception, whether it is
+    /// recognised by its cookie or by its provider. The console-session
+    /// provider is excluded the same way.
+    #[test]
+    fn gateway_credentials_exclude_app_sessions() {
+        use nano_server_net::security::app_origin::{APP_COOKIE, NAME as APP_NAME};
+        use nano_server_net::security::session::NAME as SESSION_NAME;
+        use nano_server_net::security::{Principal, PrincipalKind};
+        let mut bearer = axum::http::HeaderMap::new();
+        bearer.insert(header::AUTHORIZATION, "Bearer x".parse().unwrap());
+        let mut with_app_cookie = bearer.clone();
+        with_app_cookie.insert(header::COOKIE, format!("{APP_COOKIE}=a").parse().unwrap());
+        let user = Principal::new("u", PrincipalKind::User, "basic");
+        assert!(has_gateway_credentials(Some(&user), &bearer));
+        assert!(!has_gateway_credentials(Some(&user), &with_app_cookie));
+        for provider in [APP_NAME, SESSION_NAME] {
+            let p = Principal::new("u", PrincipalKind::User, provider);
+            assert!(!has_gateway_credentials(Some(&p), &bearer), "{provider}");
+        }
     }
 
     /// A credentialed agentic upgrade is not exempted from gateway auth: the
