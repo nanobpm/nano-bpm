@@ -24098,17 +24098,6 @@ async fn rest_fail_job_non_positive_retry_backoff_is_immediately_retryable() {
     }
 }
 
-#[test]
-fn backoff_wake_delay_only_for_positive_backoff_with_retries_left() {
-    assert_eq!(backoff_wake_delay(1, 0), None);
-    assert_eq!(backoff_wake_delay(1, -5), None);
-    assert_eq!(backoff_wake_delay(0, 5_000), None);
-    assert_eq!(
-        backoff_wake_delay(2, 5_000),
-        Some(std::time::Duration::from_millis(5_001))
-    );
-}
-
 /// #933 (review) — a restart during a persisted backoff restores the
 /// deadline but drops the process-local wake task. `reschedule_backoff_wakes`
 /// re-arms it from the replayed engine state, so a long-poll parked across

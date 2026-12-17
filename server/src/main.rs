@@ -10456,7 +10456,9 @@ impl ServerImpl {
                     }
                 }
                 server.signal_jobs_available();
-                server.signal_jobs_available_after_backoff(retries, retry_back_off);
+                for delay in backoff_wake_delays_remaining(events, now_millis()) {
+                    server.signal_jobs_available_in(delay);
+                }
             });
             let command = job_command_with_lease(
                 Command::fail_job_with_variables(
@@ -10551,7 +10553,9 @@ impl ServerImpl {
                     // pool, so wake any long-pollers — again once a `retryBackOff`
                     // has elapsed (#933).
                     server.signal_jobs_available();
-                    server.signal_jobs_available_after_backoff(retries, retry_back_off);
+                    for delay in backoff_wake_delays_remaining(&events, now_millis()) {
+                        server.signal_jobs_available_in(delay);
+                    }
                 });
                 // A success reply must imply a journaled event (#3189).
                 if let Err(problem) = await_job_command_durable(commit).await {
@@ -32243,7 +32247,7 @@ impl ServerImpl {
                     command,
                     true,
                     None,
-                    Some(self.stream_job_effects(None)),
+                    Some(self.stream_job_effects()),
                 )
                 .await;
         }
@@ -32253,37 +32257,36 @@ impl ServerImpl {
             self.observe_job_sojourn(events, now_millis());
             self.record_adhoc_events(events);
         }
-        self.settle_stream_direct(Self::map_job_events(result), None)
+        self.settle_stream_direct(Self::map_job_events(result))
     }
 
     /// THE post-durability effects of a stream job command (#3270): settlement
     /// accounting (an idempotent replay, #1181, settles nothing and is not
-    /// counted), the long-poll wake and, for a `FailJob` (`backoff`), the
-    /// backoff wake. They ride on the write's durability — the Raft detached
+    /// counted), the long-poll wake and, for a `FailJob` with a `retryBackOff`,
+    /// the backoff wake. The wake is scheduled for the *remaining* time to the
+    /// event's absolute `retry_backoff_until` (fixed at apply time), not a fresh
+    /// full backoff from durability, so a slow journal never pushes the wake past
+    /// the job's eligibility (#3274 review). They ride on the write's durability — the Raft detached
     /// proposal or the direct commit — never on the reply, so a write that turns
     /// durable after a 503 timeout still settles; [`crate::falcon`] runs none.
-    fn stream_job_effects(&self, backoff: Option<(i32, i64)>) -> JobEffects {
+    fn stream_job_effects(&self) -> JobEffects {
         let server = self.clone();
         Box::new(move |events: &[Event]| {
             if settles_a_job(events) {
                 server.note_job_completion("stream");
             }
             server.signal_jobs_available();
-            if let Some((retries, retry_back_off)) = backoff {
-                server.signal_jobs_available_after_backoff(retries, retry_back_off);
+            for delay in backoff_wake_delays_remaining(events, now_millis()) {
+                server.signal_jobs_available_in(delay);
             }
         })
     }
 
     /// Attaches [`Self::stream_job_effects`] to a direct-path stream outcome's
     /// commit (#3270).
-    fn settle_stream_direct(
-        &self,
-        outcome: JobStreamOutcome,
-        backoff: Option<(i32, i64)>,
-    ) -> JobStreamOutcome {
+    fn settle_stream_direct(&self, outcome: JobStreamOutcome) -> JobStreamOutcome {
         outcome.map(|(events, commit)| {
-            let effects = self.stream_job_effects(backoff);
+            let effects = self.stream_job_effects();
             let applied = Arc::clone(&events);
             let commit = run_after_durable(commit, move || effects(&applied));
             (events, commit)
@@ -32358,15 +32361,12 @@ impl ServerImpl {
                 // recorded as a CompleteJob outcome. #1306.
                 false,
                 None,
-                Some(self.stream_job_effects(Some((retries, retry_back_off)))),
+                Some(self.stream_job_effects()),
             )
             .await
         } else {
             let result = self.apply_job_command_direct(job_key, command).await;
-            self.settle_stream_direct(
-                Self::map_job_events(self.gate_stream_routing(result)),
-                Some((retries, retry_back_off)),
-            )
+            self.settle_stream_direct(Self::map_job_events(self.gate_stream_routing(result)))
         }
     }
 
@@ -32398,7 +32398,7 @@ impl ServerImpl {
                     // recorded as a CompleteJob outcome. #1306.
                     false,
                     None,
-                    Some(self.stream_job_effects(None)),
+                    Some(self.stream_job_effects()),
                 )
                 .await;
         }
@@ -32411,7 +32411,7 @@ impl ServerImpl {
                 ),
             )
             .await;
-        self.settle_stream_direct(Self::map_job_events(self.gate_stream_routing(result)), None)
+        self.settle_stream_direct(Self::map_job_events(self.gate_stream_routing(result)))
     }
 
     /// Activates up to `max_jobs` of `job_type` for `worker` and returns the
@@ -33218,22 +33218,12 @@ impl ServerImpl {
         self.dispatch_wake.notify_one();
     }
 
-    /// Re-signals job availability once a failed job's Camunda 8 v2
-    /// `retryBackOff` (#933) has elapsed. The engine defers re-activation by the
-    /// backoff, but nothing journals a "backoff elapsed" event, so a long-poller
-    /// parked on [`jobs_available`](Self::jobs_available) would otherwise sleep
-    /// past it. A no-op when no backoff applies (no retries left, or a
-    /// non-positive backoff — those were already signalled immediately).
-    pub(crate) fn signal_jobs_available_after_backoff(&self, retries: i32, retry_back_off: i64) {
-        let Some(delay) = backoff_wake_delay(retries, retry_back_off) else {
-            return;
-        };
-        self.signal_jobs_available_in(delay);
-    }
-
-    /// Schedules one job-availability re-signal `delay` from now (the wake half
-    /// of [`signal_jobs_available_after_backoff`](Self::signal_jobs_available_after_backoff),
-    /// split out so boot recovery can re-arm a persisted backoff deadline).
+    /// Schedules one job-availability re-signal `delay` from now. The engine
+    /// defers a failed job's re-activation by its `retryBackOff` (#933), but
+    /// nothing journals a "backoff elapsed" event, so a long-poller parked on
+    /// [`jobs_available`](Self::jobs_available) would otherwise sleep past it;
+    /// callers derive `delay` from the journaled deadline
+    /// ([`backoff_wake_delays_remaining`]), as boot recovery does.
     fn signal_jobs_available_in(&self, delay: Duration) {
         let jobs_available = self.jobs_available.clone();
         let dispatch_wake = self.dispatch_wake.clone();
@@ -35535,13 +35525,61 @@ fn optional_lease_token(token: &Option<types::Nullable<String>>) -> Option<Strin
     }
 }
 
-/// When a failed job's `retryBackOff` (#933) defers its re-activation, the
-/// delay after which job availability must be re-signalled. `None` when the
-/// job is retryable immediately (non-positive backoff) or parks (no retries).
-fn backoff_wake_delay(retries: i32, retry_back_off: i64) -> Option<Duration> {
-    let ms = u64::try_from(retry_back_off).ok().filter(|&ms| ms > 0)?;
-    // A millisecond of slack so the woken poll's clock is past the deadline.
-    (retries > 0).then(|| Duration::from_millis(ms.saturating_add(1)))
+/// The backoff wakes owed by `events` at `now` (ms): for each `JobFailed` that
+/// returned its job with retries left and a `retry_backoff_until` deadline, the
+/// time remaining to that absolute deadline plus a millisecond of slack, so the
+/// woken poll's clock is past the deadline. A deadline already passed — e.g. the write turned
+/// durable after the backoff elapsed — wakes after just the slack.
+fn backoff_wake_delays_remaining(events: &[Event], now: u64) -> Vec<Duration> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::JobFailed {
+                retries,
+                retry_backoff_until: Some(until),
+                ..
+            } if *retries > 0 => Some(Duration::from_millis(
+                until.saturating_sub(now).saturating_add(1),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod backoff_wake_delays_remaining_tests {
+    use super::*;
+
+    fn failed(retries: i32, until: Option<u64>) -> Event {
+        Event::JobFailed {
+            job_key: 1,
+            instance_key: 2,
+            retries,
+            worker: None,
+            error_message: None,
+            retry_backoff_until: until,
+        }
+    }
+
+    /// #3274 review: a 10 s backoff applied at t=0 whose ack turns durable at
+    /// t=5 s must wake at the 10 s deadline (5 s remaining), not at 15 s.
+    #[test]
+    fn delayed_ack_wakes_at_the_absolute_deadline() {
+        let delays = backoff_wake_delays_remaining(&[failed(2, Some(10_000))], 5_000);
+        assert_eq!(delays, vec![Duration::from_millis(5_001)]);
+    }
+
+    #[test]
+    fn deadline_already_passed_wakes_after_slack_only() {
+        let delays = backoff_wake_delays_remaining(&[failed(1, Some(10_000))], 20_000);
+        assert_eq!(delays, vec![Duration::from_millis(1)]);
+    }
+
+    #[test]
+    fn no_wake_without_deadline_or_retries() {
+        let events = [failed(2, None), failed(0, Some(10_000))];
+        assert!(backoff_wake_delays_remaining(&events, 0).is_empty());
+    }
 }
 
 /// Whether `command` is drain-side work (activation or a job settlement) for the
