@@ -6270,7 +6270,7 @@ async fn bound_direct_job_round_trip(
     round_trip: impl std::future::Future<Output = DirectJobOutcome> + Send + 'static,
     limit: std::time::Duration,
 ) -> Result<DirectJobOutcome, &'static str> {
-    let (tx, mut rx) = tokio::sync::oneshot::channel::<DirectJobOutcome>();
+    let (tx, rx) = tokio::sync::oneshot::channel::<DirectJobOutcome>();
     nano_server_storage::caller_scope::spawn(async move {
         if let Err(Ok((_, commit))) = tx.send(round_trip.await) {
             // The caller gave up: nobody observes this write, so settle it
@@ -6278,17 +6278,37 @@ async fn bound_direct_job_round_trip(
             commit.wait().await;
         }
     });
-    match tokio::time::timeout(limit, &mut rx).await {
+    // The guard settles an outcome still queued when this future is dropped
+    // (request cancelled after the owner's send, before the receive): it must
+    // never drop a Pending `Commit` (#1855).
+    let mut rx = DirectOutcomeReceiver(rx);
+    match tokio::time::timeout(limit, &mut rx.0).await {
         Ok(Ok(outcome)) => Ok(outcome),
         Ok(Err(_)) => Err(JOB_COMMAND_ROUND_TRIP_FAILED),
         Err(_) => {
             // Close first so a racing send fails back to the owner (which then
             // settles it); an outcome that landed before the close is used.
-            rx.close();
-            match rx.try_recv() {
+            rx.0.close();
+            match rx.0.try_recv() {
                 Ok(outcome) => Ok(outcome),
                 Err(_) => Err(crate::falcon::note_job_ack_timeout(limit)),
             }
+        }
+    }
+}
+
+/// Receiver half of [`bound_direct_job_round_trip`]'s owner channel that, on
+/// drop, closes the channel (a later send fails back to the owner, which
+/// settles it) and settles any outcome already queued (#3438, #1855).
+struct DirectOutcomeReceiver(tokio::sync::oneshot::Receiver<DirectJobOutcome>);
+
+impl Drop for DirectOutcomeReceiver {
+    fn drop(&mut self) {
+        self.0.close();
+        if let Ok(Ok((_, commit))) = self.0.try_recv() {
+            nano_server_storage::caller_scope::spawn(async move {
+                commit.wait().await;
+            });
         }
     }
 }

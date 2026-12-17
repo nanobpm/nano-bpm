@@ -333,6 +333,43 @@ async fn stalled_direct_round_trip_is_a_bounded_503_and_a_late_apply_settles_onc
     assert_eq!(runs.load(Ordering::SeqCst), 1, "effects run exactly once");
 }
 
+/// #3438: a request cancelled after the owner queued its outcome but before
+/// the caller received it must not drop the queued Pending `Commit` (#1855
+/// drop bomb); the receiver guard settles it and its effects still run.
+#[tokio::test]
+async fn cancel_after_send_settles_the_queued_commit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (ack, acked) = oneshot::channel::<()>();
+    let counted = Arc::clone(&runs);
+    let round_trip = async move {
+        let commit = super::run_after_durable(Commit::from_ack(acked), move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        Ok((Arc::new(Vec::new()), commit))
+    };
+    let mut call = Box::pin(super::bound_direct_job_round_trip(
+        round_trip,
+        std::time::Duration::from_secs(60),
+    ));
+    // Poll once (spawns the owner), then let the owner send without polling.
+    tokio::select! {
+        biased;
+        _ = &mut call => panic!("owner cannot have answered before running"),
+        () = std::future::ready(()) => {}
+    }
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    drop(call); // cancellation with the outcome queued in the channel
+    ack.send(()).unwrap();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "queued commit was settled");
+}
+
 /// A prompt round-trip hands the outcome (and its commit) to the caller.
 #[tokio::test]
 async fn prompt_direct_round_trip_returns_its_outcome() {
