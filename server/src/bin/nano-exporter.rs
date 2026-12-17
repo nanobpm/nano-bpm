@@ -621,6 +621,22 @@ fn batch_digest(lines: &[String]) -> [u8; 32] {
 /// Remembered batches: (digest, instance keys, node archive time if stamped).
 type RecentBatches = std::collections::VecDeque<([u8; 32], Option<Vec<u64>>, Option<u64>)>;
 
+/// Whether `recent` holds a durable, non-superseded copy satisfying a retry
+/// of `digest` stamped `node_at`: a stored copy qualifies only if it is
+/// node-stamped at a time no older than the retry's (an unstamped retry
+/// accepts any copy). Every remembered entry is non-superseded, because an
+/// overlapping write drops it (see [`dedupe_append`]).
+fn holds_retry(recent: &RecentBatches, digest: &[u8; 32], node_at: Option<u64>) -> bool {
+    recent.iter().any(|(d, _, stored)| {
+        d == digest
+            && match (node_at, stored) {
+                (None, _) => true,
+                (Some(at), Some(t)) => *t >= at,
+                (Some(_), None) => false,
+            }
+    })
+}
+
 /// Appends `lines` through `write` unless `recent` already holds a copy at
 /// least as authoritative (a retry). Overlapping remembered snapshots are
 /// invalidated **before** the fallible write: a failed write may still leave
@@ -634,16 +650,7 @@ fn dedupe_append(
     write: impl FnOnce(&[String]) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
     let digest = batch_digest(lines);
-    // A stored copy satisfies a retry only if it is node-stamped at a time
-    // no older than the retry's (an unstamped retry accepts any copy).
-    if recent.iter().any(|(d, _, stored)| {
-        *d == digest
-            && match (node_at, stored) {
-                (None, _) => true,
-                (Some(at), Some(t)) => *t >= at,
-                (Some(_), None) => false,
-            }
-    }) {
+    if holds_retry(recent, &digest, node_at) {
         return Ok(false);
     }
     let keys = batch_instance_keys(lines);
@@ -777,6 +784,23 @@ impl ArchiveDir {
                 durable_content_newest(&self.dir, partition)?,
             );
             slot.writer = Some(w);
+        }
+        // A proven retry of a copy still remembered here (so not superseded:
+        // an overlapping write drops it) is acknowledged
+        // before the supersession check: a split eviction re-sends its
+        // earlier sub-batches with their original (older) stamps after a
+        // later one advanced the watermark, and rejecting them would force a
+        // fresh stamp that supersedes the later sub-batch in turn.
+        // Only an exact stamp match qualifies: identical content at an
+        // older stamp than its stored copy (a node clock rollback) is still
+        // answered as superseded, never acknowledged.
+        if archived_at.is_some() && {
+            let digest = batch_digest(lines);
+            slot.recent
+                .iter()
+                .any(|(d, _, stored)| *d == digest && *stored == archived_at)
+        } {
+            return Ok(());
         }
         if let (Some(at), Some(seen)) = (archived_at, slot.newest)
             && at < seen
@@ -2315,6 +2339,35 @@ mod tests {
         assert_eq!(manifest_times(dir.path()).len(), 2);
         ad.append(3, &a, Some(NODE_MS + 1)).unwrap();
         assert_eq!(manifest_times(dir.path()).len(), 3);
+    }
+
+    /// #2678: an eviction split into sub-batches A (stored at t1) and B
+    /// (stored at t2 > t1, then failing downstream) is re-sent whole with
+    /// both original stamps. A's cached retry is acknowledged without a write
+    /// even though the watermark is now t2: it is a proven, non-superseded
+    /// durable copy, so the retry neither 409s (forcing a fresh stamp that
+    /// would supersede B in turn) nor appends another copy.
+    #[test]
+    fn a_cached_retry_older_than_the_watermark_is_acknowledged_not_superseded() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let a = vec![serde_json::json!({"format": 1, "instanceKey": 1}).to_string()];
+        let b = vec![serde_json::json!({"format": 1, "instanceKey": 2}).to_string()];
+        ad.append(3, &a, Some(NODE_MS)).unwrap();
+        ad.append(3, &b, Some(NODE_MS + 5)).unwrap();
+        for _ in 0..3 {
+            ad.append(3, &a, Some(NODE_MS)).unwrap();
+            ad.append(3, &b, Some(NODE_MS + 5)).unwrap();
+        }
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS, NODE_MS + 5]);
+        // A copy superseded by a newer snapshot of the same instance is no
+        // longer a proven retry: the older stamp is still rejected.
+        let a2 = vec![serde_json::json!({"format": 1, "instanceKey": 1, "v": 2}).to_string()];
+        ad.append(3, &a2, Some(NODE_MS + 6)).unwrap();
+        assert!(matches!(
+            ad.append(3, &a, Some(NODE_MS)),
+            Err(AppendError::Superseded { .. })
+        ));
     }
 
     /// #2678: a terminal instance updated A→B→A across captures stores the
