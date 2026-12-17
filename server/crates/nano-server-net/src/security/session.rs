@@ -343,6 +343,39 @@ pub struct SessionProvider {
     pub allowed_origins: Vec<String>,
 }
 
+/// The `Referer` fallback for a session-cookie request that carries neither
+/// `Origin` nor `Sec-Fetch-Site` (an older browser, or a request type that
+/// omits both): a `Referer` from another origin, e.g. an embedded app UI on
+/// the app origin (#2854), must not ride the console session. A request with
+/// `Origin` or `Sec-Fetch-Site` was already judged by
+/// [`super::basic::browser_origin_permitted`]; one with no `Referer` is
+/// unaffected. An unreadable `Referer` fails closed.
+fn referer_permitted(req: &RequestParts<'_>) -> bool {
+    use axum::http::header;
+    if req.headers.contains_key(header::ORIGIN) || req.headers.contains_key("sec-fetch-site") {
+        return true;
+    }
+    let Some(referer) = req.headers.get(header::REFERER) else {
+        return true;
+    };
+    let Ok(referer) = referer.to_str() else {
+        return false;
+    };
+    let Some((scheme, rest)) = referer.trim().split_once("://") else {
+        return false;
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = req
+        .headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+        .or(req.uri_authority);
+    host.is_some_and(|h| h.trim().eq_ignore_ascii_case(authority))
+}
+
 impl AuthProvider for SessionProvider {
     fn name(&self) -> &str {
         NAME
@@ -351,7 +384,9 @@ impl AuthProvider for SessionProvider {
     fn authenticate(&self, req: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
         let id = cookie_value(req.headers, SESSION_COOKIE)?;
         let principal = self.store.lookup(id)?;
-        if !super::basic::browser_origin_permitted(req, &self.allowed_origins) {
+        if !super::basic::browser_origin_permitted(req, &self.allowed_origins)
+            || !referer_permitted(req)
+        {
             return Some(Err(AuthError::new(
                 NAME,
                 AuthFailureReason::InvalidCredential,
@@ -547,6 +582,27 @@ mod tests {
             "a request from the app origin (no Sec-Fetch-Site) is refused"
         );
         h.remove("origin");
+        // With neither `Origin` nor `Sec-Fetch-Site`, a `Referer` from the
+        // app origin (or any other origin, or an unreadable one) is refused;
+        // a console-origin `Referer` is not.
+        for bad in [
+            "https://apps.nano.example.com/console/app-view/acme/",
+            "https://nano.example.com.evil.test/",
+            "https://nano.example.com:8443/",
+            "null",
+            "ftp://nano.example.com/",
+        ] {
+            h.insert("referer", bad.parse().unwrap());
+            assert!(auth(&h).unwrap().is_err(), "referer {bad} is refused");
+        }
+        for good in [
+            "https://nano.example.com/console/",
+            "https://NANO.example.com?x",
+        ] {
+            h.insert("referer", good.parse().unwrap());
+            assert_eq!(auth(&h).unwrap().unwrap(), alice(), "referer {good}");
+        }
+        h.remove("referer");
         h.remove("host");
         store.remove(&n.id);
         assert!(auth(&h).is_none(), "after logout");

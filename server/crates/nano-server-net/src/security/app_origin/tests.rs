@@ -856,3 +856,74 @@ async fn console_origin_app_view_pass_through_is_never_cacheable() {
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
 }
+
+/// #2854, at the gateway itself (no browser, no CORS): a credentialed console
+/// API request carrying the console session cookie but an embedded-app
+/// provenance (the app origin's `Origin`/`Referer`, or a same-site/cross-site
+/// `Sec-Fetch-Site`) is REJECTED by the gateway before any handler runs; the
+/// same request with console-origin provenance is accepted. CORS only hides
+/// the response from the app; this proves the gateway refuses to act on the
+/// request. The refusal is the gate's standard 401 (the session provider's
+/// provenance rule, shared with Basic: `basic::browser_origin_permitted`), so
+/// a refused request is indistinguishable from an unauthenticated one.
+#[tokio::test]
+async fn gateway_rejects_console_session_requests_with_embedded_app_provenance() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let session_cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let app_url = "https://apps.example.com/console/app-view/acme/index.html";
+    let req = |method: &str, path: &str, extra: &[(&str, &str)]| {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, CONSOLE_HOST)
+            .header(header::COOKIE, &session_cookie);
+        for (k, v) in extra {
+            b = b.header(*k, *v);
+        }
+        b.body(Body::empty()).unwrap()
+    };
+    let embedded: [&[(&str, &str)]; 5] = [
+        &[
+            ("origin", "https://apps.example.com"),
+            ("sec-fetch-site", "same-site"),
+        ],
+        &[("origin", "https://apps.example.com")],
+        &[("referer", app_url)],
+        &[("referer", app_url), ("sec-fetch-site", "same-site")],
+        &[
+            ("origin", "https://apps.example.com"),
+            ("sec-fetch-site", "cross-site"),
+        ],
+    ];
+    for path in ["/v2/topology", "/console/api/x"] {
+        for method in ["GET", "POST"] {
+            for extra in embedded {
+                let r = send(&app, req(method, path, extra)).await;
+                assert_eq!(
+                    r.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "{method} {path} with {extra:?} must be refused by the gateway"
+                );
+                assert!(
+                    !body(r).await.contains("alice"),
+                    "the handler never ran for {method} {path} with {extra:?}"
+                );
+            }
+        }
+        // The same credentialed request from the console origin is accepted.
+        for extra in [
+            &[("sec-fetch-site", "same-origin")][..],
+            &[
+                ("origin", "https://console.example.com"),
+                ("sec-fetch-site", "same-origin"),
+            ][..],
+            &[("referer", "https://console.example.com/console/")][..],
+        ] {
+            let r = send(&app, req("GET", path, extra)).await;
+            assert_eq!(r.status(), StatusCode::OK, "{path} with {extra:?}");
+            assert_eq!(body(r).await, "basic:alice");
+        }
+    }
+}
