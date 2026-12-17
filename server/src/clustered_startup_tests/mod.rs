@@ -2619,14 +2619,14 @@ async fn delete_history_intent_is_gated_on_peer_support_and_recovered() {
 /// #3209: a peer that cannot drain never decodes the drain record, so a
 /// deletion is drain-stamped only while every peer advertises the drain;
 /// otherwise it runs unstamped (legacy: live instances reject it, 409) and
-/// latches no drain requirement. A `deleteHistory` deletion is never
-/// stamped. A recovered drain re-derives the sticky requirement before Raft
+/// latches no drain requirement. A `deleteHistory` deletion is stamped only
+/// once every peer also defers history cleanup (#3407). A recovered drain re-derives the sticky requirement before Raft
 /// start.
 #[tokio::test]
 async fn resource_deletion_drain_is_gated_on_peer_support_and_recovered() {
     use nano_falcon_protocol::cluster_join::{
-        FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_DRAIN as FD,
-        FEATURE_RESOURCE_DELETION_FENCE as FF,
+        FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY as FDH,
+        FEATURE_RESOURCE_DELETION_DRAIN as FD, FEATURE_RESOURCE_DELETION_FENCE as FF,
     };
     let topology = || cluster::Topology {
         node_id: 0,
@@ -2660,8 +2660,9 @@ async fn resource_deletion_drain_is_gated_on_peer_support_and_recovered() {
         Ok(true)
     );
     assert!(server.resource_deletion_copy_drain().await);
-    // A `deleteHistory` deletion never drains (it would leave the history of
-    // instances that end later behind): it is refused while any is live.
+    // A `deleteHistory` deletion drains only once every peer can defer its
+    // history cleanup (#3407); until then it would leave the history of
+    // instances that end later behind, so it is refused while any is live.
     for node in [1, 2] {
         server
             .peers
@@ -2680,6 +2681,44 @@ async fn resource_deletion_drain_is_gated_on_peer_support_and_recovered() {
         server.resource_deletion_cluster_ready(true).await,
         Ok(false)
     );
+    assert!(!server.peers.requires_feature(FDH));
+    for node in [1, 2] {
+        server
+            .peers
+            .seed_link_with_features(
+                node,
+                &[
+                    F,
+                    FF,
+                    FD,
+                    nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+                    FDH,
+                ],
+            )
+            .await;
+    }
+    assert_eq!(server.resource_deletion_cluster_ready(true).await, Ok(true));
+
+    // #3407: a recovered deferred history cleanup re-derives its sticky
+    // requirement before Raft start.
+    let journal = Journal::in_memory_from_events(
+        0,
+        vec![Event::HistoryCleanupDeferral {
+            partition: 0,
+            resource_key: 7,
+            pending: true,
+        }],
+    );
+    assert!(
+        journal
+            .engine()
+            .resource_deletion_deferred_history_ever_used(),
+        "precondition"
+    );
+    let server = build_server_in_memory(vec![journal], topology());
+    assert!(!server.peers.requires_feature(FDH), "precondition");
+    let _transport = server.raft_transport_for_start().await;
+    assert!(server.peers.requires_feature(FDH));
 
     let journal = Journal::in_memory_from_events(
         0,
