@@ -579,12 +579,41 @@ struct SealDiscovery {
     /// The current pass has read the manifest to its end.
     eof: bool,
     line: String,
+    /// The partial line being read (a step can stop mid-line).
+    buf: Vec<u8>,
+    /// The partial line exceeded `MANIFEST_LINE_MAX` and is being skipped.
+    too_long: bool,
     /// When discovery was created; pass 1 offers only sidecars older than it.
     started: std::time::SystemTime,
 }
 
 /// Segment groups one [`SealDiscovery::step`] may examine before yielding.
 const DISCOVERY_STEP_GROUPS: usize = 64;
+
+/// Manifest bytes one [`SealDiscovery::step`] may read before yielding, so a
+/// long single-segment run, a junk-only manifest or an oversized line is
+/// also scanned in bounded, resumable steps.
+const DISCOVERY_STEP_BYTES: usize = 256 << 10;
+
+/// What [`SealDiscovery::next_group`] produced within its byte budget.
+enum GroupRead {
+    Group(PathBuf, Option<u64>),
+    /// The byte budget ran out; call again to resume.
+    Pending,
+    /// The pass is finished.
+    Eof,
+}
+
+/// What [`read_line_step`] produced within its byte budget.
+#[derive(Debug, PartialEq, Eq)]
+enum LineRead {
+    /// A whole line was consumed (it sits in the buffer, or was skipped as too long).
+    Line,
+    /// The byte budget ran out mid-line; the partial line is kept.
+    Pending,
+    /// End of file (any partial final line is reported as `Line` first).
+    Eof,
+}
 
 /// One bounded unit of discovery work.
 #[derive(Debug, PartialEq, Eq)]
@@ -608,6 +637,8 @@ impl SealDiscovery {
             group: None,
             eof: false,
             line: String::new(),
+            buf: Vec::new(),
+            too_long: false,
             started: std::time::SystemTime::now(),
         }
     }
@@ -615,14 +646,21 @@ impl SealDiscovery {
     /// One bounded step: examines at most `DISCOVERY_STEP_GROUPS` groups.
     fn step(&mut self) -> DiscoveryStep {
         let mut budget = DISCOVERY_STEP_GROUPS;
+        let mut bytes = DISCOVERY_STEP_BYTES;
         while self.pass < 2 {
-            while let Some(group) = self.next_group() {
-                if self.wanted(&group.0) {
-                    return DiscoveryStep::Seal(group.0, group.1);
-                }
-                budget = budget.saturating_sub(1);
-                if budget == 0 {
-                    return DiscoveryStep::Yield;
+            loop {
+                match self.next_group(&mut bytes) {
+                    GroupRead::Group(seg, n) => {
+                        if self.wanted(&seg) {
+                            return DiscoveryStep::Seal(seg, n);
+                        }
+                        budget = budget.saturating_sub(1);
+                        if budget == 0 {
+                            return DiscoveryStep::Yield;
+                        }
+                    }
+                    GroupRead::Pending => return DiscoveryStep::Yield,
+                    GroupRead::Eof => break,
                 }
             }
             self.pass = self.pass.saturating_add(1);
@@ -659,34 +697,42 @@ impl SealDiscovery {
     }
 
     /// The next contiguous run of manifest lines for one segment, in the
-    /// current pass.
-    fn next_group(&mut self) -> Option<(PathBuf, Option<u64>)> {
+    /// current pass, reading at most `bytes` more manifest bytes.
+    fn next_group(&mut self, bytes: &mut usize) -> GroupRead {
         if self.eof {
-            return self.group.take();
+            return self.take_group();
         }
         if self.reader.is_none() {
             match File::open(&self.manifest) {
                 Ok(f) => {
                     use std::io::Read as _;
                     self.reader = Some(std::io::BufReader::new(f.take(self.limit)));
+                    self.buf.clear();
+                    self.too_long = false;
                 }
                 Err(_) => {
                     self.eof = true;
-                    return None;
+                    return self.take_group();
                 }
             }
         }
         loop {
-            self.line.clear();
             let read = match self.reader.as_mut() {
-                Some(r) => read_bounded_line(r, &mut self.line),
-                None => Ok(0),
+                Some(r) => read_line_step(r, &mut self.buf, &mut self.too_long, bytes),
+                None => Ok(LineRead::Eof),
             };
-            if !matches!(read, Ok(n) if n > 0) {
-                self.reader = None;
-                self.eof = true;
-                return self.group.take();
+            match read {
+                Ok(LineRead::Line) => {}
+                Ok(LineRead::Pending) => return GroupRead::Pending,
+                Ok(LineRead::Eof) | Err(_) => {
+                    self.reader = None;
+                    self.eof = true;
+                    return self.take_group();
+                }
             }
+            self.line.clear();
+            self.line.push_str(&String::from_utf8_lossy(&self.buf));
+            self.buf.clear();
             let Some((seg, count)) = manifest_entry(&self.dir, &self.line) else {
                 continue;
             };
@@ -698,12 +744,18 @@ impl SealDiscovery {
                     };
                 }
                 _ => {
-                    let done = self.group.replace((seg, count));
-                    if done.is_some() {
-                        return done;
+                    if let Some((seg, n)) = self.group.replace((seg, count)) {
+                        return GroupRead::Group(seg, n);
                     }
                 }
             }
+        }
+    }
+
+    fn take_group(&mut self) -> GroupRead {
+        match self.group.take() {
+            Some((seg, n)) => GroupRead::Group(seg, n),
+            None => GroupRead::Eof,
         }
     }
 }
@@ -713,38 +765,56 @@ impl SealDiscovery {
 /// line cannot grow discovery's memory.
 const MANIFEST_LINE_MAX: usize = 64 << 10;
 
-/// Reads one line into `line` (cleared by the caller), buffering at most
-/// `MANIFEST_LINE_MAX` bytes; an over-long line is consumed and left empty.
-/// Returns the bytes consumed (0 at end of file).
-fn read_bounded_line(r: &mut impl std::io::BufRead, line: &mut String) -> io::Result<usize> {
-    let mut buf = Vec::new();
-    let mut consumed = 0usize;
-    let mut too_long = false;
+/// Resumably reads one line into `buf`, consuming at most `budget` bytes
+/// (decremented). `buf` and `too_long` carry a partial line across calls; a
+/// line over `MANIFEST_LINE_MAX` is consumed but left empty. A final line
+/// without a newline is returned as `Line` before `Eof`.
+fn read_line_step(
+    r: &mut impl std::io::BufRead,
+    buf: &mut Vec<u8>,
+    too_long: &mut bool,
+    budget: &mut usize,
+) -> io::Result<LineRead> {
+    let mut started = !buf.is_empty() || *too_long;
     loop {
+        if *budget == 0 {
+            return Ok(LineRead::Pending);
+        }
         let chunk = r.fill_buf()?;
         if chunk.is_empty() {
-            break;
+            if started {
+                *too_long = false;
+                return Ok(LineRead::Line);
+            }
+            return Ok(LineRead::Eof);
         }
-        let (take, done) = match chunk.iter().position(|b| *b == b'\n') {
+        started = true;
+        let avail = chunk.len().min(*budget);
+        let (take, done) = match chunk
+            .get(..avail)
+            .and_then(|c| c.iter().position(|b| *b == b'\n'))
+        {
             Some(i) => (i.saturating_add(1), true),
-            None => (chunk.len(), false),
+            None => (avail, false),
         };
-        if !too_long {
+        if !*too_long {
             if buf.len().saturating_add(take) > MANIFEST_LINE_MAX {
-                too_long = true;
-                buf = Vec::new();
+                *too_long = true;
+                *buf = Vec::new();
             } else {
                 buf.extend_from_slice(chunk.get(..take).unwrap_or_default());
             }
         }
         r.consume(take);
-        consumed = consumed.saturating_add(take);
+        *budget = budget.saturating_sub(take);
         if done {
-            break;
+            if *too_long {
+                buf.clear();
+            }
+            *too_long = false;
+            return Ok(LineRead::Line);
         }
     }
-    line.push_str(&String::from_utf8_lossy(&buf));
-    Ok(consumed)
 }
 
 /// One manifest line's segment path and record count, or `None` for a line
@@ -2927,6 +2997,67 @@ mod tests {
         // Two passes over 3 * budget groups, each bounded.
         assert!(yields >= 5, "only {yields} yields");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Drains `d`, returning (yields, offers).
+    fn drain_discovery(d: &mut SealDiscovery) -> (usize, Vec<(PathBuf, Option<u64>)>) {
+        let (mut yields, mut offers) = (0, Vec::new());
+        loop {
+            match d.step() {
+                DiscoveryStep::Yield => yields += 1,
+                DiscoveryStep::Done => return (yields, offers),
+                DiscoveryStep::Seal(seg, n) => offers.push((seg, n)),
+            }
+        }
+    }
+
+    /// Byte budget, not just group budget: a manifest with no group boundary
+    /// within a step (junk-only, one long single-segment run, an oversized
+    /// line) still yields, and resumes to the same result.
+    #[test]
+    fn discovery_yields_within_a_group_junk_or_oversized_line() {
+        let tmp = tmp("discovery-bytes");
+        let dir = tmp.as_path();
+        let manifest = dir.join("manifest.ndjson");
+        std::fs::write(dir.join("one"), b"x").unwrap();
+        let entry = b"{\"file\":\"one\",\"instances\":1}\n";
+        let mut body = Vec::new();
+        // Junk-only prefix.
+        while body.len() < DISCOVERY_STEP_BYTES * 2 {
+            body.extend_from_slice(b"not json at all\n");
+        }
+        // An oversized line spanning several steps.
+        body.extend(std::iter::repeat_n(b'a', DISCOVERY_STEP_BYTES * 2));
+        body.push(b'\n');
+        // One long single-segment run.
+        let mut n = 0u64;
+        while body.len() < DISCOVERY_STEP_BYTES * 7 {
+            body.extend_from_slice(entry);
+            n += 1;
+        }
+        std::fs::write(&manifest, &body).unwrap();
+        let mut d = SealDiscovery::new(dir, &manifest);
+        let (yields, offers) = drain_discovery(&mut d);
+        assert!(yields >= 6, "only {yields} yields");
+        assert_eq!(offers, [(dir.join("one"), Some(n))]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_line_step_resumes_across_budgets() {
+        let data = b"abc\ndefgh\nlast";
+        let mut r = std::io::BufReader::with_capacity(2, &data[..]);
+        let (mut buf, mut long) = (Vec::new(), false);
+        let mut lines = Vec::new();
+        loop {
+            let mut budget = 3;
+            match read_line_step(&mut r, &mut buf, &mut long, &mut budget).unwrap() {
+                LineRead::Line => lines.push(String::from_utf8(std::mem::take(&mut buf)).unwrap()),
+                LineRead::Pending => {}
+                LineRead::Eof => break,
+            }
+        }
+        assert_eq!(lines, ["abc\n", "defgh\n", "last"]);
     }
 
     #[test]
