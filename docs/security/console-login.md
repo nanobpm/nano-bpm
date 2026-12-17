@@ -17,6 +17,7 @@ providers = ["loopback", "oidc", "basic"]
 
 [security.console]
 session-ttl-secs = 28800        # upper bound on a session; default 8 h
+# app-origin = "https://apps.nano.example.com"  # serve app UIs from a separate origin
 
 [[security.oidc]]
 name = "corp"
@@ -42,7 +43,8 @@ A successful login creates a server-side session. The browser holds only its ran
 - `POST /console/auth/logout` deletes the session on the server and clears the cookie.
 - Sessions live in memory: a gateway restart signs everyone out.
 - A Falcon WebSocket opened with the session cookie ends when the session is logged out or expires (re-checked on every frame and every 5 s).
-- The app-view proxy never forwards the gateway's own cookies (`__Host-nano_session`, `__Host-nano_login`) to an app; the app's own cookies pass through.
+- The app-view proxy never forwards the gateway's own cookies (`__Host-nano_session`, `__Host-nano_login`, `nano_app`) to an app; the app's own cookies pass through.
+- By default embedded app UIs run on the console origin, where their JavaScript can use this session. Set `app-origin` to serve them from a separate origin instead: see [app-ui-isolation.md](app-ui-isolation.md).
 
 The console reads the user from `GET /v2/authentication/me` (the standalone console, which has no `/v2`, from `GET /console/auth/session`) and shows a "Sign out" button when `canLogout` is true. When a request comes back `401` (the session ended), it returns to the login page and then to where the user was.
 
@@ -56,7 +58,9 @@ The console reads the user from `GET /v2/authentication/me` (the standalone cons
 | `GET /console/auth/oidc/callback` | Exchanges the code (with the PKCE verifier) and verifies the ID token (signature, `iss`, `aud` = client id, `exp`, `nonce`). |
 | `POST /console/auth/logout` | Ends the session. |
 | `GET /console/auth/session` | The session's user (`username`, `canLogout`); `401` without a live session. |
-| `GET /console/auth/config` | What the console needs to know (which login methods exist). |
+| `GET /console/auth/config` | What the console needs to know (which login methods exist, and the `appOrigin`). |
+| `GET /console/auth/app-handoff/<name>` | Console origin, with `app-origin` set: mints a single-use app token and redirects to the app origin ([app-ui-isolation.md](app-ui-isolation.md)). |
+| `GET /console/auth/app-handoff/<name>/redeem` | App origin: redeems the token, sets the app-scoped `nano_app` cookie and lands on the app. |
 
 These routes are exempt from authentication. A browser navigation to a console page without a session is redirected (`303`) to the login page.
 

@@ -1,0 +1,83 @@
+# App UI isolation (separate app origin)
+
+Issue: https://github.com/nanobpm/nano-bpm/issues/2854
+
+The console embeds a running app's own web UI in an iframe, through the
+app-view proxy (`/console/app-view/<name>/…`). By default that proxy is served
+on the **console origin**. The console session cookie (`__Host-nano_session`,
+see [console-login.md](console-login.md)) is then sent with every request the
+app's JavaScript makes, so app code can call `/v2` and `/console/api` as the
+signed-in user. Stripping cookies at the proxy does not help: the browser
+attaches them before the request reaches it.
+
+Installed apps are trusted by default (operators install them). To remove that
+trust, serve app UIs from a **separate app origin**.
+
+## How it works
+
+Set `[security.console] app-origin`. The gateway then:
+
+- **Serves the app origin as an app-only host.** Requests whose `Host` is the
+  app origin reach only the app-view proxy (`/console/app-view/…`) and the
+  handoff (`/console/auth/app-handoff/…`). `/v2`, `/console/api`, the console
+  SPA and the login pages return `404` there, and the gateway's own cookies are
+  dropped from those requests. The console session cookie is host-only
+  (`__Host-`, no `Domain`), so the browser never sends it to the app origin
+  anyway, and no session can be created there.
+- **Hands the user over with a short-lived, app-scoped credential.** The
+  console's iframe starts at `GET /console/auth/app-handoff/<name>` on the
+  console origin. With a live console session, the gateway mints a random,
+  single-use token valid for 60 seconds and bound to that app, and redirects
+  the frame to `https://<app-origin>/console/auth/app-handoff/<name>/redeem`.
+  Redeeming it sets the `nano_app` cookie (`HttpOnly; Secure; SameSite=Lax;
+  Path=/console/app-view/<name>/`, host-only) and lands on the app.
+- **Accepts that cookie only for that app.** The `app-session` provider admits
+  the `nano_app` cookie only on the app origin and only under
+  `/console/app-view/<name>/` for the app it was minted for. Everywhere else,
+  including `/v2` on either origin and other apps' paths, it is not a
+  credential (`401`). It is valid only while the console session it came from
+  is live: signing out of the console revokes it, and a proxied app WebSocket
+  ends with the session. The proxy never forwards `nano_app` to the app.
+- **Moves browsers off the console origin.** A browser request (one with a
+  `Sec-Fetch-*` header or the console session cookie) to
+  `/console/app-view/…` on the console origin is redirected (`GET`, `303`) into
+  the handoff, or refused (`421`, other methods). Existing links and bookmarks
+  keep working. Non-browser API clients of an app (no `Sec-Fetch-*` header, no
+  session cookie, authenticated with a bearer token or Basic) keep using the
+  console origin unchanged.
+
+The console reads the app origin from `GET /console/auth/config` (`appOrigin`)
+and uses it as the iframe's postMessage origin (theme and navigation bridge).
+An app's runtime must post to its parent with that origin (or `"*"`), not with
+its own `location.origin`.
+
+When `app-origin` is not set, nothing changes: app UIs stay on the console
+origin with `allow-same-origin`, and the gateway logs a startup warning that app
+UI isolation is off. Isolation needs a console login (`basic`, or an `oidc`
+issuer with `console-login`); without one there is no console session to
+isolate, the setting is ignored and the gateway logs a warning.
+
+## Operator setup
+
+1. **DNS.** Point a second name at the gateway, for example
+   `apps.nano.example.com` next to `nano.example.com`. Use a subdomain of the
+   console's site: the app cookie is `SameSite=Lax`, so the app origin must be
+   same-site with the console for the framed requests to carry it.
+2. **TLS.** Serve the app name over HTTPS with a certificate that covers it (a
+   SAN or wildcard certificate, or a second certificate on your reverse proxy).
+   `http` is accepted only for loopback (`http://127.0.0.1:<port>`), for local
+   testing.
+3. **Reverse proxy.** Route the app name to the same gateway and **preserve the
+   `Host` header**: the gateway tells the two origins apart by `Host`.
+4. **Config.**
+
+   ```toml
+   [security.console]
+   app-origin = "https://apps.nano.example.com"
+   ```
+
+   The value must be an origin only: scheme, host and optional port; no path,
+   query, fragment or credentials. The gateway refuses to start otherwise.
+5. Restart the gateway, then open an app in the console. The frame's URL is on
+   the app origin, and `GET https://apps.nano.example.com/v2/topology` returns
+   `404`.

@@ -19,6 +19,8 @@ export interface LoginConfig {
   oidc: string | null;
   loginPath: string;
   logoutPath: string;
+  /** The separate origin embedded app UIs are served from (#2854), if any. */
+  appOrigin?: string | null;
 }
 
 /** The subset of Camunda's `CamundaUserResult` the console shows. */

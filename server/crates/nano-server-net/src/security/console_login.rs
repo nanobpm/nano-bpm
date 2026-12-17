@@ -10,7 +10,8 @@
 //! | `GET  /console/auth/oidc/start` | starts the authorization-code flow with PKCE (S256), `state` and `nonce` |
 //! | `GET  /console/auth/oidc/callback` | exchanges the code, verifies the ID token and starts a session |
 //! | `POST /console/auth/logout` | ends the session and clears the cookie |
-//! | `GET  /console/auth/config` | what the console needs to know: which sign-in methods exist |
+//! | `GET  /console/auth/config` | what the console needs to know: which sign-in methods exist, and the app origin |
+//! | `GET  /console/auth/app-handoff/{name}[/redeem]` | with `app-origin` set: the app UI handoff ([`super::app_origin`], #2854) |
 //!
 //! Sessions are server-side ([`super::session`]); an OIDC session ends at the
 //! ID token's `exp`. [`login_redirect`] turns a signed-out browser's `401` on
@@ -59,13 +60,23 @@ pub const DEFAULT_RETURN: &str = "/console/";
 pub const SESSION_PATH: &str = "/console/auth/session";
 
 /// The cookies the gateway owns: never forwarded to a proxied app (#2706).
-pub const GATEWAY_COOKIES: [&str; 2] = [super::session::SESSION_COOKIE, LOGIN_BINDING_COOKIE];
+pub const GATEWAY_COOKIES: [&str; 3] = [
+    super::session::SESSION_COOKIE,
+    LOGIN_BINDING_COOKIE,
+    super::app_origin::APP_COOKIE,
+];
 
 /// The request's `Cookie` headers merged into one value with the gateway's own
 /// cookies ([`GATEWAY_COOKIES`]) removed, for a proxy to forward to an app: the
 /// session id is a replayable credential and must not reach an app backend.
 /// App-owned cookies pass through unchanged. `None` when nothing is left.
 pub fn app_cookie_header(headers: &axum::http::HeaderMap) -> Option<String> {
+    cookie_header_without(headers, &GATEWAY_COOKIES)
+}
+
+/// The request's `Cookie` headers merged into one value without the cookies
+/// named in `drop`; `None` when nothing is left.
+pub fn cookie_header_without(headers: &axum::http::HeaderMap, drop: &[&str]) -> Option<String> {
     let kept: Vec<&str> = headers
         .get_all(header::COOKIE)
         .iter()
@@ -75,7 +86,7 @@ pub fn app_cookie_header(headers: &axum::http::HeaderMap) -> Option<String> {
         .filter(|pair| !pair.is_empty())
         .filter(|pair| {
             let name = pair.split_once('=').map_or(*pair, |(k, _)| k).trim();
-            !GATEWAY_COOKIES.contains(&name)
+            !drop.contains(&name)
         })
         .collect();
     (!kept.is_empty()).then(|| kept.join("; "))
@@ -158,6 +169,8 @@ pub struct ConsoleLogin {
     allowed_origins: Vec<String>,
     pending: Mutex<HashMap<String, Pending>>,
     permits: Arc<tokio::sync::Semaphore>,
+    /// App UI isolation (#2854), when `app-origin` is configured.
+    apps: Option<Arc<super::app_origin::AppSessions>>,
 }
 
 impl ConsoleLogin {
@@ -210,6 +223,12 @@ impl ConsoleLogin {
             _ => None,
         };
         if basic.is_none() && oidc.is_none() {
+            if cfg.console.app_origin.is_some() {
+                tracing::warn!(
+                    "security.console.app-origin is set but console login is not configured; \
+                     there is no console session to isolate, so app UIs stay on the console origin"
+                );
+            }
             return Ok(None);
         }
         let ttl = cfg
@@ -217,13 +236,37 @@ impl ConsoleLogin {
             .session_ttl_secs
             .map_or(DEFAULT_SESSION_TTL, Duration::from_secs);
         let n = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+        let sessions = Arc::new(SessionStore::new(ttl));
+        let apps = match &cfg.console.app_origin {
+            Some(raw) => {
+                let origin = super::app_origin::AppOrigin::parse(raw)?;
+                tracing::info!(
+                    app_origin = origin.origin(),
+                    "app UI isolation on: embedded app UIs are served from a separate origin"
+                );
+                Some(Arc::new(super::app_origin::AppSessions::new(
+                    origin,
+                    Arc::clone(&sessions),
+                )))
+            }
+            None => {
+                tracing::warn!(
+                    "app UI isolation is off: embedded app UIs run on the console origin, where \
+                     app JavaScript can call /v2 with the signed-in user's session; set \
+                     `security.console.app-origin` to serve them from a separate origin \
+                     (docs/security/app-ui-isolation.md)"
+                );
+                None
+            }
+        };
         Ok(Some(Arc::new(Self {
-            sessions: Arc::new(SessionStore::new(ttl)),
+            sessions,
             basic,
             oidc,
             allowed_origins: allowed_origins.to_vec(),
             pending: Mutex::new(HashMap::new()),
             permits: Arc::new(tokio::sync::Semaphore::new(n.max(1))),
+            apps,
         })))
     }
 
@@ -240,6 +283,21 @@ impl ConsoleLogin {
         }
     }
 
+    /// The chain provider admitting app sessions on the app origin (#2854),
+    /// when app UI isolation is configured.
+    pub fn app_provider(&self) -> Option<super::app_origin::AppSessionProvider> {
+        self.apps
+            .as_ref()
+            .map(|a| super::app_origin::AppSessionProvider {
+                sessions: Arc::clone(a),
+            })
+    }
+
+    /// The app UI isolation state (#2854), when configured.
+    pub fn app_sessions(&self) -> Option<Arc<super::app_origin::AppSessions>> {
+        self.apps.clone()
+    }
+
     /// The name of the OIDC login issuer, if any.
     pub fn oidc_name(&self) -> Option<&str> {
         self.oidc.as_ref().map(|o| o.name.as_str())
@@ -254,14 +312,19 @@ impl ConsoleLogin {
 /// The console-login routes.
 pub fn router(login: Arc<ConsoleLogin>) -> axum::Router {
     use axum::routing::{get, post};
-    axum::Router::new()
+    let apps = login.apps.clone();
+    let router = axum::Router::new()
         .route(LOGIN_PATH, get(login_page).post(login_form))
         .route("/console/auth/oidc/start", get(oidc_start))
         .route(CALLBACK_PATH, get(oidc_callback))
         .route("/console/auth/logout", post(logout))
         .route("/console/auth/config", get(config))
         .route(SESSION_PATH, get(current_session))
-        .with_state(login)
+        .with_state(login);
+    match apps {
+        Some(a) => router.merge(super::app_origin::router(a)),
+        None => router,
+    }
 }
 
 /// A safe post-login target: a console SPA page under `/console`. Never the
@@ -643,6 +706,7 @@ async fn config(State(login): State<Arc<ConsoleLogin>>) -> Response {
         "oidc": login.oidc_name(),
         "loginPath": LOGIN_PATH,
         "logoutPath": "/console/auth/logout",
+        "appOrigin": login.apps.as_ref().map(|a| a.origin().origin().to_string()),
     }))
     .into_response();
     resp.headers_mut()
@@ -1063,8 +1127,20 @@ pub async fn login_redirect(
     // Capture the session once, before the gate authenticates: a long-lived
     // connection reads this handle instead of re-discovering its session
     // after admission (see `SessionHandle`).
-    let handle = cookie_value(req.headers(), SESSION_COOKIE)
-        .and_then(|id| super::session::SessionHandle::capture(login.sessions.clone(), id));
+    // On the app origin (#2854) the session is the one behind the app cookie.
+    let session_id = cookie_value(req.headers(), SESSION_COOKIE)
+        .map(str::to_string)
+        .or_else(|| {
+            login.apps.as_ref().and_then(|a| {
+                a.console_session_of(
+                    req.headers(),
+                    req.uri().path(),
+                    req.uri().authority().map(|x| x.as_str()),
+                )
+            })
+        });
+    let handle = session_id
+        .and_then(|id| super::session::SessionHandle::capture(login.sessions.clone(), &id));
     let in_session = handle.is_some();
     if let Some(h) = handle {
         req.extensions_mut().insert(h);
@@ -1125,7 +1201,16 @@ pub fn apply_login_redirect<S>(router: axum::Router<S>, login: Arc<ConsoleLogin>
 where
     S: Clone + Send + Sync + 'static,
 {
-    router.layer(axum::middleware::from_fn_with_state(login, login_redirect))
+    let apps = login.apps.clone();
+    let router = router.layer(axum::middleware::from_fn_with_state(login, login_redirect));
+    // Outermost (#2854): the app origin serves only the app-view proxy.
+    match apps {
+        Some(a) => router.layer(axum::middleware::from_fn_with_state(
+            a,
+            super::app_origin::origin_guard,
+        )),
+        None => router,
+    }
 }
 
 #[cfg(test)]

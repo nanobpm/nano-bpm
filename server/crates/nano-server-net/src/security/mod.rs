@@ -27,6 +27,7 @@
 //! config loader call those constructors unchanged; a feature is switched on by
 //! filling in its module's constructor, nowhere else.
 
+pub mod app_origin;
 pub mod authorizer;
 pub mod authorizer_kernel;
 pub mod authz;

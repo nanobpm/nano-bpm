@@ -173,6 +173,11 @@ pub struct ConsoleSection {
     /// token's `exp`, or after this, whichever is first.
     #[serde(default)]
     pub session_ttl_secs: Option<u64>,
+    /// A separate origin (`https://apps.example.com`) that embedded app UIs
+    /// are served from (#2854), so app JavaScript never runs with the
+    /// console session. Unset: app UIs share the console origin.
+    #[serde(default)]
+    pub app_origin: Option<String>,
 }
 
 /// `[security.oidc.console-login]` (#2706): marks its issuer as the
@@ -585,6 +590,9 @@ impl FileConfig {
             return Err(ConfigError::Invalid(
                 "`security.console.session-ttl-secs` must be greater than zero".into(),
             ));
+        }
+        if let Some(o) = &self.security.console.app_origin {
+            super::app_origin::AppOrigin::parse(o)?;
         }
         for g in &self.security.authorizations.grants {
             if g.owner_type == OwnerType::Principal {

@@ -1,0 +1,462 @@
+use axum::body::Body;
+use axum::http::Request;
+use tower::ServiceExt as _;
+
+use super::*;
+use crate::security::basic::{BasicProvider, UsersFile};
+use crate::security::chain::ProviderChain;
+use crate::security::config::SecurityConfig;
+use crate::security::console_login::{self, ConsoleLogin};
+use crate::security::gate::{ChainGate, apply_gate};
+use crate::security::loopback::ExemptPaths;
+use crate::security::{PrincipalKind, session};
+
+const APP_HOST: &str = "apps.example.com";
+const CONSOLE_HOST: &str = "console.example.com";
+
+fn alice() -> Principal {
+    Principal::new("alice", PrincipalKind::User, "basic").with_namespace("basic")
+}
+
+fn login(app_origin: Option<&str>) -> Arc<ConsoleLogin> {
+    let hash = crate::security::basic::hash_secret("pw-pw-pw-pw").unwrap();
+    let users = format!("[[user]]\nusername = \"alice\"\nhash = \"{hash}\"\n");
+    let store = Arc::new(UsersFile::parse(users.as_bytes()).unwrap());
+    let basic = Arc::new(BasicProvider::new(store).unwrap());
+    let mut cfg = SecurityConfig::default();
+    cfg.console.app_origin = app_origin.map(str::to_string);
+    ConsoleLogin::from_config(&cfg, Some(basic), None, &[])
+        .unwrap()
+        .unwrap()
+}
+
+/// The gateway's shape: login routes, the gate (auth paths exempt, then the
+/// app-session and console-session providers), the login redirect and the
+/// origin guard. `/v2/topology` and `/console/api/x` stand in for the gateway
+/// APIs; the app-view routes stand in for the proxy and echo the principal.
+fn gateway(login: &Arc<ConsoleLogin>) -> axum::Router {
+    use axum::routing::{any, get};
+    async fn who(p: Option<axum::Extension<Principal>>) -> Response {
+        match p {
+            Some(axum::Extension(p)) => p.qualified_id().into_response(),
+            None => StatusCode::NO_CONTENT.into_response(),
+        }
+    }
+    async fn ws_session(h: Option<axum::Extension<session::SessionHandle>>) -> Response {
+        match h {
+            Some(_) => "handle".into_response(),
+            None => "none".into_response(),
+        }
+    }
+    let mut providers: Vec<Arc<dyn AuthProvider>> = vec![Arc::new(ExemptPaths {
+        exempt: Box::new(|req: &RequestParts<'_>| console_login::is_auth_path(req.path)),
+    })];
+    if let Some(p) = login.app_provider() {
+        providers.push(Arc::new(p));
+    }
+    providers.push(Arc::new(login.provider()));
+    let app = axum::Router::new()
+        .route("/v2/topology", get(who))
+        .route("/console/api/x", get(who))
+        .route("/console/", get(who))
+        .route("/console/app-view/{name}/handle", get(ws_session))
+        .route("/console/app-view/{name}/{*rest}", any(who))
+        .merge(console_login::router(Arc::clone(login)));
+    let app = apply_gate(
+        app,
+        Arc::new(ChainGate {
+            chain: ProviderChain::new(providers),
+        }),
+    );
+    console_login::apply_login_redirect(app, Arc::clone(login))
+}
+
+fn get(host: &str, path: &str, cookie: Option<&str>) -> Request<Body> {
+    let mut b = Request::get(path)
+        .header(header::HOST, host)
+        .header("sec-fetch-site", "same-origin");
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    b.body(Body::empty()).unwrap()
+}
+
+async fn send(app: &axum::Router, req: Request<Body>) -> Response {
+    app.clone().oneshot(req).await.unwrap()
+}
+
+fn location(r: &Response) -> String {
+    r.headers()[header::LOCATION].to_str().unwrap().to_string()
+}
+
+async fn body(r: Response) -> String {
+    let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+    String::from_utf8_lossy(&b).into_owned()
+}
+
+/// Walks the console-origin handoff for `name` and returns the app cookie.
+async fn hand_off(app: &axum::Router, session_cookie: &str, name: &str) -> String {
+    let start = format!("{HANDOFF_PREFIX}{name}?next=%2Fconsole%2Fapp-view%2F{name}%2Fx%3Fq%3D1");
+    let r = send(app, get(CONSOLE_HOST, &start, Some(session_cookie))).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    let to = location(&r);
+    let prefix = format!("https://{APP_HOST}{HANDOFF_PREFIX}{name}/redeem?token=");
+    assert!(to.starts_with(&prefix), "{to}");
+    let path = to.strip_prefix(&format!("https://{APP_HOST}")).unwrap();
+    let r = send(app, get(APP_HOST, path, None)).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert_eq!(location(&r), format!("/console/app-view/{name}/x?q=1"));
+    let set = r.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let path_attr = format!("Path=/console/app-view/{name}/");
+    for attr in ["HttpOnly", "Secure", "SameSite=Lax", path_attr.as_str()] {
+        assert!(set.contains(attr), "{set}");
+    }
+    assert!(!set.contains("Domain"), "host-only: {set}");
+    set.split(';').next().unwrap().to_string()
+}
+
+/// The #2854 acceptance test: with isolation configured, an embedded app (its
+/// JavaScript runs on the app origin and holds only what the browser sends
+/// there) cannot reach the gateway APIs with the user's console session.
+#[tokio::test]
+async fn an_embedded_app_cannot_reach_gateway_apis_with_the_console_session() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let session_cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+
+    // Baseline: the console session reaches /v2 on the console origin.
+    let r = send(
+        &app,
+        get(CONSOLE_HOST, "/v2/topology", Some(&session_cookie)),
+    )
+    .await;
+    assert_eq!(body(r).await, "basic:alice");
+
+    // The console origin no longer serves app UIs to a browser: it redirects
+    // into the handoff.
+    let r = send(
+        &app,
+        get(
+            CONSOLE_HOST,
+            "/console/app-view/acme/x?q=1",
+            Some(&session_cookie),
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        location(&r),
+        "/console/auth/app-handoff/acme?next=/console/app-view/acme/x%3Fq%3D1"
+    );
+    let post = Request::post("/console/app-view/acme/x")
+        .header(header::HOST, CONSOLE_HOST)
+        .header(header::COOKIE, &session_cookie)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        send(&app, post).await.status(),
+        StatusCode::MISDIRECTED_REQUEST
+    );
+    // A non-browser client (no Sec-Fetch-*, no session cookie) passes through
+    // to the gate unchanged (here: no credential, so 401 — not a redirect).
+    let cli = Request::get("/console/app-view/acme/api/x")
+        .header(header::HOST, CONSOLE_HOST)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, cli).await.status(), StatusCode::UNAUTHORIZED);
+
+    let app_cookie = hand_off(&app, &session_cookie, "acme").await;
+
+    // The app reaches its own proxy path on the app origin, as the user.
+    let r = send(
+        &app,
+        get(APP_HOST, "/console/app-view/acme/x", Some(&app_cookie)),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body(r).await, "basic:alice");
+    // A session-bound long-lived connection gets the console session handle,
+    // so logout ends it.
+    let r = send(
+        &app,
+        get(APP_HOST, "/console/app-view/acme/handle", Some(&app_cookie)),
+    )
+    .await;
+    assert_eq!(body(r).await, "handle");
+
+    // Gateway APIs are not served on the app origin at all — whatever the
+    // app sends, including a stolen console session cookie.
+    for path in [
+        "/v2/topology",
+        "/console/api/x",
+        "/console/",
+        "/console/auth/session",
+        "/console/auth/login",
+    ] {
+        for cookie in [app_cookie.as_str(), session_cookie.as_str()] {
+            let r = send(&app, get(APP_HOST, path, Some(cookie))).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path} {cookie}");
+        }
+    }
+    // The console session cookie is not honoured on the app origin even on
+    // the proxy path.
+    let r = send(
+        &app,
+        get(APP_HOST, "/console/app-view/acme/x", Some(&session_cookie)),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // The app cookie is rejected by /v2 on the console origin…
+    let r = send(&app, get(CONSOLE_HOST, "/v2/topology", Some(&app_cookie))).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    // …and by every other app's proxy path.
+    let r = send(
+        &app,
+        get(APP_HOST, "/console/app-view/other/x", Some(&app_cookie)),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // Logout revokes the app session with the console session.
+    login.sessions().remove(&n.id);
+    let r = send(
+        &app,
+        get(APP_HOST, "/console/app-view/acme/x", Some(&app_cookie)),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn without_app_origin_app_views_stay_on_the_console_origin() {
+    let login = login(None);
+    assert!(login.app_provider().is_none());
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let r = send(
+        &app,
+        get(CONSOLE_HOST, "/console/app-view/acme/x", Some(&cookie)),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK, "unchanged behaviour");
+    assert_eq!(body(r).await, "basic:alice");
+    let r = send(
+        &app,
+        get(
+            CONSOLE_HOST,
+            "/console/auth/app-handoff/acme",
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND, "no handoff route");
+    let r = send(&app, get(CONSOLE_HOST, "/console/auth/config", None)).await;
+    assert!(body(r).await.contains("\"appOrigin\":null"));
+}
+
+#[tokio::test]
+async fn config_reports_the_app_origin() {
+    let app = gateway(&login(Some("https://Apps.Example.com:443/")));
+    let r = send(&app, get(CONSOLE_HOST, "/console/auth/config", None)).await;
+    assert!(
+        body(r)
+            .await
+            .contains("\"appOrigin\":\"https://apps.example.com\""),
+        "default port dropped, lowercased"
+    );
+}
+
+#[tokio::test]
+async fn handoff_needs_a_live_session_and_the_right_origin() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    // Signed out: to the login page, nothing minted.
+    let r = send(
+        &app,
+        get(CONSOLE_HOST, "/console/auth/app-handoff/acme", None),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert!(location(&r).starts_with(console_login::LOGIN_PATH));
+    let forged = format!("{}=forged", session::SESSION_COOKIE);
+    let r = send(
+        &app,
+        get(
+            CONSOLE_HOST,
+            "/console/auth/app-handoff/acme",
+            Some(&forged),
+        ),
+    )
+    .await;
+    assert!(location(&r).starts_with(console_login::LOGIN_PATH));
+    // Bad app names are refused.
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let r = send(
+        &app,
+        get(
+            CONSOLE_HOST,
+            "/console/auth/app-handoff/a%3Bb",
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    // Redeem only on the app origin; mint only on the console origin.
+    let r = send(
+        &app,
+        get(
+            CONSOLE_HOST,
+            "/console/auth/app-handoff/acme/redeem?token=x",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = send(
+        &app,
+        get(APP_HOST, "/console/auth/app-handoff/acme", Some(&cookie)),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    // Unknown token.
+    let r = send(
+        &app,
+        get(
+            APP_HOST,
+            "/console/auth/app-handoff/acme/redeem?token=x",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn handoff_tokens_are_single_use_app_bound_and_expire() {
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(1_000)));
+    let n = console.create_at(alice(), None, 1_000).unwrap();
+    let apps = AppSessions::new(
+        AppOrigin::parse("https://apps.example.com").unwrap(),
+        Arc::clone(&console),
+    );
+    assert!(
+        apps.mint_at("forged", "acme", 1_000).is_none(),
+        "needs a live session"
+    );
+
+    let t = apps.mint_at(&n.id, "acme", 1_000).unwrap();
+    let id = apps.redeem_at(&t, "acme", 1_001).unwrap();
+    assert!(apps.redeem_at(&t, "acme", 1_001).is_none(), "single use");
+    assert_eq!(apps.lookup_at(&id, "acme", 1_002).unwrap().0, alice());
+    assert!(apps.lookup_at(&id, "other", 1_002).is_none(), "app-bound");
+
+    let t = apps.mint_at(&n.id, "acme", 1_000).unwrap();
+    assert!(
+        apps.redeem_at(&t, "other", 1_001).is_none(),
+        "for another app"
+    );
+    assert!(
+        apps.redeem_at(&t, "acme", 1_001).is_none(),
+        "consumed on mismatch"
+    );
+
+    let t = apps.mint_at(&n.id, "acme", 1_000).unwrap();
+    assert!(
+        apps.redeem_at(&t, "acme", 1_000 + HANDOFF_TTL_SECS)
+            .is_none(),
+        "expired"
+    );
+
+    let t = apps.mint_at(&n.id, "acme", 1_000).unwrap();
+    console.remove(&n.id);
+    assert!(apps.redeem_at(&t, "acme", 1_001).is_none(), "session ended");
+    assert!(
+        apps.lookup_at(&id, "acme", 1_002).is_none(),
+        "logout revokes"
+    );
+}
+
+#[test]
+fn app_origin_parsing() {
+    let o = AppOrigin::parse("https://apps.example.com").unwrap();
+    assert_eq!(o.origin(), "https://apps.example.com");
+    let o = AppOrigin::parse("http://127.0.0.1:9000").unwrap();
+    assert_eq!(o.origin(), "http://127.0.0.1:9000");
+    for bad in [
+        "http://apps.example.com",
+        "https://apps.example.com/x",
+        "https://apps.example.com/?q",
+        "https://u:p@apps.example.com",
+        "apps.example.com",
+        "ftp://apps.example.com",
+    ] {
+        assert!(AppOrigin::parse(bad).is_err(), "{bad}");
+    }
+    let o = AppOrigin::parse("https://apps.example.com").unwrap();
+    let mut h = HeaderMap::new();
+    h.insert(header::HOST, "APPS.example.com:443".parse().unwrap());
+    assert!(o.matches(&h, None));
+    assert!(o.matches(&HeaderMap::new(), Some("apps.example.com")));
+    h.insert(header::HOST, "apps.example.com.evil".parse().unwrap());
+    assert!(!o.matches(&h, None));
+}
+
+#[test]
+fn landing_paths_stay_inside_the_app() {
+    assert_eq!(sanitize_next("acme", None), "/console/app-view/acme/");
+    for ok in [
+        "/console/app-view/acme/",
+        "/console/app-view/acme/x/y?q=1#h",
+    ] {
+        assert_eq!(sanitize_next("acme", Some(ok)), ok);
+    }
+    for bad in [
+        "/console/app-view/other/",
+        "/console/app-view/acme/../other/",
+        "/console/app-view/acme/%2e%2e/other/",
+        "/console/app-view/acme//evil",
+        "https://evil.example/console/app-view/acme/",
+        "/v2/topology",
+        "/console/app-view/acme/\nx",
+    ] {
+        assert_eq!(
+            sanitize_next("acme", Some(bad)),
+            "/console/app-view/acme/",
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn app_names_and_paths() {
+    for ok in ["acme", "Work-force_1.2"] {
+        assert!(valid_app_name(ok), "{ok}");
+    }
+    for bad in ["", ".", "..", "a/b", "a;b", "a b", "a%2f"] {
+        assert!(!valid_app_name(bad), "{bad}");
+    }
+    assert_eq!(app_of_path("/console/app-view/acme/x"), Some("acme"));
+    assert_eq!(app_of_path("/console/app-view/acme/"), Some("acme"));
+    assert_eq!(app_of_path("/console/app-view/acme"), None);
+    assert_eq!(app_of_path("/console/app-viewer/acme/"), None);
+}
+
+#[test]
+fn proxied_apps_never_see_the_app_cookie() {
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::COOKIE,
+        format!("{APP_COOKIE}=secret; theirs=1").parse().unwrap(),
+    );
+    assert_eq!(
+        console_login::app_cookie_header(&h).as_deref(),
+        Some("theirs=1")
+    );
+}

@@ -97,6 +97,9 @@ pub fn build_chain(
     )?;
     if let Some(login) = &console_login {
         out.insert(0, Arc::new(login.provider()));
+        if let Some(p) = login.app_provider() {
+            out.insert(0, Arc::new(p));
+        }
     }
     Ok(BuiltChain {
         providers: out,
