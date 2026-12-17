@@ -679,11 +679,20 @@ fn partition0_leader(c: &Cluster) -> Option<usize> {
     seen
 }
 
-/// Makes partition 0's leader a member running [`Bin::New`] while an old
-/// member stays in the cluster: when an old member leads it, that member is
-/// crashed until the upgraded peers elect one of their own, then restarted on
-/// the old binary (it rejoins as a follower of the stable new leader).
+/// Makes partition 0's leader a member running [`Bin::New`] while the single
+/// remaining old member stays in the cluster: when it leads, it is crashed so
+/// the (all-upgraded) survivors elect one of their own, then restarted on the
+/// old binary (it rejoins as a follower of the stable new leader). Callers must
+/// have exactly one old member left, or the re-election could pick another
+/// old member.
 fn ensure_partition0_led_by_new(c: &mut Cluster) {
+    let old_members = (0..NODES)
+        .filter(|&j| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::Old))
+        .count();
+    assert_eq!(
+        old_members, 1,
+        "ensure_partition0_led_by_new needs exactly one old member to guarantee an upgraded leader"
+    );
     let runs_new =
         |c: &Cluster, j: usize| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::New);
     let mut leader = None;
@@ -2310,9 +2319,14 @@ fn adhoc_script_tools_survive_a_real_rolling_upgrade() {
         wait_ready(&c, id);
         keys.extend(create_instances(&c, id, 2));
         assert_visible_everywhere(&mut c, &keys);
-        let old_left =
-            (0..NODES).any(|j| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::Old));
-        if old_left {
+        let old_left = (0..NODES)
+            .filter(|&j| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::Old))
+            .count();
+        // Probe once exactly one old member remains: crashing that sole old
+        // member (if it leads partition 0) leaves only upgraded voters, so the
+        // re-election is guaranteed to land on an upgraded member. With two
+        // old members left, crashing the old leader can elect the other one.
+        if old_left == 1 {
             // The capability fence runs where partition 0 accepts writes: a
             // deployment through an upgraded member is forwarded to the
             // partition-0 leader, and an old leader would parse (and journal)
