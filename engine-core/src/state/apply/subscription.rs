@@ -72,27 +72,24 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             kind,
             start_message_key,
         } => {
-            state.message_subscriptions.insert(
-                *subscription_key,
-                MessageSubscription {
-                    key: *subscription_key,
-                    instance_key: *instance_key,
-                    element_instance_key: *element_instance_key,
-                    element_id: element_id.clone(),
-                    message_name: message_name.clone(),
-                    correlation_key: correlation_key.clone(),
-                    state: MessageSubscriptionState::Open,
-                    kind: kind.clone(),
-                    correlated_message_keys: Default::default(),
-                    start_message_key: *start_message_key,
-                    awaiting_ack: None,
-                    rescan_from: None,
-                    resume_pending: false,
-                    resume_generation: 0,
-                    deferred: false,
-                    last_answered_delivery: 0,
-                },
-            );
+            state.put_message_subscription(MessageSubscription {
+                key: *subscription_key,
+                instance_key: *instance_key,
+                element_instance_key: *element_instance_key,
+                element_id: element_id.clone(),
+                message_name: message_name.clone(),
+                correlation_key: correlation_key.clone(),
+                state: MessageSubscriptionState::Open,
+                kind: kind.clone(),
+                correlated_message_keys: Default::default(),
+                start_message_key: *start_message_key,
+                awaiting_ack: None,
+                rescan_from: None,
+                resume_pending: false,
+                resume_generation: 0,
+                deferred: false,
+                last_answered_delivery: 0,
+            });
         }
 
         // The instance partition's pending view of a subscription whose canonical
@@ -109,27 +106,24 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             start_message_key,
             ..
         } => {
-            state.message_subscriptions.insert(
-                *subscription_key,
-                MessageSubscription {
-                    key: *subscription_key,
-                    instance_key: *instance_key,
-                    element_instance_key: *element_instance_key,
-                    element_id: element_id.clone(),
-                    message_name: message_name.clone(),
-                    correlation_key: correlation_key.clone(),
-                    state: MessageSubscriptionState::Opening,
-                    kind: kind.clone(),
-                    correlated_message_keys: Default::default(),
-                    start_message_key: *start_message_key,
-                    awaiting_ack: None,
-                    rescan_from: None,
-                    resume_pending: false,
-                    resume_generation: 0,
-                    deferred: false,
-                    last_answered_delivery: 0,
-                },
-            );
+            state.put_message_subscription(MessageSubscription {
+                key: *subscription_key,
+                instance_key: *instance_key,
+                element_instance_key: *element_instance_key,
+                element_id: element_id.clone(),
+                message_name: message_name.clone(),
+                correlation_key: correlation_key.clone(),
+                state: MessageSubscriptionState::Opening,
+                kind: kind.clone(),
+                correlated_message_keys: Default::default(),
+                start_message_key: *start_message_key,
+                awaiting_ack: None,
+                rescan_from: None,
+                resume_pending: false,
+                resume_generation: 0,
+                deferred: false,
+                last_answered_delivery: 0,
+            });
         }
 
         Event::MessageCorrelated {
@@ -168,18 +162,15 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             signal_name,
             kind,
         } => {
-            state.signal_subscriptions.insert(
-                *subscription_key,
-                SignalSubscription {
-                    key: *subscription_key,
-                    instance_key: *instance_key,
-                    element_instance_key: *element_instance_key,
-                    element_id: element_id.clone(),
-                    signal_name: signal_name.clone(),
-                    state: MessageSubscriptionState::Open,
-                    kind: kind.clone(),
-                },
-            );
+            state.put_signal_subscription(SignalSubscription {
+                key: *subscription_key,
+                instance_key: *instance_key,
+                element_instance_key: *element_instance_key,
+                element_id: element_id.clone(),
+                signal_name: signal_name.clone(),
+                state: MessageSubscriptionState::Open,
+                kind: kind.clone(),
+            });
         }
 
         // A broadcast signal correlated to an open subscription. Settles it
@@ -214,19 +205,16 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             referenced_vars,
             kind,
         } => {
-            state.conditional_subscriptions.insert(
-                *subscription_key,
-                ConditionalSubscription {
-                    key: *subscription_key,
-                    instance_key: *instance_key,
-                    element_instance_key: *element_instance_key,
-                    element_id: element_id.clone(),
-                    condition: condition.clone(),
-                    referenced_vars: referenced_vars.clone(),
-                    state: MessageSubscriptionState::Open,
-                    kind: kind.clone(),
-                },
-            );
+            state.put_conditional_subscription(ConditionalSubscription {
+                key: *subscription_key,
+                instance_key: *instance_key,
+                element_instance_key: *element_instance_key,
+                element_id: element_id.clone(),
+                condition: condition.clone(),
+                referenced_vars: referenced_vars.clone(),
+                state: MessageSubscriptionState::Open,
+                kind: kind.clone(),
+            });
         }
 
         // A conditional subscription's condition became true. Settles it (unless

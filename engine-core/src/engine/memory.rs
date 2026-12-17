@@ -118,6 +118,8 @@ impl Engine {
         snapshot.state.rebuild_message_expiry_indexes();
         // And the armed-timer due index (#3215).
         snapshot.state.rebuild_armed_timer_index();
+        // And the element-instance resource index (#3349).
+        snapshot.state.rebuild_element_resource_index();
         Self {
             state: snapshot.state,
             spill_index: Default::default(),
@@ -1331,6 +1333,14 @@ impl Engine {
         let conditional_subscriptions = drain_owned(&mut self.state.conditional_subscriptions, key);
         let user_tasks = drain_owned(&mut self.state.user_tasks, key);
         let incidents = drain_owned(&mut self.state.incidents, key);
+        self.state
+            .forget_element_resources(crate::state::element_index::RemovedResources {
+                jobs: &jobs,
+                timers: &timers,
+                message_subscriptions: &message_subscriptions,
+                signal_subscriptions: &signal_subscriptions,
+                conditional_subscriptions: &conditional_subscriptions,
+            });
 
         if self.state.instances.contains_key(&key) {
             self.forget_stranded(key);
@@ -1418,6 +1428,10 @@ impl Engine {
         // removing key by key (#2840: per-key B-tree removal was ~half of the
         // actor-side capture at a 300k backlog).
         let instances = std::mem::take(&mut state.instances);
+        // The element-resource index (#3349) is serde-skipped: drop it in one
+        // operation instead of a B-tree deletion per lifted record, and rebuild
+        // it below from only what stays in the control half.
+        state.element_resources = Default::default();
         let keys: Vec<Key> = instances.keys().copied().collect();
         // Group every owned-entity map by owning instance in ONE pass each, so
         // decomposition is linear in (instances + entities) — a per-instance
@@ -1472,6 +1486,7 @@ impl Engine {
                 incidents,
             });
         }
+        state.rebuild_element_resource_index();
         (state, out)
     }
 }

@@ -28,7 +28,7 @@ pub(super) fn apply_timer(state: &mut State, event: &Event) {
                 state.deindex_timer(&old);
             }
             state.index_timer(&timer);
-            state.timers.insert(*timer_key, timer);
+            state.put_timer(timer);
         }
 
         Event::TimerTriggered { timer_key, .. } => {
