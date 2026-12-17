@@ -10,6 +10,34 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { Window } from "happy-dom";
 
+// Never pass DOM nodes to assert.equal/notEqual: on failure node:assert
+// util.inspect()s both, which walks the whole document and React fiber tree
+// (observed: >26 GB, OOM-killed host). Compare by identity, describe cheaply.
+function describeNode(n: unknown): string {
+  if (n === null || n === undefined) return String(n);
+  const e = n as {
+    tagName?: string;
+    id?: string;
+    getAttribute?: (a: string) => string | null;
+  };
+  const label = e.getAttribute?.("aria-label");
+  return `<${(e.tagName ?? "?").toLowerCase()}${e.id ? `#${e.id}` : ""}${label ? ` aria-label="${label}"` : ""}>`;
+}
+function assertFocused(expected: unknown, message?: string): void {
+  const actual = document.activeElement;
+  assert.ok(
+    actual === expected,
+    `${message ?? "focus"}: expected ${describeNode(expected)}, got ${describeNode(actual)}`,
+  );
+}
+function assertNotFocused(unexpected: unknown, message?: string): void {
+  const actual = document.activeElement;
+  assert.ok(
+    actual !== unexpected,
+    `${message ?? "focus"}: expected focus to leave ${describeNode(unexpected)}`,
+  );
+}
+
 const win = new Window({ url: "http://localhost/" });
 const g = globalThis as Record<string, unknown>;
 for (const k of [
@@ -136,15 +164,11 @@ test("closing a dialog returns keyboard focus to the control that opened it", as
   const opener = document.getElementById("opener") as unknown as HTMLElement;
   opener.focus();
   await act(async () => opener.click());
-  assert.notEqual(
-    document.activeElement,
-    opener,
-    "focus moves into the dialog",
-  );
+  assertNotFocused(opener, "focus moves into the dialog");
   await act(async () =>
     byText(m.el as unknown as Element, "button", "Close").click(),
   );
-  assert.equal(document.activeElement, opener);
+  assertFocused(opener);
   await m.unmount();
 });
 
@@ -189,8 +213,7 @@ test("closing a dialog whose opener unmounted focuses the opener's mounted twin"
   await act(async () =>
     byText(m.el as unknown as Element, "button", "Close").click(),
   );
-  assert.equal(
-    document.activeElement,
+  assertFocused(
     document.getElementById("narrow"),
     "focus lands on the mounted equivalent control, not <body>",
   );
@@ -442,7 +465,7 @@ test("focus restoration survives names with line breaks", async () => {
   await act(async () =>
     byText(m.el as unknown as Element, "button", "Close").click(),
   );
-  assert.equal(document.activeElement, document.getElementById("narrow"));
+  assertFocused(document.getElementById("narrow"));
   await m.unmount();
 });
 
@@ -498,7 +521,7 @@ test("with no mounted twin, focus falls back to the view's stable control", asyn
   await act(async () =>
     byText(m.el as unknown as Element, "button", "Close").click(),
   );
-  assert.equal(document.activeElement, document.getElementById("back"));
+  assertFocused(document.getElementById("back"));
   await m.unmount();
 });
 
@@ -667,19 +690,13 @@ test("after a successful delete, focus lands on the version selector", async () 
     version,
     { key: "4243", version: 3, name: "Order" },
   ]);
-  assert.equal(
-    document.activeElement,
-    root.querySelector('select[aria-label="Version"]'),
-  );
+  assertFocused(root.querySelector('select[aria-label="Version"]'));
   await m.unmount();
 });
 
 test("after deleting a process's last version, focus lands on the process selector", async () => {
   const { m, root } = await deleteThroughControls([version]);
-  assert.equal(
-    document.activeElement,
-    root.querySelector('select[aria-label="Process"]'),
-  );
+  assertFocused(root.querySelector('select[aria-label="Process"]'));
   await m.unmount();
 });
 
@@ -688,10 +705,7 @@ test("after a delete across a breakpoint switch, focus lands on the mounted sele
     [version, { key: "4243", version: 3, name: "Order" }],
     { switchBreakpoint: true },
   );
-  assert.equal(
-    document.activeElement,
-    root.querySelector('select[aria-label="Version"]'),
-  );
+  assertFocused(root.querySelector('select[aria-label="Version"]'));
   await m.unmount();
 });
 
@@ -699,9 +713,6 @@ test("after deleting a last version across a breakpoint switch, focus lands on t
   const { m, root } = await deleteThroughControls([version], {
     switchBreakpoint: true,
   });
-  assert.equal(
-    document.activeElement,
-    root.querySelector('select[aria-label="Process"]'),
-  );
+  assertFocused(root.querySelector('select[aria-label="Process"]'));
   await m.unmount();
 });
