@@ -409,7 +409,21 @@ pub const FEATURE_IDENTITY: &str = "identity-v1";
 /// advertises this, an entry or install carrying the policy never ships to a
 /// peer that does not, and such an entry carries a cluster version a
 /// previous release refuses on log reload (roll forward only).
-pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v1";
+///
+/// `-v2` (#2828): this binary also ENFORCES the policy per command. v0.21–
+/// v0.23 decode the policy but run no per-command check, so enabling
+/// enforcement while one of them is a peer would let it apply an
+/// unauthorized command its upgraded peers refuse, diverging their journals.
+/// Every gate keyed on this constant (the policy command's readiness, the
+/// outbound entry/install gate, peer admission once the policy is latched)
+/// therefore excludes them. The previous token is still advertised
+/// ([`FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE`]) so an older leader that
+/// requires it keeps admitting this binary during a rolling upgrade.
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v2";
+
+/// The pre-#2828 enforcement-policy token (decode only, no per-command
+/// checks): advertised for older peers' gates, never required by this build.
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE: &str = "authz-enforcement-policy-v1";
 
 /// Identity revisions (#2803): this binary decodes and folds partition 0's
 /// identity revision on `Event::IdentityChanged`, `Command::Identity`'s
@@ -485,6 +499,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_START_ADMISSION_SHED,
     FEATURE_IDENTITY,
     FEATURE_CALLER_ATTRIBUTION,
+    FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY,
     FEATURE_IDENTITY_REVISION,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
@@ -756,6 +771,25 @@ mod tests {
                 "{cap} is not advertised"
             );
         }
+    }
+
+    /// #2828 review: enforcing the policy is a distinct capability from
+    /// decoding it. Released binaries advertise only the `-v1` token and run
+    /// no per-command check, so the token every enforcement gate requires
+    /// must differ from it; this binary still advertises `-v1` so an older
+    /// leader that requires it admits this one during a rolling upgrade.
+    #[test]
+    fn enforcement_gate_excludes_decode_only_releases() {
+        assert_ne!(
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+            "a pre-#2828 peer would pass the enforcement gate"
+        );
+        assert_eq!(
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+            "authz-enforcement-policy-v1"
+        );
+        assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY));
+        assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE));
     }
 
     /// #2471: a withholding header is the local one minus exactly the named

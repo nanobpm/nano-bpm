@@ -28,6 +28,7 @@ mod consumers;
 mod decision_instance_filter_date_tests;
 mod deploy_leader_probe;
 mod documents;
+mod engine_forbidden;
 mod error_parity;
 mod falcon;
 #[cfg(test)]
@@ -6768,6 +6769,23 @@ const LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS: u64 = 3000;
 /// recovery pass waiting on a reply that never comes.
 const ENGINE_HEALTH_PROBE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Maps the deletion authorization preflight's verdict (`None`: the
+/// partition was unreadable or the read timed out) to the owner's answer.
+/// Fails closed: only a definite allow lets the attempt and its fences be
+/// committed, so a stalled preflight holds nothing shared (#2828 review).
+fn deletion_preflight_outcome(
+    verdict: Option<Result<(), nanobpmn_engine_core::EngineError>>,
+) -> Result<(), (u16, String)> {
+    match verdict {
+        Some(Ok(())) => Ok(()),
+        Some(Err(e)) => Err((e.problem_kind().status(), e.to_string())),
+        None => Err((
+            503,
+            "the deletion authorization check could not be completed; retry".to_string(),
+        )),
+    }
+}
+
 /// A rebuild refused to reconstruct partition `partition` from a LEGACY
 /// single-file journal shared by `num_partitions` partitions (#1473): that
 /// layout's `RaftEntryApplied` records carry no partition attribution, so the
@@ -9001,6 +9019,30 @@ fn create_instance_rejection_response(
 }
 
 #[cfg(test)]
+mod deletion_preflight_outcome_tests {
+    use nanobpmn_engine_core::EngineError;
+    use nanobpmn_engine_core::identity::authz::AuthorizationRejectionType;
+
+    use super::deletion_preflight_outcome;
+
+    /// #2828 review: an unauthorized caller fails fast with 403, and a
+    /// preflight that times out or cannot read the partition refuses (503)
+    /// instead of letting the deletion attempt and its fences — which block
+    /// instance creation for everyone — be committed.
+    #[test]
+    fn refuses_unauthorized_and_fails_closed_on_timeout() {
+        let refused = deletion_preflight_outcome(Some(Err(EngineError::AuthorizationRejected {
+            kind: AuthorizationRejectionType::Forbidden,
+            message: "no DELETE_PROCESS".into(),
+        })));
+        assert_eq!(refused.map_err(|(s, _)| s), Err(403));
+        let timed_out = deletion_preflight_outcome(None);
+        assert_eq!(timed_out.map_err(|(s, _)| s), Err(503));
+        assert_eq!(deletion_preflight_outcome(Some(Ok(()))), Ok(()));
+    }
+}
+
+#[cfg(test)]
 mod create_instance_rejection_tests {
     use apis::process_instance::CreateProcessInstanceResponse as Resp;
     use nanobpmn_engine_core::EngineError;
@@ -9038,6 +9080,13 @@ mod create_instance_rejection_tests {
                     (p.status, p.title)
                 }
                 Resp::Status503_TheServiceIsCurrentlyUnavailable(p) => (p.status, p.title),
+                // No 403 variant: the body keeps its 403 status and
+                // `engine_forbidden::layer` answers it with HTTP 403 (#2828).
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)
+                    if kind == ProblemKind::Forbidden =>
+                {
+                    (p.status, p.title)
+                }
                 other => panic!("{kind:?}: unexpected variant {other:?}"),
             };
             match kind {
@@ -9811,6 +9860,12 @@ impl ServerImpl {
                     detail,
                 ))
             }
+            CancelInstanceOutcome::Forbidden(detail) => {
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                    ProblemKind::Forbidden,
+                    detail,
+                ))
+            }
             CancelInstanceOutcome::Internal(detail) => {
                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
                     "Internal error",
@@ -9858,6 +9913,12 @@ impl ServerImpl {
                 }
                 TransitionInstanceOutcome::Unavailable(d) => {
                     Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(ProblemKind::Unavailable, d))
+                }
+                TransitionInstanceOutcome::Forbidden(d) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
+                        d,
+                    ))
                 }
                 TransitionInstanceOutcome::Internal(d) => {
                     Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
@@ -9907,6 +9968,7 @@ impl ServerImpl {
                     Ok(r) if r.status == 409 => Out::Conflict(peer_detail(&r)),
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry: deleting already-deleted
                     // history is a deterministic 404 / idempotent no-op (#1931).
@@ -10062,6 +10124,12 @@ impl ServerImpl {
                     detail,
                 ))
             }
+            TransitionInstanceOutcome::Forbidden(detail) => {
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                    ProblemKind::Forbidden,
+                    detail,
+                ))
+            }
             TransitionInstanceOutcome::Internal(detail) => {
                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
                     "Internal error",
@@ -10116,6 +10184,12 @@ impl ServerImpl {
             TransitionInstanceOutcome::Unavailable(detail) => {
                 Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                     ProblemKind::Unavailable,
+                    detail,
+                ))
+            }
+            TransitionInstanceOutcome::Forbidden(detail) => {
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                    ProblemKind::Forbidden,
                     detail,
                 ))
             }
@@ -10211,6 +10285,12 @@ impl ServerImpl {
                         detail,
                     ))
                 }
+                MigrateInstanceOutcome::Forbidden(detail) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
+                        detail,
+                    ))
+                }
                 MigrateInstanceOutcome::Internal(detail) => {
                     Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
                         "Internal error",
@@ -10275,6 +10355,12 @@ impl ServerImpl {
                 ModifyInstanceOutcome::Unavailable(detail) => {
                     Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                         ProblemKind::Unavailable,
+                        detail,
+                    ))
+                }
+                ModifyInstanceOutcome::Forbidden(detail) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
                         detail,
                     ))
                 }
@@ -11670,6 +11756,7 @@ impl ServerImpl {
                     Ok(r) if is_ok_status(r.status) => Out::Canceled,
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry here: this keyed command is
                     // idempotent on the owner (a re-apply is a no-op or a
@@ -11693,6 +11780,7 @@ impl ServerImpl {
             Ok(_) => Out::Canceled,
             Err((404, detail)) => Out::NotFound(detail),
             Err((503, detail)) => Out::Unavailable(detail),
+            Err((403, detail)) => Out::Forbidden(detail),
             Err((_, detail)) => Out::Internal(detail),
         }
     }
@@ -11718,6 +11806,7 @@ impl ServerImpl {
                     Ok(r) if r.status == 409 => Out::Conflict(peer_detail(&r)),
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry here: this keyed command is
                     // idempotent on the owner (a re-apply is a no-op or a
@@ -11754,6 +11843,7 @@ impl ServerImpl {
                     Ok(r) if r.status == 409 => Out::Conflict(peer_detail(&r)),
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry here: this keyed command is
                     // idempotent on the owner (a re-apply is a no-op or a
@@ -11850,6 +11940,7 @@ impl ServerImpl {
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 409 => Out::Conflict(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // A migration is not deduplicated: re-applying mappings to
                     // an already-migrated instance (e.g. `a→b, b→a`) can move
@@ -11876,6 +11967,7 @@ impl ServerImpl {
             Err((404, detail)) => Out::NotFound(detail),
             Err((409, detail)) => Out::Conflict(detail),
             Err((503, detail)) => Out::Unavailable(detail),
+            Err((403, detail)) => Out::Forbidden(detail),
             Err((_, detail)) => Out::Internal(detail),
         }
     }
@@ -11993,6 +12085,7 @@ impl ServerImpl {
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 409 => Out::NotResolvable(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry here: this keyed command is
                     // idempotent on the owner (a re-apply is a no-op or a
@@ -12022,6 +12115,7 @@ impl ServerImpl {
             Err((404, detail)) => Out::NotFound(detail),
             Err((409, detail)) => Out::NotResolvable(detail),
             Err((503, detail)) => Out::Unavailable(detail),
+            Err((403, detail)) => Out::Forbidden(detail),
             Err((_, detail)) => Out::Internal(detail),
         }
     }
@@ -12133,6 +12227,7 @@ impl ServerImpl {
                     Ok(r) if is_ok_status(r.status) => Out::Updated,
                     Ok(r) if r.status == 400 => Out::ScopeNotFound(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry here: this keyed command is
                     // idempotent on the owner (a re-apply is a no-op or a
@@ -12160,6 +12255,7 @@ impl ServerImpl {
             Ok(_) => Out::Updated,
             Err((400, detail)) => Out::ScopeNotFound(detail),
             Err((503, detail)) => Out::Unavailable(detail),
+            Err((403, detail)) => Out::Forbidden(detail),
             Err((_, detail)) => Out::Internal(detail),
         }
     }
@@ -12209,6 +12305,12 @@ impl ServerImpl {
                 ResolveIncidentOutcome::Unavailable(detail) => {
                     Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                         ProblemKind::Unavailable,
+                        detail,
+                    ))
+                }
+                ResolveIncidentOutcome::Forbidden(detail) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
                         detail,
                     ))
                 }
@@ -12271,6 +12373,12 @@ impl ServerImpl {
                 SetVariablesOutcome::Unavailable(detail) => {
                     Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                         ProblemKind::Unavailable,
+                        detail,
+                    ))
+                }
+                SetVariablesOutcome::Forbidden(detail) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
                         detail,
                     ))
                 }
@@ -13417,8 +13525,11 @@ impl ServerImpl {
             if local_scope.as_ref().is_some_and(|s| s.is_empty()) {
                 (None, None, false)
             } else {
-                let local = self
-                    .correlate_message_local_tracked(
+                // A pre-flight that already delivered the hash partition
+                // accepted the request: partition 0 continues it (#2828 review).
+                let local = continue_if_accepted(
+                    !completed.is_empty(),
+                    self.correlate_message_local_tracked(
                         name.clone(),
                         correlation_key.clone(),
                         engine_vars,
@@ -13428,8 +13539,9 @@ impl ServerImpl {
                         // Partition 0 records the key the hash partition minted.
                         pre_key,
                         &buffering,
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
                 // Only a local target that PROVABLY applied is delivered: a
                 // failed apply is indeterminate even though this node stays
                 // its writer (#1943 review).
@@ -13578,8 +13690,12 @@ impl ServerImpl {
                                  buffering; not sending a buffered publication to it"
                             )
                         }
-                        Ok(link) => match link
-                            .publish_message(
+                        // Once any partition provably applied (locally or on
+                        // an earlier send), the rest continues an accepted
+                        // publication and is sent unattributed (#2828 review).
+                        Ok(link) => match continue_if_accepted(
+                            !completed.is_empty(),
+                            link.publish_message(
                                 name.clone(),
                                 correlation_key.clone(),
                                 variables.clone(),
@@ -13593,8 +13709,9 @@ impl ServerImpl {
                                 buffering.time_to_live,
                                 buffering.message_id.clone(),
                                 buffering.deadline,
-                            )
-                            .await
+                            ),
+                        )
+                        .await
                         {
                             // The peer owning the hash partition rejected a
                             // duplicate `message_id` (#1943): nothing applied
@@ -22637,7 +22754,8 @@ impl ServerImpl {
             TransitionInstanceOutcome::Ok | TransitionInstanceOutcome::NotFound(_) => Ok(()),
             TransitionInstanceOutcome::Conflict(d)
             | TransitionInstanceOutcome::Unavailable(d)
-            | TransitionInstanceOutcome::Internal(d) => Err(d),
+            | TransitionInstanceOutcome::Internal(d)
+            | TransitionInstanceOutcome::Forbidden(d) => Err(d),
         }
     }
 
@@ -22990,6 +23108,18 @@ impl ServerImpl {
                     nanobpmn_engine_core::EngineError::ResourceDeletionDraining { resource_key };
                 return Err((error.problem_kind().status(), error.to_string()));
             }
+            // #2828 review: authorize the caller BEFORE opening the attempt,
+            // so a caller lacking `DELETE_PROCESS`/`DELETE_RESOURCE` cannot
+            // fence a process (blocking new instances) by a deletion it is
+            // then refused. The deciding `DeleteResource` is re-checked below.
+            owner
+                .preflight_deletion_authorization(
+                    resource_key,
+                    drain,
+                    delete_history,
+                    caller.as_ref(),
+                )
+                .await?;
             // Open the attempt on the deployment partition first (#2447): it
             // mints the attempt number every fence carries and fences
             // partition 0 itself. Every way out of the attempt from here on is
@@ -24558,7 +24688,8 @@ impl ServerImpl {
                         TransitionInstanceOutcome::Conflict(d)
                         | TransitionInstanceOutcome::NotFound(d)
                         | TransitionInstanceOutcome::Unavailable(d)
-                        | TransitionInstanceOutcome::Internal(d) => Err(d),
+                        | TransitionInstanceOutcome::Internal(d)
+                        | TransitionInstanceOutcome::Forbidden(d) => Err(d),
                     }
                 },
             );
@@ -24677,7 +24808,8 @@ impl ServerImpl {
                         TransitionInstanceOutcome::Conflict(d)
                         | TransitionInstanceOutcome::NotFound(d)
                         | TransitionInstanceOutcome::Unavailable(d)
-                        | TransitionInstanceOutcome::Internal(d) => Err(d),
+                        | TransitionInstanceOutcome::Internal(d)
+                        | TransitionInstanceOutcome::Forbidden(d) => Err(d),
                     }
                 },
             );
@@ -31010,6 +31142,82 @@ impl ServerImpl {
     /// `Ok(None)` on an unreachable engine, so the caller falls through to
     /// the logged begin, which refuses retryably; 503 when not durable, or
     /// (Raft) when a local hit cannot be confirmed by a quorum read.
+    /// Read-only authorization preflight of the deciding `DeleteResource`
+    /// on partition 0's engine (#2828 review), run before the deletion
+    /// attempt and its fences are committed. A refusal maps exactly as the
+    /// deciding command's would (403). An unreadable or timed-out partition
+    /// fails closed (503) BEFORE anything shared is committed, so a caller
+    /// whose preflight stalls never fences the process against new
+    /// instances ([`deletion_preflight_outcome`]).
+    async fn preflight_deletion_authorization(
+        &self,
+        resource_key: Key,
+        drain: bool,
+        delete_history: bool,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<(), (u16, String)> {
+        // #2703 review: a newly elected partition-0 leader may not yet have
+        // applied its predecessor's committed grant changes (a revocation),
+        // so the grants are read only after partition 0's read barrier proves
+        // every entry committed before this term is applied. Only a genuinely
+        // non-Raft deployment (whose actor applies synchronously) skips it.
+        let barrier =
+            async { !self.deploys_through_raft() || self.partition0_read_barrier().await };
+        self.preflight_deletion_authorization_with(
+            resource_key,
+            drain,
+            delete_history,
+            caller,
+            barrier,
+        )
+        .await
+    }
+
+    /// [`Self::preflight_deletion_authorization`] with partition 0's read
+    /// barrier injected. The barrier completes BEFORE the grants are read; a
+    /// failed or timed-out barrier fails closed (503), so the check never
+    /// decides on authorization state older than the current term.
+    async fn preflight_deletion_authorization_with(
+        &self,
+        resource_key: Key,
+        drain: bool,
+        delete_history: bool,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+        barrier: impl std::future::Future<Output = bool>,
+    ) -> Result<(), (u16, String)> {
+        let Some(caller) = caller.cloned() else {
+            return Ok(());
+        };
+        if !barrier.await {
+            return deletion_preflight_outcome(None);
+        }
+        let handle = if self.deploys_through_raft() {
+            match self.engine_handle_for(0) {
+                Some(h) => h,
+                None => return deletion_preflight_outcome(None),
+            }
+        } else {
+            self.engine.deploy_partition().clone()
+        };
+        let command = Command::DeleteResource {
+            resource_key,
+            distributed: None,
+            attempt: 0,
+            delete_history,
+            drain,
+        };
+        let verdict = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(move |journal| {
+                journal.preflight_authorization_audited(&command, Some(&caller))
+            }),
+        )
+        .await
+        .ok()
+        .flatten();
+        deletion_preflight_outcome(verdict)
+    }
+
     async fn draining_deletion_kind_on_deploy_partition(
         &self,
         resource_key: Key,
@@ -34713,7 +34921,8 @@ impl ServerImpl {
                     CancelInstanceOutcome::Canceled => Ok(()),
                     CancelInstanceOutcome::NotFound(d)
                     | CancelInstanceOutcome::Unavailable(d)
-                    | CancelInstanceOutcome::Internal(d) => Err(d),
+                    | CancelInstanceOutcome::Internal(d)
+                    | CancelInstanceOutcome::Forbidden(d) => Err(d),
                 }
             });
         Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
@@ -35690,7 +35899,8 @@ impl ServerImpl {
                     | MigrateInstanceOutcome::NotFound(d)
                     | MigrateInstanceOutcome::Conflict(d)
                     | MigrateInstanceOutcome::Unavailable(d)
-                    | MigrateInstanceOutcome::Internal(d) => Err(d),
+                    | MigrateInstanceOutcome::Internal(d)
+                    | MigrateInstanceOutcome::Forbidden(d) => Err(d),
                 }
             }
         });
@@ -35809,7 +36019,8 @@ impl ServerImpl {
                     | ModifyInstanceOutcome::NotFound(d)
                     | ModifyInstanceOutcome::Conflict(d)
                     | ModifyInstanceOutcome::Unavailable(d)
-                    | ModifyInstanceOutcome::Internal(d) => Err(d),
+                    | ModifyInstanceOutcome::Internal(d)
+                    | ModifyInstanceOutcome::Forbidden(d) => Err(d),
                 }
             }
         });
@@ -35876,7 +36087,8 @@ impl ServerImpl {
                     ResolveIncidentOutcome::NotFound(d)
                     | ResolveIncidentOutcome::NotResolvable(d)
                     | ResolveIncidentOutcome::Unavailable(d)
-                    | ResolveIncidentOutcome::Internal(d) => Err(d),
+                    | ResolveIncidentOutcome::Internal(d)
+                    | ResolveIncidentOutcome::Forbidden(d) => Err(d),
                 }
             });
         Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
@@ -38104,6 +38316,9 @@ pub(crate) enum ResolveIncidentOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -38121,6 +38336,9 @@ pub(crate) enum CancelInstanceOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -38142,6 +38360,9 @@ pub(crate) enum MigrateInstanceOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -38162,6 +38383,9 @@ pub(crate) enum ModifyInstanceOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -38175,6 +38399,7 @@ impl ModifyInstanceOutcome {
             404 => Self::NotFound(detail),
             409 => Self::Conflict(detail),
             503 => Self::Unavailable(detail),
+            403 => Self::Forbidden(detail),
             _ => Self::Internal(detail),
         }
     }
@@ -38326,6 +38551,9 @@ pub(crate) enum TransitionInstanceOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -38339,6 +38567,7 @@ impl From<Result<(), (u16, String)>> for TransitionInstanceOutcome {
             Err((409, detail)) => TransitionInstanceOutcome::Conflict(detail),
             Err((404, detail)) => TransitionInstanceOutcome::NotFound(detail),
             Err((503, detail)) => TransitionInstanceOutcome::Unavailable(detail),
+            Err((403, detail)) => TransitionInstanceOutcome::Forbidden(detail),
             Err((_, detail)) => TransitionInstanceOutcome::Internal(detail),
         }
     }
@@ -38355,6 +38584,9 @@ pub(crate) enum SetVariablesOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -39623,6 +39855,7 @@ fn snapshot_blocker_cancel_status(outcome: &CancelInstanceOutcome) -> StatusCode
         CancelInstanceOutcome::Canceled => StatusCode::OK,
         CancelInstanceOutcome::NotFound(_) => StatusCode::NOT_FOUND,
         CancelInstanceOutcome::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        CancelInstanceOutcome::Forbidden(_) => StatusCode::FORBIDDEN,
         CancelInstanceOutcome::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -39664,7 +39897,8 @@ async fn snapshot_blocker_cancel_handler(
         CancelInstanceOutcome::Canceled => format!("cancelled instance {key}"),
         CancelInstanceOutcome::NotFound(d)
         | CancelInstanceOutcome::Unavailable(d)
-        | CancelInstanceOutcome::Internal(d) => d.clone(),
+        | CancelInstanceOutcome::Internal(d)
+        | CancelInstanceOutcome::Forbidden(d) => d.clone(),
     };
     let body = serde_json::json!({ "instanceKey": key.to_string(), "detail": detail }).to_string();
     Response::builder()
@@ -42265,6 +42499,9 @@ async fn main() {
     // router or body limit answer before a handler runs (#1799). Outside the
     // contract guard so it also covers the guard's own pass-through errors.
     app = error_parity::layer(app);
+    // An engine authorization rejection (#2828) is answered 403 whatever
+    // response variants the endpoint's handler declares.
+    app = engine_forbidden::layer(app);
     // Retry-After on every 503 lacking one (#1869): the generated 503 variants
     // carry no headers, so the publication-gate 503s (#1604/#1866) and the
     // rest of the class would otherwise give clients no retry hint.
@@ -44754,6 +44991,89 @@ mod definite_rejection_tests {
     }
 }
 
+#[cfg(test)]
+mod keyed_continuation_scope_tests {
+    use super::*;
+
+    /// #2828 review: only the first accepting target runs as the caller;
+    /// every later target continues an accepted publication, so it runs
+    /// unattributed and is never re-authorized (a policy flip between the
+    /// two applies cannot refuse a half-delivered publication). A target
+    /// that is not here or rejects does not count as acceptance.
+    /// #2828 review: the split publish (hash-partition pre-flight, then a
+    /// fresh partition-0 apply, then peer sends) carries acceptance across
+    /// calls through this one helper: before acceptance it runs as the
+    /// caller, after it unattributed.
+    #[tokio::test]
+    async fn continuation_runs_as_caller_until_accepted() {
+        let caller = nanobpmn_engine_core::CallerClaims {
+            authorized_username: Some("alice".into()),
+            ..Default::default()
+        };
+        let who = || async {
+            nano_server_storage::caller_scope::current().and_then(|c| c.authorized_username)
+        };
+        let (before, after) = nano_server_storage::caller_scope::scope(Some(caller), async {
+            (
+                continue_if_accepted(false, who()).await,
+                continue_if_accepted(true, who()).await,
+            )
+        })
+        .await;
+        assert_eq!(before.as_deref(), Some("alice"));
+        assert_eq!(after, None);
+    }
+
+    #[tokio::test]
+    async fn later_targets_continue_unattributed_after_the_first_accepts() {
+        let caller = nanobpmn_engine_core::CallerClaims {
+            authorized_username: Some("alice".into()),
+            ..Default::default()
+        };
+        let seen = std::sync::Mutex::new(Vec::new());
+        let out = nano_server_storage::caller_scope::scope(
+            Some(caller),
+            apply_keyed_targets(vec![3, 1, 0, 2], Some(7), message_key_of, |target, _| {
+                let seen = &seen;
+                async move {
+                    let who = nano_server_storage::caller_scope::current()
+                        .and_then(|c| c.authorized_username);
+                    seen.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((target, who));
+                    if target == 3 {
+                        RoutedApply::NotHere
+                    } else {
+                        RoutedApply::Applied(Vec::new())
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(out.applied, vec![1, 0, 2]);
+        let alice = Some("alice".to_string());
+        assert_eq!(
+            seen.into_inner().unwrap_or_else(|e| e.into_inner()),
+            vec![(3, alice.clone()), (1, alice), (0, None), (2, None)],
+        );
+    }
+}
+
+/// Runs `fut` as the ambient caller until the request has been accepted
+/// somewhere, and unattributed (internal, never re-authorized) once it has
+/// (#2828 review). A fan-out that already committed on one partition or node
+/// continues an accepted request: a policy or grant change between two
+/// applies must not refuse the rest of a half-delivered request. `accepted`
+/// must rest on this request's own provable progress, never on a
+/// client-supplied value.
+async fn continue_if_accepted<F: std::future::Future>(accepted: bool, fut: F) -> F::Output {
+    if accepted {
+        nano_server_storage::caller_scope::internal(fut).await
+    } else {
+        fut.await
+    }
+}
+
 /// The outcome of [`apply_keyed_targets`] (#2609).
 #[derive(Debug, Default)]
 pub(crate) struct KeyedApply {
@@ -44793,7 +45113,15 @@ where
         if !publish_fanout_may_send(key, !out.failed.is_empty()) {
             break;
         }
-        match apply(target, key).await {
+        // #2828 review: the caller is authorized on the first target that
+        // accepts the request. Every later target continues an
+        // already-accepted publication or broadcast, so it runs unattributed
+        // (internal, never re-checked): a policy or grant change between two
+        // applies must not refuse delivery after part of it committed. This
+        // rests on this request's own progress, never on a (possibly
+        // client-supplied) key.
+        let outcome = continue_if_accepted(!out.applied.is_empty(), apply(target, key)).await;
+        match outcome {
             RoutedApply::Applied(events) => {
                 if key.is_none() {
                     key = key_of(&events);
@@ -45700,7 +46028,8 @@ fn transition_batch_outcome(outcome: TransitionInstanceOutcome) -> Result<(), St
         TransitionInstanceOutcome::Conflict(d)
         | TransitionInstanceOutcome::NotFound(d)
         | TransitionInstanceOutcome::Unavailable(d)
-        | TransitionInstanceOutcome::Internal(d) => Err(d),
+        | TransitionInstanceOutcome::Internal(d)
+        | TransitionInstanceOutcome::Forbidden(d) => Err(d),
     }
 }
 

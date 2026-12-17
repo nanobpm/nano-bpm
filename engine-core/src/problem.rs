@@ -30,16 +30,20 @@ pub enum ProblemKind {
     /// A transient, environmental failure; retrying may succeed (Zeebe
     /// `UNAVAILABLE`, 503).
     Unavailable,
+    /// The caller lacks the permission the command needs (Zeebe
+    /// `FORBIDDEN`, 403; engine authorization, #2828).
+    Forbidden,
 }
 
 impl ProblemKind {
     /// Every class, for table tests.
-    pub const ALL: [ProblemKind; 5] = [
+    pub const ALL: [ProblemKind; 6] = [
         ProblemKind::InvalidArgument,
         ProblemKind::NotFound,
         ProblemKind::InvalidState,
         ProblemKind::AlreadyExists,
         ProblemKind::Unavailable,
+        ProblemKind::Forbidden,
     ];
 
     /// The class whose [`title`](Self::title) is `title`, derived from
@@ -55,6 +59,7 @@ impl ProblemKind {
             ProblemKind::NotFound => 404,
             ProblemKind::InvalidState | ProblemKind::AlreadyExists => 409,
             ProblemKind::Unavailable => 503,
+            ProblemKind::Forbidden => 403,
         }
     }
 
@@ -67,6 +72,7 @@ impl ProblemKind {
             ProblemKind::InvalidState => "INVALID_STATE",
             ProblemKind::AlreadyExists => "ALREADY_EXISTS",
             ProblemKind::Unavailable => "UNAVAILABLE",
+            ProblemKind::Forbidden => "FORBIDDEN",
         }
     }
 
@@ -78,7 +84,8 @@ impl ProblemKind {
             ProblemKind::InvalidArgument
             | ProblemKind::NotFound
             | ProblemKind::InvalidState
-            | ProblemKind::AlreadyExists => false,
+            | ProblemKind::AlreadyExists
+            | ProblemKind::Forbidden => false,
         }
     }
 }
@@ -113,6 +120,11 @@ impl EngineError {
                 // Camunda's REST gateway rejects blank mapping-rule fields
                 // with 400 before the broker's `NULL_VAL` is reached.
                 crate::identity::RejectionKind::NullVal => ProblemKind::InvalidArgument,
+            },
+            // An authorization rejection carries Camunda's type (#2828).
+            E::AuthorizationRejected { kind, .. } => match kind {
+                crate::identity::authz::AuthorizationRejectionType::Forbidden => K::Forbidden,
+                crate::identity::authz::AuthorizationRejectionType::NotFound => K::NotFound,
             },
             // Off-heap state transiently unreadable (#1388): retryable, never 404.
             // A routed start whose definition has not reached this partition
@@ -311,6 +323,7 @@ mod tests {
             (ProblemKind::InvalidState, 409, "INVALID_STATE", false),
             (ProblemKind::AlreadyExists, 409, "ALREADY_EXISTS", false),
             (ProblemKind::Unavailable, 503, "UNAVAILABLE", true),
+            (ProblemKind::Forbidden, 403, "FORBIDDEN", false),
         ];
         assert_eq!(table.len(), ProblemKind::ALL.len());
         for (kind, status, title, retryable) in table {

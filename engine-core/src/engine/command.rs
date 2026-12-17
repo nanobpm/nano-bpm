@@ -100,6 +100,7 @@ impl Engine {
         caller: Option<&crate::CallerClaims>,
     ) -> Result<Vec<Event>, EngineError> {
         let kind = command.kind();
+        self.authorize_command(&command, caller, self.now)?;
         let events = self.apply_command_at(command, self.now)?;
         Ok(attribute_caller(events, kind, caller))
     }
@@ -121,6 +122,9 @@ impl Engine {
         caller: Option<&crate::CallerClaims>,
     ) -> Result<Vec<crate::Record>, EngineError> {
         let kind = command.kind();
+        // #2828: the per-command authorization check, before any planning,
+        // so a refused command changes nothing.
+        self.authorize_command(&command, caller, now)?;
         let stamps = if terminal_deadlines.is_empty() {
             None
         } else {
@@ -305,12 +309,7 @@ impl Engine {
         // entries and kept out of leader-local lease operations — each a
         // replica/recovery divergence surface. Deriving from the replicated
         // command + replicated state removes that whole class.
-        let seed = command
-            .seed_fingerprint()
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ self.peek_next_key();
-        self.feel_env = crate::feel::EvalEnv::new(now, seed);
-        self.feel_env.bounds = self.input_bounds;
+        self.feel_env = self.replicated_feel_env(&command, now);
         let mut env = self.feel_env;
         // Each drain starts a fresh activation budget (#2301).
         self.activations_this_run.clear();
@@ -319,6 +318,119 @@ impl Engine {
         let result = crate::feel::with_env(&mut env, || self.plan_command_inner(command));
         self.feel_env = env;
         result
+    }
+
+    /// Resolves a conditional evaluation (#932) to the root conditional starts
+    /// it mints, per definition: `(definition key, process id, start ids)`.
+    /// The single resolution both planning and authorization use, so they
+    /// evaluate the same conditions in the same order under the same FEEL
+    /// environment and can never select different starts (#3409 review).
+    pub(super) fn resolve_conditional_starts(
+        &self,
+        variables: &BTreeMap<String, Value>,
+        process_definition_key: Option<Key>,
+    ) -> Result<Vec<(Key, String, Vec<ElementId>)>, EngineError> {
+        // The candidate definitions: the exact version named by key, or
+        // the latest version of every deployed process id. Ordered by
+        // process id (then start element id below) so key minting is
+        // deterministic and replay stays in lock-step.
+        let mut candidates: Vec<(Key, ProcessDefinition)> = match process_definition_key {
+            Some(key) => {
+                let p =
+                    self.state
+                        .process_by_key(key)
+                        .ok_or_else(|| EngineError::ProcessNotFound {
+                            process_id: key.to_string(),
+                        })?;
+                if !definition_suspension::creation_allowed(
+                    self.state.suspended_process_definitions.contains(&p.key),
+                ) {
+                    return Err(EngineError::ProcessDefinitionSuspended {
+                        process_id: p.definition.id.clone(),
+                        process_definition_key: p.key,
+                    });
+                }
+                if self.state.creation_blocked_by_deletion(&p.key) {
+                    return Err(self.creation_refusal(p.key));
+                }
+                vec![(p.key, p.definition.clone())]
+            }
+            None => self
+                .state
+                .processes
+                .values()
+                .filter(|p| has_conditional_start(&p.definition))
+                // A suspended definition starts no instance (#2177).
+                .filter(|p| {
+                    definition_suspension::creation_allowed(
+                        self.state.suspended_process_definitions.contains(&p.key),
+                    )
+                })
+                // #3209: a draining deletion is irrevocable, so its
+                // definition is skipped, not refused: refusing would
+                // block unrelated starts for the whole drain.
+                .filter(|p| !self.state.draining_resource_deletions.contains_key(&p.key))
+                .map(|p| (p.key, p.definition.clone()))
+                .collect(),
+        };
+        // A definition fenced by an in-flight deletion (#2279) whose
+        // condition holds must not be silently skipped: if the
+        // deletion is later rejected and the fence released, that
+        // start would be lost. Refuse the whole evaluation retryably,
+        // before minting anything, exactly as the scoped form does.
+        for (definition_key, definition) in &candidates {
+            if self.state.creation_blocked_by_deletion(definition_key)
+                && conditional_start_matches(definition, variables)
+            {
+                return Err(self.creation_refusal(*definition_key));
+            }
+        }
+        // Every fenced candidate passed the pre-check, so none of its
+        // conditions held. Drop them rather than evaluate them a
+        // second time, so the start loop can never mint on a fenced
+        // definition whatever the condition reads (#2279 review).
+        candidates
+            .retain(|(definition_key, _)| !self.state.creation_blocked_by_deletion(definition_key));
+        candidates.sort_by(|a, b| a.1.id.cmp(&b.1.id));
+        let mut planned = Vec::new();
+        for (definition_key, definition) in candidates {
+            let mut starts: Vec<(&ElementId, &String)> = definition
+                .elements
+                .values()
+                .filter(|e| e.parent.is_none())
+                .filter_map(|e| match &e.kind {
+                    ElementKind::ConditionalStartEvent { condition } => Some((&e.id, condition)),
+                    _ => None,
+                })
+                .collect();
+            starts.sort_by(|a, b| a.0.cmp(b.0));
+            // A condition that errors or is non-boolean is simply not
+            // satisfied. Every start is evaluated (no short-circuit), so
+            // draw consumption matches what is minted.
+            let mut matched = Vec::new();
+            for (start_id, condition) in starts {
+                if conditional_start_holds(condition, variables) {
+                    matched.push(start_id.clone());
+                }
+            }
+            planned.push((definition_key, definition.id.clone(), matched));
+        }
+        Ok(planned)
+    }
+
+    /// The replicated FEEL environment `command` is planned under at `now`
+    /// (#1642): the single derivation shared by planning and by the
+    /// pre-planning authorization check (#2828 review), so a condition the
+    /// check evaluates (`now()`, `today()`, …) sees exactly the clock and
+    /// seed planning will see.
+    pub(super) fn replicated_feel_env(&self, command: &Command, now: u64) -> crate::feel::EvalEnv {
+        let seed = command
+            .seed_fingerprint()
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self.peek_next_key();
+        let mut env = crate::feel::EvalEnv::new(now, seed);
+        env.bounds = self.input_bounds;
+        env
     }
 
     pub(super) fn plan_command_inner(
@@ -3229,95 +3341,18 @@ impl Engine {
                 variables,
                 process_definition_key,
             } => {
-                // The candidate definitions: the exact version named by key, or
-                // the latest version of every deployed process id. Ordered by
-                // process id (then start element id below) so key minting is
-                // deterministic and replay stays in lock-step.
-                let mut candidates: Vec<(Key, ProcessDefinition)> = match process_definition_key {
-                    Some(key) => {
-                        let p = self.state.process_by_key(key).ok_or_else(|| {
-                            EngineError::ProcessNotFound {
-                                process_id: key.to_string(),
-                            }
-                        })?;
-                        if !definition_suspension::creation_allowed(
-                            self.state.suspended_process_definitions.contains(&p.key),
-                        ) {
-                            return Err(EngineError::ProcessDefinitionSuspended {
-                                process_id: p.definition.id.clone(),
-                                process_definition_key: p.key,
-                            });
-                        }
-                        if self.state.creation_blocked_by_deletion(&p.key) {
-                            return Err(self.creation_refusal(p.key));
-                        }
-                        vec![(p.key, p.definition.clone())]
-                    }
-                    None => self
-                        .state
-                        .processes
-                        .values()
-                        .filter(|p| has_conditional_start(&p.definition))
-                        // A suspended definition starts no instance (#2177).
-                        .filter(|p| {
-                            definition_suspension::creation_allowed(
-                                self.state.suspended_process_definitions.contains(&p.key),
-                            )
-                        })
-                        // #3209: a draining deletion is irrevocable, so its
-                        // definition is skipped, not refused: refusing would
-                        // block unrelated starts for the whole drain.
-                        .filter(|p| !self.state.draining_resource_deletions.contains_key(&p.key))
-                        .map(|p| (p.key, p.definition.clone()))
-                        .collect(),
-                };
-                // A definition fenced by an in-flight deletion (#2279) whose
-                // condition holds must not be silently skipped: if the
-                // deletion is later rejected and the fence released, that
-                // start would be lost. Refuse the whole evaluation retryably,
-                // before minting anything, exactly as the scoped form does.
-                for (definition_key, definition) in &candidates {
-                    if self.state.creation_blocked_by_deletion(definition_key) && definition.elements.values().any(|e| {
-                        e.parent.is_none()
-                            && matches!(&e.kind, ElementKind::ConditionalStartEvent { condition }
-                                if conditional_start_holds(condition, &variables))
-                    }) {
-                        return Err(self.creation_refusal(*definition_key));
-                    }
-                }
-                // Every fenced candidate passed the pre-check, so none of its
-                // conditions held. Drop them rather than evaluate them a
-                // second time, so the start loop can never mint on a fenced
-                // definition whatever the condition reads (#2279 review).
-                candidates.retain(|(definition_key, _)| {
-                    !self.state.creation_blocked_by_deletion(definition_key)
-                });
-                candidates.sort_by(|a, b| a.1.id.cmp(&b.1.id));
-                for (definition_key, definition) in candidates {
-                    let mut starts: Vec<(&ElementId, &String)> = definition
-                        .elements
-                        .values()
-                        .filter(|e| e.parent.is_none())
-                        .filter_map(|e| match &e.kind {
-                            ElementKind::ConditionalStartEvent { condition } => {
-                                Some((&e.id, condition))
-                            }
-                            _ => None,
-                        })
-                        .collect();
-                    starts.sort_by(|a, b| a.0.cmp(b.0));
-                    for (start_id, condition) in starts {
-                        // A condition that errors or is non-boolean is simply
-                        // not satisfied — the same wait-until reading the
-                        // conditional catch event applies.
-                        if !conditional_start_holds(condition, &variables) {
-                            continue;
-                        }
+                // One resolution, shared with authorization (#3409 review):
+                // the starts authorized are exactly the starts minted, even
+                // when conditions consume replicated `random number()` draws.
+                let planned =
+                    self.resolve_conditional_starts(&variables, process_definition_key)?;
+                for (definition_key, definition_id, start_ids) in planned {
+                    for start_id in start_ids {
                         self.start_instance(
                             &mut log,
                             &mut queue,
-                            definition.id.clone(),
-                            start_id.clone(),
+                            definition_id.clone(),
+                            start_id,
                             variables.clone(),
                             Vec::new(),
                             None,
@@ -7844,6 +7879,19 @@ pub(super) fn job_backoff_elapsed(job: &state::Job, now: u64) -> bool {
 /// that errors or is non-boolean is simply not satisfied — the same
 /// wait-until reading the conditional catch event applies. The single
 /// evaluation site for both the fence pre-check (#2279) and the start loop.
+/// Whether `definition` has a root conditional start event whose condition
+/// holds for `variables` — a definition the evaluation would start.
+pub(super) fn conditional_start_matches(
+    definition: &ProcessDefinition,
+    variables: &BTreeMap<String, Value>,
+) -> bool {
+    definition.elements.values().any(|e| {
+        e.parent.is_none()
+            && matches!(&e.kind, ElementKind::ConditionalStartEvent { condition }
+                if conditional_start_holds(condition, variables))
+    })
+}
+
 fn conditional_start_holds(condition: &str, variables: &BTreeMap<String, Value>) -> bool {
     matches!(crate::feel::eval_bool(condition, variables), Ok(true))
 }

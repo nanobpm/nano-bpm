@@ -27,6 +27,7 @@ mod api;
 mod boundary;
 mod call_activity;
 mod command;
+pub(crate) mod command_authz;
 mod compensation_escalation;
 mod compensation_order;
 pub(crate) mod compensation_target;
@@ -933,6 +934,14 @@ pub enum EngineError {
         kind: crate::identity::RejectionKind,
         message: String,
     },
+    /// A client command was refused by the engine authorization check
+    /// (ADR 0071 slice E, #2828) under the replicated enforcement policy:
+    /// Camunda's rejection type (`FORBIDDEN` 403, or `NOT_FOUND` 404 for a
+    /// tenant check that hides existence) and reason.
+    AuthorizationRejected {
+        kind: crate::identity::authz::AuthorizationRejectionType,
+        message: String,
+    },
     /// `CreateClusterVariable` named a `(tenant, name)` that already exists
     /// (#1657). `tenant_id` `None` is the global scope.
     ClusterVariableAlreadyExists {
@@ -1584,6 +1593,7 @@ impl std::fmt::Display for EngineError {
                 "{MESSAGE_RETRY_MISMATCH_MARKER}a message with id '{message_id}' named '{message_name}' and correlation key '{correlation_key}' is already published{MESSAGE_RETRY_MISMATCH_FIELD}{field}"
             ),
             EngineError::IdentityRejected { message, .. } => write!(f, "{message}"),
+            EngineError::AuthorizationRejected { message, .. } => write!(f, "{message}"),
             EngineError::ClusterVariableAlreadyExists { tenant_id, name } => match tenant_id {
                 None => write!(f, "a global cluster variable named '{name}' already exists"),
                 Some(t) => write!(
@@ -2056,6 +2066,8 @@ impl EngineError {
             EngineError::PartitionFenced { .. } => true,
             // A rejected identity command is decided from replicated state.
             EngineError::IdentityRejected { .. } => false,
+            // So is an authorization rejection (identity state + policy).
+            EngineError::AuthorizationRejected { .. } => false,
             // Everything else is a deterministic function of the command and the
             // replicated state: every replica that has applied the same log
             // prefix reaches the same verdict, so the rejection itself is
