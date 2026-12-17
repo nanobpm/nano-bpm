@@ -715,31 +715,56 @@ fn is_time_superseded(e: &io::Error) -> bool {
         .is_some_and(|inner| inner.is::<ArchiveTimeSuperseded>())
 }
 
-/// Stamps each batch with `now_ms()`, except that a retry of the batch whose
-/// last append failed reuses that attempt's stamp. The pruner retries the same
-/// batch after a failure, and nano-exporter only dedupes against a stored copy
+/// How many recent batches [`retry_stamped`] remembers the stamp of. An
+/// eviction hands its records to the hook in several sub-batches, and retries
+/// all of them after any one fails, so the memory must span a whole eviction,
+/// not only its failed batch. Entries are fixed-size fingerprints.
+const RETRY_STAMP_MEMORY: usize = 4096;
+
+/// A fixed-size fingerprint of a batch's content. A collision can only make a
+/// batch reuse another batch's (older) stamp, which nano-exporter validates
+/// itself: a stamp it has superseded is rejected ([`ArchiveTimeSuperseded`])
+/// and the batch is then retried at a fresh one.
+fn batch_fingerprint(lines: &[String]) -> (u64, usize) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    lines.hash(&mut h);
+    (h.finish(), lines.len())
+}
+
+/// Stamps each batch with `now_ms()`, except that a batch sent before (by
+/// content) reuses its earlier stamp. The pruner re-sends an eviction's batches
+/// after a failure, including sub-batches that already succeeded before a
+/// later sub-batch failed, and nano-exporter only dedupes against a stored copy
 /// at a node time >= the incoming one, so a fresh stamp per retry would append
-/// one more copy of an unchanged batch on every sweep of an outage. Only the
-/// last failed batch is remembered (one batch of memory); success forgets it,
-/// and so does a definite rejection of the stamp itself
-/// ([`ArchiveTimeSuperseded`]), so after a clock rollback the batch is retried
-/// at the recovered clock rather than at the rejected time forever.
+/// one more copy of an unchanged batch on every sweep of an outage. The last
+/// [`RETRY_STAMP_MEMORY`] batches are remembered, whether they succeeded or
+/// failed. A definite rejection of the stamp itself ([`ArchiveTimeSuperseded`])
+/// forgets it, so after a clock rollback the batch is retried at the recovered
+/// clock rather than at the rejected time forever.
 fn retry_stamped(
     mut append: impl FnMut(&[String], u64) -> io::Result<()> + Send + 'static,
     now_ms: fn() -> u64,
 ) -> AppendFn {
-    let mut failed: Option<(Vec<String>, u64)> = None;
+    let mut stamps: std::collections::VecDeque<((u64, usize), u64)> =
+        std::collections::VecDeque::new();
     Box::new(move |lines: &[String]| {
-        let at = match &failed {
-            Some((prev, at)) if prev.as_slice() == lines => *at,
-            _ => now_ms(),
+        let fp = batch_fingerprint(lines);
+        let known = stamps.iter().position(|(f, _)| *f == fp);
+        let at = match known.and_then(|i| stamps.get(i)) {
+            Some((_, at)) => *at,
+            None => now_ms(),
         };
+        if let Some(i) = known {
+            stamps.remove(i);
+        }
         let res = append(lines, at);
-        failed = match &res {
-            Ok(()) => None,
-            Err(e) if is_time_superseded(e) => None,
-            Err(_) => Some((lines.to_vec(), at)),
-        };
+        if !matches!(&res, Err(e) if is_time_superseded(e)) {
+            if stamps.len() >= RETRY_STAMP_MEMORY {
+                stamps.pop_front();
+            }
+            stamps.push_back((fp, at));
+        }
         res
     })
 }
@@ -1497,8 +1522,50 @@ mod tests {
             seen[..4].iter().all(|(l, t)| l == "a" && *t == t0),
             "{seen:?}"
         );
-        // After success the stamp is fresh again.
-        assert!(seen[4].1 > t0 && seen[5].1 > seen[4].1, "{seen:?}");
+        // A re-send of the acknowledged batch keeps its stamp too; a new
+        // batch is stamped fresh.
+        assert_eq!(seen[4], ("a".to_string(), t0), "{seen:?}");
+        assert!(seen[5].1 > t0, "{seen:?}");
+    }
+
+    #[test]
+    fn retry_stamped_keeps_every_sub_batch_stamp_across_eviction_retries() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+        static CLOCK: AtomicU64 = AtomicU64::new(1_000);
+        fn now() -> u64 {
+            CLOCK.fetch_add(1_000, Ordering::SeqCst)
+        }
+        let seen = Arc::new(Mutex::new(Vec::<(String, u64)>::new()));
+        let s = seen.clone();
+        // Sub-batch "a" is acknowledged, "b" fails, sweep after sweep.
+        let mut archive = BoundedArchive::spawn(
+            retry_stamped(
+                move |lines: &[String], at: u64| {
+                    s.lock().unwrap().push((lines[0].clone(), at));
+                    if lines[0] == "b" {
+                        Err(io::Error::other("es down"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                now,
+            ),
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let a = vec!["a".to_string()];
+        let b = vec!["b".to_string()];
+        for _ in 0..3 {
+            archive.append(&a).unwrap();
+            archive.append(&b).unwrap_err();
+        }
+        let seen = seen.lock().unwrap().clone();
+        let (ta, tb) = (seen[0].1, seen[1].1);
+        for (i, (l, t)) in seen.iter().enumerate() {
+            let want = if i % 2 == 0 { ("a", ta) } else { ("b", tb) };
+            assert_eq!((l.as_str(), *t), want, "{seen:?}");
+        }
     }
 
     use std::io::Read;
