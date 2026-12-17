@@ -16747,6 +16747,107 @@ mod definition_xml_tests {
         }
     }
 
+    /// #3391 review: a settled user task keeps its LOGGED definition version
+    /// on snapshot adoption and on a fresh boot reseed, exactly as replay
+    /// does — it never takes the instance's current version. Covers a task
+    /// kept on v1 (unmapped by v1→v2) and a task carried to v2 then kept
+    /// there by v2→v3, whatever event prefix the follower projected first.
+    #[test]
+    fn settled_user_task_keeps_logged_definition_version() {
+        use nanobpmn_engine_core::{Command, Engine, Event};
+        let def = |end: &str| {
+            ProcessBuilder::new("p")
+                .start_event("s")
+                .user_task("t")
+                .user_task("u")
+                .end_event(end)
+                .connect("s", "t")
+                .connect("t", "u")
+                .connect("u", end)
+                .build()
+                .unwrap()
+        };
+        let rows = |store: &ReadStore| -> Vec<String> {
+            let mut v: Vec<String> = store
+                .user_tasks()
+                .into_iter()
+                .map(|t| {
+                    format!(
+                        "{} {} {} {} v{}",
+                        t.key,
+                        t.element_id,
+                        t.process_definition_id,
+                        t.process_definition_key,
+                        t.process_definition_version
+                    )
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        // (second migration too?, map `t` in the first migration?)
+        for (twice, map_t) in [(false, false), (true, true)] {
+            // Every prefix the follower may have projected before adopting.
+            let mut seen = 0;
+            loop {
+                let mut engine = Engine::new();
+                let mut ev: Vec<Event> = Vec::new();
+                run_cmd(&mut engine, &mut ev, Command::DeployProcess(def("e1")));
+                run_cmd(&mut engine, &mut ev, Command::create_instance("p"));
+                let inst = *engine.state().instances.keys().next().unwrap();
+                let t = *engine.state().user_tasks.keys().next().unwrap();
+                run_cmd(&mut engine, &mut ev, Command::complete_user_task(t));
+                run_cmd(&mut engine, &mut ev, Command::DeployProcess(def("e2")));
+                let v2 = def_key_of(&engine, "p");
+                let first = if map_t {
+                    mapping(&[("t", "t"), ("u", "u")])
+                } else {
+                    mapping(&[("u", "u")])
+                };
+                run_cmd(
+                    &mut engine,
+                    &mut ev,
+                    Command::migrate_instance(inst, v2, first),
+                );
+                if twice {
+                    run_cmd(&mut engine, &mut ev, Command::DeployProcess(def("e3")));
+                    let v3 = def_key_of(&engine, "p");
+                    run_cmd(
+                        &mut engine,
+                        &mut ev,
+                        Command::migrate_instance(inst, v3, mapping(&[("u", "u")])),
+                    );
+                }
+                let state = engine.state().clone();
+
+                let replay = ReadStore::open(None).unwrap();
+                replay.export(&ev.iter().collect::<Vec<_>>()).unwrap();
+                let expected = rows(&replay);
+                let want_v = if map_t { "v2" } else { "v1" };
+                let settled = expected
+                    .iter()
+                    .find(|r| r.starts_with(&format!("{t} ")))
+                    .unwrap();
+                assert!(settled.ends_with(want_v), "replay: {settled}");
+
+                let follower = ReadStore::open(None).unwrap();
+                follower
+                    .export(&ev[..seen].iter().collect::<Vec<_>>())
+                    .unwrap();
+                follower.reconcile_from_engine_state(&state).unwrap();
+                let ctx = format!("twice={twice} map_t={map_t} seen={seen}");
+                assert_eq!(rows(&follower), expected, "adoption {ctx}");
+
+                let reseeded = ReadStore::open(None).unwrap();
+                reseeded.seed_from_engine_state(&state).unwrap();
+                assert_eq!(rows(&reseeded), expected, "reseed {ctx}");
+                if seen >= ev.len() {
+                    break;
+                }
+                seen += 1;
+            }
+        }
+    }
     /// #3391 review: `t` completes on A, a PRE-UPGRADE (unlogged) migration
     /// moves only `u` to B, then a logged B→C moves only `u` again and logs
     /// `t` as `kept` on B. A follower that saw `t` settle on A must keep it on
