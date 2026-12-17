@@ -1459,6 +1459,24 @@ impl std::fmt::Display for ProposeError {
 
 impl std::error::Error for ProposeError {}
 
+/// Upper bound on same-node retries of a `client_write` rejected with
+/// [`openraft::errors::ForwardReason::LeaseExpired`] (`LEASE_RETRY_STEP_MS`
+/// apart, so ~2 s in total).
+const LEASE_RETRY_LIMIT: u32 = 200;
+const LEASE_RETRY_STEP_MS: u64 = 10;
+
+/// openraft 0.10 rejects a write on a node that IS the leader but whose lease
+/// no quorum has acknowledged recently (every freshly elected leader, until
+/// its first heartbeat round lands) with `ForwardToLeader { reason:
+/// LeaseExpired }`. That is not a redirect: openraft's contract is to retry
+/// on the same node after a short delay. 0.9 admitted these writes, so the
+/// batcher retries them (bounded) instead of surfacing a spurious
+/// "leader unavailable" to the client (#3399).
+fn is_lease_expired(e: &RaftError<RaftConfig, ClientWriteError<RaftConfig>>) -> bool {
+    e.forward_to_leader()
+        .is_some_and(|f| f.reason == openraft::errors::ForwardReason::LeaseExpired)
+}
+
 impl ProposeError {
     /// Classifies an openraft `client_write` error, preserving the leadership
     /// distinction the batcher would otherwise stringify away.
@@ -4435,6 +4453,13 @@ fn raft_config(partition_id: u64) -> Config {
         // catches up from the (lean) snapshot, which for big payloads is cheaper
         // than shipping the retained log tail.
         max_in_snapshot_log_to_keep: raft_env_u64("NANOBPMN_RAFT_KEEP_LOGS", 1000),
+        // A wiped or rebuilt follower (fresh receiver, divergence resync,
+        // fenced/dead-actor rebuild) rejoins with a log behind what the
+        // leader last matched. openraft 0.9 re-replicated it silently; 0.10
+        // panics the leader's replication on such a reversion unless it is
+        // allowed (#3399). Rebuilding a replica from the leader is the
+        // designed recovery path here, so allow it.
+        allow_log_reversion: Some(true),
         // P3 lagging retention (`max_extra_log_to_keep_for_lagging`,
         // `NANOBPMN_RAFT_LAGGING_RETAIN`) was a vendored-openraft patch that
         // crates.io openraft 0.10 does not carry. It is knowingly absent on the
@@ -5811,7 +5836,16 @@ impl Batcher {
                 let batch = ReplicatedBatch::new(items)
                     .with_digest(claim)
                     .with_digest_cutover(cutover);
-                let written = raft.client_write(batch).await;
+                let mut written = raft.client_write(batch.clone()).await;
+                let mut lease_retries = 0;
+                while lease_retries < LEASE_RETRY_LIMIT
+                    && written.as_ref().is_err_and(is_lease_expired)
+                {
+                    lease_retries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(LEASE_RETRY_STEP_MS))
+                        .await;
+                    written = raft.client_write(batch.clone()).await;
+                }
                 cutover_done = next_cutover_latch(
                     cutover_done,
                     cutover_gate_open,
@@ -9516,6 +9550,20 @@ mod tests {
             engine_error_status_for("complete_job", &job_not_found).0,
             engine_error_status(&job_not_found).0,
         );
+    }
+
+    #[test]
+    fn only_a_lease_expired_forward_is_retried_on_the_same_node() {
+        use openraft::errors::{ForwardReason, ForwardToLeader};
+        let lease: RaftError<RaftConfig, ClientWriteError<RaftConfig>> = RaftError::APIError(
+            ClientWriteError::ForwardToLeader(
+                ForwardToLeader::empty().with_reason(ForwardReason::LeaseExpired),
+            ),
+        );
+        assert!(is_lease_expired(&lease));
+        let redirect: RaftError<RaftConfig, ClientWriteError<RaftConfig>> =
+            RaftError::APIError(ClientWriteError::ForwardToLeader(ForwardToLeader::empty()));
+        assert!(!is_lease_expired(&redirect));
     }
 
     #[test]
