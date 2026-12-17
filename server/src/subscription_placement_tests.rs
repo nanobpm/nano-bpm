@@ -6974,6 +6974,36 @@ async fn by_key_decision_miss_is_fenced_before_answering_not_found() {
     assert_eq!(err.0, 404, "{err:?}");
 }
 
+/// #3140 review: a nonempty lookup can be a partial owner set (one instance
+/// of a legacy key projected, another committed but unprojected), so a hit is
+/// fenced too: an unfenceable node answers 503, never a partial deletion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn by_key_decision_hit_is_fenced_before_collecting_owners() {
+    let (_n0, n1) = two_node_cluster().await;
+    let p1 = n1.engine.topology().local_partitions()[0];
+    let legacy = nanobpmn_engine_core::compose_key(p1, 4_950);
+    let instance = nanobpmn_engine_core::compose_key(p1, 4_951);
+    let row = legacy_evaluation_row(legacy, instance);
+    n1.store
+        .shard_for_partition(p1)
+        .expect("holder shard")
+        .export(&[&row])
+        .expect("holder rows");
+    n1.owned_partitions_raft_fence_fault
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = n1
+        .delete_decision_instance_resolving(legacy, None, false)
+        .await
+        .expect_err("an unfenced hit may be a partial owner set");
+    assert_eq!(err.0, 503, "{err:?}");
+    assert!(
+        !n1.store
+            .decision_instances_by_evaluation_key(legacy)
+            .is_empty(),
+        "nothing is deleted from an unfenced lookup"
+    );
+}
+
 /// #3140 review: an older peer answers a by-key miss without the read
 /// fence, so discovery must not trust its 404: 503 instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
