@@ -1,10 +1,11 @@
 //! Kani harness for the listener-chain order kernel (#3277). Run with
 //! `formal/kani/check.sh listener_chain_order_is_a_grouped_permutation`.
 
-use super::{order_chain, Slot};
+use super::{fill_chain, Slot};
 
 /// For any 3 globals (symbolic group, priority in `-1..=1`) and up to 1
-/// model listener, `order_chain` is total and returns a permutation of every
+/// model listener, `fill_chain` (the allocation-free core of
+/// `order_chain`) is total and returns a permutation of every
 /// global and model slot in which: the `before` globals precede every model
 /// listener, model listeners keep declaration order, `after` globals follow
 /// them, and within each group priorities are non-increasing.
@@ -20,8 +21,10 @@ fn listener_chain_order_is_a_grouped_permutation() {
     kani::assume(priorities[2] >= -1 && priorities[2] <= 1);
     let model_len: usize = kani::any();
     kani::assume(model_len <= 1);
-    let out = order_chain(model_len, &priorities, &after);
-    assert!(out.len() == 3 + model_len);
+    let mut buf = [Slot::Model(0); 4];
+    let len = fill_chain(model_len, &priorities, &after, &mut buf);
+    assert!(len == 3 + model_len);
+    let out = &buf[..len];
     let mut seen = [false; 3];
     let mut next_model = 0usize;
     let mut phase = 0u8; // 0 = before globals, 1 = model, 2 = after globals

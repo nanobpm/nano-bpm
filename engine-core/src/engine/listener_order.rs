@@ -22,19 +22,31 @@ pub enum Slot {
     Model(usize),
 }
 
-/// Appends the indices `i < n` with `after[i] == group` to `out`, stably
-/// ordered by `priorities[i]` descending (insertion sort; total).
-fn push_group(priorities: &[i32], after: &[bool], n: usize, group: bool, out: &mut Vec<Slot>) {
-    let start = out.len();
+/// Writes the indices `i < n` with `after[i] == group` into `out` from
+/// `*len`, stably ordered by `priorities[i]` descending (insertion sort;
+/// total: stops when `out` is full).
+fn push_group(
+    priorities: &[i32],
+    after: &[bool],
+    n: usize,
+    group: bool,
+    out: &mut [Slot],
+    len: &mut usize,
+) {
+    let start = *len;
     let mut i = 0;
     while i < n {
         let (Some(&p), Some(&a)) = (priorities.get(i), after.get(i)) else {
             return;
         };
         if a == group {
-            out.push(Slot::Global(i));
+            let Some(cell) = out.get_mut(*len) else {
+                return;
+            };
+            *cell = Slot::Global(i);
             // Bubble the new slot left past every strictly lower priority.
-            let mut j = out.len().saturating_sub(1);
+            let mut j = *len;
+            *len = len.saturating_add(1);
             while j > start {
                 let prev = match out.get(j.saturating_sub(1)) {
                     Some(Slot::Global(k)) => priorities.get(*k).copied(),
@@ -53,6 +65,30 @@ fn push_group(priorities: &[i32], after: &[bool], n: usize, group: bool, out: &m
     }
 }
 
+/// The merged chain order written into `out`; returns the number of slots
+/// written. Allocation-free core of [`order_chain`] (the Kani harness checks
+/// it over a fixed array). Total: stops when `out` is full.
+pub fn fill_chain(model_len: usize, priorities: &[i32], after: &[bool], out: &mut [Slot]) -> usize {
+    let n = if priorities.len() < after.len() {
+        priorities.len()
+    } else {
+        after.len()
+    };
+    let mut len = 0;
+    push_group(priorities, after, n, false, out, &mut len);
+    let mut m = 0;
+    while m < model_len {
+        let Some(cell) = out.get_mut(len) else {
+            break;
+        };
+        *cell = Slot::Model(m);
+        len = len.saturating_add(1);
+        m = m.saturating_add(1);
+    }
+    push_group(priorities, after, n, true, out, &mut len);
+    len
+}
+
 /// The merged chain order for `model_len` model listeners and the globals
 /// described by `priorities` / `after` (parallel slices; a length mismatch
 /// considers only the common prefix). Total: no panic, no overflow.
@@ -62,14 +98,9 @@ pub fn order_chain(model_len: usize, priorities: &[i32], after: &[bool]) -> Vec<
     } else {
         after.len()
     };
-    let mut out = Vec::with_capacity(n.saturating_add(model_len));
-    push_group(priorities, after, n, false, &mut out);
-    let mut m = 0;
-    while m < model_len {
-        out.push(Slot::Model(m));
-        m = m.saturating_add(1);
-    }
-    push_group(priorities, after, n, true, &mut out);
+    let mut out = vec![Slot::Model(0); n.saturating_add(model_len)];
+    let len = fill_chain(model_len, priorities, after, &mut out);
+    out.truncate(len);
     out
 }
 
