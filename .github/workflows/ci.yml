@@ -1362,7 +1362,7 @@ jobs:
       - name: Resolve pinned TLC version
         id: tla
         run: echo "version=$(sed -n 's/^TLA_VERSION="\(.*\)"$/\1/p' formal/tla/check.sh)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/nanobpm-formal
           key: tla2tools-${{ steps.tla.outputs.version }}
@@ -1387,7 +1387,7 @@ jobs:
           node --test formal/tla/coverage.test.mjs formal/tla/mutate.test.mjs
           node formal/tla/coverage.mjs "$RUNNER_TEMP/tlc-logs" --extra "$RUNNER_TEMP/tlc-exhaustive-logs" | tee "$RUNNER_TEMP/coverage.txt"
           { echo '### TLC action coverage'; echo '```'; cat "$RUNNER_TEMP/coverage.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/nanobpm-parity
           key: zeebe-${{ hashFiles('formal/parity/zeebe-pin.json') }}
@@ -1467,7 +1467,7 @@ jobs:
       # (engine-wasm/pkg is a gitignored build output since #668).
       - name: Build engine-wasm/pkg (harvest scenarios run on its TestEngine)
         uses: ./.github/actions/engine-wasm-pkg
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/nanobpm-harvest
           key: zeebe-harvest-${{ hashFiles('formal/harvest/zeebe-test-pin.json') }}
@@ -1534,7 +1534,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # feel-scala jar (formal/feel-scala/fetch-feel-scala.sh): its version is
           # derived from the Zeebe pin, so the pin's hash is the cache key.
@@ -2049,7 +2049,7 @@ jobs:
       # tests fail under CI if NANOBPMN_TEST_S3_ENDPOINT is missing.
       - name: Cache MinIO
         id: minio-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/minio-bin
           key: minio-${{ runner.os }}-${{ env.MINIO_VERSION }}
@@ -2183,7 +2183,7 @@ jobs:
           echo "NANO_GATEWAY_BIN=$bin" >> "$GITHUB_ENV"
       - name: Cache Caddy
         id: caddy-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/caddy-bin
           key: caddy-${{ runner.os }}-${{ env.CADDY_VERSION }}
@@ -2203,7 +2203,7 @@ jobs:
         # pages, not the SPA, so the `file:` engine dep is never loaded.
         run: npm ci --ignore-scripts
       - name: Cache Playwright browsers
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('console/package-lock.json') }}
@@ -2260,7 +2260,7 @@ jobs:
       - name: Install (locked)
         run: npm ci
       - name: Cache Playwright browsers
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-security-${{ runner.os }}-${{ hashFiles('e2e/security-basic/package-lock.json') }}
@@ -2411,7 +2411,7 @@ jobs:
       - name: Install (locked)
         run: npm ci
       - name: Cache Playwright browsers
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           # Keyed on the resolved @playwright/test version so a bump refetches.
