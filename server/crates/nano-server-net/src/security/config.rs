@@ -23,6 +23,9 @@
 //! [security.basic]
 //! file = "/etc/nano/users.toml"
 //!
+//! [security.client-cert]
+//! identity = "san-uri"  # "san-uri" (default) | "san-dns" | "cn"
+//!
 //! [security.authorizations]
 //! enabled = true
 //! multi-tenancy-checks-enabled = false
@@ -101,15 +104,18 @@ pub enum ProviderName {
     StaticTokens,
     Oidc,
     Basic,
+    /// A verified client certificate on the public TLS listener (#2630).
+    ClientCert,
     None,
 }
 
 impl ProviderName {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Loopback,
         Self::StaticTokens,
         Self::Oidc,
         Self::Basic,
+        Self::ClientCert,
         Self::None,
     ];
 
@@ -120,6 +126,7 @@ impl ProviderName {
             Self::StaticTokens => "static-tokens",
             Self::Oidc => "oidc",
             Self::Basic => "basic",
+            Self::ClientCert => "client-cert",
             Self::None => "none",
         }
     }
@@ -143,6 +150,8 @@ pub struct SecurityConfig {
     pub oidc: Vec<OidcIssuerSection>,
     #[serde(default)]
     pub basic: BasicSection,
+    #[serde(default)]
+    pub client_cert: ClientCertSection,
     #[serde(default)]
     pub authorizations: AuthorizationsSection,
     #[serde(default)]
@@ -267,6 +276,30 @@ pub struct BasicSection {
     /// A hot-reloaded TOML file of `[[user]]` entries.
     #[serde(default)]
     pub file: Option<PathBuf>,
+}
+
+/// `[security.client-cert]` (#2630): how a verified client certificate on
+/// the public TLS listener maps to a principal.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ClientCertSection {
+    /// Which field of the leaf certificate names the principal. Default
+    /// `san-uri`.
+    #[serde(default)]
+    pub identity: Option<CertIdentitySource>,
+}
+
+/// The leaf-certificate field a `client-cert` principal id is read from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CertIdentitySource {
+    /// The URI subject alternative name (e.g. a SPIFFE id).
+    #[default]
+    SanUri,
+    /// The DNS subject alternative name.
+    SanDns,
+    /// The subject common name.
+    Cn,
 }
 
 /// `[security.authorizations]`.
@@ -577,6 +610,7 @@ pub fn validate_principal_owner(owner: &str) -> Result<(), ConfigError> {
             .is_some_and(|(issuer, id)| !issuer.is_empty() && !id.is_empty()),
         Some((ns, id)) if ns == super::basic::NAME => !id.is_empty(),
         Some((ns, id)) if ns == super::static_tokens::NAMESPACE => !id.is_empty(),
+        Some((ns, id)) if ns == super::client_cert::NAMESPACE => !id.is_empty(),
         _ => false,
     };
     if ok {
@@ -584,8 +618,8 @@ pub fn validate_principal_owner(owner: &str) -> Result<(), ConfigError> {
     } else {
         Err(ConfigError::Invalid(format!(
             "`security.authorizations.grants` principal owner-id `{owner}` must be \
-             provider-qualified: `oidc:<issuer-name>:<id>`, `basic:<username>` or \
-             `static:<token-name>` (or a built-in id: {})",
+             provider-qualified: `oidc:<issuer-name>:<id>`, `basic:<username>`, \
+             `static:<token-name>` or `cert:<certificate-identity>` (or a built-in id: {})",
             super::RESERVED_PRINCIPAL_IDS.join(", ")
         )))
     }
