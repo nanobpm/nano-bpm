@@ -2403,6 +2403,7 @@ mod tests {
                 compensation_waits: BTreeMap::new(),
                 agent_instances: BTreeMap::new(),
                 agent_history: BTreeMap::new(),
+                migrations: Vec::new(),
             },
             jobs: Vec::new(),
             timers: Vec::new(),
