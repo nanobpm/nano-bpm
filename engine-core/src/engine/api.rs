@@ -198,6 +198,7 @@ impl Engine {
             | Command::ReleaseResourceDeletionFenceThrough { .. }
             | Command::AckResourceDeletionRelease { .. }
             | Command::FinalizeResourceDeletion { .. }
+            | Command::CompleteDeferredHistoryCleanup { .. }
             | Command::CreateClusterVariable { .. }
             | Command::UpdateClusterVariable { .. }
             | Command::DeleteClusterVariable { .. }
@@ -286,6 +287,7 @@ impl Engine {
             | Command::ReleaseResourceDeletionFenceThrough { .. }
             | Command::AckResourceDeletionRelease { .. }
             | Command::FinalizeResourceDeletion { .. }
+            | Command::CompleteDeferredHistoryCleanup { .. }
             | Command::CreateClusterVariable { .. }
             | Command::UpdateClusterVariable { .. }
             | Command::DeleteClusterVariable { .. }

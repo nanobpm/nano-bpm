@@ -1169,6 +1169,7 @@ fn snapshot_can_cascade(command: &Command, snapshot: &InstanceSnapshot) -> bool 
         | Command::ReleaseResourceDeletionFenceThrough { .. }
         | Command::AckResourceDeletionRelease { .. }
         | Command::FinalizeResourceDeletion { .. }
+        | Command::CompleteDeferredHistoryCleanup { .. }
         | Command::FenceResourceDeletion { .. } => false,
         _ => true,
     }
@@ -3355,6 +3356,7 @@ impl Journal {
             | Command::ReleaseResourceDeletionFenceThrough { .. }
             | Command::AckResourceDeletionRelease { .. }
             | Command::FinalizeResourceDeletion { .. }
+            | Command::CompleteDeferredHistoryCleanup { .. }
             | Command::FenceResourceDeletion { .. } => false,
             Command::CompleteJob { job_key, .. }
             | Command::FailJob { job_key, .. }

@@ -1465,6 +1465,11 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     g.push(Command::FinalizeResourceDeletion {
         resource_key: fenced_key,
     });
+    // #3273: completing a deferred `deleteHistory` cleanup (a no-op here:
+    // nothing is deferred).
+    g.push(Command::CompleteDeferredHistoryCleanup {
+        resource_key: fenced_key,
+    });
 
     // ---- Suspend then cancel (#1863) ---------------------------------------
     // A SUSPENDED root: the legacy cancel (the gate-closed, mixed-version
