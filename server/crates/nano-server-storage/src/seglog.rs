@@ -8924,7 +8924,7 @@ mod tests {
         // Issue #831 end-to-end at the reprojection entrypoint: a terminal instance
         // is archived durably when it completes, and a below-floor reprojection
         // (whose engine snapshot holds only live state) restores that completed
-        // history from the archive rather than losing it (the merlin.local defect).
+        // history from the archive rather than losing it (the production defect).
         use crate::readstore::ReadStore;
 
         let dir = temp_dir("readmodel-archive-reproject-831");

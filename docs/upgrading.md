@@ -274,7 +274,7 @@ container as described in
 
 A request that carries a forwarding header (`X-Forwarded-*`, `Forwarded`,
 `X-Real-IP`) is always treated as remote, even when the proxy connects from
-loopback. For `tailscale serve`, nginx or a similar same-host proxy:
+loopback. For nginx, Caddy or a similar same-host proxy:
 
 1. Set `NANOBPM_API_TOKEN` and have the proxy add
    `Authorization: Bearer <token>` to forwarded requests.
@@ -291,8 +291,8 @@ loopback. For `tailscale serve`, nginx or a similar same-host proxy:
 can reach the proxy full, authenticated API and console access: the gateway
 can no longer tell users apart. The proxy must therefore authenticate users
 itself (for example SSO, basic auth or client certificates), or be reachable
-only by trusted users (for example `tailscale serve` on a private tailnet,
-never `tailscale funnel` or a public listener). Never expose a
+only by trusted users (for example a same-host reverse proxy reachable only over a
+VPN or overlay network, never a relay ingress or a public listener). Never expose a
 token-injecting proxy to the internet without its own authentication.
 
 The complete walk-through is in

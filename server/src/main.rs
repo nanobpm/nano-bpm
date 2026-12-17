@@ -7823,7 +7823,7 @@ mod history_budget_tests {
     const GIB: u64 = 1024 * 1024 * 1024;
 
     #[test]
-    fn merlin_budget_fits_in_free_space() {
+    fn engine_host_budget_fits_in_free_space() {
         // #1781 observed: 25 GB root, 10 GB free, 1.5 GB read model. The old
         // formula gave ~15 GB (> free). Now: 1.5 + (10 - 2.5) = 9 GB.
         let cap = 25 * GB;
