@@ -6238,6 +6238,7 @@ impl ReadStore {
         // the instance's CURRENT identity; a row the migration log names
         // takes the identity it settled under instead, as replay would.
         rehome_logged_rows(&tx, state, &KnownRows::new())?;
+        audit::backfill_all_fail_entries(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -6303,6 +6304,7 @@ impl ReadStore {
             project_resource_deleted(&tx, *key, *kind)?;
         }
         insert_deletion_tombstones(&tx, state)?;
+        audit::backfill_all_fail_entries(&tx)?;
         // #3116: read the "after" count INSIDE the transaction. Read after the
         // commit, a failure there returned an error for a change that had
         // already landed, and the retry (whose "before" then already saw the

@@ -350,6 +350,41 @@ fn backfill_fail_entries_of_instance(
     Ok(())
 }
 
+/// Back-fills every `FAIL` entry from the owner and instance rows present
+/// now, through the same enrichment the per-event backfills use. Run after a
+/// state seed or reconciliation (#3080): those write task, job and instance
+/// rows without their creation events, so the event-driven backfills in
+/// [`project_audit`] never fire for a rejection recorded before the owner
+/// was exported.
+pub(super) fn backfill_all_fail_entries(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    const ALL_FAIL: &str = "result = 'FAIL' AND ?1 = ?1";
+    enrich_from_owner_rows(conn, OwnerTable::UserTask, "main", ALL_FAIL, 0)?;
+    enrich_from_owner_rows(conn, OwnerTable::Job, "main", ALL_FAIL, 0)?;
+    conn.cexecute(
+        "UPDATE audit_logs SET \
+         process_definition_key = (SELECT CAST(process_definition_key AS INTEGER) \
+           FROM process_instances WHERE process_instances.key = audit_logs.process_instance_key), \
+         process_definition_id = (SELECT process_definition_id FROM process_instances \
+           WHERE process_instances.key = audit_logs.process_instance_key) \
+         WHERE result = 'FAIL' AND process_instance_key IS NOT NULL \
+         AND process_definition_key IS NULL AND process_definition_id IS NULL \
+         AND EXISTS (SELECT 1 FROM process_instances \
+           WHERE process_instances.key = audit_logs.process_instance_key)",
+        [],
+    )?;
+    conn.cexecute(
+        "UPDATE audit_logs SET process_definition_id = \
+           (SELECT process_id FROM process_definitions \
+            WHERE process_definitions.key = audit_logs.process_definition_key) \
+         WHERE result = 'FAIL' AND process_definition_id IS NULL \
+         AND process_definition_key IS NOT NULL \
+         AND EXISTS (SELECT 1 FROM process_definitions \
+           WHERE process_definitions.key = audit_logs.process_definition_key)",
+        [],
+    )?;
+    Ok(())
+}
+
 /// Stashes the audit trail before a destructive schema rebuild (#2705):
 /// audit entries are facts no engine snapshot carries, so a rebuild that is
 /// not followed by a full journal replay (`keep_success`) keeps every entry,
@@ -1086,6 +1121,41 @@ mod tests {
     /// #2815 review: a rejection naming an instance pruned from the live store
     /// (and evicted from the engine, so no owner definition) resolves its
     /// definition from the terminal archive.
+    /// #3080 review: a below-floor recovery seeds the task owner from engine
+    /// state without replaying its creation, so the seed itself must enrich a
+    /// retained rejection recorded before the owner was exported.
+    #[test]
+    fn a_state_seed_enriches_a_rejection_recorded_before_its_owner() {
+        let (mut engine, log) = engine_with_task();
+        let alice = CallerClaims::user("alice");
+        let created = engine
+            .apply_command_attributed(Command::create_instance("p"), Some(&alice))
+            .unwrap();
+        let job_key = created
+            .iter()
+            .find_map(|e| match e {
+                Event::JobCreated { job_key, .. } => Some(*job_key),
+                _ => None,
+            })
+            .unwrap();
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        let cmd = Command::update_job_retries(job_key, 2);
+        assert!(store.record_audit_rejection(&cmd, &alice, None, 3));
+        let fail = store
+            .audit_logs()
+            .into_iter()
+            .find(|r| r.result == "FAIL")
+            .unwrap();
+        assert_eq!(fail.facts.element_instance_key, None);
+        store.reset_for_reseed().unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        let fail = store.audit_log(fail.key).unwrap();
+        assert!(fail.facts.element_instance_key.is_some());
+        assert!(fail.facts.process_instance_key.is_some());
+        assert_eq!(fail.facts.process_definition_id.as_deref(), Some("p"));
+    }
+
     #[test]
     fn a_rejection_of_an_archived_instance_gets_its_definition() {
         let (mut engine, mut log) = engine_with_task();
