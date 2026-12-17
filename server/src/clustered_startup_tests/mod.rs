@@ -18681,6 +18681,38 @@ async fn rf3_unchanged_retry_fails_closed_when_repair_cannot_run() {
     parity_shutdown(nodes, serve).await;
 }
 
+/// #3169 review: on the Raft path, identity growth is sized only after
+/// partition 0's read barrier proves the leader applied every committed
+/// identity change; a failed barrier fails closed (retryable 503) even
+/// when every peer supports revisions (so the stamp decision skips it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_identity_sync_admission_fails_closed_without_read_barrier() {
+    use std::sync::atomic::Ordering;
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 0).await;
+    assert!(n0.deploys_through_raft());
+    let create = || nanobpmn_engine_core::identity::IdentityCommand::CreateGroup {
+        group_id: "g".into(),
+        name: "G".into(),
+        description: String::new(),
+    };
+    n0.fail_reconcile_barrier_for_test
+        .store(true, Ordering::SeqCst);
+    let err = n0
+        .apply_identity_command_local(create())
+        .await
+        .expect_err("growth is not sized against possibly stale state");
+    assert_eq!(err.0, 503, "retryable: {err:?}");
+    n0.fail_reconcile_barrier_for_test
+        .store(false, Ordering::SeqCst);
+    n0.apply_identity_command_local(create())
+        .await
+        .expect("admitted once the barrier holds");
+    parity_shutdown(nodes, serve).await;
+}
+
 /// #2252 review: the barrier succeeds but one partition rejects the
 /// install mid fan-out (partition 1 takes it, partition 2 does not). The
 /// unchanged retry must fail closed with `pending` still set, and a retry
@@ -26134,5 +26166,175 @@ async fn identity_bootstrap_repair_refuses_non_durable_seed() {
         .await
         .expect("read");
     assert!(p1_unused, "non-durable identity must not reach partition 1");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #3169 regression: identity state ACCUMULATED over many small commands
+/// must never outgrow one replicated frame, because its whole-state
+/// `Synced` seed is a single event `chunk_seed_events` cannot split. The
+/// issue's shape (groups with 8 KiB descriptions under
+/// `NANOBPMN_RAFT_MAX_RPC_BYTES=4194304`) is grown until admission refuses:
+/// every admitted state's sync fits the limit, and a removal is still
+/// admitted so the state can shrink again.
+#[test]
+fn accumulated_identity_state_is_bounded_to_one_replicated_frame() {
+    use nanobpmn_engine_core::identity::{IdentityCommand, IdentityState};
+    // The production derivation: a 4 MiB RPC cap with default batching
+    // (1 MiB fill, 16 entries per RPC) yields the command budget.
+    let command_limit =
+        crate::raft_net::replication_bounds_for_cap(4 * 1024 * 1024, 1024 * 1024, 16)
+            .command_limit_bytes;
+    let limit = identity_sync_limit_bytes(command_limit);
+    assert!(limit < 4 * 1024 * 1024);
+    let description = "d".repeat(8 * 1024);
+    let mut state = IdentityState::default();
+    let mut admitted = 0usize;
+    let refusal = loop {
+        let command = IdentityCommand::CreateGroup {
+            group_id: format!("group-{admitted}"),
+            name: format!("Group {admitted}"),
+            description: description.clone(),
+        };
+        // Every candidate is checked, so the test hits the exact
+        // production rejection point.
+        if let Err(message) = check_identity_sync_size(&state, &command, limit) {
+            break message;
+        }
+        state = state.project(&command, false).expect("accepted");
+        assert!(identity_sync_event_bytes(&state) <= limit);
+        admitted += 1;
+        assert!(admitted < 1_100, "the issue's oversized state was admitted");
+    };
+    assert!(
+        admitted > 100,
+        "the bound is not needlessly tight: {admitted}"
+    );
+    assert!(refusal.contains("too large"), "{refusal}");
+    // Every seed batch the admitted state yields fits the frame limit.
+    let seed: Vec<Event> = state
+        .sync_records()
+        .into_iter()
+        .map(|record| Event::IdentityChanged {
+            record,
+            revision: 0,
+        })
+        .collect();
+    for batch in chunk_seed_events(seed, SEED_BATCH_MAX_BYTES) {
+        assert!(serde_json::to_vec(&batch).map_or(usize::MAX, |v| v.len()) <= limit + 2);
+    }
+    // Shrinking is always admitted.
+    let delete = IdentityCommand::DeleteGroup {
+        group_id: "group-0".into(),
+    };
+    assert!(check_identity_sync_size(&state, &delete, limit).is_ok());
+}
+
+/// #3169: the identity sync bound never exceeds one seed batch, however
+/// large the configured replicated command limit.
+#[test]
+fn identity_sync_limit_is_capped_by_the_seed_batch() {
+    assert_eq!(
+        identity_sync_limit_bytes(u64::MAX),
+        MAX_REPLICATED_EVENT_BYTES
+    );
+    assert_eq!(identity_sync_limit_bytes(0), 0);
+}
+
+/// #3169 review: driven through `apply_identity_command_local` on a
+/// multi-partition server whose partition-0 identity state already STARTS
+/// above the sync bound (e.g. accumulated before the bound shipped) and
+/// STAYS above it after one removal: every growth is refused with 400,
+/// while every deletion is still applied, so an operator can always
+/// shrink the state back under the bound.
+#[tokio::test]
+async fn oversized_identity_state_still_admits_deletions_but_refuses_growth() {
+    use nanobpmn_engine_core::identity::IdentityCommand;
+    let dir = std::env::temp_dir().join(format!(
+        "nanobpmn-3169-oversized-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let topology = cluster::Topology::single(2);
+    let owned = topology.local_partitions();
+    let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+    let (writer, recovery) =
+        SharedWriter::open_segmented(&dir, &owned, 2, Some(&varstore)).unwrap();
+    let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+        recovery.engines.into_iter().collect();
+    let journals: Vec<Journal> = owned
+        .iter()
+        .map(|&p| {
+            let engine = engines
+                .remove(&p)
+                .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+            Journal::from_engine_shared(p, engine, true, &writer)
+        })
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    assert!(server.engine.partition_count() > 1);
+    let limit = identity_sync_limit_bytes(crate::raft::replicated_command_limit_bytes());
+    let p0 = server.engine_handle_for(0).expect("hosted");
+    // Seed partition 0 past the bound directly, bypassing admission.
+    let description = "d".repeat(64 * 1024);
+    let mut seeded = 0usize;
+    loop {
+        let size = p0
+            .with(|j| Ok::<_, ()>(identity_sync_event_bytes(&j.engine().state().identity)))
+            .await
+            .expect("read");
+        // Past the bound by at least two groups, so one deletion leaves
+        // the state still oversized.
+        if size > limit + 3 * description.len() {
+            break;
+        }
+        let command = IdentityCommand::CreateGroup {
+            group_id: format!("group-{seeded}"),
+            name: format!("Group {seeded}"),
+            description: description.clone(),
+        };
+        p0.with(move |j| {
+            j.apply_synced(Command::Identity {
+                command,
+                local_users_enabled: false,
+                stamp_revisions: false,
+            })
+            .map(|_| ())
+        })
+        .await
+        .expect("seed");
+        seeded += 1;
+        assert!(seeded < 10_000, "seeding never exceeded the bound");
+    }
+    let size = || async {
+        p0.with(|j| Ok::<_, ()>(identity_sync_event_bytes(&j.engine().state().identity)))
+            .await
+            .expect("read")
+    };
+    let grow = |i: usize| IdentityCommand::CreateGroup {
+        group_id: format!("extra-{i}"),
+        name: "Extra".into(),
+        description: String::new(),
+    };
+    for round in 0..2 {
+        let before = size().await;
+        assert!(before > limit, "starts and stays oversized");
+        let err = server
+            .apply_identity_command_local(grow(round))
+            .await
+            .expect_err("growth of an oversized state is refused");
+        assert_eq!(err.0, 400, "{err:?}");
+        assert!(err.1.contains("too large"), "{err:?}");
+        assert_eq!(size().await, before, "a refused growth changes nothing");
+        server
+            .apply_identity_command_local(IdentityCommand::DeleteGroup {
+                group_id: format!("group-{round}"),
+            })
+            .await
+            .expect("a deletion is applied even while oversized");
+        let after = size().await;
+        assert!(after < before, "the deletion shrank the state");
+    }
+    assert!(size().await > limit, "still oversized after the deletions");
     let _ = std::fs::remove_dir_all(&dir);
 }
