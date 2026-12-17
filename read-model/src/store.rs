@@ -6228,6 +6228,8 @@ impl ReadStore {
         &self,
         state: &nanobpmn_engine_core::State,
     ) -> rusqlite::Result<()> {
+        // #3491: the pure provenance derivation runs before the lock.
+        let prov = MigrationProvenance::derive(state);
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
@@ -6235,7 +6237,7 @@ impl ReadStore {
         // #3391 review: boot recovery after compaction seeds every row under
         // the instance's CURRENT identity; a row the migration log names
         // takes the identity it settled under instead, as replay would.
-        rehome_logged_rows(&tx, state, &KnownRows::new())?;
+        rehome_logged_rows(&tx, state, &prov, &KnownRows::new())?;
         tx.commit()?;
         Ok(())
     }
@@ -6260,6 +6262,10 @@ impl ReadStore {
         &self,
         state: &nanobpmn_engine_core::State,
     ) -> rusqlite::Result<i64> {
+        // #3491: derive the migration provenance (pure, `state`-only work
+        // that grows with migrated history) BEFORE taking the shard write
+        // lock, once, instead of per pass under it.
+        let prov = MigrationProvenance::derive(state);
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let active = instance_state_code(ProcessInstanceState::Active);
@@ -6282,14 +6288,14 @@ impl ReadStore {
         // live dependent rows BEFORE the seed: the seed settles live rows the
         // snapshot holds terminal (the re-home then skips them as settled) and
         // inserts snapshot-only rows under the instance row's identity.
-        rehome_retained_instances(&tx, state)?;
+        rehome_retained_instances(&tx, state, &prov)?;
         // #3391 review: rows the follower already held, captured before the
         // seed inserts the snapshot-only ones. A `kept` log entry seeds only a
         // row the seed inserted; a row the follower projected keeps its
         // event-derived identity.
         let known = known_migrated_rows(&tx, state)?;
         project_engine_state(&tx, state, now)?;
-        reconcile_retained_instances(&tx, state, now, &known)?;
+        reconcile_retained_instances(&tx, state, &prov, now, &known)?;
         // Deletions the adopted state applied, unconditionally: the
         // schema-upgrade gate of `reconcile_engine_deletions` does not apply
         // to a runtime adoption (#2589 review).
@@ -9701,6 +9707,7 @@ fn clear_snapshot_owned_rows(
 fn reconcile_retained_instances(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
+    prov: &MigrationProvenance<'_>,
     now_ms: u64,
     known: &KnownRows,
 ) -> rusqlite::Result<()> {
@@ -9713,7 +9720,7 @@ fn reconcile_retained_instances(
             "UPDATE process_instances SET state = ?2 WHERE key = ?1 AND state != ?2",
             params![inst.key as i64, code],
         )?;
-        reconcile_instance_fields(tx, state, inst, known)?;
+        reconcile_instance_fields(tx, state, prov, inst, known)?;
         // An element the snapshot no longer holds open ended on the leader:
         // a completed instance's elements completed, otherwise they were
         // interrupted (the snapshot cannot tell which, so Terminated).
@@ -9770,7 +9777,7 @@ fn reconcile_retained_instances(
             )?;
         }
     }
-    reconcile_mapped_element_ids(tx, state)?;
+    reconcile_mapped_element_ids(tx, state, prov)?;
     reconcile_user_tasks(tx, state)?;
     reconcile_incidents_and_message_waits(tx, state)
 }
@@ -9792,18 +9799,14 @@ fn reconcile_retained_instances(
 fn reconcile_mapped_element_ids(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
+    prov: &MigrationProvenance<'_>,
 ) -> rusqlite::Result<()> {
     // #3391: a row the instance's migration log names is re-homed (identity
     // AND element id) by `rehome_rows_by_provenance`; pairing it with the
     // instance's CURRENT identity here would undo that.
-    // One lookup per migrated instance, built once (#3391 review: a per-row
-    // scan of the log is quadratic in the number of migrations).
-    let logged_rows: std::collections::HashSet<Key> = state
-        .instances
-        .values()
-        .flat_map(|i| i.migrated_identities().into_keys())
-        .collect();
-    let logged = |_instance_key: Key, row: Key| logged_rows.contains(&row);
+    // One lookup, derived once outside the shard write lock (#3391 review,
+    // #3491).
+    let logged = |_instance_key: Key, row: Key| prov.logged_rows.contains(&row);
     let active_el = element_instance_state_code(ElementInstanceState::Active);
     for inst in state.instances.values() {
         for (eik, element_id) in &inst.active {
@@ -9905,13 +9908,14 @@ fn refresh_instance_business_ids(
 fn rehome_retained_instances(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
+    prov: &MigrationProvenance<'_>,
 ) -> rusqlite::Result<()> {
     for inst in state.instances.values() {
         if instance_identity(tx, state, inst)?.0 == "-1" {
             continue;
         }
         // Before the seed every row is one the follower projected.
-        reconcile_instance_fields(tx, state, inst, &KnownRows::All)?;
+        reconcile_instance_fields(tx, state, prov, inst, &KnownRows::All)?;
     }
     Ok(())
 }
@@ -9923,6 +9927,7 @@ fn rehome_retained_instances(
 fn reconcile_instance_fields(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
+    prov: &MigrationProvenance<'_>,
     inst: &nanobpmn_engine_core::ProcessInstance,
     known: &KnownRows,
 ) -> rusqlite::Result<()> {
@@ -9951,7 +9956,7 @@ fn reconcile_instance_fields(
     if !inst.migrations.is_empty() {
         // #3391: the instance carries migration provenance, so each live
         // dependent row is re-homed to the identity it settled under.
-        return rehome_rows_by_provenance(tx, state, inst, &def_key, version, known);
+        return rehome_rows_by_provenance(tx, state, prov, inst, &def_key, version, known);
     }
     if moved == 0 {
         return Ok(());
@@ -9999,6 +10004,89 @@ fn reconcile_instance_fields(
         ],
     )?;
     Ok(())
+}
+
+/// Per-definition `element_id -> (element_type, element_name)` metadata.
+type ElementMeta = std::collections::HashMap<String, (String, Option<String>)>;
+
+/// The migration provenance of an adopted `state` (#3391), derived ONCE and
+/// BEFORE the shard write lock is taken (#3491): it is pure `state`-only work
+/// that grows with migrated history, so deriving it per reconcile pass under
+/// the lock stretched the lock hold time of a snapshot install.
+struct MigrationProvenance<'a> {
+    /// Each migrated instance's [`ProcessInstance::migrated_identities`].
+    ///
+    /// [`ProcessInstance::migrated_identities`]: nanobpmn_engine_core::ProcessInstance::migrated_identities
+    by_instance: std::collections::HashMap<
+        Key,
+        std::collections::BTreeMap<Key, nanobpmn_engine_core::MigratedIdentity<'a>>,
+    >,
+    /// Every row key any instance's log names.
+    logged_rows: std::collections::HashSet<Key>,
+    /// The element metadata of every definition a log entry names, from the
+    /// live definitions or the deleted-resource archive (`None`: neither).
+    element_meta: std::collections::HashMap<Key, Option<ElementMeta>>,
+}
+
+impl<'a> MigrationProvenance<'a> {
+    fn derive(state: &'a nanobpmn_engine_core::State) -> Self {
+        #[cfg(test)]
+        PROVENANCE_DERIVATIONS.with(|c| c.set(c.get() + 1));
+        #[cfg(test)]
+        PROVENANCE_PROBE.with(|p| {
+            if let Some(probe) = p.borrow_mut().as_mut() {
+                probe();
+            }
+        });
+        let mut by_instance = std::collections::HashMap::new();
+        let mut logged_rows = std::collections::HashSet::new();
+        let mut element_meta = std::collections::HashMap::new();
+        for inst in state.instances.values() {
+            if inst.migrations.is_empty() {
+                continue;
+            }
+            let ids = inst.migrated_identities();
+            for (row, m) in &ids {
+                logged_rows.insert(*row);
+                element_meta
+                    .entry(m.definition_key)
+                    .or_insert_with(|| definition_meta(state, m.definition_key));
+            }
+            by_instance.insert(inst.key, ids);
+        }
+        MigrationProvenance {
+            by_instance,
+            logged_rows,
+            element_meta,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread derived a [`MigrationProvenance`] (#3491).
+    static PROVENANCE_DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A test probe run at every [`MigrationProvenance::derive`] (#3491
+    /// review): lets a test observe the lock state at derivation time.
+    #[allow(clippy::type_complexity, reason = "test-only probe slot")]
+    static PROVENANCE_PROBE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The element metadata of definition `key` from `state` — live OR archived
+/// (a deleted definition with history retained has no `definition_elements`
+/// rows, #3391 review).
+fn definition_meta(state: &nanobpmn_engine_core::State, key: Key) -> Option<ElementMeta> {
+    state
+        .process_by_key(key)
+        .or_else(|| state.deleted_resource_archive.processes.get(&key))
+        .map(|d| {
+            let mut by_id = ElementMeta::new();
+            for (id, ty, name) in definition_element_rows(&d.definition) {
+                by_id.entry(id).or_insert((ty, name));
+            }
+            by_id
+        })
 }
 
 /// The dependent rows of migrated instances the read model held before a
@@ -10080,6 +10168,7 @@ fn table_name(table: &str) -> &'static str {
 fn rehome_logged_rows(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
+    prov: &MigrationProvenance<'_>,
     known: &KnownRows,
 ) -> rusqlite::Result<()> {
     for inst in state.instances.values() {
@@ -10090,7 +10179,7 @@ fn rehome_logged_rows(
         if def_key == "-1" {
             continue;
         }
-        rehome_rows_by_provenance(tx, state, inst, &def_key, version, known)?;
+        rehome_rows_by_provenance(tx, state, prov, inst, &def_key, version, known)?;
     }
     Ok(())
 }
@@ -10111,18 +10200,16 @@ fn rehome_logged_rows(
 fn rehome_rows_by_provenance(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
+    prov: &MigrationProvenance<'_>,
     inst: &nanobpmn_engine_core::ProcessInstance,
     def_key: &str,
     version: i32,
     known: &KnownRows,
 ) -> rusqlite::Result<()> {
     let key = inst.key as i64;
-    // Built once per instance (#3391 review): a per-row scan of the log is
-    // quadratic in the number of migrations.
-    let logged = inst.migrated_identities();
-    type ElementMeta = std::collections::HashMap<String, (String, Option<String>)>;
-    let mut def_meta: std::collections::HashMap<Key, Option<ElementMeta>> =
-        std::collections::HashMap::new();
+    // Derived once, outside the shard write lock (#3391 review, #3491).
+    let empty = std::collections::BTreeMap::new();
+    let logged = prov.by_instance.get(&inst.key).unwrap_or(&empty);
     // (table, key column, live-row predicate, has a version column, live-in-state test)
     type LiveInState<'a> = &'a dyn Fn(Key) -> bool;
     let elem_live = |k: Key| inst.active.contains_key(&k);
@@ -10217,24 +10304,13 @@ fn rehome_rows_by_provenance(
                     // then from the projected definitions.
                     // Derived once per definition key (#3391 review): a
                     // per-row rebuild is O(rows x elements).
-                    let meta = def_meta.entry(m.definition_key).or_insert_with(|| {
-                        state
-                            .process_by_key(m.definition_key)
-                            .or_else(|| {
-                                state
-                                    .deleted_resource_archive
-                                    .processes
-                                    .get(&m.definition_key)
-                            })
-                            .map(|d| {
-                                let mut by_id = ElementMeta::new();
-                                for (id, ty, name) in definition_element_rows(&d.definition) {
-                                    by_id.entry(id).or_insert((ty, name));
-                                }
-                                by_id
-                            })
-                    });
-                    let from_state = meta.as_ref().and_then(|by_id| by_id.get(m.element_id));
+                    // Derived once per definition key, outside the lock
+                    // (#3391 review, #3491).
+                    let meta = prov
+                        .element_meta
+                        .get(&m.definition_key)
+                        .and_then(Option::as_ref);
+                    let from_state = meta.and_then(|by_id| by_id.get(m.element_id));
                     let (found, ty, name) = match from_state {
                         Some((ty, name)) => (true, Some(ty.clone()), name.clone()),
                         None => (false, None, None),
@@ -17200,6 +17276,128 @@ mod definition_xml_tests {
                 );
             }
         }
+    }
+
+    /// A chain `s -> t0 .. t{n-1} -> e` of service tasks, the same ids under
+    /// every `process_id`, so each migration can map ids one-to-one.
+    fn chain_definition(process_id: &str, n: usize) -> ProcessDefinition {
+        let mut b = ProcessBuilder::new(process_id).start_event("s");
+        for i in 0..n {
+            b = b.service_task(format!("t{i}"), "worker");
+        }
+        b = b.end_event("e");
+        let mut prev = "s".to_string();
+        for i in 0..n {
+            let id = format!("t{i}");
+            b = b.connect(&prev, &id);
+            prev = id;
+        }
+        b.connect(&prev, "e").build().unwrap()
+    }
+
+    /// Steps of the #3491 fixture: each completes the live job (a fresh row
+    /// the next migration does NOT name, so it stays logged under the
+    /// identity it settled with) and migrates to the other definition, so
+    /// the retained log grows with one distinct entry per migration.
+    const HISTORY_STEPS: usize = 20;
+
+    fn grow_distinct_migration_history(
+        engine: &mut nanobpmn_engine_core::Engine,
+        inst: nanobpmn_engine_core::Key,
+    ) -> Vec<nanobpmn_engine_core::Event> {
+        use nanobpmn_engine_core::Command;
+        let mut ev = Vec::new();
+        let (a, b) = (def_key_of(engine, "pa"), def_key_of(engine, "pb"));
+        let ids: Vec<(String, String)> = (0..=HISTORY_STEPS)
+            .map(|i| (format!("t{i}"), format!("t{i}")))
+            .collect();
+        for i in 0..HISTORY_STEPS {
+            complete_live_job(engine, &mut ev);
+            let target = if i % 2 == 0 { b } else { a };
+            run_cmd(
+                engine,
+                &mut ev,
+                Command::migrate_instance(inst, target, ids.clone()),
+            );
+        }
+        ev
+    }
+
+    fn history_definitions() -> [ProcessDefinition; 2] {
+        [
+            chain_definition("pa", HISTORY_STEPS + 1),
+            chain_definition("pb", HISTORY_STEPS + 1),
+        ]
+    }
+
+    /// #3491: snapshot adoption of an instance with a long migrated history
+    /// — distinct retained provenance per migration (#3491 review: repeated
+    /// row keys prune to one entry) — derives that provenance exactly ONCE
+    /// per install, and the result is unchanged (replay parity of every job
+    /// row, on adoption and on the boot reseed).
+    #[test]
+    fn snapshot_install_derives_provenance_once_outside_write_lock() {
+        let defs = history_definitions();
+        let mut retained = 0;
+        let (follower, _) = snapshot_vs_replay(&defs, true, false, |engine, inst| {
+            let ev = grow_distinct_migration_history(engine, inst);
+            retained = engine.state().instances[&inst].migrations.len();
+            crate::store::PROVENANCE_DERIVATIONS.with(|c| c.set(0));
+            ev
+        });
+        assert!(
+            retained >= HISTORY_STEPS,
+            "fixture must retain a long history, got {retained} entries"
+        );
+        let derived = crate::store::PROVENANCE_DERIVATIONS.with(|c| c.get());
+        // One per install: the runtime adoption, then the boot reseed that
+        // `snapshot_vs_replay` also checks.
+        assert_eq!(derived, 2, "one derivation per snapshot install");
+        assert!(!follower.jobs().is_empty());
+    }
+
+    /// #3491 review: the provenance derivation runs while the shard write
+    /// lock is FREE, for both the runtime reconciliation and the boot seed —
+    /// a counter alone would still pass if it moved under the lock.
+    #[test]
+    fn provenance_derivation_runs_without_the_projection_write_lock() {
+        use nanobpmn_engine_core::{Command, Engine};
+        let mut engine = Engine::new();
+        for d in history_definitions() {
+            engine.apply_command(Command::DeployProcess(d)).unwrap();
+        }
+        engine
+            .apply_command(Command::create_instance("pa"))
+            .unwrap();
+        let inst = *engine.state().instances.keys().next().unwrap();
+        grow_distinct_migration_history(&mut engine, inst);
+        let state = engine.state().clone();
+        assert!(state.instances[&inst].migrations.len() >= HISTORY_STEPS);
+
+        // Leaked so the 'static probe can borrow the store's lock.
+        let runtime: &'static ReadStore = Box::leak(Box::new(ReadStore::open(None).unwrap()));
+        let boot: &'static ReadStore = Box::leak(Box::new(ReadStore::open(None).unwrap()));
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        for (name, store) in [("reconcile", runtime), ("seed", boot)] {
+            let log = seen.clone();
+            crate::store::PROVENANCE_PROBE.with(|p| {
+                *p.borrow_mut() = Some(Box::new(move || {
+                    log.borrow_mut()
+                        .push((name, store.write_lock.try_lock().is_ok()));
+                }));
+            });
+            if name == "reconcile" {
+                store.reconcile_from_engine_state(&state).unwrap();
+            } else {
+                store.seed_from_engine_state(&state).unwrap();
+            }
+        }
+        crate::store::PROVENANCE_PROBE.with(|p| *p.borrow_mut() = None);
+        assert_eq!(
+            *seen.borrow(),
+            vec![("reconcile", true), ("seed", true)],
+            "derivation must run once per install with the write lock free"
+        );
     }
 
     /// #3391 review: a settled user task keeps its LOGGED definition version
