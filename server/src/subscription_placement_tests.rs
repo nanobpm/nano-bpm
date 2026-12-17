@@ -7047,3 +7047,28 @@ async fn decision_history_item_already_deleted_by_a_sibling_is_success() {
         .await
         .expect("an enumerated key whose rows a sibling deletion removed is success");
 }
+
+/// #3127: a decision history batch item with no recorded holder whose rows
+/// are already gone (canonical and legacy copies both retracted by a sibling
+/// item) is success, not FAILED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decision_history_item_without_holders_already_deleted_is_success() {
+    let (n0, _n1) = two_node_cluster().await;
+    let p0 = n0.engine.topology().local_partitions()[0];
+    let gone = nanobpmn_engine_core::compose_key(p0, 4_501);
+    n0.delete_decision_history_item(gone, &std::collections::BTreeSet::new(), None)
+        .await
+        .expect("an enumerated key whose rows are already deleted is success");
+}
+
+/// #3127: a process-instance history batch item whose history is already
+/// deleted counts as success (Zeebe batch-delete semantics).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn process_history_item_already_deleted_is_success() {
+    let (n0, _n1) = two_node_cluster().await;
+    let p0 = n0.engine.topology().local_partitions()[0];
+    let gone = nanobpmn_engine_core::compose_key(p0, 4_502);
+    n0.delete_history_batch_item(gone, None)
+        .await
+        .expect("already-deleted process history is success for a batch item");
+}

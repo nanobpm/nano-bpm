@@ -20234,6 +20234,62 @@ mod decision_deletion_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #3127: the live copy, a modern archived copy and a legacy-keyed
+    /// archived copy of ONE evaluation coexist across the live and archive
+    /// databases. Deleting it retracts all three; deleting it AGAIN (an
+    /// already-deleted item of a batch) is an idempotent success; and the
+    /// deletion survives a reopen plus archive-replay recovery.
+    #[test]
+    fn coexisting_live_and_archive_copies_stay_deleted_across_recovery() {
+        let dir = temp_dir("legacy-coexist-recovery");
+        let path = dir.join("read-model.sqlite");
+        let deleted = Event::DecisionInstanceDeleted {
+            instance_key: 7,
+            decision_evaluation_key: 120,
+        };
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(7);
+            store
+                .export(&[&created, &evaluated_in(7, 120, 70), &completed])
+                .unwrap();
+            let n = mutate_archive(
+                &store,
+                "INSERT INTO terminal_archive.decision_instances \
+                 SELECT business_id, 'legacy-' || eval_instance_key, ?1, idx, decision_id, \
+                 decision_key, decision_name, decision_type, version, \
+                 decision_requirements_id, decision_requirements_key, root_decision_key, \
+                 instance_key, element_instance_key, process_definition_key, state, \
+                 evaluation_failure, evaluation_date_ms, result_json, inputs_json, \
+                 rules_json, tenant_id FROM terminal_archive.decision_instances \
+                 WHERE instance_key = 7",
+            );
+            assert_eq!(n, 1, "the evaluation must have been archived");
+            // Bring the live copy back beside both archived copies.
+            store.replay_terminal_archive().unwrap();
+            store.export(&[&deleted]).unwrap();
+            store
+                .export(&[&deleted])
+                .expect("re-deleting already-deleted history is a success");
+            assert!(
+                store
+                    .decision_instances()
+                    .iter()
+                    .all(|r| r.instance_key != 7),
+                "a live copy of the deleted evaluation stayed"
+            );
+        }
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert_eq!(
+                restored_rows(&store, 7, 70),
+                0,
+                "deleted history resurrected by recovery after reopen"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #2478 review: recovery of a tail holding a legacy definition-keyed
     /// deletion followed by a LEGACY re-evaluation (no evaluation key; its
     /// identity is its element instance key) whose archived copy is
