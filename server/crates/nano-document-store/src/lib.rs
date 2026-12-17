@@ -681,7 +681,7 @@ pub fn verify_link(
     let (p, s) = token.split_once('.')?;
     let payload = b64.decode(p).ok()?;
     let sig = b64.decode(s).ok()?;
-    if !constant_time_eq(&sig, &hmac_sha256(secret, &payload)) {
+    if !nanobpmn_secret_eq::secret_eq(&sig, &hmac_sha256(secret, &payload)) {
         return None;
     }
     let claims: LinkClaims = serde_json::from_slice(&payload).ok()?;
@@ -690,10 +690,6 @@ pub fn verify_link(
 
 /// The detail of a link that does not resolve (invalid, expired or gone).
 pub const INVALID_LINK_DETAIL: &str = "The document link is invalid or has expired.";
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
 
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     const BLOCK: usize = 64;

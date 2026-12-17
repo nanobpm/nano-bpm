@@ -1140,7 +1140,8 @@ impl TestEngine {
         if method.eq_ignore_ascii_case("GET") {
             let path = target.split_once('?').map_or(target, |(p, _)| p);
             if let Some(token) = path.strip_prefix(nanobpmn_document_store::LINK_PREFIX) {
-                return self.document_link(token).into_response();
+                // Decoded as the native `Path<String>` capture decodes it.
+                return self.document_link(&percent_decode(token)).into_response();
             }
         }
         let t = split_target(target);

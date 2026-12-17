@@ -1535,3 +1535,58 @@ fn document_batch_uses_the_batch_body_limit() {
     let r = eng.handle_request("POST", "/v2/documents/batch", &mp, &body);
     assert_eq!(r.status, 201, "{}", r.body);
 }
+
+/// #3358 review: a link whose token separator is percent-encoded (`%2E`)
+/// resolves, as the native `Path<String>` capture decodes it.
+#[test]
+fn document_link_token_is_percent_decoded() {
+    let mut eng = TestEngine::new();
+    let mp = json!({ "content-type": "multipart/form-data; boundary=b" }).to_string();
+    let body = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nhi\r\n--b--\r\n";
+    let up = eng.handle_request("POST", "/v2/documents", &mp, body);
+    let id = json_body(&up)["documentId"].as_str().unwrap().to_string();
+    let link = eng.handle_request(
+        "POST",
+        &format!("/v2/documents/{id}/links"),
+        &json!({ "content-type": "application/json" }).to_string(),
+        "{}",
+    );
+    let url = json_body(&link)["url"].as_str().unwrap().to_string();
+    let target = url.strip_prefix("http://localhost").unwrap();
+    let encoded = target.replacen('.', "%2E", 1);
+    assert_ne!(encoded, target);
+    let served = eng.handle_request("GET", &encoded, "", "");
+    assert_eq!((served.status, served.body.as_str()), (200, "hi"));
+}
+
+/// #3358 review: parts are checked in body order, as the native handlers
+/// stream them, so an early bad part wins over a later malformed tail.
+#[test]
+fn document_upload_errors_follow_native_part_order() {
+    let mut eng = TestEngine::new();
+    let mp = json!({ "content-type": "multipart/form-data; boundary=b" }).to_string();
+    let tail = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nunterminated";
+    let cases = [
+        (
+            "/v2/documents",
+            format!("--b\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{{not json\r\n{tail}"),
+            "--b\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{not json\r\n--b--\r\n".to_string(),
+        ),
+        (
+            "/v2/documents",
+            format!("--b\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nx\r\n--b\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ny\r\n{tail}"),
+            "--b\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nx\r\n--b\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ny\r\n--b--\r\n".to_string(),
+        ),
+        (
+            "/v2/documents/batch",
+            format!("--b\r\nContent-Disposition: form-data; name=\"metadataList\"\r\n\r\n{{not json\r\n{tail}"),
+            "--b\r\nContent-Disposition: form-data; name=\"metadataList\"\r\n\r\n{not json\r\n--b--\r\n".to_string(),
+        ),
+    ];
+    for (path, malformed, wellformed) in cases {
+        let early = eng.handle_request("POST", path, &mp, &wellformed);
+        assert_eq!(early.status, 400, "{}", early.body);
+        let r = eng.handle_request("POST", path, &mp, &malformed);
+        assert_eq!((r.status, &r.body), (400, &early.body), "{path}");
+    }
+}

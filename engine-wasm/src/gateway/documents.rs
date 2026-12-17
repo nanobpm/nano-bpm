@@ -69,23 +69,116 @@ struct Part {
     data: Result<Vec<u8>, DocumentError>,
 }
 
-/// The most a part named `name` may hold: a document for the file parts, the
-/// metadata cap for the metadata parts, nothing for an ignored part (which is
-/// drained, never buffered).
-fn part_bound(name: &str) -> Option<u64> {
-    match name {
-        "file" | "files" => Some(docs::DEFAULT_MAX_SIZE_BYTES),
-        "metadata" | "metadataList" => Some(docs::MULTIPART_OVERHEAD_BYTES),
-        _ => None,
+/// One upload operation's multipart form, fed part by part in body order as
+/// the native handlers stream them: each check fires at the same point in
+/// the stream, so a bad early part is reported before a later malformed one.
+trait Form {
+    /// The most a part named `name` may hold, for THIS operation: `None` for
+    /// a part the operation ignores (drained, never buffered).
+    fn bound(&self, name: &str) -> Option<u64>;
+    /// Checks made before a part's content is read (native order).
+    fn begin(&self, _name: &str) -> Result<(), DocumentError> {
+        Ok(())
+    }
+    /// Consume one fully read part.
+    fn accept(&mut self, part: Part) -> Result<(), DocumentError>;
+}
+
+/// `POST /documents`: exactly one `file` part plus optional `metadata`.
+#[derive(Default)]
+struct CreateForm {
+    file: Option<(Vec<u8>, Option<String>, Option<String>)>,
+    metadata: docs::MetadataIn,
+}
+
+impl Form for CreateForm {
+    fn bound(&self, name: &str) -> Option<u64> {
+        match name {
+            "file" => Some(docs::DEFAULT_MAX_SIZE_BYTES),
+            "metadata" => Some(docs::MULTIPART_OVERHEAD_BYTES),
+            _ => None,
+        }
+    }
+
+    fn begin(&self, name: &str) -> Result<(), DocumentError> {
+        if name == "file" && self.file.is_some() {
+            return Err(DocumentError::multiple_file_parts());
+        }
+        Ok(())
+    }
+
+    fn accept(&mut self, part: Part) -> Result<(), DocumentError> {
+        match part.name.as_str() {
+            "file" => self.file = Some((part.data?, part.content_type, part.file_name)),
+            "metadata" => self.metadata = docs::parse_metadata(&part.data?)?,
+            // Unknown parts are ignored, as Spring's binder does.
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl CreateForm {
+    fn finish(self, document_id: Option<String>) -> Result<docs::NewDocument, DocumentError> {
+        let (content, content_type, file_name) =
+            self.file.ok_or_else(DocumentError::no_file_part)?;
+        docs::new_document(document_id, content, content_type, file_name, self.metadata)
+    }
+}
+
+/// `POST /documents/batch`: `files` parts plus an optional `metadataList`.
+#[derive(Default)]
+struct BatchForm {
+    files: Vec<BatchFile>,
+    metadata_list: Option<Vec<serde_json::Value>>,
+}
+
+impl Form for BatchForm {
+    fn bound(&self, name: &str) -> Option<u64> {
+        match name {
+            "files" => Some(docs::DEFAULT_MAX_SIZE_BYTES),
+            "metadataList" => Some(docs::MULTIPART_OVERHEAD_BYTES),
+            _ => None,
+        }
+    }
+
+    fn begin(&self, name: &str) -> Result<(), DocumentError> {
+        if name == "files" && self.files.len() as u64 >= docs::MAX_BATCH_DOCUMENTS {
+            return Err(DocumentError::too_many_batch_documents());
+        }
+        Ok(())
+    }
+
+    fn accept(&mut self, part: Part) -> Result<(), DocumentError> {
+        match part.name.as_str() {
+            "files" => self.files.push(BatchFile {
+                // One oversized file fails alone (207), the rest go on.
+                content: part.data,
+                content_type: part.content_type,
+                file_name: part.file_name,
+                header_meta: part.metadata_header,
+            }),
+            "metadataList" => {
+                self.metadata_list = Some(part.data.and_then(|b| docs::parse_metadata_list(&b))?);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 }
 
 /// Parse a `multipart/form-data` body with `multer`, as the native
-/// `Multipart` extractor does (a missing boundary is axum's rejection). The
-/// whole body is held to the upload's limit before it is copied, and each
-/// part is read chunk by chunk within its own bound, as the native
-/// `read_part` does: an oversized part keeps only its error.
-fn parts(headers: &BTreeMap<String, String>, raw: &str, batch: bool) -> Result<Vec<Part>, Problem> {
+/// `Multipart` extractor does (a missing boundary is axum's rejection), into
+/// `form`. The whole body is held to the upload's limit before it is copied;
+/// each part is read chunk by chunk within the operation's bound for it, as
+/// the native `read_part` does (an oversized part keeps only its error), and
+/// handed to `form` before the next part is parsed.
+fn read_form<F: Form>(
+    headers: &BTreeMap<String, String>,
+    raw: &str,
+    batch: bool,
+    form: &mut F,
+) -> Result<(), Problem> {
     let boundary = header(headers, "content-type")
         .and_then(|ct| multer::parse_boundary(ct).ok())
         .ok_or_else(|| {
@@ -103,19 +196,19 @@ fn parts(headers: &BTreeMap<String, String>, raw: &str, batch: bool) -> Result<V
     let body = bytes::Bytes::copy_from_slice(raw.as_bytes());
     let stream =
         futures_util::stream::once(std::future::ready(Ok::<_, std::convert::Infallible>(body)));
-    let mut form = multer::Multipart::new(stream, boundary);
+    let mut multipart = multer::Multipart::new(stream, boundary);
     let malformed = |e: multer::Error| bad_request(&DocumentError::malformed_multipart(e));
     let unreadable = |e: multer::Error| bad_request(&DocumentError::unreadable_part(e));
-    let mut out = Vec::new();
-    while let Some(mut field) = poll_ready(form.next_field())?.map_err(malformed)? {
+    while let Some(mut field) = poll_ready(multipart.next_field())?.map_err(malformed)? {
         let name = field.name().unwrap_or_default().to_string();
+        form.begin(&name).map_err(|e| bad_request(&e))?;
         let content_type = field.content_type().map(ToString::to_string);
         let file_name = field.file_name().map(str::to_string);
         let metadata_header = field
             .headers()
             .get(docs::BATCH_METADATA_HEADER)
             .map(|v| v.as_bytes().to_vec());
-        let bound = part_bound(&name);
+        let bound = form.bound(&name);
         let mut data: Result<Vec<u8>, DocumentError> = Ok(Vec::new());
         while let Some(chunk) = poll_ready(field.chunk())?.map_err(unreadable)? {
             let (Some(max), Ok(buf)) = (bound, data.as_mut()) else {
@@ -127,15 +220,16 @@ fn parts(headers: &BTreeMap<String, String>, raw: &str, batch: bool) -> Result<V
                 data = Err(DocumentError::TooLarge { size, max });
             }
         }
-        out.push(Part {
+        form.accept(Part {
             name,
             content_type,
             file_name,
             metadata_header,
             data,
-        });
+        })
+        .map_err(|e| bad_request(&e))?;
     }
-    Ok(out)
+    Ok(())
 }
 
 fn json_reply<T: serde::Serialize>(status: u16, value: &T) -> Result<Reply, Problem> {
@@ -200,17 +294,19 @@ impl TestEngine {
         match op {
             DocumentOp::Create => {
                 check_store().map_err(|e| bad_request(&e))?;
-                let doc = create_request(
-                    query.get("documentId").cloned(),
-                    parts(headers, raw, false)?,
-                )
-                .map_err(|e| bad_request(&e))?;
+                let mut form = CreateForm::default();
+                read_form(headers, raw, false, &mut form)?;
+                let doc = form
+                    .finish(query.get("documentId").cloned())
+                    .map_err(|e| bad_request(&e))?;
                 let (id, meta) = self.store_document(doc).map_err(|e| bad_request(&e))?;
                 json_reply(201, &docs::reference(IN_MEMORY_STORE_ID, id, meta))
             }
             DocumentOp::CreateBatch => {
                 check_store().map_err(|e| bad_request(&e))?;
-                self.create_batch(parts(headers, raw, true)?)
+                let mut form = BatchForm::default();
+                read_form(headers, raw, true, &mut form)?;
+                self.create_batch(form)
             }
             DocumentOp::Get => {
                 let now = self.document_now();
@@ -268,33 +364,12 @@ impl TestEngine {
 
     /// `POST /documents/batch`: every file is validated and named before any
     /// is stored; one failing file fails alone (207).
-    fn create_batch(&mut self, parts: Vec<Part>) -> Result<Reply, Problem> {
+    fn create_batch(&mut self, form: BatchForm) -> Result<Reply, Problem> {
         let bad = |e: DocumentError| bad_request(&e);
-        let mut files: Vec<BatchFile> = Vec::new();
-        let mut metadata_list = None;
-        for part in parts {
-            match part.name.as_str() {
-                "files" => {
-                    if files.len() as u64 >= docs::MAX_BATCH_DOCUMENTS {
-                        return Err(bad(DocumentError::too_many_batch_documents()));
-                    }
-                    files.push(BatchFile {
-                        content: part.data,
-                        content_type: part.content_type,
-                        file_name: part.file_name,
-                        header_meta: part.metadata_header,
-                    });
-                }
-                "metadataList" => {
-                    let list = part
-                        .data
-                        .and_then(|b| docs::parse_metadata_list(&b))
-                        .map_err(bad)?;
-                    metadata_list = Some(list);
-                }
-                _ => {}
-            }
-        }
+        let BatchForm {
+            files,
+            metadata_list,
+        } = form;
         let names = docs::batch_names(&files, metadata_list.as_deref()).map_err(bad)?;
         let mut list = metadata_list.map(Vec::into_iter);
         let mut created = Vec::new();
@@ -340,30 +415,25 @@ impl TestEngine {
     }
 }
 
-/// `POST /documents`: exactly one `file` part plus optional `metadata`,
-/// checked in part order as the native handler streams them.
-fn create_request(
-    document_id: Option<String>,
-    parts: Vec<Part>,
-) -> Result<docs::NewDocument, DocumentError> {
-    let mut file: Option<(Vec<u8>, Option<String>, Option<String>)> = None;
-    let mut metadata = docs::MetadataIn::default();
-    for part in parts {
-        match part.name.as_str() {
-            "file" => {
-                if file.is_some() {
-                    return Err(DocumentError::multiple_file_parts());
-                }
-                let data = part.data?;
-                file = Some((data, part.content_type, part.file_name));
-            }
-            "metadata" => {
-                metadata = docs::parse_metadata(&part.data?)?;
-            }
-            // Unknown parts are ignored, as Spring's binder does.
-            _ => {}
+#[cfg(test)]
+mod tests {
+    use super::{BatchForm, CreateForm, Form};
+
+    /// #3358 review: each operation bounds only the parts it reads; another
+    /// operation's part names are drained, never buffered.
+    #[test]
+    fn parts_are_bounded_per_operation() {
+        let (create, batch) = (CreateForm::default(), BatchForm::default());
+        for name in ["file", "metadata"] {
+            assert!(create.bound(name).is_some(), "{name}");
+            assert_eq!(batch.bound(name), None, "{name}");
+        }
+        for name in ["files", "metadataList"] {
+            assert!(batch.bound(name).is_some(), "{name}");
+            assert_eq!(create.bound(name), None, "{name}");
+        }
+        for form in [create.bound("junk"), batch.bound("junk")] {
+            assert_eq!(form, None);
         }
     }
-    let (content, content_type, file_name) = file.ok_or_else(DocumentError::no_file_part)?;
-    docs::new_document(document_id, content, content_type, file_name, metadata)
 }

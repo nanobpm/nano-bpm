@@ -1703,6 +1703,7 @@ dependencies = [
  "jsonwebtoken",
  "nano-tls",
  "nanobpmn-request-diagnostics",
+ "nanobpmn-secret-eq",
  "proptest",
  "rcgen",
  "reqwest",
@@ -1938,6 +1939,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "nanobpm-gateway-rest",
+ "nanobpmn-secret-eq",
  "serde",
  "serde_json",
  "sha2",
@@ -2003,6 +2005,14 @@ dependencies = [
  "serde",
  "serde_json",
  "validator",
+]
+
+[[package]]
+name = "nanobpmn-secret-eq"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+ "subtle",
 ]
 
 [[package]]
