@@ -465,6 +465,21 @@ export function namesPath(text, f) {
 }
 
 /**
+ * Whether `text` names the directory holding the repo path `f` as a whole
+ * path, repo-relative with or without a leading `/` (Dependabot's form), or
+ * under a GitHub runner checkout. A whole-tree guard can report the offending
+ * directory rather than the file (the dependabot coverage guard, #3425). The
+ * repository root is never matched: it would tie every failure to every change.
+ */
+export function namesDir(text, f) {
+  const i = f.lastIndexOf("/");
+  if (i <= 0) return false;
+  const dir = f.slice(0, i);
+  const re = new RegExp(`(?:^|[\\s'"\`(\\[=]|/home/runner/work/[^/\\s]+/[^/\\s]+/)/?${escapeRe(dir)}/?(?=$|[\\s'"\`:),\\]])`, "m");
+  return re.test(text);
+}
+
+/**
  * The failure output of one test in a run log: the lines after its nextest
  * `FAIL` line, or after its node:test `✖ <leaf>` line, up to the next test
  * result. A guard test that scans the whole tree (lint matrix, TLS provider
@@ -1493,6 +1508,7 @@ function classifyByContext(t, changedFiles, { workflowPath, workflowSource, exce
       return `change touches ${f}, the CI harness that ran the test`;
     // A whole-tree guard names the offending file in its failure output.
     if (excerpt && namesPath(excerpt, f)) return `the failure output names ${f}, which the change touches`;
+    if (excerpt && namesDir(excerpt, f)) return `the failure output names the directory of ${f}, which the change touches`;
     // A dependency bump of the test's own package (or crate).
     const base = basename(f);
     if (MANIFESTS.has(base)) {
