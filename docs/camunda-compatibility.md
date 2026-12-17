@@ -348,8 +348,9 @@ npx assert-json-body extract --specFile=nano-spec/rest-api.yaml
 below (and the `NanoEngineInfo` schema that `nano` references), copied unchanged
 from the overlay. Every other undeclared field is still flagged, including one
 nested in an extension (for example `/nano/bogus`). Verified against
-assert-json-body 1.8.1: with the upstream schema, `processCompleted`, `jobs/0/leaseToken`
-and `nano` fail as `[EXTRA]`. With the derived schema they pass.
+assert-json-body 1.8.1: with the upstream schema, `processCompleted` and `nano` fail
+as `[EXTRA]`. With the derived schema they pass. The retired `jobs/0/leaseToken`
+alias is not declared, so the derived schema still rejects it.
 `scripts/nano-response-extensions.test.mjs` keeps this table, the allowance and
 the overlay in sync.
 
