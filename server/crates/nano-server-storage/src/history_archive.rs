@@ -448,11 +448,18 @@ impl Sealer {
                         drop(q);
                         // A bounded step: `Yield` returns here so the loop
                         // rechecks `stop` and queued rotations mid-scan.
+                        let stopping = || shared.lock().stop;
                         let step = discovery
                             .as_mut()
-                            .map_or(DiscoveryStep::Done, SealDiscovery::step);
+                            .map_or(DiscoveryStep::Done, |d| d.step_until(&stopping));
                         match step {
-                            DiscoveryStep::Seal(seg, expected) => seal(&seg, expected),
+                            DiscoveryStep::Seal(seg, expected) => {
+                                // Shutdown may have begun during the step:
+                                // never start a new seal after `stop`.
+                                if !stopping() {
+                                    seal(&seg, expected);
+                                }
+                            }
                             DiscoveryStep::Yield => {}
                             DiscoveryStep::Done => {
                                 discovery = None;
@@ -583,8 +590,14 @@ struct SealDiscovery {
     buf: Vec<u8>,
     /// The partial line exceeded `MANIFEST_LINE_MAX` and is being skipped.
     too_long: bool,
-    /// When discovery was created; pass 1 offers only sidecars older than it.
+    /// When discovery was created.
     started: std::time::SystemTime,
+    /// When pass 0 finished. Pass 1 skips only a sidecar whose mtime lies in
+    /// `[started, pass0_done]`, the window in which pass 0 (or a queued
+    /// rotation seal) could have written it. A sidecar dated after the window
+    /// was written before a wall-clock rollback and is re-validated (and
+    /// repaired by the seal if stale) like any older one.
+    pass0_done: Option<std::time::SystemTime>,
 }
 
 /// Segment groups one [`SealDiscovery::step`] may examine before yielding.
@@ -640,18 +653,31 @@ impl SealDiscovery {
             buf: Vec::new(),
             too_long: false,
             started: std::time::SystemTime::now(),
+            pass0_done: None,
         }
     }
 
     /// One bounded step: examines at most `DISCOVERY_STEP_GROUPS` groups.
+    #[cfg(test)]
     fn step(&mut self) -> DiscoveryStep {
+        self.step_until(&|| false)
+    }
+
+    /// [`Self::step`], but finishes (`Done`) without offering anything once
+    /// `stopping()` reports shutdown has begun, so no new seal starts after
+    /// the sealer is told to stop.
+    fn step_until(&mut self, stopping: &dyn Fn() -> bool) -> DiscoveryStep {
         let mut budget = DISCOVERY_STEP_GROUPS;
         let mut bytes = DISCOVERY_STEP_BYTES;
         while self.pass < 2 {
             loop {
+                if stopping() {
+                    self.pass = 2;
+                    return DiscoveryStep::Done;
+                }
                 match self.next_group(&mut bytes) {
                     GroupRead::Group(seg, n) => {
-                        if self.wanted(&seg) {
+                        if self.wanted(&seg) && !stopping() {
                             return DiscoveryStep::Seal(seg, n);
                         }
                         budget = budget.saturating_sub(1);
@@ -662,6 +688,9 @@ impl SealDiscovery {
                     GroupRead::Pending => return DiscoveryStep::Yield,
                     GroupRead::Eof => break,
                 }
+            }
+            if self.pass == 0 {
+                self.pass0_done = Some(std::time::SystemTime::now());
             }
             self.pass = self.pass.saturating_add(1);
             self.reader = None;
@@ -689,9 +718,12 @@ impl SealDiscovery {
         let sidecar = std::fs::metadata(crate::history_seal::sidecar_path(seg));
         match (self.pass, sidecar) {
             (0, Err(_)) => true,
-            // Only a sidecar that predates discovery: one pass 0 just built
-            // was validated by that seal and needs no second full read.
-            (1, Ok(m)) => m.modified().is_ok_and(|t| t < self.started),
+            // Skip only a sidecar pass 0 could have just built (validated by
+            // that seal). One dated before discovery, or after pass 0 ended
+            // (written before a clock rollback), is re-validated.
+            (1, Ok(m)) => m.modified().map_or(true, |t| {
+                t < self.started || self.pass0_done.is_none_or(|done| t > done)
+            }),
             _ => false,
         }
     }
@@ -2879,6 +2911,60 @@ mod tests {
                 "seg-0003", "seg-0004", "seg-0005", "seg-0000", "seg-0001", "seg-0002"
             ]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A sidecar written before a wall-clock rollback carries an mtime after
+    /// discovery started; it must still be re-validated (and so repaired).
+    #[test]
+    fn discovery_revalidates_sidecars_dated_after_a_clock_rollback() {
+        let tmp = tmp("seal-rollback");
+        let dir = tmp.as_path();
+        let manifest = write_manifest(dir, &[("seg-a", Some(1)), ("seg-b", Some(1))]);
+        let now = std::time::SystemTime::now();
+        // seg-a: sealed under a clock that was a day ahead (since rolled back).
+        // seg-b: sealed long ago.
+        for (n, t) in [
+            ("seg-a", now + std::time::Duration::from_secs(86_400)),
+            ("seg-b", now - std::time::Duration::from_secs(86_400)),
+        ] {
+            let side = crate::history_seal::sidecar_path(&dir.join(n));
+            std::fs::write(&side, b"x").unwrap();
+            File::options()
+                .write(true)
+                .open(&side)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        }
+        let mut d = SealDiscovery::new(dir, &manifest);
+        let (_, offers) = drain_discovery(&mut d);
+        let names: Vec<_> = offers
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["seg-a", "seg-b"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Once shutdown begins, discovery offers no further segment, even one
+    /// it reached in the same step.
+    #[test]
+    fn discovery_offers_nothing_once_shutdown_begins() {
+        let tmp = tmp("seal-stop");
+        let dir = tmp.as_path();
+        let manifest = write_manifest(dir, &[("seg-a", Some(1)), ("seg-b", Some(1))]);
+        let mut d = SealDiscovery::new(dir, &manifest);
+        assert_eq!(d.step_until(&|| true), DiscoveryStep::Done);
+        assert_eq!(d.step(), DiscoveryStep::Done);
+        // Stop flips mid-step, after the group was read: still no offer.
+        let mut d = SealDiscovery::new(dir, &manifest);
+        let calls = std::cell::Cell::new(0);
+        let stopping = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        };
+        assert_eq!(d.step_until(&stopping), DiscoveryStep::Done);
         let _ = std::fs::remove_dir_all(dir);
     }
 
