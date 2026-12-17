@@ -41,6 +41,7 @@ mod publication_gate;
 mod publication_gate_retry_after_tests;
 #[cfg(test)]
 mod request_field_guard;
+mod resource_deletion_disposition;
 mod response_contract;
 #[cfg(test)]
 mod rest_json_nesting_advisory_tests;
@@ -21842,11 +21843,11 @@ impl ServerImpl {
         {
             return Ok(fail(e));
         }
-        let kind = match self
+        let (kind, owner_deferred) = match self
             .apply_resource_deletion(resource_key, operation_reference, delete_history)
             .await
         {
-            Ok(kind) => kind,
+            Ok(r) => r,
             Err(e) => return Ok(fail(e)),
         };
         // #2306 review: `EvaluateDecision` is not fenced by the resource
@@ -21881,7 +21882,9 @@ impl ServerImpl {
         }
         // The kind comes from the deciding command on partition 0, so the
         // history batch is chosen by the authoritative classification, never
-        // by a (possibly lagging) gateway view.
+        // by a (possibly lagging) gateway view. Likewise the cleanup
+        // disposition (#3476): the owner reports whether partition 0 holds a
+        // deferred cleanup, never a lagging replica's or a capability guess.
         // #3407 (Camunda 8.10): a drain-stamped `deleteHistory` deletion of a
         // process definition deferred its history cleanup on the deployment
         // partition; the deployment-partition leader schedules the batch once
@@ -21894,17 +21897,28 @@ impl ServerImpl {
         // idempotent).
         let deferred = delete_history
             && matches!(kind, nanobpmn_engine_core::DeletedResourceKind::Process)
-            && match self.deferred_history_cleanup_pending(resource_key).await {
-                // This node replicates partition 0: its state decides (a
-                // re-trigger after the deferral completed gets a batch).
-                Some(pending) => pending,
-                // A gateway without partition 0: the stamp it predicted.
+            && match owner_deferred {
+                // #3476: the owner's authoritative disposition.
+                Some(_) => crate::resource_deletion_disposition::history_cleanup_deferred(
+                    owner_deferred,
+                    None,
+                    false,
+                ),
+                // An older owner answered the bare kind (rolling upgrade):
+                // fall back to this node's view — its partition-0 replica's
+                // state (a re-trigger after the deferral completed gets a
+                // batch), else, without partition 0, the stamp it predicted.
                 None => {
-                    drain
+                    let replica = self.deferred_history_cleanup_pending(resource_key).await;
+                    let predicted = replica.is_none()
+                        && drain
                         && matches!(
                             self.resource_deletion_cluster_ready(delete_history).await,
                             Ok(true)
-                        )
+                        );
+                    crate::resource_deletion_disposition::history_cleanup_deferred(
+                        None, replica, predicted,
+                    )
                 }
             };
         let batch_operation = match (delete_history, kind) {
@@ -22624,17 +22638,21 @@ impl ServerImpl {
 
     /// Deletes `resource_key` on the deploy-partition owner (#1954),
     /// forwarding over the peer link when this node is not the owner.
+    /// Returns the deleted kind and the owner's `deleteHistory` cleanup
+    /// disposition (#3476): `Some(deferred)` from this node as the owner or
+    /// an upgraded owner, `None` from an older owner (bare-kind reply).
     pub(crate) async fn apply_resource_deletion(
         &self,
         resource_key: u64,
         operation_reference: Option<i64>,
         delete_history: bool,
-    ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
+    ) -> Result<(nanobpmn_engine_core::DeletedResourceKind, Option<bool>), (u16, String)> {
         let owner = self.deploy_target_node();
         if owner == self.engine.topology().node_id {
             return self
-                .delete_resource_local(resource_key, operation_reference, delete_history)
-                .await;
+                .delete_resource_owned(resource_key, operation_reference, delete_history)
+                .await
+                .map(|o| (o.kind, Some(o.history_cleanup_deferred)));
         }
         let order = self.deploy_forward_order();
         deploy_leader_probe::probe_forward(&order, |owner| {
@@ -22655,7 +22673,7 @@ impl ServerImpl {
         resource_key: u64,
         operation_reference: Option<i64>,
         delete_history: bool,
-    ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
+    ) -> Result<(nanobpmn_engine_core::DeletedResourceKind, Option<bool>), (u16, String)> {
         let link = self.peers.link(owner).await.map_err(|e| {
             (
                 503,
@@ -22682,8 +22700,47 @@ impl ServerImpl {
             502u16,
             "owner returned no resource deletion body".to_string(),
         ))?;
-        serde_json::from_value(body)
+        crate::resource_deletion_disposition::decode_forwarded_deletion(body)
             .map_err(|e| (502u16, format!("malformed resource deletion response: {e}")))
+    }
+
+    /// [`Self::delete_resource_local`] plus the owner's `deleteHistory`
+    /// cleanup disposition (#3476), read from this owner's partition 0 after
+    /// the deletion: whether it holds a pending deferred cleanup of
+    /// `resource_key`. Only a `deleteHistory` deletion of a process
+    /// definition can defer. Fails closed (503) when partition 0 cannot be
+    /// read: the deletion is done and its cleanup intent durable, so a retry
+    /// re-drives it (`recover_history_cleanup_retry`) rather than guessing.
+    pub(crate) async fn delete_resource_owned(
+        &self,
+        resource_key: u64,
+        operation_reference: Option<i64>,
+        delete_history: bool,
+    ) -> Result<crate::resource_deletion_disposition::ResourceDeletionOutcome, (u16, String)> {
+        let kind = self
+            .delete_resource_local(resource_key, operation_reference, delete_history)
+            .await?;
+        let history_cleanup_deferred = if delete_history
+            && matches!(kind, nanobpmn_engine_core::DeletedResourceKind::Process)
+        {
+            self.deferred_history_cleanup_pending(resource_key)
+                .await
+                .ok_or((
+                    503,
+                    format!(
+                        "resource '{resource_key}' was deleted, but the deployment partition \
+                         could not report its history cleanup disposition; retry the deletion"
+                    ),
+                ))?
+        } else {
+            false
+        };
+        Ok(
+            crate::resource_deletion_disposition::ResourceDeletionOutcome {
+                kind,
+                history_cleanup_deferred,
+            },
+        )
     }
 
     /// Rolling-upgrade gate for resource deletion (ADR 0066, #2279): every
