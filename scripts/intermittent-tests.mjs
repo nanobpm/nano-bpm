@@ -750,6 +750,9 @@ function playwrightModuleHandle(ts, sf) {
       // `createRequire`-made call, or `module.require`) can reach the registry
       // through a computed specifier: fail closed instead of tracking it.
       found = true;
+    } else if (ts.isStringLiteralLike(n) && LOADER_NAMES.has(n.text) && !ts.isImportDeclaration(n.parent) && !ts.isExternalModuleReference(n.parent)) {
+      // A string-keyed loader access (`module["require"](…)`) is the same handle.
+      found = true;
     }
     ts.forEachChild(n, visit);
   };
@@ -758,7 +761,7 @@ function playwrightModuleHandle(ts, sf) {
 }
 
 /** Identifiers that name a CommonJS module loader. */
-const LOADER_NAMES = new Set(["require", "createRequire"]);
+const LOADER_NAMES = new Set(["require", "createRequire", "_load", "mainModule"]);
 
 /** The exact module specifiers whose `defineConfig` / `devices` we trust (no suffix match: `./playwright/test` is a local helper). */
 const PLAYWRIGHT_MODULES = new Set(["@playwright/test", "playwright/test"]);
