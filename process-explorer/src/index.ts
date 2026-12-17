@@ -21,6 +21,7 @@ export {
   DEFINITIONS_PAGE_SIZE,
 } from "./DefinitionFilters.tsx";
 export {
+  DefinitionDeletionHost,
   DeleteDefinitionButton,
   DeleteDefinitionDialog,
   type DeletionTarget,
