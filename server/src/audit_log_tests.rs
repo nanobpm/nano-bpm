@@ -573,3 +573,67 @@ async fn gateway_refused_deployments_without_a_caller_are_not_audited() {
     assert!(refused.is_err());
     assert!(search(&server).await.is_empty());
 }
+
+/// #2703 review: a deletion refused by the authorization preflight (the
+/// caller lacks `DELETE_PROCESS`) never reaches the deciding apply, yet must
+/// still leave an attributed `FAIL` `DELETE` / `RESOURCE` entry.
+#[tokio::test]
+async fn deletion_denied_by_the_authorization_preflight_is_a_fail_entry() {
+    use nanobpmn_engine_core::identity::IdentityCommand;
+    use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+    let server = ServerImpl::default();
+    server
+        .deploy_centralized(
+            vec![("audit-review.bpmn".into(), USER_TASK_BPMN.into())],
+            "<default>".into(),
+        )
+        .await
+        .expect("deploy");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let def = loop {
+        if let Some(d) = server
+            .store
+            .process_definitions()
+            .into_iter()
+            .find(|d| d.process_id == "audit-review")
+        {
+            break d.key;
+        }
+        assert!(std::time::Instant::now() < deadline, "definition projects");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    server
+        .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }))
+        .await
+        .expect("policy applies");
+    let resp = caller_scope::scope(
+        alice(),
+        server.delete_resource_impl(
+            &models::DeleteResourcePathParams {
+                resource_key: def.to_string(),
+            },
+            &None,
+        ),
+    )
+    .await;
+    assert!(
+        format!("{resp:?}").contains("DELETE_PROCESS"),
+        "denied for DELETE_PROCESS: {resp:?}"
+    );
+    let is_denied_delete = |r: &models::AuditLogResult| {
+        r.operation_type == models::AuditLogOperationTypeEnum::Delete
+            && r.entity_type == models::AuditLogEntityTypeEnum::Resource
+            && r.result == models::AuditLogResultEnum::Fail
+            && r.actor_id == types::Nullable::Present("alice".to_string())
+    };
+    let items = search_until(&server, |items| items.iter().any(is_denied_delete)).await;
+    let ops: Vec<_> = items.iter().map(op).collect();
+    assert_eq!(
+        items.iter().filter(|r| is_denied_delete(r)).count(),
+        1,
+        "one attributed FAIL DELETE RESOURCE: {ops:?}"
+    );
+}

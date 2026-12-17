@@ -5209,6 +5209,25 @@ impl Journal {
         }
     }
 
+    /// Read-only authorization preflight of `command` for `caller` (#2703
+    /// review), audited exactly as the journaled apply audits a rejection:
+    /// a refused caller leaves the same `FAIL` entry its deciding command
+    /// would have, through the one [`audited_rejection`](Self::audited_rejection)
+    /// path. Nothing is applied or journaled.
+    pub fn preflight_authorization_audited(
+        &self,
+        command: &Command,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<(), EngineError> {
+        let verdict = self.engine.preflight_authorization(command, caller);
+        if verdict.is_err()
+            && let Some(rejection) = self.audited_rejection(command, caller)
+        {
+            rejection.record(self.engine.now());
+        }
+        verdict
+    }
+
     /// Applies a durable command using the engine's current clock, journaling its
     /// events on success. Mirrors [`Engine::apply_command`].
     pub fn apply_command(

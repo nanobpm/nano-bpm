@@ -30265,9 +30265,7 @@ impl ServerImpl {
         let verdict = tokio::time::timeout(
             ENGINE_HEALTH_PROBE_BOUND,
             handle.try_with(move |journal| {
-                journal
-                    .engine()
-                    .preflight_authorization(&command, Some(&caller))
+                journal.preflight_authorization_audited(&command, Some(&caller))
             }),
         )
         .await
