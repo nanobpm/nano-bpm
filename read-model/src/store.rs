@@ -137,6 +137,17 @@ const SEQUENCE_FLOWS_BACKFILL_SCHEMA_VERSION: i64 = 41;
 /// `meta` key flagging that the taken-flow tables await a backfill from the
 /// surviving journal at boot (see [`ReadStore::backfill_sequence_flows`]).
 const SEQUENCE_FLOWS_BACKFILL_KEY: &str = "sequence_flows_backfill_pending";
+/// The schema version from which a `FAIL` audit entry is enriched with its
+/// owner's element instance, instance and definition (#3080). A warm store
+/// from before it keeps its export cursor, so the owner creation events that
+/// would trigger the per-event backfill are already below it: the migration
+/// enriches every `FAIL` entry from the live rows once, and flags
+/// [`AUDIT_FAIL_ARCHIVE_BACKFILL_KEY`] for the archived owners.
+const AUDIT_FAIL_ENRICH_SCHEMA_VERSION: i64 = 42;
+/// `meta` key flagging that `FAIL` audit entries still await enrichment from
+/// the terminal archive's owner and instance rows (#3080), done at open once
+/// the archive can be attached.
+const AUDIT_FAIL_ARCHIVE_BACKFILL_KEY: &str = "audit_fail_archive_backfill_pending";
 /// `meta` key flagging that this store's DRG/decision version tables await an
 /// additive backfill from the boot engine snapshot before it resumes
 /// projecting (an upgrade boundary, #1954: see
@@ -5000,6 +5011,7 @@ impl ReadStore {
         // it is durable from the first boot of this fix (issue #831).
         if with_archive && path.is_some() {
             store.backfill_terminal_archive();
+            store.backfill_fail_entries_from_archive();
             // #1948: finish any archive retraction a crash left queued.
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(e) = drain_archive_retractions(&conn, store.archive_path.as_deref()) {
@@ -5115,6 +5127,51 @@ impl ReadStore {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.execute("UPDATE meta SET v = v WHERE k = 'schema_fingerprint'", [])?;
         Ok(())
+    }
+
+    /// Enriches `FAIL` audit entries from the terminal archive's owner and
+    /// instance rows once, after a migration across
+    /// [`AUDIT_FAIL_ENRICH_SCHEMA_VERSION`] flagged it (#3080). A failure
+    /// keeps the flag, so the next open retries.
+    fn backfill_fail_entries_from_archive(&self) {
+        let Some(archive) = self.archive_path.as_deref() else {
+            return;
+        };
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = conn
+            .query_row(
+                "SELECT v FROM meta WHERE k = ?1",
+                params![AUDIT_FAIL_ARCHIVE_BACKFILL_KEY],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some_and(|v| v != 0);
+        if !pending {
+            return;
+        }
+        let res = (|| -> rusqlite::Result<()> {
+            if archive.exists() {
+                attach_archive(&conn, archive)?;
+                let r = audit::backfill_all_fail_entries_from(&conn, "terminal_archive");
+                let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+                r?;
+            }
+            conn.execute(
+                "DELETE FROM meta WHERE k = ?1",
+                params![AUDIT_FAIL_ARCHIVE_BACKFILL_KEY],
+            )?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            tracing::warn!(
+                error = %e,
+                "failed to enrich FAIL audit entries from the terminal archive (#3080); \
+                 retried at the next open"
+            );
+        }
     }
 
     fn ensure_schema(&self) -> rusqlite::Result<()> {
@@ -5333,6 +5390,15 @@ impl ReadStore {
             conn.execute(
                 "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
                 params![SEQUENCE_FLOWS_BACKFILL_KEY],
+            )?;
+        }
+        // #3080: enrich FAIL entries whose owner was exported before this
+        // version; its creation event is below the warm cursor.
+        if stored_version.is_none_or(|v| v < AUDIT_FAIL_ENRICH_SCHEMA_VERSION) {
+            audit::backfill_all_fail_entries(conn)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
+                params![AUDIT_FAIL_ARCHIVE_BACKFILL_KEY],
             )?;
         }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));

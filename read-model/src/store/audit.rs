@@ -357,28 +357,40 @@ fn backfill_fail_entries_of_instance(
 /// [`project_audit`] never fire for a rejection recorded before the owner
 /// was exported.
 pub(super) fn backfill_all_fail_entries(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    backfill_all_fail_entries_from(conn, "main")
+}
+
+/// [`backfill_all_fail_entries`] against the owner and instance rows of the
+/// attached database `schema` (`main`, or `terminal_archive` for owners of
+/// archived instances). Definitions always resolve from `main`.
+pub(super) fn backfill_all_fail_entries_from(
+    conn: &rusqlite::Connection,
+    schema: &str,
+) -> rusqlite::Result<()> {
     const ALL_FAIL: &str = "result = 'FAIL' AND ?1 = ?1";
-    enrich_from_owner_rows(conn, OwnerTable::UserTask, "main", ALL_FAIL, 0)?;
-    enrich_from_owner_rows(conn, OwnerTable::Job, "main", ALL_FAIL, 0)?;
+    enrich_from_owner_rows(conn, OwnerTable::UserTask, schema, ALL_FAIL, 0)?;
+    enrich_from_owner_rows(conn, OwnerTable::Job, schema, ALL_FAIL, 0)?;
     conn.cexecute(
-        "UPDATE audit_logs SET \
+        &format!(
+            "UPDATE main.audit_logs SET \
          process_definition_key = (SELECT CAST(process_definition_key AS INTEGER) \
-           FROM process_instances WHERE process_instances.key = audit_logs.process_instance_key), \
-         process_definition_id = (SELECT process_definition_id FROM process_instances \
+           FROM {schema}.process_instances WHERE process_instances.key = audit_logs.process_instance_key), \
+         process_definition_id = (SELECT process_definition_id FROM {schema}.process_instances \
            WHERE process_instances.key = audit_logs.process_instance_key) \
          WHERE result = 'FAIL' AND process_instance_key IS NOT NULL \
          AND process_definition_key IS NULL AND process_definition_id IS NULL \
-         AND EXISTS (SELECT 1 FROM process_instances \
-           WHERE process_instances.key = audit_logs.process_instance_key)",
+         AND EXISTS (SELECT 1 FROM {schema}.process_instances \
+           WHERE process_instances.key = audit_logs.process_instance_key)"
+        ),
         [],
     )?;
     conn.cexecute(
-        "UPDATE audit_logs SET process_definition_id = \
-           (SELECT process_id FROM process_definitions \
+        "UPDATE main.audit_logs SET process_definition_id = \
+           (SELECT process_id FROM main.process_definitions \
             WHERE process_definitions.key = audit_logs.process_definition_key) \
          WHERE result = 'FAIL' AND process_definition_id IS NULL \
          AND process_definition_key IS NOT NULL \
-         AND EXISTS (SELECT 1 FROM process_definitions \
+         AND EXISTS (SELECT 1 FROM main.process_definitions \
            WHERE process_definitions.key = audit_logs.process_definition_key)",
         [],
     )?;
@@ -1149,6 +1161,68 @@ mod tests {
         store.seed_from_engine_state(engine.state()).unwrap();
         let fail = store.audit_log(fail.key).unwrap();
         assert!(fail.facts.element_instance_key.is_some());
+        assert!(fail.facts.process_instance_key.is_some());
+        assert_eq!(fail.facts.process_definition_id.as_deref(), Some("p"));
+    }
+
+    /// #3080 review: a warm upgrade keeps the export cursor, so the owner's
+    /// creation event never replays; the schema migration itself must enrich
+    /// a FAIL entry left without its element instance by an older build.
+    #[test]
+    fn a_warm_upgrade_enriches_an_incomplete_rejection() {
+        let (mut engine, mut log) = engine_with_task();
+        let alice = CallerClaims::user("alice");
+        let created = engine
+            .apply_command_attributed(Command::create_instance("p"), Some(&alice))
+            .unwrap();
+        let job_key = created
+            .iter()
+            .find_map(|e| match e {
+                Event::JobCreated { job_key, .. } => Some(*job_key),
+                _ => None,
+            })
+            .unwrap();
+        log.extend(created);
+        let path = crate::store::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        export(&store, &log);
+        let cursor = store.exported_position();
+        let cmd = Command::update_job_retries(job_key, 2);
+        assert!(store.record_audit_rejection(&cmd, &alice, None, 3));
+        let key = store
+            .audit_logs()
+            .into_iter()
+            .find(|r| r.result == "FAIL")
+            .unwrap()
+            .key;
+        {
+            // What an older build left behind: no owner enrichment, v41.
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE audit_logs SET element_instance_key = NULL, \
+                 process_instance_key = NULL, process_definition_key = NULL, \
+                 process_definition_id = NULL WHERE result = 'FAIL'",
+                [],
+            )
+            .unwrap();
+            conn.execute("UPDATE meta SET v = 41 WHERE k = 'schema_version'", [])
+                .unwrap();
+        }
+        drop(store);
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert_eq!(store.exported_position(), cursor, "warm cursor kept");
+        let fail = store.audit_log(key).unwrap();
+        drop(store);
+        for ext in ["", "sqlite-wal", "sqlite-shm"] {
+            let f = if ext.is_empty() {
+                path.clone()
+            } else {
+                path.with_extension(ext)
+            };
+            std::fs::remove_file(f).ok();
+        }
+        std::fs::remove_file(ReadStore::terminal_archive_path(&path)).ok();
+        assert!(fail.facts.element_instance_key.is_some(), "{fail:#?}");
         assert!(fail.facts.process_instance_key.is_some());
         assert_eq!(fail.facts.process_definition_id.as_deref(), Some("p"));
     }
