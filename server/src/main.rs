@@ -2607,6 +2607,19 @@ pub struct ServerImpl {
     /// Test-only: rejects every deployment install into partition N (`0`
     /// disables), so a reconcile pass can get past its barrier and still
     /// defer one partition's install (#2252 review).
+    /// In-flight sliced deployment installs received from peers (#3166),
+    /// reassembled and installed atomically on their last slice.
+    install_transfers: Arc<std::sync::Mutex<nano_falcon_protocol::install_transfer::Reassembly>>,
+    /// Test-only override of this node's cluster WebSocket message cap
+    /// (`0` = the configured [`max_cluster_ws_message_bytes`]
+    /// (nano_server_raft::raft_net::max_cluster_ws_message_bytes)), applied
+    /// by the `/cluster` acceptor and by the install sender (#3166).
+    #[cfg(test)]
+    cluster_ws_cap_for_test: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only delay (ms) before each received install slice is handled,
+    /// standing in for a slow peer (#3166 review).
+    #[cfg(test)]
+    install_slice_delay_ms_for_test: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
     fail_partition_install_for_test: Arc<std::sync::atomic::AtomicU64>,
     /// Test-only pause point inside [`ServerImpl::replica_engine_for`] (#2275):
@@ -3334,6 +3347,16 @@ impl ServerImpl {
             crash_before_fanout_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             fail_reconcile_barrier_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            install_transfers: Arc::new(std::sync::Mutex::new(
+                nano_falcon_protocol::install_transfer::Reassembly::new(
+                    usize::try_from(nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES)
+                        .unwrap_or(usize::MAX),
+                ),
+            )),
+            #[cfg(test)]
+            cluster_ws_cap_for_test: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            install_slice_delay_ms_for_test: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             fail_partition_install_for_test: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
@@ -4026,6 +4049,12 @@ fn identity_sync_reply_outcome(status: u16) -> Result<(), String> {
     }
 }
 
+/// Classifies a startup-seed batch reply (#3166 review): the same rule as
+/// the identity sync, so a transient sliced-install refusal is retried.
+fn seed_batch_reply_outcome(status: u16) -> Result<(), String> {
+    identity_sync_reply_outcome(status)
+}
+
 #[cfg(test)]
 mod identity_sync_reply_tests {
     use super::*;
@@ -4035,6 +4064,14 @@ mod identity_sync_reply_tests {
         assert!(identity_sync_reply_outcome(200).is_ok());
         for status in [400, 409, 500, 503] {
             assert!(identity_sync_reply_outcome(status).is_err(), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_seed_batch_is_acknowledged_only_by_200() {
+        assert!(seed_batch_reply_outcome(200).is_ok());
+        for status in [400, 409, 413, 500, 503] {
+            assert!(seed_batch_reply_outcome(status).is_err(), "{status}");
         }
     }
 
@@ -25204,6 +25241,69 @@ impl ServerImpl {
     /// `operation_reference` is the deploying request's `operationReference`
     /// (#1556 step 4, #1600), stamped on the durable copies of the deployment
     /// records this node journals.
+    /// This node's cluster WebSocket message cap (#2302): the largest
+    /// frame its `/cluster` acceptor takes, and so the largest install frame
+    /// it sends a peer (every node runs the same configuration).
+    pub(crate) fn cluster_ws_cap(&self) -> usize {
+        #[cfg(test)]
+        {
+            let cap = self
+                .cluster_ws_cap_for_test
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if cap != 0 {
+                return cap;
+            }
+        }
+        nano_server_raft::raft_net::max_cluster_ws_message_bytes()
+    }
+
+    /// Accepts one slice of a sliced peer install (#3166): nothing is
+    /// installed until the transfer's last slice, whose reassembled event
+    /// vector installs exactly like an `InstallDeployment` frame. A refused
+    /// slice drops its transfer (the sender retries afresh).
+    pub(crate) async fn install_replicated_deployment_slice(
+        &self,
+        transfer: u64,
+        seq: u64,
+        bytes: &str,
+        last: bool,
+        operation_reference: Option<i64>,
+    ) -> Result<(), (u16, String)> {
+        #[cfg(test)]
+        {
+            let ms = self
+                .install_slice_delay_ms_for_test
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if ms != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
+        }
+        let done = self
+            .install_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .accept(transfer, seq, bytes, last, std::time::Instant::now())
+            .map_err(|e| match e {
+                nano_falcon_protocol::install_transfer::SliceError::TooLarge { .. } => {
+                    (413, e.to_string())
+                }
+                nano_falcon_protocol::install_transfer::SliceError::OutOfOrder { .. } => {
+                    (409, e.to_string())
+                }
+            })?;
+        let Some(json) = done else {
+            return Ok(());
+        };
+        let events: Vec<Event> = serde_json::from_str(&json).map_err(|e| {
+            (
+                400,
+                format!("install transfer {transfer}: reassembled events do not decode: {e}"),
+            )
+        })?;
+        self.install_replicated_deployment(events, operation_reference)
+            .await
+    }
+
     pub async fn install_replicated_deployment(
         &self,
         events: Vec<Event>,
@@ -25467,11 +25567,22 @@ impl ServerImpl {
             }
             match self.peers.link(node).await {
                 Ok(link) => {
-                    if let Err(e) = link
-                        .install_deployment(deployed.clone(), operation_reference)
+                    match link
+                        .install_deployment_sized(
+                            deployed.clone(),
+                            operation_reference,
+                            self.cluster_ws_cap(),
+                            None,
+                        )
                         .await
                     {
-                        tracing::warn!("deploy broadcast to node {node} failed: {e}");
+                        Ok(reply) if !(200..300).contains(&reply.status) => tracing::warn!(
+                            "deploy broadcast to node {node} refused ({}): {:?}",
+                            reply.status,
+                            reply.body
+                        ),
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("deploy broadcast to node {node} failed: {e}"),
                     }
                 }
                 Err(e) => tracing::warn!("deploy broadcast: node {node} unreachable: {e}"),
@@ -25643,25 +25754,38 @@ impl ServerImpl {
                      peer lacks identity-revision-v1; upgrade every peer to sync identity state"
                 ));
             }
-            let reply = match link.install_deployment(events, None).await {
-                Ok(reply) => reply,
-                Err(e) => {
-                    if identity_sync_retires_link(&e) {
-                        self.peers.drop_link_if_same(node, &link).await;
-                    }
-                    return Err(e.to_string());
-                }
-            };
-            identity_sync_reply_outcome(reply.status)
+            Ok(link)
         };
-        let outcome = tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, attempt).await;
-        match outcome {
-            Ok(outcome) => outcome,
+        let link = match tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, attempt).await {
+            Ok(Ok(link)) => link,
+            Ok(Err(e)) => return Err(e),
             Err(_) => {
                 if let Some(link) = used.as_ref() {
                     self.peers.drop_link_if_same(node, link).await;
                 }
-                Err(format!("timed out after {IDENTITY_SYNC_ATTEMPT_LIMIT:?}"))
+                return Err(format!("timed out after {IDENTITY_SYNC_ATTEMPT_LIMIT:?}"));
+            }
+        };
+        // #3166: the whole state is ONE `IdentityChanged` record, so it is
+        // sliced when it outgrows the cluster frame cap. The deadline is
+        // progress-aware (review): EACH frame's reply is bounded by
+        // `IDENTITY_SYNC_ATTEMPT_LIMIT`, not the whole transfer, so a large
+        // healthy transfer completes while a stalled peer still fails fast.
+        match link
+            .install_deployment_sized(
+                events,
+                None,
+                self.cluster_ws_cap(),
+                Some(IDENTITY_SYNC_ATTEMPT_LIMIT),
+            )
+            .await
+        {
+            Ok(reply) => identity_sync_reply_outcome(reply.status),
+            Err(e) => {
+                if identity_sync_retires_link(&e) {
+                    self.peers.drop_link_if_same(node, &link).await;
+                }
+                Err(e.to_string())
             }
         }
     }
@@ -25733,10 +25857,28 @@ impl ServerImpl {
                     // caller's deploy: there is no originating request whose
                     // `operationReference` could stamp them (#1600) — `None`.
                     match server.peers.link(node).await {
+                        // #3166: a batch holding one record larger than the
+                        // frame cap (the identity whole-state sync) is sliced.
                         Ok(link) => match link
-                            .install_deployment(batches[batch_idx].clone(), None)
+                            .install_deployment_sized(
+                                batches[batch_idx].clone(),
+                                None,
+                                server.cluster_ws_cap(),
+                                None,
+                            )
                             .await
                         {
+                            // Only a 200 acknowledges a batch: a 413 (a peer
+                            // that cannot reassemble), a 409 (its reassembly
+                            // evicted or lost this transfer) or any other
+                            // refusal is retried, never counted as delivered.
+                            Ok(reply) if seed_batch_reply_outcome(reply.status).is_err() => {
+                                tracing::warn!(
+                                    "seed broadcast to node {node} refused ({}): {:?}; retrying",
+                                    reply.status,
+                                    reply.body
+                                )
+                            }
                             Ok(_) => {
                                 batch_idx += 1;
                                 if batch_idx == batches.len() {
@@ -30001,7 +30143,10 @@ impl ServerImpl {
                 .await
                 .map_err(|e| format!("node {node} unreachable for the identity repair: {e}"))?;
             for batch in &batches {
-                match link.install_deployment(batch.clone(), None).await {
+                match link
+                    .install_deployment_sized(batch.clone(), None, self.cluster_ws_cap(), None)
+                    .await
+                {
                     Ok(reply) if reply.status == 200 => {}
                     Ok(reply) => {
                         return Err(format!(

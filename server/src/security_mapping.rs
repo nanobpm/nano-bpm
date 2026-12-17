@@ -402,6 +402,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         // Intra-cluster control/data plane (only on the `/cluster` channel).
         F::InstallDeployment { .. }
         | F::InstallDeploymentIntoPartition { .. }
+        | F::InstallDeploymentSlice { .. }
         | F::RouteSubscription { .. }
         | F::AwaitPendingOpens { .. }
         | F::ConfirmLeaderQuorum { .. }
