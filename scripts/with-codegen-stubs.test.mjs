@@ -72,6 +72,49 @@ test('no command is a usage error, not a re-entrant loop', () => {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+// A fake `cargo` on PATH: `cargo metadata` rewrites server/Cargo.lock (as a
+// real resolve against the stubs can) and prints a tiny workspace where
+// `search` needs the REST crate and `ui` needs the console crate.
+function fakeCargo(dir) {
+  const bin = join(dir, 'fakebin');
+  mkdirSync(bin);
+  const meta = JSON.stringify({
+    packages: [['s', 'search'], ['u', 'ui'], ['r', 'nanobpm-gateway-rest'], ['c', 'nanobpm-console-api']].map(([id, name]) => ({ id, name })),
+    resolve: { nodes: [{ id: 's', deps: [{ pkg: 'r' }] }, { id: 'u', deps: [{ pkg: 'c' }] }, { id: 'r', deps: [] }, { id: 'c', deps: [] }] },
+    workspace_members: ['s', 'u'],
+  });
+  writeFileSync(join(bin, 'cargo'), `#!/bin/sh\nif [ "$1" = metadata ]; then echo changed > Cargo.lock; echo '${meta}'; exit 0; fi\nexit 0\n`, { mode: 0o755 });
+  return { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+}
+
+test('--list-generated-dependents restores server/Cargo.lock', () => {
+  const dir = freshRepo();
+  try {
+    const r = spawnSync(join(dir, 'scripts', 'with-codegen-stubs.sh'), ['--list-generated-dependents'], { cwd: dir, encoding: 'utf8', env: fakeCargo(dir) });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(r.stdout.trim().split('\n').sort(), ['search', 'ui']);
+    assert.equal(readFileSync(join(dir, 'server/Cargo.lock'), 'utf8'), 'original\n');
+    assert.deepEqual(present(dir), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('only the stubbed generated crates count: real generated/ lets REST consumers through', () => {
+  const dir = freshRepo();
+  try {
+    mkdirSync(join(dir, 'generated'));
+    writeFileSync(join(dir, 'generated/Cargo.toml'), 'real\n');
+    const env = fakeCargo(dir);
+    const w = join(dir, 'scripts', 'with-codegen-stubs.sh');
+    const ok = spawnSync(w, ['cargo', 'check', '-p', 'search'], { cwd: dir, encoding: 'utf8', env });
+    assert.equal(ok.status, 0, ok.stderr);
+    const refused = spawnSync(w, ['cargo', 'check', '-p', 'ui'], { cwd: dir, encoding: 'utf8', env });
+    assert.equal(refused.status, 2, refused.stderr);
+    assert.match(refused.stderr, /make generate/);
+    assert.equal(readFileSync(join(dir, 'generated/Cargo.toml'), 'utf8'), 'real\n');
+    assert.equal(readFileSync(join(dir, 'server/Cargo.lock'), 'utf8'), 'original\n');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('overlapping invocations never restore or remove each other\'s state', async () => {
   const dir = freshRepo();
   try {

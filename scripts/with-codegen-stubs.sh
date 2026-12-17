@@ -26,7 +26,8 @@ GENERATED_PKGS=${NANO_CODEGEN_GENERATED_PKGS:-'["nanobpm-gateway-rest","nanobpm-
 
 # Packages (server workspace members) that depend, directly or transitively,
 # on a generated crate. Needs the stubs in place (cargo metadata resolves
-# every path dependency).
+# every path dependency). Takes the generated package list (JSON array) as
+# its argument so callers pass the subset explicitly.
 generated_dependents() {
 	(cd "$repo_root/server" && cargo metadata --format-version 1) |
 		node -e '
@@ -43,7 +44,7 @@ const needs = (id) => {
   return r;
 };
 for (const id of m.workspace_members) if (needs(id)) console.log(name.get(id));
-' "$GENERATED_PKGS"
+' "$1"
 }
 
 usage() {
@@ -67,11 +68,6 @@ fi
 # Inner phase (under the stub lock). Never `exec "$@"` with no arguments:
 # bash's exec then returns and would fall through.
 [ "$#" -gt 0 ] || usage
-if [ "$1" = "--list-generated-dependents" ]; then
-	generated_dependents
-	exit 0
-fi
-
 # Back up server/Cargo.lock first: the dependency check below runs `cargo
 # metadata`, which can rewrite it against the stubs.
 lock="$repo_root/server/Cargo.lock"
@@ -84,7 +80,7 @@ fi
 # Both console asset profiles: `console` embeds console/dist and
 # `console-observe` embeds console/dist-observe.
 dists_created=()
-# shellcheck disable=SC2329 # invoked by the EXIT trap
+# shellcheck disable=SC2317,SC2329 # invoked by the EXIT trap
 cleanup() {
 	if [ "$lock_existed" = 1 ]; then
 		cmp -s "$lock_backup" "$lock" || cp "$lock_backup" "$lock"
@@ -96,6 +92,13 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+
+# Listing runs `cargo metadata` too, so it goes through the lockfile backup
+# and cleanup above.
+if [ "$1" = "--list-generated-dependents" ]; then
+	generated_dependents "$GENERATED_PKGS"
+	exit 0
+fi
 
 # Refuse targets that depend on a generated crate that is only a stub right
 # now. Only the stubbed crates count: with real `generated/` but no
@@ -118,7 +121,7 @@ if [ "$stubbed" != '[]' ]; then
 		prev=$a
 	done
 	if [ "${#targets[@]}" -gt 0 ]; then
-		dependents=$(NANO_CODEGEN_GENERATED_PKGS=$stubbed generated_dependents)
+		dependents=$(generated_dependents "$stubbed")
 		for t in "${targets[@]}"; do
 			if printf '%s\n' "$dependents" | grep -qx "$t"; then
 				{
