@@ -848,6 +848,17 @@ async fn deferred_history_cleanup_stamps_operation_reference() {
         server.store.process_instance(live).is_none()
     })
     .await;
+    // The completion is proposed by a detached task that releases the
+    // in-flight marker only after its durable write returned, so wait for
+    // that before scanning the journal (#3515 review).
+    eventually("the completion write is durable", || {
+        !server
+            .deferred_history_cleanups_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&def)
+    })
+    .await;
 
     drop(server);
     let records: Vec<nanobpmn_engine_core::Record> = std::fs::read_dir(&dir)
