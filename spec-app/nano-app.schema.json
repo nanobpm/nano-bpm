@@ -497,6 +497,11 @@
           "enum": ["auto", "cards"],
           "default": "auto",
           "description": "How every dataGrid lays out (nanobpm/nano-ide#572). \"auto\": a table, flipping to a stacked card list below the mobile breakpoint. \"cards\": the card list at every width, so wide grids are never clipped by a fixed-max-width shell."
+        },
+        "pageWidth": {
+          "enum": ["narrow", "wide", "full"],
+          "default": "narrow",
+          "description": "App-wide default page-width cap (nanobpm/nano-ide#699); a page overrides it with `layout.width`. \"narrow\": 64rem (the default). \"wide\": 96rem. \"full\": uncapped. Same vocabulary as PAGE_WIDTHS in @nanobpm/nano-app-schema."
         }
       }
     },
