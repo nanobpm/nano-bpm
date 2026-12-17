@@ -792,10 +792,10 @@ async fn deferred_history_cleanup_stamps_operation_reference() {
     .await;
 
     const DELETE_REF: i64 = 0x0034_8001;
-    let delete_with_ref = || {
+    let delete_with_ref = |reference: Option<i64>| {
         let mut body = models::DeleteResourceRequest::new();
         body.delete_history = Some(true);
-        body.operation_reference = Some(DELETE_REF);
+        body.operation_reference = reference;
         let server = &server;
         async move {
             server
@@ -810,7 +810,7 @@ async fn deferred_history_cleanup_stamps_operation_reference() {
         }
     };
     assert!(matches!(
-        delete_with_ref().await,
+        delete_with_ref(Some(DELETE_REF)).await,
         Resp::Status200_TheResourceIsDeleted(_)
     ));
     // Hold the batch back until the drain has finalized everywhere.
@@ -834,8 +834,10 @@ async fn deferred_history_cleanup_stamps_operation_reference() {
     assert_eq!(deferred_cleanups(&server).await, (vec![def], vec![def]));
     // The client lost the reply and retries: the definition is gone (404 on
     // the deciding command), so it recovers as a deletion; the cleanup is
-    // still deferred, so the persisted reference still drives it.
-    match delete_with_ref().await {
+    // still deferred, so the persisted reference still drives it. The retry
+    // carries NO reference, so the envelopes below can only carry DELETE_REF
+    // from the original request's persisted deferral.
+    match delete_with_ref(None).await {
         Resp::Status200_TheResourceIsDeleted(r) => assert!(
             matches!(r.batch_operation, types::Nullable::Null),
             "the cleanup is still deferred: {r:?}"

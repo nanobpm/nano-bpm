@@ -2713,6 +2713,18 @@ fn deferred_history_cleanup_persists_operation_reference() {
         replica.state().deferred_history_cleanup_reference(v1),
         Some(REF)
     );
+    // Restart from a snapshot taken while the cleanup is pending: compaction
+    // drops the deferral event from the replay log, so the snapshot alone
+    // must carry the reference. Finish the cleanup on the restored engine.
+    let snap = engine.snapshot();
+    #[cfg(feature = "serde")]
+    let snap = serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+    let mut engine = Engine::from_snapshot(snap);
+    engine.set_num_partitions(2);
+    assert_eq!(
+        engine.state().deferred_history_cleanup_reference(v1),
+        Some(REF)
+    );
     run(
         &mut engine,
         &mut journal,
