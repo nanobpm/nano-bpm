@@ -5195,6 +5195,14 @@ impl ReadStore {
         // below-floor recovery then reprojects live instances from the engine
         // snapshot. Additive evolution (the common case) never reaches this.
         if let Err(migrate_err) = reconcile_to_schema(conn) {
+            // A resource failure (disk/page quota full, I/O error, out of
+            // memory, lock contention) says nothing about schema
+            // compatibility. Rebuilding then could succeed on emptied tables
+            // and reset `exported_position`, losing history the compacted
+            // journal cannot replay: surface the error instead (#3398).
+            if is_resource_error(&migrate_err) {
+                return Err(migrate_err);
+            }
             tracing::warn!(
                 error = %migrate_err,
                 "read-model schema could not be additively migrated to the current \
@@ -15003,6 +15011,24 @@ fn agent_role_from_label(s: &str) -> AgentHistoryRole {
     }
 }
 
+/// SQLite failures caused by the environment rather than by the schema.
+fn is_resource_error(err: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode;
+    matches!(
+        err.sqlite_error_code(),
+        Some(
+            ErrorCode::DiskFull
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::OutOfMemory
+                | ErrorCode::DatabaseBusy
+                | ErrorCode::DatabaseLocked
+                | ErrorCode::ReadOnly
+                | ErrorCode::CannotOpen
+                | ErrorCode::FileLockingProtocolFailed
+        )
+    )
+}
+
 fn commit_status_from_label(s: &str) -> AgentHistoryCommitStatus {
     match s {
         "PENDING" => AgentHistoryCommitStatus::Pending,
@@ -15016,6 +15042,7 @@ fn commit_status_from_label(s: &str) -> AgentHistoryCommitStatus {
 /// connection's busy timeout while the caller may hold `write_lock` and block
 /// exports. Truncation is best-effort: the next pruner wake retries. The
 /// connection's busy timeout is restored afterwards.
+#[cfg(feature = "native")]
 fn truncate_wal_fail_fast(conn: &Connection) {
     let previous: i64 = conn
         .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
@@ -15708,6 +15735,67 @@ mod writability_tests {
             500,
             "additive migration must NOT reset the exported_position (compaction floor)"
         );
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+        std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    #[test]
+    fn migration_resource_failure_is_surfaced_not_rebuilt() {
+        // #3398: a reconcile that fails for an environmental reason (here the
+        // page quota is full while building a new index) must surface the
+        // error, never fall back to the destructive rebuild that empties the
+        // tables and resets `exported_position`.
+        let path = scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).expect("fresh open");
+            let conn = store.conn.lock().unwrap();
+            // Enough rows that rebuilding the dropped index needs more pages
+            // than the quota headroom below, while a rebuild (which frees the
+            // old tables) would fit.
+            conn.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) \
+                 INSERT INTO process_instances \
+                 (key, process_id, process_definition_id, process_definition_key, \
+                  version, state, start_date_ms, has_incident, tags, business_id) \
+                 SELECT i, 'p', 'p', printf('%0200d', i), 1, 1, 0, 0, '[]', NULL FROM n",
+                [],
+            )
+            .unwrap();
+            conn.execute("UPDATE meta SET v = 500 WHERE k = 'exported_position'", [])
+                .unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_process_instances_definition;
+                 DELETE FROM meta WHERE k = 'schema_version';",
+            )
+            .unwrap();
+        }
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        // No free pages left: the new index must grow the file.
+        conn.execute_batch("VACUUM").unwrap();
+        let pages: i64 = conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        let _: i64 = conn
+            .query_row(&format!("PRAGMA max_page_count = {pages}"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let err = ReadStore::ensure_schema_on(&conn).expect_err("quota-full migration must fail");
+        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0))
+            .unwrap();
+        let cursor: i64 = conn
+            .query_row(
+                "SELECT v FROM meta WHERE k = 'exported_position'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 20000, "rows must survive a resource failure");
+        assert_eq!(cursor, 500, "cursor must survive a resource failure");
+        drop(conn);
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
