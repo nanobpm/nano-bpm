@@ -707,10 +707,27 @@ impl Engine {
     /// Restores previously [spilled](Engine::spill_variables) variables into hot
     /// state. A no-op if the instance is gone. Idempotent with respect to the
     /// spilled flag (clears it regardless).
+    ///
+    /// #3397: any variable written into the placeholder while the instance was
+    /// spilled (a call-activity output mapping, a correlated message's
+    /// variables, `SetVariables`) is **newer** than the spilled payload, so it
+    /// is merged over the restored set rather than discarded — the newest value
+    /// wins. A clean placeholder (the common case) keeps the restored `Arc`
+    /// unchanged.
     pub fn rehydrate_variables(&mut self, key: Key, variables: Arc<BTreeMap<String, Value>>) {
         self.spill_index.touch(key);
         if let Some(instance) = self.state.instances.get_mut(&key) {
-            instance.variables = variables;
+            let written_while_spilled = std::mem::take(&mut instance.variables);
+            instance.variables = if !instance.variables_spilled || written_while_spilled.is_empty()
+            {
+                variables
+            } else {
+                let mut merged = Arc::unwrap_or_clone(variables);
+                for (name, value) in written_while_spilled.iter() {
+                    merged.insert(name.clone(), value.clone());
+                }
+                Arc::new(merged)
+            };
             instance.variables_spilled = false;
         }
     }
