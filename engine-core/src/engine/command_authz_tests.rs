@@ -834,3 +834,23 @@ fn deletion_retry_of_an_archived_process_keeps_the_delete_process_grant() {
         .preflight_authorization(&del, Some(&alice))
         .expect("the original grant authorizes the retry");
 }
+
+/// `spec/user-tasks.yaml` documents `PROCESS_DEFINITION` `UPDATE_USER_TASK`
+/// and `USER_TASK` `UPDATE` as completion grants: each alone completes.
+#[test]
+fn documented_update_grants_complete_a_user_task() {
+    for (rt, perm) in [
+        (R::ProcessDefinition, P::UpdateUserTask),
+        (R::UserTask, P::Update),
+    ] {
+        let (mut engine, _) = engine_with(ENABLED);
+        let task = user_task_key(&mut engine);
+        let complete = Command::CompleteUserTask {
+            user_task_key: task,
+            variables: BTreeMap::new(),
+        };
+        forbidden(as_user(&mut engine, "carol", complete.clone()));
+        grant(&mut engine, "carol", rt, ResourceMatcher::Any, &[perm]);
+        as_user(&mut engine, "carol", complete).expect("an UPDATE grant completes");
+    }
+}

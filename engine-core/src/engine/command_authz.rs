@@ -73,10 +73,16 @@ pub(crate) fn user_task_alternatives(command: &Command, self_target: bool) -> Ve
         UserTaskAlt::UserTask(P::Update, TaskProperties::All),
     ];
     match command {
-        Command::CompleteUserTask { .. } => vec![
-            UserTaskAlt::ProcessDefinition(P::CompleteUserTask),
-            UserTaskAlt::UserTask(P::Complete, TaskProperties::All),
-        ],
+        // `spec/user-tasks.yaml` documents the UPDATE grants as
+        // completion alternatives too.
+        Command::CompleteUserTask { .. } => {
+            let mut alts = vec![
+                UserTaskAlt::ProcessDefinition(P::CompleteUserTask),
+                UserTaskAlt::UserTask(P::Complete, TaskProperties::All),
+            ];
+            alts.extend(update);
+            alts
+        }
         Command::AssignUserTask { .. } if self_target => {
             let mut alts = vec![
                 UserTaskAlt::ProcessDefinition(P::ClaimUserTask),

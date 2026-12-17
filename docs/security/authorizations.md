@@ -161,7 +161,7 @@ the resource it targets:
 | evaluate decision | `DECISION_DEFINITION` `CREATE_DECISION_INSTANCE` on the decision id |
 | publish / correlate message | `MESSAGE` `CREATE` (`*`) |
 | cluster variable create / update / delete | `CLUSTER_VARIABLE` `CREATE` / `UPDATE` / `DELETE` on the name |
-| user task complete | `PROCESS_DEFINITION` `COMPLETE_USER_TASK` or `USER_TASK` `COMPLETE` (by key or property) |
+| user task complete | `PROCESS_DEFINITION` `COMPLETE_USER_TASK` or `USER_TASK` `COMPLETE` (by key or property), or the update alternatives |
 | user task claim (assign to self) | `CLAIM_USER_TASK` / `USER_TASK` `CLAIM`, or the update alternatives |
 | user task assign / unassign / update | `PROCESS_DEFINITION` `UPDATE_USER_TASK` or `USER_TASK` `UPDATE`; self-unassign also `USER_TASK` `CLAIM` (`ASSIGNEE_ONLY`) |
 | identity commands | `USER`/`GROUP`/`ROLE`/`TENANT`/`MAPPING_RULE` `CREATE`/`UPDATE`/`DELETE` on the id, `AUTHORIZATION` × op (`*`), membership changes `UPDATE` on the group/role/tenant; Camunda's bare rejection reason |

@@ -6612,6 +6612,23 @@ const LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS: u64 = 3000;
 /// recovery pass waiting on a reply that never comes.
 const ENGINE_HEALTH_PROBE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Maps the deletion authorization preflight's verdict (`None`: the
+/// partition was unreadable or the read timed out) to the owner's answer.
+/// Fails closed: only a definite allow lets the attempt and its fences be
+/// committed, so a stalled preflight holds nothing shared (#2828 review).
+fn deletion_preflight_outcome(
+    verdict: Option<Result<(), nanobpmn_engine_core::EngineError>>,
+) -> Result<(), (u16, String)> {
+    match verdict {
+        Some(Ok(())) => Ok(()),
+        Some(Err(e)) => Err((e.problem_kind().status(), e.to_string())),
+        None => Err((
+            503,
+            "the deletion authorization check could not be completed; retry".to_string(),
+        )),
+    }
+}
+
 /// A rebuild refused to reconstruct partition `partition` from a LEGACY
 /// single-file journal shared by `num_partitions` partitions (#1473): that
 /// layout's `RaftEntryApplied` records carry no partition attribution, so the
@@ -8810,6 +8827,30 @@ fn create_instance_rejection_response(
         s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
             r.title, s, r.detail,
         )),
+    }
+}
+
+#[cfg(test)]
+mod deletion_preflight_outcome_tests {
+    use nanobpmn_engine_core::EngineError;
+    use nanobpmn_engine_core::identity::authz::AuthorizationRejectionType;
+
+    use super::deletion_preflight_outcome;
+
+    /// #2828 review: an unauthorized caller fails fast with 403, and a
+    /// preflight that times out or cannot read the partition refuses (503)
+    /// instead of letting the deletion attempt and its fences — which block
+    /// instance creation for everyone — be committed.
+    #[test]
+    fn refuses_unauthorized_and_fails_closed_on_timeout() {
+        let refused = deletion_preflight_outcome(Some(Err(EngineError::AuthorizationRejected {
+            kind: AuthorizationRejectionType::Forbidden,
+            message: "no DELETE_PROCESS".into(),
+        })));
+        assert_eq!(refused.map_err(|(s, _)| s), Err(403));
+        let timed_out = deletion_preflight_outcome(None);
+        assert_eq!(timed_out.map_err(|(s, _)| s), Err(503));
+        assert_eq!(deletion_preflight_outcome(Some(Ok(()))), Ok(()));
     }
 }
 
@@ -30192,8 +30233,10 @@ impl ServerImpl {
     /// Read-only authorization preflight of the deciding `DeleteResource`
     /// on partition 0's engine (#2828 review), run before the deletion
     /// attempt and its fences are committed. A refusal maps exactly as the
-    /// deciding command's would (403). An unreadable partition passes: the
-    /// deciding command's own check still fails closed.
+    /// deciding command's would (403). An unreadable or timed-out partition
+    /// fails closed (503) BEFORE anything shared is committed, so a caller
+    /// whose preflight stalls never fences the process against new
+    /// instances ([`deletion_preflight_outcome`]).
     async fn preflight_deletion_authorization(
         &self,
         resource_key: Key,
@@ -30207,7 +30250,7 @@ impl ServerImpl {
         let handle = if self.deploys_through_raft() {
             match self.engine_handle_for(0) {
                 Some(h) => h,
-                None => return Ok(()),
+                None => return deletion_preflight_outcome(None),
             }
         } else {
             self.engine.deploy_partition().clone()
@@ -30230,10 +30273,7 @@ impl ServerImpl {
         .await
         .ok()
         .flatten();
-        match verdict {
-            Some(Err(e)) => Err((e.problem_kind().status(), e.to_string())),
-            _ => Ok(()),
-        }
+        deletion_preflight_outcome(verdict)
     }
 
     async fn draining_deletion_kind_on_deploy_partition(
