@@ -96,13 +96,29 @@ pub fn apply(state: &mut State, event: &Event) {
         Event::HistoryCleanupDeferral {
             resource_key,
             pending,
+            operation_reference,
             ..
         } => {
             state.resource_deletion_deferred_history_used = true;
             if *pending {
                 state.deferred_history_cleanups.insert(*resource_key);
+                match operation_reference {
+                    Some(r) => {
+                        state
+                            .deferred_history_cleanup_references
+                            .insert(*resource_key, *r);
+                    }
+                    None => {
+                        state
+                            .deferred_history_cleanup_references
+                            .remove(resource_key);
+                    }
+                }
             } else {
                 state.deferred_history_cleanups.remove(resource_key);
+                state
+                    .deferred_history_cleanup_references
+                    .remove(resource_key);
             }
         }
         Event::ResourceDeletionDraining {

@@ -747,6 +747,175 @@ async fn deferred_history_cleanup_stays_pending_until_its_batch_succeeds() {
     .await;
 }
 
+/// #3480: a deferred `deleteHistory` cleanup keeps the deletion request's
+/// `operationReference`: it is persisted with the deferral, and the deferred
+/// history batch and the completion stamp it on their journaled records
+/// (spec/keys.yaml), even when the deleting client retried the deletion
+/// after a lost reply. Disk-backed: asserts the persisted envelopes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deferred_history_cleanup_stamps_operation_reference() {
+    let dir = std::env::temp_dir().join(format!(
+        "nanobpmn-3480-deferred-ref-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://n0".into()],
+        num_partitions: 4,
+        replication_factor: 1,
+    };
+    let owned = topology.local_partitions();
+    let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+    let (writer, recovery) =
+        SharedWriter::open_segmented(&dir, &owned, 4, Some(&varstore)).unwrap();
+    let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+        recovery.engines.into_iter().collect();
+    let journals: Vec<Journal> = owned
+        .iter()
+        .map(|&p| {
+            let engine = engines
+                .remove(&p)
+                .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+            Journal::from_engine_shared(p, engine, true, &writer)
+        })
+        .collect();
+    let mut server = build_server_in_memory(journals, topology);
+    server.resource_deletion_proposal_limit = TEST_DURABLE_PROPOSAL_LIMIT;
+    deploy(&server, model("deferref", true, "e")).await;
+    let def = definition_key(&server, "deferref", 1).await;
+    let live = create(&server, "deferref").await;
+    eventually("instance projects", || {
+        server.store.process_instance(live).is_some()
+    })
+    .await;
+
+    const DELETE_REF: i64 = 0x0034_8001;
+    let delete_with_ref = |reference: Option<i64>| {
+        let mut body = models::DeleteResourceRequest::new();
+        body.delete_history = Some(true);
+        body.operation_reference = reference;
+        let server = &server;
+        async move {
+            server
+                .delete_resource_impl(
+                    &models::DeleteResourcePathParams {
+                        resource_key: def.to_string(),
+                    },
+                    &Some(body),
+                )
+                .await
+                .expect("handler returns a response")
+        }
+    };
+    assert!(matches!(
+        delete_with_ref(Some(DELETE_REF)).await,
+        Resp::Status200_TheResourceIsDeleted(_)
+    ));
+    // Hold the batch back until the drain has finalized everywhere.
+    server
+        .deferred_history_cleanups_in_flight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(def);
+    assert!(matches!(
+        server.cancel_instance_core(live, None).await,
+        CancelInstanceOutcome::Canceled
+    ));
+    for _ in 0..500 {
+        server.drain_resource_deletion_release_outbox().await;
+        server.resource_deletion_reconcile_tick().await;
+        if deferred_cleanups(&server).await.1 == vec![def] {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(deferred_cleanups(&server).await, (vec![def], vec![def]));
+    // The client lost the reply and retries: the definition is gone (404 on
+    // the deciding command), so it recovers as a deletion; the cleanup is
+    // still deferred, so the persisted reference still drives it. The retry
+    // carries NO reference, so the envelopes below can only carry DELETE_REF
+    // from the original request's persisted deferral.
+    match delete_with_ref(None).await {
+        Resp::Status200_TheResourceIsDeleted(r) => assert!(
+            matches!(r.batch_operation, types::Nullable::Null),
+            "the cleanup is still deferred: {r:?}"
+        ),
+        other => panic!("a retried deleteHistory deletion recovers (200), got {other:?}"),
+    }
+    server.release_deferred_history_cleanup(def);
+    run_deferred_cleanups(&server).await;
+    eventually("the history is gone", || {
+        server.store.process_instance(live).is_none()
+    })
+    .await;
+    // The completion is proposed by a detached task that releases the
+    // in-flight marker only after its durable write returned, so wait for
+    // that before scanning the journal (#3515 review).
+    eventually("the completion write is durable", || {
+        !server
+            .deferred_history_cleanups_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&def)
+    })
+    .await;
+
+    drop(server);
+    let records: Vec<nanobpmn_engine_core::Record> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("journal") && n.ends_with(".jsonl"))
+        })
+        .flat_map(|p| seglog::read_segment_records(&p).unwrap())
+        .collect();
+    let deferrals: Vec<&nanobpmn_engine_core::Record> = records
+        .iter()
+        .filter(|r| matches!(&r.event, Event::HistoryCleanupDeferral { resource_key, .. } if *resource_key == def))
+        .collect();
+    assert!(
+        deferrals.iter().any(|r| matches!(
+            r.event,
+            Event::HistoryCleanupDeferral {
+                pending: true,
+                operation_reference: Some(DELETE_REF),
+                ..
+            }
+        )),
+        "the deferral persists the reference: {deferrals:?}"
+    );
+    assert!(
+        deferrals.iter().any(|r| matches!(
+            r.event,
+            Event::HistoryCleanupDeferral { pending: false, .. }
+        )),
+        "the deferral completed: {deferrals:?}"
+    );
+    assert!(
+        deferrals
+            .iter()
+            .all(|r| r.operation_reference == Some(DELETE_REF)),
+        "deferral and completion carry the reference: {deferrals:?}"
+    );
+    let history: Vec<Option<i64>> = records
+        .iter()
+        .filter(|r| {
+            matches!(&r.event, Event::ProcessInstanceHistoryDeleted { instance_key } if *instance_key == live)
+        })
+        .map(|r| r.operation_reference)
+        .collect();
+    assert!(!history.is_empty(), "no history deletion journaled");
+    assert!(
+        history.iter().all(|r| *r == Some(DELETE_REF)),
+        "the deferred history batch carries the reference: {history:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #3407 review: a deferred cleanup whose history batch keeps failing must
 /// not accumulate a batch record per attempt, nor re-drive every tick. Each
 /// failed attempt evicts the superseded batch and backs off; completion

@@ -2707,6 +2707,7 @@ async fn resource_deletion_drain_is_gated_on_peer_support_and_recovered() {
             partition: 0,
             resource_key: 7,
             pending: true,
+            operation_reference: None,
         }],
     );
     assert!(
