@@ -5934,7 +5934,7 @@ fn spawn_adaptive_pruner(
     // acquisition short so the exporter is never starved; the wake cadence lets the
     // pruner run many small batches per second while remaining idle-cheap.
     let low_bytes = high_bytes / 8 * 7;
-    const BATCH: usize = 4_096;
+    const BATCH: usize = nano_server_storage::history_archive::MAX_EVICTION_RECORDS;
     const MAX_DELETES_PER_WAKE: usize = 65_536;
     let interval = std::time::Duration::from_millis(200);
     let mut archive = match archive_target {

@@ -572,6 +572,12 @@ pub struct ExporterArchive {
     rt: tokio::runtime::Runtime,
 }
 
+/// Most records one node eviction pass archives (the pruner's batch). Each
+/// archive request carries at least one record, so one eviction never sends
+/// more than this many requests, nor more than this many instance keys in
+/// total; nano-exporter sizes its retry-dedupe window from it.
+pub const MAX_EVICTION_RECORDS: usize = 4_096;
+
 /// Default byte budget for one archive POST: well under nano-exporter's
 /// default `NANO_EXPORTER_MAX_BODY_BYTES` (64 MiB), so a batch of large
 /// records is split instead of being rejected with 413 on every pass.

@@ -442,18 +442,39 @@ fn load_segments(
     coverage: &mut Coverage,
 ) -> Vec<Segment> {
     let deadline = started.checked_add(budget.timeout).unwrap_or(started);
-    let names: Vec<io::Result<String>> = match files {
+    let mut manifests: Vec<(u64, String)> = Vec::new();
+    // Partitions that hold segment files: each needs its manifest, else its
+    // acknowledged segments would silently read as an empty archive.
+    let mut segment_partitions: BTreeSet<u64> = BTreeSet::new();
+    let label = files.label();
+    // Streamed straight into the classifier: only manifest names and
+    // partition ids are retained, never the whole directory listing.
+    let mut classify = |name: io::Result<String>, coverage: &mut Coverage| match name {
+        Ok(name) => {
+            if let Some(p) = manifest_partition(&name) {
+                manifests.push((p, name));
+            } else if let Some(p) = segment_partition(&name) {
+                segment_partitions.insert(p);
+            }
+        }
+        Err(e) => coverage.unavailable.push(Unavailable {
+            file: label.clone(),
+            reason: format!("archive directory listing failed: {e}"),
+        }),
+    };
+    match files {
         Files::Dir(dir) => match std::fs::read_dir(*dir) {
             Ok(entries) => {
-                let mut names = Vec::new();
                 for entry in entries {
                     if started.elapsed() >= budget.timeout {
                         coverage.truncated = Some(Truncation::Timeout);
                         return Vec::new();
                     }
-                    names.push(entry.map(|e| e.file_name().to_string_lossy().into_owned()));
+                    classify(
+                        entry.map(|e| e.file_name().to_string_lossy().into_owned()),
+                        coverage,
+                    );
                 }
-                names
             }
             Err(e) => {
                 let reason = format!("archive directory unreadable: {e}");
@@ -467,9 +488,10 @@ fn load_segments(
         },
         Files::Remote(r) => match r.list(deadline) {
             Ok(listing) => {
-                let names = listing.keys().cloned().map(Ok).collect();
+                for name in listing.keys() {
+                    classify(Ok(name.clone()), coverage);
+                }
                 coverage.coverage_starts_at_ms = r.coverage_start_ms();
-                names
             }
             Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                 coverage.truncated = Some(Truncation::Timeout);
@@ -485,25 +507,6 @@ fn load_segments(
                 return Vec::new();
             }
         },
-    };
-    let mut manifests: Vec<(u64, String)> = Vec::new();
-    // Partitions that hold segment files: each needs its manifest, else its
-    // acknowledged segments would silently read as an empty archive.
-    let mut segment_partitions: BTreeSet<u64> = BTreeSet::new();
-    for name in names {
-        match name {
-            Ok(name) => {
-                if let Some(p) = manifest_partition(&name) {
-                    manifests.push((p, name));
-                } else if let Some(p) = segment_partition(&name) {
-                    segment_partitions.insert(p);
-                }
-            }
-            Err(e) => coverage.unavailable.push(Unavailable {
-                file: files.label(),
-                reason: format!("archive directory listing failed: {e}"),
-            }),
-        }
     }
     manifests.sort();
     for p in segment_partitions {

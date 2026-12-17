@@ -570,9 +570,23 @@ fn keys_overlap(a: &Option<Vec<u64>>, b: &Option<Vec<u64>>) -> bool {
 }
 
 /// How many recent batch digests a partition remembers for retry dedupe.
-/// Covers a split eviction batch of this many chunks (each up to the node's
-/// per-POST budget); bounded so memory stays constant.
-const RECENT_BATCH_DIGESTS: usize = 64;
+/// Derived from the node's eviction batch: every request carries at least one
+/// record, so a whole eviction (which the node re-sends from the start while
+/// any of its requests fails) never exceeds this many requests, and a retry
+/// of its first request still hits the window.
+const RECENT_BATCH_DIGESTS: usize = nano_server_storage::history_archive::MAX_EVICTION_RECORDS;
+
+/// Total instance keys the window may hold (memory bound). One eviction holds
+/// at most [`MAX_EVICTION_RECORDS`] keys, so this keeps several whole
+/// evictions; older entries are dropped first, the newest is always kept.
+///
+/// [`MAX_EVICTION_RECORDS`]: nano_server_storage::history_archive::MAX_EVICTION_RECORDS
+const RECENT_BATCH_KEYS: usize = 4 * RECENT_BATCH_DIGESTS;
+
+/// Instance keys an entry counts against [`RECENT_BATCH_KEYS`].
+fn entry_keys(keys: &Option<Vec<u64>>) -> usize {
+    keys.as_ref().map_or(0, Vec::len)
+}
 
 /// Content digest of one batch's lines (length-prefixed, so line boundaries
 /// are part of the digest).
@@ -615,10 +629,13 @@ fn dedupe_append(
     // remembered snapshot of the same instances.
     recent.retain(|(_, k, _)| !keys_overlap(k, &keys));
     write(lines)?;
-    if recent.len() >= RECENT_BATCH_DIGESTS {
-        recent.pop_front();
-    }
     recent.push_back((digest, keys, node_stamped));
+    let mut held: usize = recent.iter().map(|(_, k, _)| entry_keys(k)).sum();
+    while recent.len() > 1 && (recent.len() > RECENT_BATCH_DIGESTS || held > RECENT_BATCH_KEYS) {
+        if let Some((_, k, _)) = recent.pop_front() {
+            held = held.saturating_sub(entry_keys(&k));
+        }
+    }
     Ok(())
 }
 
@@ -2021,14 +2038,46 @@ mod tests {
             ad.append(3, &b, Some(NODE_MS + i)).unwrap();
         }
         assert_eq!(manifest_times(dir.path()).len(), 2);
+        // The window bound itself, without an fsync per entry.
+        let mut recent = RecentBatches::new();
         for k in 0..(RECENT_BATCH_DIGESTS as u64 + 10) {
             let l = vec![serde_json::json!({"format": 1, "instanceKey": 100 + k}).to_string()];
-            ad.append(3, &l, Some(NODE_MS + 10)).unwrap();
+            dedupe_append(&mut recent, &l, true, |_| Ok(())).unwrap();
         }
-        assert_eq!(
-            ad.slot(3).lock().unwrap().recent.len(),
-            RECENT_BATCH_DIGESTS
-        );
+        assert_eq!(recent.len(), RECENT_BATCH_DIGESTS);
+    }
+
+    /// #2678 review: an eviction split into more requests than the old
+    /// 64-entry window, re-sent whole while its last request keeps failing
+    /// downstream, still stores every request exactly once.
+    #[test]
+    fn a_resent_eviction_larger_than_64_requests_is_archived_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let reqs: Vec<Vec<String>> = (0..200u64)
+            .map(|k| vec![serde_json::json!({"format": 1, "instanceKey": k}).to_string()])
+            .collect();
+        for _sweep in 0..3 {
+            for r in &reqs {
+                ad.append(3, r, Some(NODE_MS)).unwrap();
+            }
+        }
+        assert_eq!(manifest_times(dir.path()).len(), reqs.len());
+    }
+
+    /// The window's memory is bounded by total instance keys too; the newest
+    /// entry is always kept.
+    #[test]
+    fn the_recent_window_is_bounded_by_total_keys() {
+        let mut recent = RecentBatches::new();
+        let big: Vec<String> = (0..RECENT_BATCH_KEYS as u64 + 5)
+            .map(|k| serde_json::json!({"format": 1, "instanceKey": k}).to_string())
+            .collect();
+        let small = vec![serde_json::json!({"format": 1, "instanceKey": u64::MAX}).to_string()];
+        dedupe_append(&mut recent, &small, true, |_| Ok(())).unwrap();
+        dedupe_append(&mut recent, &big, true, |_| Ok(())).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].0, batch_digest(&big));
     }
 
     /// #2678: a headerless (exporter-stamped) copy never satisfies a
