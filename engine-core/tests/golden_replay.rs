@@ -95,6 +95,7 @@ fn golden_journal_replays_into_expected_state() {
     let mut golden = load_golden_snapshot();
     // Serde-skipped derived indexes are rebuilt on restore; do the same here.
     golden.state.rebuild_armed_timer_index();
+    golden.state.rebuild_element_resource_index();
 
     let engine = Engine::replay_partition(golden.partition_id, journal);
 

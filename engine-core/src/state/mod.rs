@@ -4,6 +4,7 @@
 //! existing `crate::state::…` path resolving.
 
 mod apply;
+pub(crate) mod element_index;
 #[cfg(any(test, kani))]
 mod kani_model;
 #[cfg(kani)]
