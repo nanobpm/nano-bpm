@@ -544,7 +544,7 @@ struct PartitionSlot {
     /// archive time: a node-stamped retry never reuses an exporter-stamped
     /// copy (its host-clock time may predate the node's deletion-coverage
     /// floor), it is appended again with the node's time.
-    recent: std::collections::VecDeque<([u8; 32], Option<Vec<u64>>, bool)>,
+    recent: RecentBatches,
 }
 
 /// The instance keys of a batch's lines, sorted and deduplicated; `None`
@@ -584,6 +584,42 @@ fn batch_digest(lines: &[String]) -> [u8; 32] {
         h.update(l.as_bytes());
     }
     h.finalize().into()
+}
+
+/// Remembered batches: (digest, instance keys, node-stamped).
+type RecentBatches = std::collections::VecDeque<([u8; 32], Option<Vec<u64>>, bool)>;
+
+/// Appends `lines` through `write` unless `recent` already holds a copy at
+/// least as authoritative (a retry). Overlapping remembered snapshots are
+/// invalidated **before** the fallible write: a failed write may still leave
+/// its records visible (e.g. manifest fsync and rollback both fail), so a
+/// later identical batch of an older snapshot must never be deduped against
+/// a cache entry the failed write may have superseded.
+fn dedupe_append(
+    recent: &mut RecentBatches,
+    lines: &[String],
+    node_stamped: bool,
+    write: impl FnOnce(&[String]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let digest = batch_digest(lines);
+    // A stored copy satisfies a retry only if its timestamp provenance is
+    // at least as authoritative as the retry's.
+    if recent
+        .iter()
+        .any(|(d, _, stamped)| *d == digest && (*stamped || !node_stamped))
+    {
+        return Ok(());
+    }
+    let keys = batch_instance_keys(lines);
+    // This write supersedes (or, on a partial failure, may supersede) every
+    // remembered snapshot of the same instances.
+    recent.retain(|(_, k, _)| !keys_overlap(k, &keys));
+    write(lines)?;
+    if recent.len() >= RECENT_BATCH_DIGESTS {
+        recent.pop_front();
+    }
+    recent.push_back((digest, keys, node_stamped));
+    Ok(())
 }
 
 /// Why [`ArchiveDir::append`] wrote nothing. Every variant is answered as a
@@ -676,25 +712,9 @@ impl ArchiveDir {
                 "archive writer not open",
             )));
         };
-        let digest = batch_digest(lines);
-        let node_stamped = archived_at.is_some();
-        // A stored copy satisfies a retry only if its timestamp provenance is
-        // at least as authoritative as the retry's.
-        if !slot
-            .recent
-            .iter()
-            .any(|(d, _, stamped)| *d == digest && (*stamped || !node_stamped))
-        {
-            writer.append(lines, at)?;
-            let keys = batch_instance_keys(lines);
-            // The new copy supersedes every remembered snapshot of the same
-            // instances: a later identical batch must be stored again.
-            slot.recent.retain(|(_, k, _)| !keys_overlap(k, &keys));
-            if slot.recent.len() >= RECENT_BATCH_DIGESTS {
-                slot.recent.pop_front();
-            }
-            slot.recent.push_back((digest, keys, node_stamped));
-        }
+        dedupe_append(&mut slot.recent, lines, archived_at.is_some(), |l| {
+            writer.append(l, at)
+        })?;
         if archived_at.is_some() && slot.newest.is_none_or(|seen| at > seen) {
             // Fail closed: if the watermark cannot be made durable the batch
             // is not acknowledged (the node retries; `at == seen` is allowed).
@@ -1839,6 +1859,34 @@ mod tests {
             );
         }
         assert_eq!(manifest_times(dir.path()).len(), 2);
+    }
+
+    /// #2678: a failed write that may still leave its records visible
+    /// (A -> failed B -> A) must not let the final A dedupe against A's
+    /// cached digest: the cache entry is invalidated before the write.
+    #[test]
+    fn a_failed_append_invalidates_overlapping_cached_digests() {
+        let mut recent = std::collections::VecDeque::new();
+        let a = vec![serde_json::json!({"instanceKey": 1, "v": "a"}).to_string()];
+        let b = vec![serde_json::json!({"instanceKey": 1, "v": "b"}).to_string()];
+        let mut writes = 0;
+        dedupe_append(&mut recent, &a, true, |_| {
+            writes += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            dedupe_append(&mut recent, &b, true, |_| Err(std::io::Error::other(
+                "fsync"
+            )))
+            .is_err()
+        );
+        dedupe_append(&mut recent, &a, true, |_| {
+            writes += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(writes, 2, "the final A must be written again, not deduped");
     }
 
     /// #2678: an older request's append that runs after a newer one (a
