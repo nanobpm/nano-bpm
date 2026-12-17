@@ -327,6 +327,9 @@ pub(crate) fn deletion_ancestry_with(
         return c.clone();
     }
     let mut chain: Vec<u64> = Vec::new();
+    // O(1) cycle checks: `chain.contains` on reused suffixes was cubic.
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    seen.insert(key);
     let mut cur = key;
     while chain.len() < MAX_DEPTH {
         let parent = match known.get(&cur) {
@@ -338,12 +341,12 @@ pub(crate) fn deletion_ancestry_with(
             }
         };
         match parent {
-            Some(p) if p != key && !chain.contains(&p) => {
+            Some(p) if seen.insert(p) => {
                 chain.push(p);
                 // Reuse a memoised suffix (cycle-checked against this chain).
                 if let Some(rest) = chains.get(&p) {
                     for &a in rest {
-                        if a == key || chain.contains(&a) || chain.len() >= MAX_DEPTH {
+                        if chain.len() >= MAX_DEPTH || !seen.insert(a) {
                             break;
                         }
                         chain.push(a);

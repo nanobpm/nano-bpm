@@ -334,3 +334,28 @@ fn deletion_ancestry_is_cycle_safe() {
         assert_eq!(chain.len(), 2);
     }
 }
+
+/// A deep hierarchy selected in ascending key order (root first) reuses
+/// every memoised suffix; full ancestry must still come back for each key.
+#[test]
+fn deletion_ancestry_deep_chain_ascending_is_full() {
+    use std::collections::HashMap;
+    const N: u64 = 2048;
+    let mut known: HashMap<u64, Option<u64>> = (1..=N)
+        .map(|k| (k, if k == 1 { None } else { Some(k - 1) }))
+        .collect();
+    let mut chains = HashMap::new();
+    for key in 1..=N {
+        let chain = crate::instance_collection::deletion_ancestry_with(
+            key,
+            &mut known,
+            &mut chains,
+            |_| None,
+        );
+        assert_eq!(chain.len() as u64, key - 1);
+        assert_eq!(
+            chain.first().copied(),
+            key.checked_sub(1).filter(|p| *p > 0)
+        );
+    }
+}
