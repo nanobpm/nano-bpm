@@ -10,8 +10,15 @@ app's JavaScript makes, so app code can call `/v2` and `/console/api` as the
 signed-in user. Stripping cookies at the proxy does not help: the browser
 attaches them before the request reaches it.
 
-Installed apps are trusted by default (operators install them). To remove that
-trust, serve app UIs from a **separate app origin**.
+Installed apps are trusted by default (operators install them). To remove the
+trust between the console and app UIs, serve app UIs from a **separate app
+origin**.
+
+This setting does **not** isolate apps from each other. All app UIs share the
+one app origin, and a cookie's `Path` only limits which request URLs carry it,
+not which same-origin page can start those requests. App A's JavaScript can
+therefore make requests under app B's path that carry app B's `nano_app`
+cookie. Do not rely on `app-origin` to separate mutually untrusted apps.
 
 ## How it works
 
@@ -58,9 +65,12 @@ Set `[security.console] app-origin`. The gateway then:
   console origin unchanged.
 
 The console reads the app origin from `GET /console/auth/config` (`appOrigin`)
-and uses it as the iframe's postMessage origin (theme and navigation bridge).
-An app's runtime must post to its parent with that origin (or `"*"`), not with
-its own `location.origin`.
+and uses it as the origin it expects messages from the iframe to come from
+(theme and navigation bridge). In the other direction, an app's runtime must
+post to its parent with the **console origin** (or `"*"`), not with
+`appOrigin` and not with its own `location.origin`: the parent page lives on
+the console origin, so a message targeted at any other origin is silently
+dropped.
 
 When `app-origin` is not set, nothing changes: app UIs stay on the console
 origin with `allow-same-origin`, and the gateway logs a startup warning that app
