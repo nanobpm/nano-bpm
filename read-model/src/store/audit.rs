@@ -233,6 +233,9 @@ const ENTRY_SELECTOR: &str = "key = ?1 AND remaining = 0";
 /// (#3080). A recorded definition that disagrees with the owner's is kept,
 /// and no definition metadata is filled then, so the key and id filters
 /// never disagree; the instance and element-instance keys are still filled.
+/// An entry whose recorded instance is not the owner's (a parent's `CREATE`
+/// naming a user task its call-activity child started) is never enriched from
+/// that owner: its element instance belongs to another instance.
 fn enrich_from_owner_rows(
     conn: &rusqlite::Connection,
     owner: OwnerTable,
@@ -254,7 +257,9 @@ fn enrich_from_owner_rows(
              element_instance_key = COALESCE(element_instance_key, \
                (SELECT o.element_instance_key {row})) \
              WHERE {selector} AND {col} IS NOT NULL \
-             AND EXISTS (SELECT 1 {row})"
+             AND EXISTS (SELECT 1 {row}) \
+             AND (process_instance_key IS NULL OR process_instance_key = \
+               (SELECT o.instance_key {row}))"
         ),
         params![arg],
     )?;
@@ -267,6 +272,8 @@ fn enrich_from_owner_rows(
                (SELECT o.process_definition_id {row})) \
              WHERE {selector} AND {col} IS NOT NULL \
              AND EXISTS (SELECT 1 {row}) \
+             AND (process_instance_key IS NULL OR process_instance_key = \
+               (SELECT o.instance_key {row})) \
              AND (process_definition_key IS NULL OR process_definition_key = \
                (SELECT CAST(o.process_definition_key AS INTEGER) {row}))"
         ),
@@ -1615,6 +1622,37 @@ mod tests {
         assert_eq!(rows[0].facts.element_instance_key, Some(eik), "{rows:#?}");
         assert_eq!(rows[0].facts.process_instance_key, Some(pik));
         assert_eq!(rows[0].facts.process_definition_key, Some(other as u64));
+        assert!(rows[0].facts.process_definition_id.is_none());
+    }
+
+    /// #3080 review: an entry whose recorded instance is not the owner's (a
+    /// parent CREATE naming a user task its call-activity child started)
+    /// takes nothing from that owner, or exact element-instance searches
+    /// would return an unrelated entry.
+    #[test]
+    fn an_owner_of_another_instance_never_enriches_the_entry() {
+        let mut engine = Engine::new();
+        let (log, pik, utk, _eik, _pdk) = user_task_instance(&mut engine);
+        let store = ReadStore::open(None).unwrap();
+        let cmd = Command::complete_user_task(utk);
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), Some(pik), 1));
+        let parent = pik as i64 + 1_000_000;
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE audit_logs SET process_instance_key = ?1, \
+                 element_instance_key = NULL, process_definition_key = NULL, \
+                 process_definition_id = NULL",
+                rusqlite::params![parent],
+            )
+            .unwrap();
+        export(&store, &log);
+        let rows = store.audit_logs();
+        assert_eq!(rows[0].facts.process_instance_key, Some(parent as u64));
+        assert!(rows[0].facts.element_instance_key.is_none(), "{rows:#?}");
+        assert!(rows[0].facts.process_definition_key.is_none());
         assert!(rows[0].facts.process_definition_id.is_none());
     }
 
