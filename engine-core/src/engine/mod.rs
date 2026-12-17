@@ -501,6 +501,13 @@ pub struct Engine {
     /// every replica. `true` unless a Raft entry says otherwise; host-set per
     /// command, never persisted.
     deployment_reused_definition: bool,
+    /// Whether a `UserTaskAssigned` event records its `assigned_at` instant
+    /// (#3278, the usage ledger's task-user timestamp). `false` keeps the
+    /// previous release's event bytes (`assigned_at` omitted, i.e. `0`), so a
+    /// replicated entry written before every member supports it journals
+    /// identically on every replica. `true` unless a Raft entry says
+    /// otherwise; host-set per command, never persisted.
+    usage_assigned_at: bool,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.

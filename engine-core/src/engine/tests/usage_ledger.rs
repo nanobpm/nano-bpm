@@ -127,6 +127,7 @@ fn a_call_activity_child_is_not_a_root_instance() {
         .build()
         .unwrap();
     let mut engine = Engine::new();
+    engine.now = USAGE_BUCKET_MS;
     engine
         .apply_command(Command::DeployProcess(callee))
         .unwrap();
@@ -153,4 +154,74 @@ fn legacy_assignment_reserializes_without_assigned_at() {
     let legacy = r#"{"UserTaskAssigned":{"user_task_key":1,"instance_key":2,"assignee":"a"}}"#;
     let ev: crate::Event = serde_json::from_str(legacy).expect("legacy decodes");
     assert_eq!(serde_json::to_string(&ev).expect("encodes"), legacy);
+}
+
+/// #3357 review: until every member advertises the capability, an assignment
+/// is journalled in the legacy, timestamp-free shape (byte-identical to an
+/// older replica's), and the ledger reports the window as incomplete instead
+/// of placing the assignee in 1970 or dropping it silently.
+#[test]
+fn ungated_assignment_keeps_the_legacy_shape_and_flags_the_ledger_incomplete() {
+    let t0 = 3 * USAGE_BUCKET_MS + 5;
+    let mut engine = Engine::new();
+    engine.now = t0;
+    engine
+        .apply_command(Command::DeployProcess(approval()))
+        .unwrap();
+    let created = engine
+        .apply_command(Command::create_instance("approval"))
+        .unwrap();
+    let task = user_task_of(&created);
+
+    engine.set_usage_assigned_at(false);
+    let legacy = engine
+        .apply_command(Command::assign_user_task(task, "ann"))
+        .unwrap();
+    assert!(legacy
+        .iter()
+        .any(|e| matches!(e, Event::UserTaskAssigned { assigned_at: 0, .. })));
+    let window = engine.state().usage.totals(0, u64::MAX - 1);
+    assert!(
+        window.incomplete,
+        "an untimed assignment is unaccounted usage"
+    );
+    assert!(window.overall().assignees.is_empty());
+
+    engine.set_usage_assigned_at(true);
+    engine.now = 7 * USAGE_BUCKET_MS + 1;
+    let timed = engine
+        .apply_command(Command::assign_user_task(task, "bob"))
+        .unwrap();
+    assert!(timed.iter().any(|e| matches!(
+        e,
+        Event::UserTaskAssigned { assigned_at, .. } if *assigned_at == 7 * USAGE_BUCKET_MS + 1
+    )));
+    let ledger = &engine.state().usage;
+    assert_eq!(ledger.coverage_starts_at, 8 * USAGE_BUCKET_MS);
+    let after = ledger.totals(8 * USAGE_BUCKET_MS, u64::MAX);
+    assert!(!after.incomplete);
+    assert!(ledger
+        .totals(0, u64::MAX)
+        .overall()
+        .assignees
+        .contains("bob"));
+}
+
+/// #3357 review: a snapshot written before the ledger existed restores with
+/// unknown coverage, so recovery never reports a suffix-only count as exact.
+#[cfg(feature = "serde")]
+#[test]
+fn a_pre_ledger_snapshot_restores_incomplete() {
+    let mut engine = Engine::new();
+    engine.now = USAGE_BUCKET_MS;
+    engine
+        .apply_command(Command::DeployProcess(approval()))
+        .unwrap();
+    let mut state = serde_json::to_value(engine.state()).expect("state encodes");
+    state
+        .as_object_mut()
+        .expect("state is an object")
+        .remove("usage");
+    let restored: crate::state::State = serde_json::from_value(state).expect("state decodes");
+    assert!(restored.usage.totals(0, u64::MAX - 1).incomplete);
 }

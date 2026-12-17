@@ -3959,16 +3959,15 @@ pub struct State {
     /// started root process instances, evaluated decision instances and the
     /// distinct user-task assignees, folded by the applier from the events
     /// that create usage. Never pruned with instance history, so
-    /// `getUsageMetrics` keeps counting retained-away instances. Omitted from a
-    /// snapshot while empty, so a usage-free snapshot keeps its pre-#3278
-    /// shape; an older reader ignores the field (usage metrics are
-    /// observational and re-accumulate). Additive.
+    /// `getUsageMetrics` keeps counting retained-away instances. Always
+    /// written, so a snapshot round-trips it exactly (a restored follower's
+    /// state equals the live replica's); an older reader ignores the field.
+    /// A snapshot WITHOUT it (written before #3278) restores with unknown
+    /// coverage, so windows before the next recorded usage are reported
+    /// incomplete rather than exact. Additive.
     #[cfg_attr(
         feature = "serde",
-        serde(
-            default,
-            skip_serializing_if = "crate::state::usage::UsageLedger::is_empty"
-        )
+        serde(default = "crate::state::usage::UsageLedger::unknown_coverage")
     )]
     pub usage: crate::state::usage::UsageLedger,
     /// Open and settled **conditional** subscriptions, keyed by subscription key.

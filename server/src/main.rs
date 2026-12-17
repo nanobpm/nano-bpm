@@ -46570,11 +46570,30 @@ fn usage_metrics_response(
     } else {
         std::collections::HashMap::new()
     };
-    models::UsageMetricsResponse::new(
+    let mut response = models::UsageMetricsResponse::new(
         count(overall.process_instances),
         count(overall.decision_instances),
         count(overall.assignees.len() as u64),
         count(totals.active_tenants()),
         tenants,
-    )
+    );
+    // A window reaching before some ledger's coverage is answered, but flagged
+    // (#3357 review): never a silently partial count. A complete window keeps
+    // the stock Camunda shape (both fields absent).
+    if totals.incomplete {
+        response.incomplete = Some(true);
+        response.coverage_start_time = usage_coverage_start_time(totals.coverage_starts_at);
+    }
+    response
+}
+
+/// The instant from which every merged usage ledger is complete, or `None`
+/// while some ledger's coverage is unknown (or out of the timestamp range).
+fn usage_coverage_start_time(coverage_starts_at: u64) -> Option<chrono::DateTime<chrono::Utc>> {
+    if coverage_starts_at == nanobpmn_engine_core::COVERAGE_UNKNOWN {
+        return None;
+    }
+    i64::try_from(coverage_starts_at)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
 }

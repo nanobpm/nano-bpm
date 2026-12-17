@@ -198,4 +198,6 @@ pub use state::{
     DEFAULT_JOB_PRIORITY, DEFAULT_JOB_RETRIES, LOCAL_BITS, LOCAL_MASK, MAX_PARTITION_ID,
     PARTITION_BITS, ROUTED_DELIVERY_LEDGER_CAP, SETTLED_JOB_LEDGER_CAP, SETTLED_TOKENS_PER_JOB_CAP,
 };
-pub use state::{UsageBucket, UsageLedger, UsageRecord, UsageTotals, USAGE_BUCKET_MS};
+pub use state::{
+    UsageBucket, UsageLedger, UsageRecord, UsageTotals, COVERAGE_UNKNOWN, USAGE_BUCKET_MS,
+};

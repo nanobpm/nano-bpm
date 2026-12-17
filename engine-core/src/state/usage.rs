@@ -11,11 +11,21 @@
 //! that deletes instance history (`ProcessInstanceHistoryDeleted`,
 //! `DecisionInstanceDeleted`, retention) touches them.
 //!
-//! Records are aggregated per [`USAGE_BUCKET_MS`] interval (Zeebe's default
-//! usage-metrics export interval, `PT5M`) and per tenant, so the ledger grows
-//! with elapsed time and distinct assignees, not with the instance count. A
-//! query selects every bucket whose interval **start** lies within the
-//! inclusive `[start, end]` window.
+//! Records are aggregated per [`USAGE_BUCKET_MS`] interval (one minute) and
+//! per tenant, so the ledger grows with elapsed time and distinct assignees,
+//! not with the instance count. A query selects every bucket whose interval
+//! **start** lies within the inclusive `[start, end]` window: the window's
+//! edges are effectively rounded to the minute, the documented granularity of
+//! `getUsageMetrics` (Zeebe itself aggregates per export interval).
+//!
+//! **Coverage.** The ledger records where its history is complete
+//! ([`UsageLedger::coverage_starts_at`]). Usage that happened before it cannot
+//! be counted: it was folded by a pre-#3278 release (an older snapshot carries
+//! no ledger, and recovery replays only the journal suffix after it), or it is
+//! an assignment journalled without a timestamp (`assigned_at` `0`, a legacy
+//! record or one written during a rolling upgrade). A window starting before
+//! the coverage start is still answered, but flagged
+//! [`UsageTotals::incomplete`]; there is no journal backfill.
 //!
 //! Each partition keeps its own ledger. The gateway merges the partitions'
 //! [`UsageTotals`] cluster-wide: counts add, and assignee sets union, so a
@@ -23,9 +33,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Width of one ledger interval, in milliseconds (5 minutes, Zeebe's default
-/// `camunda.usage-metrics.export-interval`).
-pub const USAGE_BUCKET_MS: u64 = 5 * 60 * 1000;
+/// Width of one ledger interval, in milliseconds (1 minute): the granularity
+/// of a `getUsageMetrics` window, and the bound on the ledger's memory.
+pub const USAGE_BUCKET_MS: u64 = 60 * 1000;
+
+/// [`UsageLedger::coverage_starts_at`] when no instant is known from which the
+/// ledger is complete: every window is then incomplete.
+pub const COVERAGE_UNKNOWN: u64 = u64::MAX;
 
 /// The usage recorded for one tenant in one interval.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -43,10 +57,27 @@ pub struct UsageBucket {
 }
 
 /// One partition's usage ledger: interval start (ms) → tenant → usage.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UsageLedger {
     pub buckets: BTreeMap<u64, BTreeMap<String, UsageBucket>>,
+    /// The bucket-aligned instant (ms) from which this ledger holds every
+    /// usage record: `0` for a ledger that saw its partition's whole history,
+    /// [`COVERAGE_UNKNOWN`] while no such instant is known. Only moves
+    /// forward (see the module docs).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub coverage_starts_at: u64,
+}
+
+impl Default for UsageLedger {
+    /// A fresh partition's ledger: it sees every event from the start, so its
+    /// coverage starts at `0`.
+    fn default() -> Self {
+        Self {
+            buckets: BTreeMap::new(),
+            coverage_starts_at: 0,
+        }
+    }
 }
 
 /// The kind of usage one event records.
@@ -61,10 +92,14 @@ pub enum UsageRecord {
 }
 
 impl UsageLedger {
-    /// Whether nothing was ever recorded (the snapshot then omits the ledger,
-    /// so a usage-free snapshot keeps its exact pre-#3278 shape).
-    pub fn is_empty(&self) -> bool {
-        self.buckets.is_empty()
+    /// The ledger a snapshot without one restores (a pre-#3278 snapshot):
+    /// the history it summarises was never recorded, so coverage is unknown
+    /// until the next recorded usage.
+    pub fn unknown_coverage() -> Self {
+        Self {
+            buckets: BTreeMap::new(),
+            coverage_starts_at: COVERAGE_UNKNOWN,
+        }
     }
 
     /// The start of the interval `at` falls in.
@@ -73,7 +108,19 @@ impl UsageLedger {
     }
 
     /// Records one usage `record` for `tenant` at logical instant `at`.
+    ///
+    /// `at == 0` is an **untimed** record (an assignment journalled without
+    /// `assigned_at`): it cannot be placed in a bucket, so it is not counted
+    /// and the coverage becomes unknown. The next timed record re-establishes
+    /// coverage after its own bucket (the untimed one may share that bucket).
     pub fn record(&mut self, at: u64, tenant: &str, record: UsageRecord) {
+        if at == 0 {
+            self.coverage_starts_at = COVERAGE_UNKNOWN;
+            return;
+        }
+        if self.coverage_starts_at == COVERAGE_UNKNOWN {
+            self.coverage_starts_at = Self::bucket_of(at).saturating_add(USAGE_BUCKET_MS);
+        }
         let bucket = self
             .buckets
             .entry(Self::bucket_of(at))
@@ -94,12 +141,16 @@ impl UsageLedger {
     }
 
     /// The usage of every interval starting within the inclusive window
-    /// `[start, end]`, per tenant. Empty when `start > end`.
+    /// `[start, end]`, per tenant, flagged [`UsageTotals::incomplete`] when the
+    /// window starts before this ledger's coverage. Empty (and complete) when
+    /// `start > end`.
     pub fn totals(&self, start: u64, end: u64) -> UsageTotals {
         let mut totals = UsageTotals::default();
         if start > end {
             return totals;
         }
+        totals.coverage_starts_at = self.coverage_starts_at;
+        totals.incomplete = start < self.coverage_starts_at;
         for tenants in self.buckets.range(start..=end).map(|(_, t)| t) {
             for (tenant, bucket) in tenants {
                 totals.add(tenant, bucket);
@@ -114,6 +165,15 @@ impl UsageLedger {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UsageTotals {
     pub tenants: BTreeMap<String, UsageBucket>,
+    /// The window reaches into history some merged ledger cannot count (see
+    /// the module docs): the counts may be too small.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub incomplete: bool,
+    /// The latest coverage start of the merged ledgers: from this instant on
+    /// every one of them is complete ([`COVERAGE_UNKNOWN`] when one has no
+    /// known coverage).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub coverage_starts_at: u64,
 }
 
 impl UsageTotals {
@@ -131,6 +191,8 @@ impl UsageTotals {
 
     /// Merges another partition's (or node's) totals into these.
     pub fn merge(&mut self, other: &UsageTotals) {
+        self.incomplete |= other.incomplete;
+        self.coverage_starts_at = self.coverage_starts_at.max(other.coverage_starts_at);
         for (tenant, bucket) in &other.tenants {
             self.add(tenant, bucket);
         }
@@ -175,7 +237,7 @@ mod tests {
     #[test]
     fn records_aggregate_per_interval_and_window_is_inclusive() {
         let mut ledger = UsageLedger::default();
-        ledger.record(0, "<default>", UsageRecord::ProcessInstance);
+        ledger.record(1, "<default>", UsageRecord::ProcessInstance);
         ledger.record(
             USAGE_BUCKET_MS - 1,
             "<default>",
@@ -214,12 +276,12 @@ mod tests {
     #[test]
     fn merge_adds_counts_and_unions_assignees() {
         let mut a = UsageLedger::default();
-        a.record(0, "<default>", UsageRecord::ProcessInstance);
-        a.record(0, "<default>", UsageRecord::Assignee("ann".into()));
+        a.record(1, "<default>", UsageRecord::ProcessInstance);
+        a.record(1, "<default>", UsageRecord::Assignee("ann".into()));
         let mut b = UsageLedger::default();
-        b.record(0, "<default>", UsageRecord::ProcessInstance);
-        b.record(0, "<default>", UsageRecord::Assignee("ann".into()));
-        b.record(0, "t2", UsageRecord::Assignee("bob".into()));
+        b.record(1, "<default>", UsageRecord::ProcessInstance);
+        b.record(1, "<default>", UsageRecord::Assignee("ann".into()));
+        b.record(1, "t2", UsageRecord::Assignee("bob".into()));
         let mut totals = a.totals(0, u64::MAX);
         totals.merge(&b.totals(0, u64::MAX));
         let overall = totals.overall();
@@ -228,5 +290,88 @@ mod tests {
         totals.retain_tenant("t2");
         assert_eq!(totals.overall().process_instances, 0);
         assert_eq!(totals.overall().assignees.len(), 1);
+        assert!(!totals.incomplete, "fresh ledgers cover everything");
+    }
+
+    #[test]
+    fn buckets_are_one_minute_and_window_edges_round_to_the_minute() {
+        assert_eq!(USAGE_BUCKET_MS, 60_000);
+        let mut ledger = UsageLedger::default();
+        ledger.record(3_000_007, "<default>", UsageRecord::ProcessInstance);
+        assert_eq!(UsageLedger::bucket_of(3_000_007), 3_000_000);
+        let bucket = UsageLedger::bucket_of(3_000_007);
+        // Documented granularity: a window selects buckets by their start.
+        assert_eq!(ledger.totals(bucket, bucket).overall().process_instances, 1);
+        assert_eq!(
+            ledger
+                .totals(bucket + 1, bucket + USAGE_BUCKET_MS - 1)
+                .overall()
+                .process_instances,
+            0
+        );
+    }
+
+    #[test]
+    fn restored_pre_ledger_snapshot_is_incomplete_until_new_usage() {
+        let mut ledger = UsageLedger::unknown_coverage();
+        assert!(ledger.totals(0, u64::MAX - 1).incomplete);
+        ledger.record(
+            5 * USAGE_BUCKET_MS + 7,
+            "<default>",
+            UsageRecord::ProcessInstance,
+        );
+        assert_eq!(ledger.coverage_starts_at, 6 * USAGE_BUCKET_MS);
+        assert!(ledger.totals(5 * USAGE_BUCKET_MS, u64::MAX).incomplete);
+        let after = ledger.totals(6 * USAGE_BUCKET_MS, u64::MAX);
+        assert!(!after.incomplete);
+        assert_eq!(after.coverage_starts_at, 6 * USAGE_BUCKET_MS);
+    }
+
+    #[test]
+    fn untimed_assignment_is_not_counted_and_moves_coverage_forward() {
+        let mut ledger = UsageLedger::default();
+        ledger.record(USAGE_BUCKET_MS, "<default>", UsageRecord::ProcessInstance);
+        ledger.record(0, "<default>", UsageRecord::Assignee("ann".into()));
+        assert_eq!(ledger.coverage_starts_at, COVERAGE_UNKNOWN);
+        let window = ledger.totals(0, u64::MAX - 1);
+        assert!(window.incomplete);
+        assert!(
+            window.overall().assignees.is_empty(),
+            "never placed in 1970"
+        );
+        ledger.record(
+            3 * USAGE_BUCKET_MS,
+            "<default>",
+            UsageRecord::Assignee("bob".into()),
+        );
+        assert_eq!(ledger.coverage_starts_at, 4 * USAGE_BUCKET_MS);
+        assert!(ledger.totals(USAGE_BUCKET_MS, u64::MAX).incomplete);
+        assert!(!ledger.totals(4 * USAGE_BUCKET_MS, u64::MAX).incomplete);
+    }
+
+    #[test]
+    fn merge_is_incomplete_if_any_part_is_and_takes_the_latest_coverage() {
+        let fresh = UsageLedger::default().totals(0, 10);
+        let mut restored = UsageLedger::unknown_coverage();
+        restored.record(USAGE_BUCKET_MS, "<default>", UsageRecord::ProcessInstance);
+        let mut merged = fresh.clone();
+        merged.merge(&restored.totals(0, 10));
+        assert!(merged.incomplete);
+        assert_eq!(merged.coverage_starts_at, 2 * USAGE_BUCKET_MS);
+        let mut complete = fresh.clone();
+        complete.merge(&restored.totals(2 * USAGE_BUCKET_MS, 3 * USAGE_BUCKET_MS));
+        assert!(!complete.incomplete);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_state_without_a_ledger_restores_with_unknown_coverage() {
+        #[derive(serde::Deserialize)]
+        struct Holder {
+            #[serde(default = "UsageLedger::unknown_coverage")]
+            usage: UsageLedger,
+        }
+        let h: Holder = serde_json::from_str("{}").unwrap();
+        assert_eq!(h.usage.coverage_starts_at, COVERAGE_UNKNOWN);
     }
 }

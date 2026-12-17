@@ -503,7 +503,10 @@ pub const FEATURE_PAGED_COLLECTION: &str = "paged-collection-v1";
 /// owns. An older binary decodes no such frame, so a gateway serves
 /// `getUsageMetrics` only while every peer advertises this; otherwise it fails
 /// closed (500 — the Camunda `getUsageMetrics` contract defines no 503) rather
-/// than reporting a partial count.
+/// than reporting a partial count. It also gates journalling
+/// `UserTaskAssigned::assigned_at`: a replicated entry stamps it only while
+/// every member advertises this, so a mixed-version group keeps byte-identical
+/// event digests (the assignment's usage is then reported incomplete).
 pub const FEATURE_USAGE_METRICS: &str = "usage-metrics-v1";
 
 /// Every replicated-command feature this binary supports — the single source
