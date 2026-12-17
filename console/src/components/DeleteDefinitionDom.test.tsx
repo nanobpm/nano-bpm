@@ -340,7 +340,12 @@ test("a deletion clears instance details without a live subscription", async () 
           createElement(Grab, { key: "g" }),
           createElement(del.DeleteDefinitionDialog, {
             key: "d",
-            target: { processName: "Order", version, isLastVersion: false },
+            target: {
+              processName: "Order",
+              processDefinitionId: "order",
+              version,
+              isLastVersion: false,
+            },
             onClose: () => {},
           }),
         ],
@@ -494,5 +499,172 @@ test("with no mounted twin, focus falls back to the view's stable control", asyn
     byText(m.el as unknown as Element, "button", "Close").click(),
   );
   assert.equal(document.activeElement, document.getElementById("back"));
+  await m.unmount();
+});
+
+// Redeploy then delete (nano-bpm#2897 merge-review): the dialog captured the
+// version when it opened; the delete must re-resolve it and never hit a stale
+// or different definition.
+function dialogSource(
+  versions: () => { key: string; version: number; name?: string }[],
+  deleted: string[],
+): Source {
+  const src = source(async (k) => {
+    deleted.push(k);
+    return {};
+  });
+  src.definitions!.listVersions = async () => {
+    const items = versions();
+    return { items, total: items.length, page: 0, pageSize: 50 };
+  };
+  return src;
+}
+
+async function confirmDelete(src: Source) {
+  const m = mount();
+  await m.render(
+    createElement(
+      QueryClientProvider,
+      { client: newClient() },
+      createElement(ds.ExplorerDataProvider, {
+        source: src,
+        children: createElement(del.DeleteDefinitionDialog, {
+          target: {
+            processName: "Order",
+            processDefinitionId: "order",
+            version,
+            isLastVersion: false,
+          },
+          onClose: () => {},
+        }),
+      }),
+    ),
+  );
+  const root = m.el as unknown as Element;
+  await act(async () =>
+    (
+      root.querySelector(
+        '[aria-label="Confirm deletion"]',
+      ) as unknown as HTMLElement
+    ).click(),
+  );
+  await act(async () => byText(root, "button", "Delete").click());
+  await flush();
+  return { m, root };
+}
+
+test("delete after a redeploy re-resolves the version and refuses a changed target", async () => {
+  const deleted: string[] = [];
+  // Version 2 was redeployed under a new definition key after the dialog opened.
+  const src = dialogSource(
+    () => [{ key: "5000", version: 2, name: "Order" }],
+    deleted,
+  );
+  const { m, root } = await confirmDelete(src);
+  assert.deepEqual(deleted, [], "nothing was deleted");
+  assert.match(
+    root.querySelector('[role="alert"]')?.textContent ?? "",
+    /redeployed/,
+  );
+  await m.unmount();
+});
+
+test("delete refuses a target that no longer exists", async () => {
+  const deleted: string[] = [];
+  const src = dialogSource(() => [{ key: "4243", version: 3 }], deleted);
+  const { m, root } = await confirmDelete(src);
+  assert.deepEqual(deleted, []);
+  assert.equal(
+    root.querySelector('[role="alert"]')?.textContent,
+    del.TARGET_GONE_MESSAGE,
+  );
+  await m.unmount();
+});
+
+test("delete of an unchanged target is sent for its definition key", async () => {
+  const deleted: string[] = [];
+  const src = dialogSource(() => [version], deleted);
+  const { m } = await confirmDelete(src);
+  assert.deepEqual(deleted, [version.key]);
+  await m.unmount();
+});
+
+async function deleteThroughControls(
+  versions: { key: string; version: number; name?: string }[],
+) {
+  const deleted: string[] = [];
+  const src = dialogSource(() => versions, deleted);
+  let filters: Record<string, unknown> = {
+    hasIncident: false,
+    processDefinitionId: "order",
+    processDefinitionVersion: 2,
+  };
+  let rerender: () => void = () => {};
+  function Controls() {
+    const [, tick] = useState(0);
+    rerender = () => tick((n) => n + 1);
+    return createElement(filtersMod.ProcessFilterControls, {
+      filters: filters as never,
+      onChange: (c: { kind: string; processDefinitionId?: string }) => {
+        filters =
+          c.kind === "process"
+            ? { hasIncident: false, processDefinitionId: c.processDefinitionId }
+            : { hasIncident: false, processDefinitionId: "order" };
+        rerender();
+      },
+    });
+  }
+  const m = mount();
+  await m.render(
+    createElement(
+      QueryClientProvider,
+      { client: newClient() },
+      createElement(ds.ExplorerDataProvider, {
+        source: src,
+        children: createElement(Controls),
+      }),
+    ),
+  );
+  await flush();
+  await flush();
+  const root = m.el as unknown as Element;
+  const opener = root.querySelector(
+    '[aria-label="Delete process definition Order version 2"]',
+  ) as unknown as HTMLElement;
+  opener.focus();
+  await act(async () => opener.click());
+  await act(async () =>
+    (
+      root.querySelector(
+        '[aria-label="Confirm deletion"]',
+      ) as unknown as HTMLElement
+    ).click(),
+  );
+  await act(async () => byText(root, "button", "Delete").click());
+  await flush();
+  await act(async () => byText(root, "button", "Close").click());
+  await flush();
+  assert.deepEqual(deleted, [version.key]);
+  return { m, root };
+}
+
+test("after a successful delete, focus lands on the version selector", async () => {
+  const { m, root } = await deleteThroughControls([
+    version,
+    { key: "4243", version: 3, name: "Order" },
+  ]);
+  assert.equal(
+    document.activeElement,
+    root.querySelector('select[aria-label="Version"]'),
+  );
+  await m.unmount();
+});
+
+test("after deleting a process's last version, focus lands on the process selector", async () => {
+  const { m, root } = await deleteThroughControls([version]);
+  assert.equal(
+    document.activeElement,
+    root.querySelector('select[aria-label="Process"]'),
+  );
   await m.unmount();
 });

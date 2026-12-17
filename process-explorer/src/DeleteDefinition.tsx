@@ -44,6 +44,7 @@ import {
   VERSIONS_QUERY_KEY,
 } from "./queryKeys.ts";
 import { Button, Modal } from "./ui";
+import { DEFINITIONS_PAGE_SIZE, findVersion } from "./DefinitionFilters.tsx";
 
 /** Query-key prefix of the running-instance count of one version. */
 export const RUNNING_COUNT_QUERY_KEY = "definition-running-count";
@@ -133,6 +134,54 @@ export async function runDefinitionDeletion(
       .catch(() => undefined);
   }
   return { ok: true, result };
+}
+
+/** Message shown when the version the dialog was opened for no longer exists. */
+export const TARGET_GONE_MESSAGE =
+  "This version no longer exists: it was deleted meanwhile. Nothing was deleted.";
+
+/** Message shown when the version number now resolves to another definition. */
+export function targetRedeployedMessage(version: number): string {
+  return `Version ${version} changed since this dialog opened (it was redeployed). Nothing was deleted; close the dialog and reopen it for the current version.`;
+}
+
+export type TargetResolution =
+  { ok: true; processDefinitionKey: string } | { ok: false; error: string };
+
+/**
+ * Re-resolve a deletion target right before deleting (nano-bpm#2897). The
+ * dialog captured the version when it opened; a redeploy or another client's
+ * deletion can change what that version number names meanwhile. The delete is
+ * keyed on the definition key, and only sent when the version number still
+ * resolves to that same key: a missing version or a different key is refused,
+ * never guessed.
+ */
+export async function resolveDeletionTarget(
+  listVersions: NonNullable<ExplorerDataSource["definitions"]>["listVersions"],
+  target: Pick<DeletionTarget, "processDefinitionId" | "version">,
+): Promise<TargetResolution> {
+  let current: ProcessDefinitionVersion | null;
+  try {
+    current = await findVersion(
+      (page) =>
+        listVersions({
+          processDefinitionId: target.processDefinitionId,
+          page,
+          pageSize: DEFINITIONS_PAGE_SIZE,
+        }),
+      target.version.version,
+    );
+  } catch (e) {
+    return { ok: false, error: deletionErrorMessage(e) };
+  }
+  if (current === null) return { ok: false, error: TARGET_GONE_MESSAGE };
+  if (current.key !== target.version.key) {
+    return {
+      ok: false,
+      error: targetRedeployedMessage(target.version.version),
+    };
+  }
+  return { ok: true, processDefinitionKey: current.key };
 }
 
 /** The dialog's dismiss handler: a no-op while the deletion is pending. */
@@ -289,6 +338,8 @@ export async function refreshAfterDeletion(
  *  dialog survives the version leaving the (refreshed) version list. */
 export interface DeletionTarget {
   processName: string;
+  /** The BPMN process id, used to re-resolve the version before deleting. */
+  processDefinitionId: string;
   version: ProcessDefinitionVersion;
   /** Whether this was the process's only version when the dialog opened. */
   isLastVersion: boolean;
@@ -354,12 +405,31 @@ export function DeleteDefinitionDialog({
   const [error, setError] = useState<string>();
   const [result, setResult] = useState<DefinitionDeletionResult>();
   if (!deleteVersion) return null;
+  const listVersions = source.definitions?.listVersions;
   const submit = async () => {
     setPending(true);
     setError(undefined);
+    const resolved = listVersions
+      ? await resolveDeletionTarget(
+          listVersions.bind(source.definitions),
+          target,
+        )
+      : ({ ok: false, error: TARGET_GONE_MESSAGE } as const);
+    if (!resolved.ok) {
+      // The cached target is stale: drop the cached version lists and the
+      // resolved selection, so a reopened dialog targets the current version.
+      await invalidateAfterChange(queryClient, [
+        VERSIONS_QUERY_KEY,
+        SELECTED_VERSION_QUERY_KEY,
+        RUNNING_COUNT_QUERY_KEY,
+      ]);
+      setPending(false);
+      setError(resolved.error);
+      return;
+    }
     const outcome = await runDefinitionDeletion(
       deleteVersion,
-      target.version.key,
+      resolved.processDefinitionKey,
       () => refreshAfterDeletion(queryClient),
       source.definitions?.awaitBatchOperation?.bind(source.definitions),
     );

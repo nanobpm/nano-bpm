@@ -5,7 +5,7 @@
 // page server-side: the Explorer never fetches every definition. The pure
 // presentational pieces (`ProcessFilterFields`, `ProcessDefinitionsTable`) take
 // plain props so they can be rendered in unit tests without a data source.
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import type { ProcessDefinitionGroup, ProcessDefinitionVersion } from "./gen";
 import { useExplorerData } from "./dataSource.tsx";
@@ -294,6 +294,15 @@ function ProcessFilterControlsBody({
   onChange: (change: FilterChange) => void;
 }) {
   const openDeletion = useDeletionHost();
+  // After a successful delete the opener (the delete button) is gone with the
+  // deleted version, so focus moves to the selector that now shows the
+  // cleared selection (nano-bpm#2897).
+  const box = useRef<HTMLSpanElement>(null);
+  const [focusAfterDelete, setFocusAfterDelete] = useState(0);
+  useEffect(() => {
+    if (focusAfterDelete === 0) return;
+    focusAfterDeletion(box.current);
+  }, [focusAfterDelete]);
   const definitions = useExplorerData().definitions;
   const [processSearch, setProcessSearch] = useState("");
   const [processPage, setProcessPage] = useState(0);
@@ -397,6 +406,7 @@ function ProcessFilterControlsBody({
           openDeletion?.(
             {
               processName: processName ?? selectedId,
+              processDefinitionId: selectedId,
               version: selectedVersion,
               isLastVersion: (versions.data?.total ?? 0) <= 1,
             },
@@ -414,13 +424,14 @@ function ProcessFilterControlsBody({
                   ? { kind: "process", processDefinitionId: undefined }
                   : { kind: "version", version: undefined },
               );
+              setFocusAfterDelete((n) => n + 1);
             },
           )
         }
       />
     ) : undefined;
   return (
-    <>
+    <span ref={box} className="contents">
       <ProcessFilterFields
         versionAction={versionAction}
         filters={filters}
@@ -447,8 +458,18 @@ function ProcessFilterControlsBody({
         }
         onChange={onChange}
       />
-    </>
+    </span>
   );
+}
+
+/** Where keyboard focus goes after a successful delete: the version selector
+ *  (now "All versions"), or the process selector when the deleted version was
+ *  the process's last and the version selector left with it. */
+export function focusAfterDeletion(container: Element | null): void {
+  const target =
+    container?.querySelector<HTMLElement>('select[aria-label="Version"]') ??
+    container?.querySelector<HTMLElement>('select[aria-label="Process"]');
+  target?.focus();
 }
 
 /** The pure processes table: one row per BPMN process id. */
