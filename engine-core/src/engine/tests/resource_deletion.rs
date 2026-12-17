@@ -2578,9 +2578,14 @@ fn deferred_history_cleanup_completes_only_after_every_partition_finalizes() {
     assert!(run(&mut engine, complete).is_empty());
     let mut replica = Engine::replay(journal.clone());
     replica.set_num_partitions(2);
+    #[cfg(feature = "serde")]
     assert_eq!(
         serde_json::to_string(replica.state()).unwrap(),
         serde_json::to_string(engine.state()).unwrap()
+    );
+    assert_eq!(
+        replica.state().has_deferred_history_cleanup(v1),
+        engine.state().has_deferred_history_cleanup(v1)
     );
     assert!(replica.resource_deletion_deferred_history_ever_used());
 
