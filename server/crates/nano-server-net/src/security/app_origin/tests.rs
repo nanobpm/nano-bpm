@@ -1271,7 +1271,7 @@ async fn bare_app_view_paths_are_canonicalised_before_the_gate() {
 }
 
 /// Review #3371: without a console session the handoff (inside the app
-/// frame) answers a console-frameable page that signs in at the top level
+/// frame) answers a console-frameable page that opens sign-in in a new tab
 /// and returns to the app view, not a redirect to the unframeable login.
 #[tokio::test]
 async fn signed_out_handoff_offers_top_level_sign_in() {
@@ -1292,10 +1292,13 @@ async fn signed_out_handoff_offers_top_level_sign_in() {
     assert!(csp.contains("frame-ancestors 'self'"), "{csp}");
     let page = body(r).await;
     let href = format!(
-        "{}?return=/console/apps/acme\" target=\"_top\"",
+        "{}?return=/console/apps/acme\" target=\"_blank\" rel=\"noopener noreferrer\"",
         console_login::LOGIN_PATH
     );
     assert!(page.contains(&href), "{page}");
+    // The console frames apps with a sandbox that omits
+    // `allow-top-navigation`, so a `_top` link would be blocked even on click.
+    assert!(!page.contains("_top"), "{page}");
 }
 
 /// Review #3371: signing in again (another account) revokes the session the

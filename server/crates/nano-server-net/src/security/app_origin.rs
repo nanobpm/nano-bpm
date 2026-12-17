@@ -793,8 +793,9 @@ fn confirm_page(to: &str) -> Response {
 /// The handoff's answer without a live console session. It runs inside the
 /// console's app frame, and the login page refuses framing, so instead of a
 /// redirect there it is a console-origin page (frameable by the console only)
-/// whose link signs in at the top level and returns to the console's app
-/// view of `name` (`/console/apps/{name}`).
+/// whose link opens sign-in in a new tab (the console's app-frame sandbox
+/// allows popups but not top-level navigation) and returns to the console's
+/// app view of `name` (`/console/apps/{name}`).
 fn sign_in_page(name: &str) -> Response {
     let login = format!(
         "{}?return={}",
@@ -807,7 +808,7 @@ fn sign_in_page(name: &str) -> Response {
     let body = format!(
         "<!doctype html><meta charset=\"utf-8\">\
          <p>Sign in to the console to open this app.</p>\
-         <a href=\"{esc}\" target=\"_top\">Sign in</a>"
+         <a href=\"{esc}\" target=\"_blank\" rel=\"noopener noreferrer\">Sign in</a>"
     );
     let mut resp = (StatusCode::UNAUTHORIZED, body).into_response();
     let h = resp.headers_mut();
