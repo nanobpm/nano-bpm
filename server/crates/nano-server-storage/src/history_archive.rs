@@ -586,7 +586,12 @@ impl Drop for Sealer {
 /// those whose sidecar predates discovery (re-verified, normally
 /// `AlreadySealed`), so segments that actually need sealing are not starved
 /// behind already-sealed ones, and a sidecar the first pass just built is not
-/// re-validated by the second (its mtime is not before `started`). Each
+/// re-validated by the second. Which sidecars pass 0 built is explicit
+/// provenance, not a timestamp: pass 0 records, one bit per segment group,
+/// the groups it offered, and pass 1 skips exactly those (the manifest
+/// prefix is fixed, so both passes see the same groups in the same order).
+/// Every sidecar that already existed is re-validated, whatever its mtime
+/// (a clock rollback or a sidecar written just before startup). Each
 /// [`SealDiscovery::step`] examines at most `DISCOVERY_STEP_GROUPS` segment
 /// groups before yielding, so a long run of skipped segments never holds the
 /// sealer away from `stop` or queued rotations. Only
@@ -613,19 +618,13 @@ struct SealDiscovery {
     buf: Vec<u8>,
     /// The partial line exceeded `MANIFEST_LINE_MAX` and is being skipped.
     too_long: bool,
-    /// When discovery was created.
-    started: std::time::SystemTime,
-    /// When pass 0 finished. Pass 1 skips only a sidecar whose mtime lies in
-    /// `[started, pass0_done]`, the window in which pass 0 (or a queued
-    /// rotation seal) could have written it. A sidecar dated after the window
-    /// was written before a wall-clock rollback and is re-validated (and
-    /// repaired by the seal if stale) like any older one.
-    pass0_done: Option<std::time::SystemTime>,
+    /// Ordinal of the next segment group in the current pass.
+    group_idx: usize,
+    /// One bit per segment group: pass 0 offered it (it had no sidecar).
+    /// Pass 1 skips these, since that seal already validated or built the
+    /// sidecar; every other sidecar is re-validated.
+    offered: Vec<u64>,
 }
-
-/// How far a file mtime may lag `SystemTime::now()` (the kernel stamps
-/// files from a coarse clock, one scheduler tick behind).
-const MTIME_SLACK: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Segment groups one [`SealDiscovery::step`] may examine before yielding.
 const DISCOVERY_STEP_GROUPS: usize = 64;
@@ -679,14 +678,8 @@ impl SealDiscovery {
             line: String::new(),
             buf: Vec::new(),
             too_long: false,
-            // File mtimes come from the kernel's coarse clock, which lags the
-            // precise `SystemTime::now()` by up to a tick: without the slack
-            // a sidecar pass 0 builds right away can be dated before `started`
-            // and is re-offered by pass 1.
-            started: std::time::SystemTime::now()
-                .checked_sub(MTIME_SLACK)
-                .unwrap_or(std::time::UNIX_EPOCH),
-            pass0_done: None,
+            group_idx: 0,
+            offered: Vec::new(),
         }
     }
 
@@ -710,7 +703,12 @@ impl SealDiscovery {
                 }
                 match self.next_group(&mut bytes) {
                     GroupRead::Group(seg, n) => {
-                        if self.wanted(&seg) && !stopping() {
+                        let idx = self.group_idx;
+                        self.group_idx = idx.saturating_add(1);
+                        if self.wanted(&seg, idx) && !stopping() {
+                            if self.pass == 0 {
+                                self.mark_offered(idx);
+                            }
                             return DiscoveryStep::Seal(seg, n);
                         }
                         budget = budget.saturating_sub(1);
@@ -722,10 +720,8 @@ impl SealDiscovery {
                     GroupRead::Eof => break,
                 }
             }
-            if self.pass == 0 {
-                self.pass0_done = Some(std::time::SystemTime::now());
-            }
             self.pass = self.pass.saturating_add(1);
+            self.group_idx = 0;
             self.reader = None;
             self.eof = false;
         }
@@ -744,21 +740,34 @@ impl SealDiscovery {
         }
     }
 
-    fn wanted(&self, seg: &Path) -> bool {
+    fn wanted(&self, seg: &Path, idx: usize) -> bool {
         if !seg.exists() {
             return false;
         }
-        let sidecar = std::fs::metadata(crate::history_seal::sidecar_path(seg));
-        match (self.pass, sidecar) {
-            (0, Err(_)) => true,
-            // Skip only a sidecar pass 0 could have just built (validated by
-            // that seal). One dated before discovery, or after pass 0 ended
-            // (written before a clock rollback), is re-validated.
-            (1, Ok(m)) => m.modified().map_or(true, |t| {
-                t < self.started || self.pass0_done.is_none_or(|done| t > done)
-            }),
+        let has_sidecar = crate::history_seal::sidecar_path(seg).exists();
+        match self.pass {
+            0 => !has_sidecar,
+            // Skip only a segment pass 0 offered (its seal validated or built
+            // the sidecar); every pre-existing sidecar is re-validated.
+            1 => has_sidecar && !self.was_offered(idx),
             _ => false,
         }
+    }
+
+    fn mark_offered(&mut self, idx: usize) {
+        let word = idx / 64;
+        if self.offered.len() <= word {
+            self.offered.resize(word.saturating_add(1), 0);
+        }
+        if let Some(w) = self.offered.get_mut(word) {
+            *w |= 1u64 << (idx % 64);
+        }
+    }
+
+    fn was_offered(&self, idx: usize) -> bool {
+        self.offered
+            .get(idx / 64)
+            .is_some_and(|w| w & (1u64 << (idx % 64)) != 0)
     }
 
     /// The next contiguous run of manifest lines for one segment, in the
@@ -3012,8 +3021,6 @@ mod tests {
             let seg = dir.join(format!("seg-{i:04}"));
             std::fs::write(&seg, b"x").unwrap();
             // The three oldest are already sealed.
-            // (dated well before discovery: a sidecar from just now is in
-            // pass 0's window and is not re-offered).
             if i < 3 {
                 let side = crate::history_seal::sidecar_path(&seg);
                 std::fs::write(&side, b"x").unwrap();
@@ -3072,6 +3079,37 @@ mod tests {
             .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["seg-a", "seg-b"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A sidecar that already existed when discovery began is re-validated
+    /// whatever its mtime: one written just now (inside any timestamp
+    /// window) or dated "now" after a clock rollback while pass 0 runs.
+    /// Only a sidecar for a segment pass 0 itself offered is skipped.
+    #[test]
+    fn discovery_revalidates_pre_existing_sidecars_dated_now() {
+        let tmp = tmp("seal-recent");
+        let dir = tmp.as_path();
+        let manifest = write_manifest(dir, &[("seg-a", Some(1)), ("seg-b", Some(1))]);
+        // seg-a: sealed a moment ago (mtime is "now").
+        std::fs::write(crate::history_seal::sidecar_path(&dir.join("seg-a")), b"x").unwrap();
+        let mut d = SealDiscovery::new(dir, &manifest);
+        let mut offers = Vec::new();
+        loop {
+            match d.step() {
+                DiscoveryStep::Yield => {}
+                DiscoveryStep::Done => break,
+                DiscoveryStep::Seal(seg, _) => {
+                    // Seal what pass 0 offers, stamping the sidecar "now".
+                    let side = crate::history_seal::sidecar_path(&seg);
+                    if !side.exists() {
+                        std::fs::write(&side, b"x").unwrap();
+                    }
+                    offers.push(seg.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        assert_eq!(offers, ["seg-b", "seg-a"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3195,10 +3233,10 @@ mod tests {
             names.iter().map(|n| (n.as_str(), Some(1))).collect();
         let manifest = write_manifest(dir, &entries);
         let mut d = SealDiscovery::new(dir, &manifest);
-        // Sidecars written after creation: pass 0 skips them (sealed) and
-        // pass 1 skips them (not older than discovery), so nothing is offered.
+        // Segments deleted after creation are skipped by both passes, so
+        // nothing is offered.
         for n in &names {
-            std::fs::write(crate::history_seal::sidecar_path(&dir.join(n)), b"x").unwrap();
+            std::fs::remove_file(dir.join(n)).unwrap();
         }
         let mut yields = 0;
         loop {
