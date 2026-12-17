@@ -34682,6 +34682,7 @@ impl ServerImpl {
                 &body.filter,
                 ProcessInstanceStatePolicy::EndedOnly,
                 BatchHierarchyPolicy::HonourFilters,
+                false,
             )
             .await
         {
@@ -35753,6 +35754,7 @@ impl ServerImpl {
                 &req.filter,
                 ProcessInstanceStatePolicy::ActiveOnly,
                 BatchHierarchyPolicy::HonourFilters,
+                true,
             )
             .await
         {

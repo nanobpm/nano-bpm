@@ -74,6 +74,7 @@ fn query_wire_shape_round_trips_every_policy() {
         filter: serde_json::json!({}),
         state: WireStatePolicy::EndedOnly,
         hierarchy: WireHierarchyPolicy::RootOnly,
+        with_incidents: false,
     };
     let wire = serde_json::to_value(&q).unwrap();
     assert_eq!(
@@ -286,4 +287,50 @@ async fn collection_fails_closed() {
         .await
         .expect_err("a lagging owner must fail the listing");
     assert_eq!(err.0, 503, "{err:?}");
+}
+
+/// The memoised ancestry walk resolves each parent link at most once across
+/// a whole selection (a deep chain is linear, not quadratic), uses the
+/// enumerated candidates' links without any lookup, and still yields the
+/// full chain for every selected instance.
+#[test]
+fn deletion_ancestry_is_memoised_and_full() {
+    use std::collections::HashMap;
+    // Chain 1 <- 2 <- ... <- 50; 1..=25 enumerated, 26..=50 archive-only.
+    let mut known: HashMap<u64, Option<u64>> = HashMap::new();
+    known.insert(1, None);
+    for k in 2..=25u64 {
+        known.insert(k, Some(k - 1));
+    }
+    let mut chains = HashMap::new();
+    let mut lookups = 0usize;
+    for key in (1..=50u64).rev().chain(1..=50u64) {
+        let chain =
+            crate::instance_collection::deletion_ancestry_with(key, &mut known, &mut chains, |k| {
+                lookups += 1;
+                if k > 25 { Some(k - 1) } else { None }
+            });
+        assert_eq!(chain, (1..key).rev().collect::<Vec<u64>>(), "key {key}");
+    }
+    assert_eq!(lookups, 25, "each archive-only link looked up exactly once");
+}
+
+/// A parent cycle terminates and never reports the instance as its own ancestor.
+#[test]
+fn deletion_ancestry_is_cycle_safe() {
+    use std::collections::HashMap;
+    let mut known: HashMap<u64, Option<u64>> = [(1, Some(2)), (2, Some(3)), (3, Some(1))]
+        .into_iter()
+        .collect();
+    let mut chains = HashMap::new();
+    for key in [1u64, 2, 3] {
+        let chain = crate::instance_collection::deletion_ancestry_with(
+            key,
+            &mut known,
+            &mut chains,
+            |_| None,
+        );
+        assert!(!chain.contains(&key));
+        assert_eq!(chain.len(), 2);
+    }
 }

@@ -114,6 +114,11 @@ pub(crate) enum InstanceFactQuery {
         filter: Value,
         state: WireStatePolicy,
         hierarchy: WireHierarchyPolicy,
+        /// Resolve each selected instance's ACTIVE incident keys
+        /// (incident-resolution batches only). Off by default, so every
+        /// other batch skips the incident scan entirely.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        with_incidents: bool,
     },
     /// The element instances ([`ElementFact`]) of `process_definition_key`
     /// under every still-running instance `filter` matches.
@@ -308,6 +313,52 @@ pub(crate) fn dedupe_selected_facts(
     })
 }
 
+/// The bounded, cycle-safe, memoised ancestry walk behind
+/// [`ServerImpl::deletion_ancestry`]; `lookup` is consulted only for keys
+/// absent from `known`, and its answer is cached there.
+pub(crate) fn deletion_ancestry_with(
+    key: u64,
+    known: &mut std::collections::HashMap<u64, Option<u64>>,
+    chains: &mut std::collections::HashMap<u64, Vec<u64>>,
+    mut lookup: impl FnMut(u64) -> Option<u64>,
+) -> Vec<u64> {
+    const MAX_DEPTH: usize = 4096;
+    if let Some(c) = chains.get(&key) {
+        return c.clone();
+    }
+    let mut chain: Vec<u64> = Vec::new();
+    let mut cur = key;
+    while chain.len() < MAX_DEPTH {
+        let parent = match known.get(&cur) {
+            Some(p) => *p,
+            None => {
+                let p = lookup(cur);
+                known.insert(cur, p);
+                p
+            }
+        };
+        match parent {
+            Some(p) if p != key && !chain.contains(&p) => {
+                chain.push(p);
+                // Reuse a memoised suffix (cycle-checked against this chain).
+                if let Some(rest) = chains.get(&p) {
+                    for &a in rest {
+                        if a == key || chain.contains(&a) || chain.len() >= MAX_DEPTH {
+                            break;
+                        }
+                        chain.push(a);
+                    }
+                    break;
+                }
+                cur = p;
+            }
+            _ => break,
+        }
+    }
+    chains.insert(key, chain.clone());
+    chain
+}
+
 fn decode_filter(filter: &Value) -> Result<models::ProcessInstanceFilter, (u16, String)> {
     serde_json::from_value(filter.clone())
         .map_err(|e| (400, format!("malformed process instance filter: {e}")))
@@ -319,22 +370,24 @@ fn encode<T: Serialize>(facts: &[T]) -> Result<Value, (u16, String)> {
 
 impl ServerImpl {
     /// `key`'s ancestry across the live store and the terminal archive,
-    /// nearest parent first. Bounded (a corrupt parent cycle cannot hang the
+    /// nearest parent first. Parent links come from `known` (the already
+    /// enumerated candidates) and are otherwise looked up once and memoised
+    /// in `known`; each resolved chain is memoised in `chains`, so a deep
+    /// selected chain costs one lookup per instance, not one walk per
+    /// selected instance. Bounded (a corrupt parent cycle cannot hang the
     /// selection); a failed lookup ends the chain there.
-    fn deletion_ancestry(&self, key: u64) -> Vec<u64> {
-        const MAX_DEPTH: usize = 4096;
-        let mut chain = Vec::new();
-        let mut cur = key;
-        while chain.len() < MAX_DEPTH {
-            match self.store.try_parent_process_instance_key_any(cur) {
-                Ok(Some(p)) if p != key && !chain.contains(&p) => {
-                    chain.push(p);
-                    cur = p;
-                }
-                _ => break,
-            }
-        }
-        chain
+    fn deletion_ancestry(
+        &self,
+        key: u64,
+        known: &mut std::collections::HashMap<u64, Option<u64>>,
+        chains: &mut std::collections::HashMap<u64, Vec<u64>>,
+    ) -> Vec<u64> {
+        deletion_ancestry_with(key, known, chains, |k| {
+            self.store
+                .try_parent_process_instance_key_any(k)
+                .ok()
+                .flatten()
+        })
     }
 
     /// This node's facts for `query`, read from its own shards (no fence: the
@@ -349,6 +402,7 @@ impl ServerImpl {
                 filter,
                 state,
                 hierarchy,
+                with_incidents,
             } => {
                 let filter = decode_filter(filter)?;
                 let state = ProcessInstanceStatePolicy::from(*state);
@@ -364,6 +418,15 @@ impl ServerImpl {
                     } else {
                         self.store.process_instances()
                     };
+                let mut known: std::collections::HashMap<u64, Option<u64>> = if deletion {
+                    candidates
+                        .iter()
+                        .map(|inst| (inst.key, inst.parent_process_instance_key))
+                        .collect()
+                } else {
+                    std::collections::HashMap::new()
+                };
+                let mut chains = std::collections::HashMap::new();
                 let keys = self.batch_matched_process_instances_from(
                     candidates,
                     &filter,
@@ -373,9 +436,12 @@ impl ServerImpl {
                 let wanted: std::collections::HashSet<u64> = keys.iter().copied().collect();
                 let mut incidents: std::collections::HashMap<u64, Vec<u64>> =
                     std::collections::HashMap::new();
-                for inc in self.store.incidents() {
-                    if inc.state == IncidentState::Active && wanted.contains(&inc.instance_key) {
-                        incidents.entry(inc.instance_key).or_default().push(inc.key);
+                if *with_incidents && !wanted.is_empty() {
+                    for inc in self.store.incidents() {
+                        if inc.state == IncidentState::Active && wanted.contains(&inc.instance_key)
+                        {
+                            incidents.entry(inc.instance_key).or_default().push(inc.key);
+                        }
                     }
                 }
                 let facts: Vec<SelectedInstanceFact> = keys
@@ -383,7 +449,7 @@ impl ServerImpl {
                     .map(|key| SelectedInstanceFact {
                         key,
                         ancestor_keys: if deletion {
-                            self.deletion_ancestry(key)
+                            self.deletion_ancestry(key, &mut known, &mut chains)
                         } else {
                             Vec::new()
                         },
@@ -595,6 +661,7 @@ impl ServerImpl {
         filter: &models::ProcessInstanceFilter,
         state: ProcessInstanceStatePolicy,
         hierarchy: BatchHierarchyPolicy,
+        with_incidents: bool,
     ) -> Result<Vec<SelectedInstanceFact>, (u16, String)> {
         let filter = serde_json::to_value(filter)
             .map_err(|e| (500, format!("process instance filter: {e}")))?;
@@ -602,6 +669,7 @@ impl ServerImpl {
             filter,
             state: state.into(),
             hierarchy: hierarchy.into(),
+            with_incidents,
         })
         .await
     }
@@ -614,7 +682,7 @@ impl ServerImpl {
         hierarchy: BatchHierarchyPolicy,
     ) -> Result<Vec<u64>, (u16, String)> {
         Ok(self
-            .cluster_batch_selection(filter, state, hierarchy)
+            .cluster_batch_selection(filter, state, hierarchy, false)
             .await?
             .into_iter()
             .map(|f| f.key)
