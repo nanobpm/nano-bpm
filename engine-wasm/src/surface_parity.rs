@@ -263,6 +263,11 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
                  through each partition's Raft log; the in-browser test engine has one partition and no \
                  resource deletion driver",
         },
+        Command::CompleteDeferredHistoryCleanup { .. } => Surface::NotSurfaced {
+            reason: "completing a deferred deleteHistory cleanup is an internal step of the server's resource \
+                 deletion (#3273), proposed by the host once its history purge is done; the in-browser test \
+                 engine has no resource deletion driver",
+        },
         Command::FinalizeResourceDeletion { .. } => Surface::NotSurfaced {
             reason: "finalizing a drained resource deletion is an internal step of the server's resource \
                  deletion (#3209), proposed on each partition's Raft log; the in-browser test engine has no \

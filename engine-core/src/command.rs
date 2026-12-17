@@ -278,6 +278,15 @@ pub enum Command {
     /// gated ([`Command::live_instance_gate`]), so a cold-spilled instance
     /// blocks it on every replica alike. Idempotent.
     FinalizeResourceDeletion { resource_key: Key },
+    /// Completes, on the deployment partition, the deferred `deleteHistory`
+    /// cleanup of a drain-stamped deletion (#3273) once every partition has
+    /// finalized the drain (`resource_deletion::deferred_cleanup_step`):
+    /// emits [`Event::HistoryCleanupDeferral`] `pending: false`. The host
+    /// proposes it only after it has scheduled the history batch, so a crash
+    /// in between re-drives the batch (idempotent) rather than losing it.
+    /// Emits nothing while the drain is still running somewhere, or when no
+    /// cleanup is deferred. Idempotent.
+    CompleteDeferredHistoryCleanup { resource_key: Key },
     /// Create a **cluster variable** (#1657; Zeebe `ClusterVariableIntent.CREATE`).
     /// `tenant_id` `None` is the global scope. Rejected with
     /// [`crate::EngineError::ClusterVariableAlreadyExists`] when one already
@@ -1785,6 +1794,7 @@ impl Command {
                 | Command::ReleaseResourceDeletionFenceThrough { .. }
                 | Command::AckResourceDeletionRelease { .. }
                 | Command::FinalizeResourceDeletion { .. }
+                | Command::CompleteDeferredHistoryCleanup { .. }
         ) || self.routed_delivery_key().is_some()
     }
 
@@ -1961,6 +1971,9 @@ impl Command {
                 h.str(if *tombstone { "tombstone" } else { "release" });
             }
             Command::FinalizeResourceDeletion { resource_key } => {
+                h.key(*resource_key);
+            }
+            Command::CompleteDeferredHistoryCleanup { resource_key } => {
                 h.key(*resource_key);
             }
             Command::CreateClusterVariable {
@@ -2295,6 +2308,7 @@ impl Command {
             }
             Command::AckResourceDeletionRelease { .. } => "ack_resource_deletion_release",
             Command::FinalizeResourceDeletion { .. } => "finalize_resource_deletion",
+            Command::CompleteDeferredHistoryCleanup { .. } => "complete_deferred_history_cleanup",
             Command::CreateClusterVariable { .. } => "create_cluster_variable",
             Command::UpdateClusterVariable { .. } => "update_cluster_variable",
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",
@@ -2439,6 +2453,7 @@ impl Command {
             | Command::ReleaseResourceDeletionFenceThrough { .. }
             | Command::AckResourceDeletionRelease { .. }
             | Command::FinalizeResourceDeletion { .. }
+            | Command::CompleteDeferredHistoryCleanup { .. }
             | Command::DeleteClusterVariable { .. }
             | Command::AssignUserTask { .. }
             | Command::UnassignUserTask { .. }

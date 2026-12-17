@@ -598,6 +598,22 @@ pub enum Event {
         delete_history: bool,
     },
 
+    /// #3273: the deployment partition (`partition`) deferred, or (with
+    /// `pending: false`) completed, the `deleteHistory` cleanup of the
+    /// drain-stamped deletion of process definition `resource_key`. Emitted
+    /// `pending: true` by the deciding `DeleteResource` (see
+    /// `resource_deletion::defers_history_cleanup`), so the deferral is
+    /// durable with the decision; emitted `pending: false` by
+    /// `Command::CompleteDeferredHistoryCleanup` once every partition has
+    /// finalized the drain and the host has scheduled the history batch.
+    /// Additive, replay-safe new variant, gated on
+    /// `resource-deletion-deferred-history-v1`.
+    HistoryCleanupDeferral {
+        partition: u64,
+        resource_key: Key,
+        pending: bool,
+    },
+
     /// An identity state change (ADR 0071, #2701), written on partition 0
     /// by [`crate::Command::Identity`] and installed on every other partition
     /// through [`crate::Command::InstallDeployment`]. Keyed by the entity key
@@ -3417,6 +3433,7 @@ impl Event {
             | Event::ResourceDeletionReleaseQueued { .. }
             | Event::ResourceDeletionReleaseAcked { .. }
             | Event::ResourceDeletionDraining { .. }
+            | Event::HistoryCleanupDeferral { .. }
             | Event::MessageStartLockAcquired { .. }
             | Event::MessageStartDeferred { .. }
             | Event::MessageStartDeferredRemoved { .. }
@@ -3645,7 +3662,8 @@ impl Event {
             | Event::ResourceDeletionFenceReleasedThrough { partition, .. }
             | Event::ResourceDeletionReleaseQueued { partition, .. }
             | Event::ResourceDeletionReleaseAcked { partition, .. }
-            | Event::ResourceDeletionDraining { partition, .. } => *partition,
+            | Event::ResourceDeletionDraining { partition, .. }
+            | Event::HistoryCleanupDeferral { partition, .. } => *partition,
             // The acknowledgement is recorded on the SENDER, which minted the
             // delivery key; `partition` names the target (r4786571419).
             Event::StartInstanceDispatchAcknowledged { delivery_key, .. } => {

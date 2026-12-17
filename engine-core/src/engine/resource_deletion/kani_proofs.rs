@@ -354,3 +354,35 @@ fn resource_deletion_release_step_tombstone_wins() {
     kani::cover!(step == ReleaseStep::Release);
     kani::cover!(step == ReleaseStep::ReleaseAndQueue);
 }
+
+/// #3273: a deferred history cleanup completes only once the drain is
+/// finalized everywhere (tombstone on the deployment partition, no finalize
+/// owed in the outbox), and a deferral is recorded only for a drain-stamped
+/// `deleteHistory` process deletion, whose history intent the finalize
+/// records. `cover!`s keep every step reachable.
+#[kani::proof]
+fn resource_deletion_deferred_cleanup_waits_for_drain() {
+    let deferred: bool = kani::any();
+    let tombstoned: bool = kani::any();
+    let copy_owed: bool = kani::any();
+    let step = deferred_cleanup_step(deferred, tombstoned, copy_owed);
+    if step == DeferredCleanupStep::Complete {
+        assert!(deferred && tombstoned && !copy_owed);
+    }
+    assert!((step == DeferredCleanupStep::NotDeferred) == !deferred);
+    let delete_history: bool = kani::any();
+    let drain: bool = kani::any();
+    let kind = if kani::any() {
+        DeletedResourceKind::Process
+    } else {
+        DeletedResourceKind::DecisionRequirements
+    };
+    if defers_history_cleanup(kind, delete_history, drain) {
+        assert!(drain && records_cleanup_intent(kind, delete_history));
+    }
+    kani::cover!(step == DeferredCleanupStep::NotDeferred);
+    kani::cover!(step == DeferredCleanupStep::Wait && tombstoned);
+    kani::cover!(step == DeferredCleanupStep::Wait && !tombstoned);
+    kani::cover!(step == DeferredCleanupStep::Complete);
+    kani::cover!(defers_history_cleanup(kind, delete_history, drain));
+}

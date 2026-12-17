@@ -3301,6 +3301,27 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub resource_deletion_drain_used: bool,
+    /// #3273: the drain-stamped `deleteHistory` deletions whose history
+    /// cleanup the deployment partition deferred until every partition has
+    /// finalized the drain (`HistoryCleanupDeferral { pending: true }`), and
+    /// not yet completed (`pending: false`). Only ever populated on the
+    /// deployment partition. Omitted when empty, so older snapshots
+    /// deserialize with none and unaffected snapshots keep their bytes.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeSet::is_empty")
+    )]
+    pub deferred_history_cleanups: BTreeSet<Key>,
+    /// One-way latch (#3273): this partition has applied a
+    /// `HistoryCleanupDeferral` record. See
+    /// `Engine::resource_deletion_deferred_history_ever_used`. Omitted while
+    /// unlatched, so older snapshots deserialize unlatched and unaffected
+    /// snapshots keep their bytes.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub resource_deletion_deferred_history_used: bool,
     /// One-way latch (#2279): this partition has applied a
     /// `ResourceDeletionFenceChanged` record. See
     /// `Engine::resource_deletion_fence_ever_used`. `serde(default)` so older
@@ -5496,6 +5517,44 @@ impl State {
                             && process_id == Some(i.process_id.as_str())))
             })
             .count()
+    }
+
+    /// The single deferred-history-cleanup decision for `resource_key` at
+    /// this log position (#3273): gathers the deferral, the tombstone and
+    /// whether a deletion copy (another partition's finalize) is still owed
+    /// in the release outbox, and asks the pure kernel.
+    pub fn deferred_history_cleanup_step(
+        &self,
+        resource_key: Key,
+    ) -> crate::engine::resource_deletion::DeferredCleanupStep {
+        let copy_owed = self
+            .deletion_release_outbox
+            .get(&resource_key)
+            .is_some_and(|targets| targets.values().any(|e| e.tombstone));
+        crate::engine::resource_deletion::deferred_cleanup_step(
+            self.deferred_history_cleanups.contains(&resource_key),
+            self.deleted_resources.contains_key(&resource_key),
+            copy_owed,
+        )
+    }
+
+    /// The deferred history cleanups whose drain has finalized on every
+    /// partition (#3273): the host schedules each one's history batch, then
+    /// completes it with `Command::CompleteDeferredHistoryCleanup`.
+    pub fn deferred_history_cleanups_ready(&self) -> Vec<Key> {
+        self.deferred_history_cleanups
+            .iter()
+            .copied()
+            .filter(|k| {
+                self.deferred_history_cleanup_step(*k)
+                    == crate::engine::resource_deletion::DeferredCleanupStep::Complete
+            })
+            .collect()
+    }
+
+    /// Whether the history cleanup of `resource_key` is deferred (#3273).
+    pub fn has_deferred_history_cleanup(&self, resource_key: Key) -> bool {
+        self.deferred_history_cleanups.contains(&resource_key)
     }
 
     /// Whether the deletion of `resource_key` recorded a durable
