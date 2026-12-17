@@ -1,0 +1,25 @@
+[package]
+name = "nanobpmn-document-store"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The Camunda /v2/documents core shared by the gateway server and the in-browser engine-wasm (#3200): document-id and metadata validation, the in-memory store, signed links and the generated DocumentReference shape. One implementation, so the two documents surfaces cannot drift."
+
+# Leaf crate: the MODELS-ONLY build of the generated REST crate (no axum server
+# surface, so it targets wasm32). It reads no clock and draws no randomness:
+# callers pass `now` and generate ids/secrets, so the in-browser engine stays
+# clock- and entropy-free.
+[dependencies]
+nanobpm-gateway-rest = { path = "../../../generated", default-features = false }
+base64 = "0.22.1"
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10"
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

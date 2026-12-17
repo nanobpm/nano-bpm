@@ -136,6 +136,13 @@ pub struct TestEngine {
     /// (and unlinked) in the baseline engine.
     #[cfg(feature = "read-model")]
     read_model: ReadStore,
+    /// The `/v2/documents` store `handle()` serves (#3200): the shared
+    /// `in-memory` backend, per engine session.
+    #[cfg(feature = "read-model")]
+    documents: nanobpmn_document_store::MemoryDocuments,
+    /// Ids handed to documents uploaded without a `documentId`.
+    #[cfg(feature = "read-model")]
+    document_seq: u64,
 }
 
 /// The log-derived, monotonically-growing parts of a snapshot, accumulated once
@@ -179,6 +186,10 @@ impl TestEngine {
             debug_now: 0,
             #[cfg(feature = "read-model")]
             read_model: open_read_model(),
+            #[cfg(feature = "read-model")]
+            documents: nanobpmn_document_store::MemoryDocuments::default(),
+            #[cfg(feature = "read-model")]
+            document_seq: 0,
         }
     }
 
@@ -205,6 +216,8 @@ impl TestEngine {
         #[cfg(feature = "read-model")]
         {
             self.read_model = open_read_model();
+            self.documents = nanobpmn_document_store::MemoryDocuments::default();
+            self.document_seq = 0;
         }
     }
 

@@ -1003,7 +1003,9 @@ fn deployment_echoes_the_multipart_tenant_id() {
 /// #2020: the shared REST parity fixtures (`server/conformance/rest-parity.json`,
 /// also run against the native gateway by
 /// `server/src/wasm_conformance_tests.rs`, which compares the two answers)
-/// produce the expected status and process-instance count through `handle()`.
+/// produce the expected status, media type, `expect`ed body values and
+/// process-instance count through `handle()` (the `/v2/documents` fixtures
+/// included, #3200).
 #[test]
 fn rest_parity_fixtures_match_the_native_gateway_expectations() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../server/conformance");
@@ -1030,7 +1032,12 @@ fn rest_parity_fixtures_match_the_native_gateway_expectations() {
                 &h,
                 st["body"].as_str().unwrap(),
             );
-            assert_eq!(r.status, 200, "{name}: setup step {i}: {}", r.body);
+            assert_eq!(
+                Some(u64::from(r.status)),
+                Some(st["status"].as_u64().unwrap_or(200)),
+                "{name}: setup step {i}: {}",
+                r.body
+            );
         }
         let headers = f["contentType"].as_str().map_or(String::new(), |ct| {
             json!({ "content-type": ct }).to_string()
@@ -1048,55 +1055,23 @@ fn rest_parity_fixtures_match_the_native_gateway_expectations() {
             "{name}: {}",
             res.body
         );
+        if let Some(want) = f.get("responseContentType") {
+            assert_eq!(
+                res.headers.get("content-type").map(String::as_str),
+                want.as_str(),
+                "{name}: content type"
+            );
+        }
+        for (pointer, value) in f["expect"].as_object().into_iter().flatten() {
+            let v: J = serde_json::from_str(&res.body).unwrap();
+            assert_eq!(v.pointer(pointer), Some(value), "{name}: {pointer}");
+        }
         let count = call(&mut eng, "POST", "/v2/process-instances/search", &json!({}));
         assert_eq!(
             json_body(&count)["page"]["totalItems"],
             f["instancesAfter"],
             "{name}: instances after"
         );
-    }
-}
-
-/// #2905 / #3200: the native-only `documentFixtures` of
-/// `server/conformance/rest-parity.json` exercise the `/v2/documents` API,
-/// which `handle()` does not serve yet. Pin that no documents operation is
-/// routed and that every fixture is still rejected here, so the day wasm serves
-/// documents this fails and the fixtures move into the shared `fixtures`
-/// section, where both transports must agree.
-#[test]
-fn document_fixtures_are_not_served_by_wasm_yet() {
-    let documents: Vec<String> = spec_operations()
-        .into_iter()
-        .filter(|(_, path, _, _, _)| path.starts_with("/documents"))
-        .map(|(_, _, id, _, _)| id)
-        .collect();
-    assert!(!documents.is_empty(), "no documents operations in the spec");
-    for r in ROUTES {
-        assert!(
-            !documents.iter().any(|id| id == r.operation_id),
-            "{} is now routed: move the documentFixtures into `fixtures` (#3200)",
-            r.operation_id
-        );
-    }
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../server/conformance");
-    let raw: J =
-        serde_json::from_str(&std::fs::read_to_string(format!("{dir}/rest-parity.json")).unwrap())
-            .unwrap();
-    let fixtures = raw["documentFixtures"].as_array().unwrap();
-    assert!(!fixtures.is_empty(), "no documentFixtures");
-    for f in fixtures {
-        let name = f["name"].as_str().unwrap();
-        let mut eng = TestEngine::new();
-        let headers = f["contentType"].as_str().map_or(String::new(), |ct| {
-            json!({ "content-type": ct }).to_string()
-        });
-        let res = eng.handle_request(
-            f["method"].as_str().unwrap(),
-            f["path"].as_str().unwrap(),
-            &headers,
-            f["body"].as_str().unwrap(),
-        );
-        assert!(res.status >= 400, "{name}: served by wasm: {}", res.body);
     }
 }
 
@@ -1345,5 +1320,77 @@ fn non_default_tenant_is_rejected_when_multi_tenancy_is_disabled() {
         res.body.contains("multi-tenancy is disabled"),
         "{}",
         res.body
+    );
+}
+
+/// #3200: the documents API round-trips through `handle()`: a generated id,
+/// download, a signed link that resolves (and a tampered one that does not),
+/// a partial batch (207), delete, and `reset` emptying the store.
+#[test]
+fn documents_round_trip_through_handle() {
+    let mut eng = TestEngine::new();
+    let mp = json!({ "content-type": "multipart/form-data; boundary=b" }).to_string();
+    let file = |name: &str, content: &str| {
+        format!(
+            "--b\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\n{content}\r\n"
+        )
+    };
+    let up = eng.handle_request(
+        "POST",
+        "/v2/documents",
+        &mp,
+        &format!("{}--b--\r\n", file("file", "hello")),
+    );
+    assert_eq!(up.status, 201, "{}", up.body);
+    let r: J = serde_json::from_str(&up.body).unwrap();
+    let id = r["documentId"].as_str().unwrap().to_string();
+    assert_eq!(id, "document-1");
+
+    let get = eng.handle_request("GET", &format!("/v2/documents/{id}"), "", "");
+    assert_eq!((get.status, get.body.as_str()), (200, "hello"));
+
+    let link = eng.handle_request(
+        "POST",
+        &format!("/v2/documents/{id}/links"),
+        &json!({ "content-type": "application/json" }).to_string(),
+        "{}",
+    );
+    assert_eq!(link.status, 201, "{}", link.body);
+    let url = json_body(&link)["url"].as_str().unwrap().to_string();
+    let target = url.strip_prefix("http://localhost").unwrap();
+    let served = eng.handle_request("GET", target, "", "");
+    assert_eq!((served.status, served.body.as_str()), (200, "hello"));
+    assert_eq!(
+        served.headers.get("content-type").map(String::as_str),
+        Some("text/plain")
+    );
+    let forged = eng.handle_request("GET", &format!("{target}x"), "", "");
+    assert_eq!(forged.status, 404);
+
+    // A file with invalid metadata fails alone.
+    let batch = format!(
+        "{}--b\r\nContent-Disposition: form-data; name=\"files\"; filename=\"b.txt\"\r\n\r\nx\r\n--b\r\nContent-Disposition: form-data; name=\"metadataList\"\r\n\r\n[{{}},{{\"processInstanceKey\":\"not-a-key\"}}]\r\n--b--\r\n",
+        file("files", "one")
+    );
+    let b = eng.handle_request("POST", "/v2/documents/batch", &mp, &batch);
+    assert_eq!(b.status, 207, "{}", b.body);
+    let v: J = serde_json::from_str(&b.body).unwrap();
+    assert_eq!(v["createdDocuments"].as_array().unwrap().len(), 1);
+    assert_eq!(v["failedDocuments"][0]["fileName"], "b.txt");
+
+    let del = eng.handle_request("DELETE", &format!("/v2/documents/{id}"), "", "");
+    assert_eq!(del.status, 204);
+    assert_eq!(
+        eng.handle_request("GET", &format!("/v2/documents/{id}"), "", "")
+            .status,
+        404
+    );
+    assert_eq!(eng.handle_request("GET", target, "", "").status, 404);
+
+    eng.reset();
+    assert_eq!(
+        eng.handle_request("GET", "/v2/documents/document-2", "", "")
+            .status,
+        404
     );
 }

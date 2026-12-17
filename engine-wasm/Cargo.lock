@@ -1214,6 +1214,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanobpmn-document-store"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "nanobpm-gateway-rest",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "nanobpmn-engine-core"
 version = "0.1.0"
 dependencies = [
@@ -1233,6 +1245,7 @@ dependencies = [
  "multer",
  "nano-server-storage",
  "nanobpmn-agent-command",
+ "nanobpmn-document-store",
  "nanobpmn-engine-core",
  "nanobpmn-read-model",
  "nanobpmn-request-diagnostics",
