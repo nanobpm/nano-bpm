@@ -600,6 +600,10 @@ struct SealDiscovery {
     pass0_done: Option<std::time::SystemTime>,
 }
 
+/// How far a file mtime may lag `SystemTime::now()` (the kernel stamps
+/// files from a coarse clock, one scheduler tick behind).
+const MTIME_SLACK: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// Segment groups one [`SealDiscovery::step`] may examine before yielding.
 const DISCOVERY_STEP_GROUPS: usize = 64;
 
@@ -652,7 +656,13 @@ impl SealDiscovery {
             line: String::new(),
             buf: Vec::new(),
             too_long: false,
-            started: std::time::SystemTime::now(),
+            // File mtimes come from the kernel's coarse clock, which lags the
+            // precise `SystemTime::now()` by up to a tick: without the slack
+            // a sidecar pass 0 builds right away can be dated before `started`
+            // and is re-offered by pass 1.
+            started: std::time::SystemTime::now()
+                .checked_sub(MTIME_SLACK)
+                .unwrap_or(std::time::UNIX_EPOCH),
             pass0_done: None,
         }
     }
@@ -2895,8 +2905,19 @@ mod tests {
             let seg = dir.join(format!("seg-{i:04}"));
             std::fs::write(&seg, b"x").unwrap();
             // The three oldest are already sealed.
+            // (dated well before discovery: a sidecar from just now is in
+            // pass 0's window and is not re-offered).
             if i < 3 {
-                std::fs::write(crate::history_seal::sidecar_path(&seg), b"x").unwrap();
+                let side = crate::history_seal::sidecar_path(&seg);
+                std::fs::write(&side, b"x").unwrap();
+                File::options()
+                    .write(true)
+                    .open(&side)
+                    .unwrap()
+                    .set_modified(
+                        std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+                    )
+                    .unwrap();
             }
             lines.push_str(&format!("{{\"file\":\"seg-{i:04}\",\"instances\":1}}\n"));
         }
