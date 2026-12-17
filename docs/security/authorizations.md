@@ -203,14 +203,18 @@ own log like other identity records and folds into `IdentityState::enforcement`.
   command, or an install of its record, as `Command::carries_enforcement_policy`
   derives) is stamped `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY` (7), so a
   previous release refuses it on log reload (downgrade refused). The command is
-  refused 503 until every peer advertises `authz-enforcement-policy-v1`, and
-  such an entry never replicates to a peer that does not.
+  refused 503 until every peer advertises `authz-enforcement-policy-v2`, and
+  such an entry never replicates to a peer that does not. `-v2` marks a
+  binary that also enforces the policy per command (#2828); v0.21–v0.23
+  advertise only `-v1` (decode, no checks), so enforcement cannot be enabled,
+  nor a policy-bearing log replicated, while one of them is a peer. This
+  binary still advertises `-v1` for older leaders' admission gates.
 - **Fenced in snapshots too.** Once a partition has applied or staged the
   policy (`State::enforcement_policy_required`, sticky), its snapshots are
   written at `SNAPSHOT_FORMAT_VERSION` 8 under the `policy_control` streaming
   key, so a previous release refuses a snapshot whose policy-bearing entries
   were compacted away instead of dropping the policy. The host re-derives the
-  `authz-enforcement-policy-v1` peer requirement from the same predicate after
+  `authz-enforcement-policy-v2` peer requirement from the same predicate after
   a snapshot-only restart, so such a snapshot is never sent to an older peer.
   Install chunk sizing charges the policy stamp to the records that carry it.
 

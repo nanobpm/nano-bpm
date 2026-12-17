@@ -324,6 +324,7 @@ impl Engine {
         &self,
         command: &Command,
         caller: Option<&crate::CallerClaims>,
+        now: u64,
     ) -> Result<(), EngineError> {
         let policy = self.state.identity.enforcement;
         if policy.is_off() {
@@ -336,7 +337,14 @@ impl Engine {
         let caller_id = claims.authorized_username.as_deref();
         let identity = &self.state.identity;
         let who = CommandCaller::Client(Some(claims));
-        let verdict = match self.command_requirement(command, caller_id) {
+        // Resolve the requirement under the SAME replicated FEEL environment
+        // planning installs (#2828 review): a conditional start reading
+        // `now()` must match here exactly as it will when planned, or it
+        // would be left out of the check yet start an instance.
+        let mut env = self.replicated_feel_env(command, now);
+        let requirement =
+            crate::feel::with_env(&mut env, || self.command_requirement(command, caller_id));
+        let verdict = match requirement {
             CommandRequirement::None => Ok(()),
             CommandRequirement::Single(required) => {
                 authz::check(identity, &policy, who, &required, None)

@@ -1689,6 +1689,26 @@ async fn identity_gates_on_peer_capability() {
         .await
         .expect_err("identity-only peers must refuse the policy");
     assert_eq!(err.0, 503, "{err:?}");
+    // #2828 review: a released peer decodes the policy (`-v1`) but runs no
+    // per-command check, so enabling enforcement beside it would diverge.
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    for node in [1, 2] {
+        server
+            .peers
+            .seed_link_with_features(
+                node,
+                &[
+                    F,
+                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+                ],
+            )
+            .await;
+    }
+    let err = server
+        .identity_cluster_ready(&policy)
+        .await
+        .expect_err("decode-only (pre-enforcement) peers must refuse the policy");
+    assert_eq!(err.0, 503, "{err:?}");
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
         server

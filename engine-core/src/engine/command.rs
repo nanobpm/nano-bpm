@@ -100,7 +100,7 @@ impl Engine {
         caller: Option<&crate::CallerClaims>,
     ) -> Result<Vec<Event>, EngineError> {
         let kind = command.kind();
-        self.authorize_command(&command, caller)?;
+        self.authorize_command(&command, caller, self.now)?;
         let events = self.apply_command_at(command, self.now)?;
         Ok(attribute_caller(events, kind, caller))
     }
@@ -124,7 +124,7 @@ impl Engine {
         let kind = command.kind();
         // #2828: the per-command authorization check, before any planning,
         // so a refused command changes nothing.
-        self.authorize_command(&command, caller)?;
+        self.authorize_command(&command, caller, now)?;
         let stamps = if terminal_deadlines.is_empty() {
             None
         } else {
@@ -307,12 +307,7 @@ impl Engine {
         // entries and kept out of leader-local lease operations — each a
         // replica/recovery divergence surface. Deriving from the replicated
         // command + replicated state removes that whole class.
-        let seed = command
-            .seed_fingerprint()
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ self.peek_next_key();
-        self.feel_env = crate::feel::EvalEnv::new(now, seed);
-        self.feel_env.bounds = self.input_bounds;
+        self.feel_env = self.replicated_feel_env(&command, now);
         let mut env = self.feel_env;
         // Each drain starts a fresh activation budget (#2301).
         self.activations_this_run.clear();
@@ -321,6 +316,21 @@ impl Engine {
         let result = crate::feel::with_env(&mut env, || self.plan_command_inner(command));
         self.feel_env = env;
         result
+    }
+
+    /// The replicated FEEL environment `command` is planned under at `now`
+    /// (#1642): the single derivation shared by planning and by the
+    /// pre-planning authorization check (#2828 review), so a condition the
+    /// check evaluates (`now()`, `today()`, …) sees exactly the clock and
+    /// seed planning will see.
+    pub(super) fn replicated_feel_env(&self, command: &Command, now: u64) -> crate::feel::EvalEnv {
+        let seed = command
+            .seed_fingerprint()
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self.peek_next_key();
+        let mut env = crate::feel::EvalEnv::new(now, seed);
+        env.bounds = self.input_bounds;
+        env
     }
 
     pub(super) fn plan_command_inner(

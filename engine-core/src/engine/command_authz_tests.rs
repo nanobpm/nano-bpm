@@ -609,3 +609,41 @@ fn conditional_evaluation_needs_create_process_instance_on_every_match() {
     );
     as_user(&mut engine, "alice", eval(None)).expect("every matched process granted");
 }
+
+/// A condition reading a nondeterministic builtin (`now()`) is resolved for
+/// authorization under the same replicated FEEL environment planning
+/// installs, so it cannot error in the check (and be left out of it) yet
+/// hold when planned and start an instance without a grant (#3409 review).
+#[test]
+fn conditional_evaluation_authorizes_temporal_conditions() {
+    let (mut engine, _) = engine_with(ENABLED);
+    let definition = ProcessBuilder::new("cond_clock")
+        .conditional_start_event("cs", "=now() = now()")
+        .end_event("end")
+        .connect("cs", "end")
+        .build()
+        .expect("valid model");
+    engine
+        .apply_command(Command::DeployProcess(definition))
+        .expect("deploy");
+    let eval = Command::EvaluateConditionalStartEvents {
+        variables: BTreeMap::new(),
+        process_definition_key: None,
+    };
+    let before = engine.state().instances.len();
+    let msg = forbidden(as_user(&mut engine, "alice", eval.clone()));
+    assert!(msg.contains("cond_clock"), "{msg}");
+    assert_eq!(engine.state().instances.len(), before, "nothing started");
+    grant(
+        &mut engine,
+        "alice",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("cond_clock".into()),
+        &[P::CreateProcessInstance],
+    );
+    as_user(&mut engine, "alice", eval).expect("granted");
+    assert!(
+        engine.state().instances.len() > before,
+        "the condition held"
+    );
+}
