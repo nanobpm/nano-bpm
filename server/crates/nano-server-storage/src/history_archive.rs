@@ -692,6 +692,31 @@ pub const DEFAULT_APPEND_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// A boxed blocking append, run on the [`BoundedArchive`] worker thread.
 type AppendFn = Box<dyn FnMut(&[String]) -> io::Result<()> + Send>;
 
+/// Stamps each batch with `now_ms()`, except that a retry of the batch whose
+/// last append failed reuses that attempt's stamp. The pruner retries the same
+/// batch after a failure, and nano-exporter only dedupes against a stored copy
+/// at a node time >= the incoming one, so a fresh stamp per retry would append
+/// one more copy of an unchanged batch on every sweep of an outage. Only the
+/// last failed batch is remembered (one batch of memory); success forgets it.
+fn retry_stamped(
+    mut append: impl FnMut(&[String], u64) -> io::Result<()> + Send + 'static,
+    now_ms: fn() -> u64,
+) -> AppendFn {
+    let mut failed: Option<(Vec<String>, u64)> = None;
+    Box::new(move |lines: &[String]| {
+        let at = match &failed {
+            Some((prev, at)) if prev.as_slice() == lines => *at,
+            _ => now_ms(),
+        };
+        let res = append(lines, at);
+        failed = match res {
+            Ok(()) => None,
+            Err(_) => Some((lines.to_vec(), at)),
+        };
+        res
+    })
+}
+
 /// Runs a blocking archive append on its own thread with a timeout and
 /// backpressure (#2304).
 ///
@@ -867,13 +892,18 @@ impl BoundedArchive {
 
     /// Wraps an [`ExporterArchive`] (nano-exporter as the archive target,
     /// #2271); each batch is stamped with `now_ms()` (sent to the exporter).
+    /// A retry of a failed batch keeps its first stamp ([`retry_stamped`]), so
+    /// the exporter dedupes it instead of appending another copy.
     pub fn exporter(
         mut archive: ExporterArchive,
         timeout: std::time::Duration,
         now_ms: fn() -> u64,
     ) -> io::Result<Self> {
         Self::spawn(
-            Box::new(move |lines: &[String]| archive.append(lines, now_ms())),
+            retry_stamped(
+                move |lines: &[String], at: u64| archive.append(lines, at),
+                now_ms,
+            ),
             timeout,
         )
     }
@@ -1363,6 +1393,53 @@ pub fn utc_day(now_ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retry_stamped_keeps_the_failed_batch_stamp_under_an_advancing_clock() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+        static CLOCK: AtomicU64 = AtomicU64::new(1_000);
+        fn now() -> u64 {
+            CLOCK.fetch_add(1_000, Ordering::SeqCst)
+        }
+        let seen = Arc::new(Mutex::new(Vec::<(String, u64)>::new()));
+        let fail = Arc::new(Mutex::new(true));
+        let (s, f) = (seen.clone(), fail.clone());
+        let mut archive = BoundedArchive::spawn(
+            retry_stamped(
+                move |lines: &[String], at: u64| {
+                    s.lock().unwrap().push((lines[0].clone(), at));
+                    if *f.lock().unwrap() {
+                        Err(io::Error::other("es down"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                now,
+            ),
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let a = vec!["a".to_string()];
+        let b = vec!["b".to_string()];
+        for _ in 0..3 {
+            archive.append(&a).unwrap_err();
+        }
+        *fail.lock().unwrap() = false;
+        archive.append(&a).unwrap();
+        archive.append(&a).unwrap();
+        archive.append(&b).unwrap();
+        let seen = seen.lock().unwrap().clone();
+        let t0 = seen[0].1;
+        // Every retry of the failed batch, including the one that succeeds,
+        // carries the first attempt's stamp.
+        assert!(
+            seen[..4].iter().all(|(l, t)| l == "a" && *t == t0),
+            "{seen:?}"
+        );
+        // After success the stamp is fresh again.
+        assert!(seen[4].1 > t0 && seen[5].1 > seen[4].1, "{seen:?}");
+    }
+
     use std::io::Read;
 
     use super::*;
