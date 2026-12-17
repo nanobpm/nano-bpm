@@ -2052,6 +2052,86 @@ impl Engine {
             .is_some_and(|pe| pe == element_id)
     }
 
+    /// Takes an interrupting boundary `boundary_element_id` on the activity:
+    /// interrupts it, then queues the boundary event's activation in the
+    /// activity's scope.
+    pub(super) fn take_interrupting_boundary(
+        &mut self,
+        log: &mut Vec<Event>,
+        queue: &mut VecDeque<Step>,
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: &str,
+        boundary_element_id: String,
+    ) {
+        let scope = self.scope_of(instance_key, element_instance_key);
+        self.interrupt_activity_via_boundary(log, instance_key, element_instance_key, element_id);
+        queue.push_back(Step::Activate {
+            instance_key,
+            element_id: boundary_element_id,
+            scope,
+            via: None,
+        });
+    }
+
+    /// The `canceling` task-listener gate of an interrupting timer boundary
+    /// on a resting user task (#3277), mirroring instance cancellation and the
+    /// early multi-instance body completion: when the element holds a `Created`
+    /// user task with no other transition pending and `canceling` listeners
+    /// apply, starts that chain (recording the boundary on the pending
+    /// transition) and disarms the element's other boundaries, returning the
+    /// events. The chain's drain cancels the task and queues
+    /// [`Step::InterruptViaBoundary`]. `None` when no chain must run: the
+    /// boundary interrupts synchronously, byte-identical to before.
+    pub(super) fn defer_boundary_for_canceling_listeners(
+        &mut self,
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: &str,
+        boundary_element_id: &str,
+    ) -> Option<Vec<Event>> {
+        let user_task_key = self
+            .state
+            .user_tasks
+            .values()
+            .find(|t| {
+                t.instance_key == instance_key
+                    && t.element_instance_key == element_instance_key
+                    && t.state == state::UserTaskState::Created
+                    && t.pending.is_none()
+            })?
+            .key;
+        let first = self
+            .task_listeners_of(
+                instance_key,
+                element_id,
+                crate::model::TaskListenerEventType::Canceling,
+            )
+            .first()
+            .cloned()?;
+        let pending = state::PendingUserTaskTransition {
+            event_type: crate::model::TaskListenerEventType::Canceling,
+            assignee: None,
+            update: None,
+            variables: BTreeMap::new(),
+            corrections: crate::model::UserTaskCorrections::default(),
+            chain: Vec::new(),
+            interrupting_boundary: Some(boundary_element_id.to_string()),
+        };
+        let mut events = self.disarm_boundaries_on(element_instance_key);
+        events.extend(self.start_task_listener_chain(
+            user_task_key,
+            instance_key,
+            element_instance_key,
+            element_id,
+            crate::model::TaskListenerEventType::Canceling,
+            pending,
+            &first,
+            None,
+        ));
+        Some(events)
+    }
+
     /// Interrupts the activity `element_instance_key`/`element_id` because an
     /// interrupting timer or message boundary fired on it: tears down the work it
     /// owns, terminates its element instance, and disarms any sibling boundaries.

@@ -755,6 +755,16 @@ enum Step {
     /// children still running (an early completion-condition fire), write the
     /// output collection, and take the activity's outgoing flow.
     CompleteMiBody { instance_key: Key, body_key: Key },
+    /// Interrupt the activity `element_instance_key`/`element_id` via the
+    /// interrupting timer boundary `boundary_element_id` and take its flow —
+    /// queued when the `canceling` task-listener chain the boundary deferred on
+    /// drains (#3277). Handled in the drain loop (it needs the log and queue).
+    InterruptViaBoundary {
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: String,
+        boundary_element_id: String,
+    },
     /// Activate one ad-hoc "tool" child: instantiate `element_id` inside the
     /// container's scope, seeded with the agent's `variables`, and mark it active
     /// in the container. Created for each activate-element instruction an ad-hoc

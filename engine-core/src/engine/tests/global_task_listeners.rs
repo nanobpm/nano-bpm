@@ -387,3 +387,100 @@ fn distributed_cluster_variable_delete_copy_restates_the_earlier_write() {
     }
     .eventless_success_restates_earlier_write());
 }
+
+/// `s -> ut -> e`, with an interrupting timer boundary `t` (5s) on `ut`
+/// leading to `te`, and the given model-level listeners on `ut`.
+fn deploy_user_task_with_timer_boundary(engine: &mut Engine, listeners: Vec<TaskListener>) {
+    let def = ProcessBuilder::new("p")
+        .start_event("s")
+        .user_task("ut")
+        .timer_boundary_event("t", "ut", 5_000)
+        .end_event("e")
+        .end_event("te")
+        .connect("s", "ut")
+        .connect("ut", "e")
+        .connect("t", "te")
+        .with_task_listeners("ut", listeners)
+        .build()
+        .unwrap();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+}
+
+/// Drives one interrupting timer boundary over a resting user task whose
+/// `canceling` chain is `expected`, asserting the boundary waits for the
+/// chain: the task stays `Created` and the element active until the chain
+/// drains, then the task is cancelled and the boundary flow completes the
+/// instance.
+fn assert_timer_boundary_runs_canceling_chain(mut engine: Engine, expected: &[&str]) {
+    let created = engine
+        .apply_command_at(Command::create_instance("p"), 0)
+        .unwrap();
+    let instance_key = created.iter().find_map(|e| e.instance_key()).unwrap();
+    let ut = user_task_key(&created);
+    // An `all` listener also runs the creating chain: let it drain so the
+    // task rests before the boundary fires.
+    drain(&mut engine, created);
+    let fired = engine.trigger_timers(10_000);
+    assert!(
+        listener_job(&fired).is_some(),
+        "timer boundary must start the canceling chain: {fired:?}"
+    );
+    assert_eq!(
+        engine.state().user_tasks[&ut].state,
+        crate::state::UserTaskState::Created,
+        "cancellation deferred behind the canceling chain"
+    );
+    assert!(!engine.is_completed(instance_key), "boundary waits");
+    let (types, _) = drain(&mut engine, fired);
+    assert_eq!(types, expected);
+    assert_eq!(
+        engine.state().user_tasks[&ut].state,
+        crate::state::UserTaskState::Canceled
+    );
+    assert!(
+        engine.is_completed(instance_key),
+        "boundary flow taken after the chain drains"
+    );
+}
+
+#[test]
+fn interrupting_timer_boundary_runs_global_canceling_listeners() {
+    for events in [&[G::Canceling][..], &[G::All][..]] {
+        let mut engine = Engine::new();
+        deploy_user_task_with_timer_boundary(&mut engine, Vec::new());
+        create(&mut engine, global("c", "on-cancel", events, 0, false));
+        assert_timer_boundary_runs_canceling_chain(engine, &["on-cancel"]);
+    }
+}
+
+#[test]
+fn interrupting_timer_boundary_runs_model_canceling_listeners() {
+    let mut engine = Engine::new();
+    deploy_user_task_with_timer_boundary(
+        &mut engine,
+        vec![TaskListener {
+            event_type: T::Canceling,
+            job_type: "model-cancel".to_string(),
+            retries: None,
+        }],
+    );
+    assert_timer_boundary_runs_canceling_chain(engine, &["model-cancel"]);
+}
+
+#[test]
+fn interrupting_timer_boundary_without_canceling_listeners_is_synchronous() {
+    let mut engine = Engine::new();
+    deploy_user_task_with_timer_boundary(&mut engine, Vec::new());
+    let created = engine
+        .apply_command_at(Command::create_instance("p"), 0)
+        .unwrap();
+    let instance_key = created.iter().find_map(|e| e.instance_key()).unwrap();
+    let ut = user_task_key(&created);
+    let fired = engine.trigger_timers(10_000);
+    assert!(listener_job(&fired).is_none());
+    assert_eq!(
+        engine.state().user_tasks[&ut].state,
+        crate::state::UserTaskState::Canceled
+    );
+    assert!(engine.is_completed(instance_key));
+}

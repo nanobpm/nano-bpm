@@ -139,6 +139,7 @@ impl Engine {
                 variables: std::collections::BTreeMap::new(),
                 corrections: crate::model::UserTaskCorrections::default(),
                 chain: Vec::new(),
+                interrupting_boundary: None,
             };
             events.extend(self.start_task_listener_chain(
                 user_task_key,
@@ -170,6 +171,7 @@ impl Engine {
                     variables: std::collections::BTreeMap::new(),
                     corrections: crate::model::UserTaskCorrections::default(),
                     chain: Vec::new(),
+                    interrupting_boundary: None,
                 };
                 events.extend(self.start_task_listener_chain(
                     user_task_key,
@@ -324,6 +326,18 @@ impl Engine {
                 // chains: the final chunk terminates the instance, or leaves it
                 // to the last chain to drain after it.
                 if terminating && self.cancel_is_pending(instance_key) {
+                } else if let (false, Some(boundary_element_id)) =
+                    (terminating, pending.interrupting_boundary.clone())
+                {
+                    // An interrupting timer boundary deferred on this chain
+                    // (#3277): the task is cancelled now, so the boundary
+                    // interrupts the element and takes its flow.
+                    steps.push(Step::InterruptViaBoundary {
+                        instance_key,
+                        element_instance_key,
+                        element_id: element_id.clone(),
+                        boundary_element_id,
+                    });
                 } else if terminating {
                     let others_canceling = self.state.user_tasks.values().any(|t| {
                         t.instance_key == instance_key
@@ -388,6 +402,7 @@ impl Engine {
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
                         chain: Vec::new(),
+                        interrupting_boundary: None,
                     };
                     events.extend(self.start_task_listener_chain(
                         user_task_key,
