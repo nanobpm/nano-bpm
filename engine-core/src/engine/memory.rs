@@ -1,6 +1,7 @@
 //! `impl Engine` methods: memory concern (extracted from the monolithic engine module).
 
 use super::*;
+use crate::shared_map::SharedMap;
 
 /// [`Engine::retire_below`] examines at most `max_remove * RETIRE_BELOW_SCAN_FACTOR`
 /// resident instances per call (never fewer than [`RETIRE_BELOW_MIN_SCAN`]), so a
@@ -1787,8 +1788,8 @@ impl OwnedByInstance for state::Incident {
 /// Removes from `map` every entity owned by `instance_key`, returning them. Used
 /// to lift an instance's timers/subscriptions/user-tasks/incidents out of hot
 /// state when snapshotting it for cold spill.
-pub(super) fn drain_owned<V: OwnedByInstance>(
-    map: &mut BTreeMap<Key, V>,
+pub(super) fn drain_owned<V: OwnedByInstance + Clone>(
+    map: &mut SharedMap<Key, V>,
     instance_key: Key,
 ) -> Vec<V> {
     let owned: Vec<Key> = map
@@ -1804,8 +1805,8 @@ pub(super) fn drain_owned<V: OwnedByInstance>(
 /// `owners` stay in `map`. The linear-time counterpart of calling
 /// [`drain_owned`] once per instance (which is quadratic over a backlog).
 #[cfg(feature = "serde")]
-pub(super) fn group_owned<V: OwnedByInstance>(
-    map: &mut BTreeMap<Key, V>,
+pub(super) fn group_owned<V: OwnedByInstance + Clone>(
+    map: &mut SharedMap<Key, V>,
     owners: &BTreeSet<Key>,
 ) -> BTreeMap<Key, Vec<V>> {
     let mut grouped: BTreeMap<Key, Vec<V>> = BTreeMap::new();
@@ -1830,12 +1831,13 @@ pub(super) fn group_owned<V: OwnedByInstance>(
 #[cfg(all(test, feature = "serde"))]
 mod group_owned_scaling {
     use std::cell::Cell;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
-    use super::{group_owned, Key, OwnedByInstance};
+    use super::{group_owned, Key, OwnedByInstance, SharedMap};
 
     thread_local! { static READS: Cell<usize> = const { Cell::new(0) }; }
 
+    #[derive(Clone)]
     struct Probe(Key);
     impl OwnedByInstance for Probe {
         fn instance_key(&self) -> Key {
@@ -1845,7 +1847,7 @@ mod group_owned_scaling {
     }
 
     fn reads_for(n: u64) -> usize {
-        let mut map: BTreeMap<Key, Probe> = (0..n).map(|i| (1_000_000 + i, Probe(i))).collect();
+        let mut map: SharedMap<Key, Probe> = (0..n).map(|i| (1_000_000 + i, Probe(i))).collect();
         let owners: BTreeSet<Key> = (0..n).collect();
         READS.with(|r| r.set(0));
         let grouped = group_owned(&mut map, &owners);

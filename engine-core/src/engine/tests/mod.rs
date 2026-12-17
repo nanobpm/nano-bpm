@@ -623,12 +623,15 @@ fn assert_job_index_consistent(engine: &Engine) {
     }
     assert_eq!(
         engine.state().activatable_jobs,
-        expected,
+        expected
+            .into_iter()
+            .map(|(k, v)| (k, v.into()))
+            .collect::<BTreeMap<_, crate::shared_map::SharedSet<_>>>(),
         "activatable index drifted from jobs"
     );
     assert_eq!(
         engine.state().activated_jobs,
-        expected_activated,
+        expected_activated.into(),
         "activated index drifted from jobs"
     );
     let mut expected_by_instance: BTreeMap<Key, BTreeSet<Key>> = BTreeMap::new();
@@ -640,7 +643,7 @@ fn assert_job_index_consistent(engine: &Engine) {
     }
     assert_eq!(
         engine.state().jobs_by_instance,
-        expected_by_instance,
+        expected_by_instance.into(),
         "jobs_by_instance index drifted from jobs"
     );
 }
