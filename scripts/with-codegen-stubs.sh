@@ -27,9 +27,14 @@ GENERATED_PKGS=${NANO_CODEGEN_GENERATED_PKGS:-'["nanobpm-gateway-rest","nanobpm-
 # Packages (server workspace members) that depend, directly or transitively,
 # on a generated crate. Needs the stubs in place (cargo metadata resolves
 # every path dependency). Takes the generated package list (JSON array) as
-# its argument so callers pass the subset explicitly.
+# its argument so callers pass the subset explicitly. Any further arguments
+# are cargo feature flags forwarded to `cargo metadata`, so the resolve sees
+# the same optional dependencies (e.g. the `console` feature's
+# nanobpm-console-api) as the wrapped command (#3446).
 generated_dependents() {
-	(cd "$repo_root/server" && cargo metadata --format-version 1) |
+	local pkgs=$1
+	shift
+	(cd "$repo_root/server" && cargo metadata --format-version 1 "$@") |
 		node -e '
 const m = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const gen = new Set(JSON.parse(process.argv[1]));
@@ -44,7 +49,7 @@ const needs = (id) => {
   return r;
 };
 for (const id of m.workspace_members) if (needs(id)) console.log(name.get(id));
-' "$1"
+' "$pkgs"
 }
 
 usage() {
@@ -113,16 +118,31 @@ console.log(JSON.stringify(Object.keys(pkgs).filter((d) => dirs.includes(d)).map
 ' "$NANO_CODEGEN_STATE")
 fi
 if [ "$stubbed" != '[]' ]; then
+	# Package selectors in every cargo spelling (-p NAME, -pNAME, --package
+	# NAME, --package=NAME, each optionally NAME@VERSION), and the feature
+	# flags, which change the resolve and so must reach `cargo metadata`.
 	targets=()
+	features=()
 	prev=
 	for a in "$@"; do
-		case "$prev" in -p | --package) targets+=("$a") ;; esac
-		case "$a" in --package=*) targets+=("${a#--package=}") ;; esac
+		case "$prev" in
+		-p | --package) targets+=("$a") ;;
+		-F | --features) features+=(--features "$a") ;;
+		esac
+		case "$a" in
+		--package=*) targets+=("${a#--package=}") ;;
+		-p?*) targets+=("${a#-p}") ;;
+		--features=*) features+=(--features "${a#--features=}") ;;
+		-F?*) features+=(--features "${a#-F}") ;;
+		--all-features | --no-default-features) features+=("$a") ;;
+		esac
+		[ "$a" = -- ] && break
 		prev=$a
 	done
 	if [ "${#targets[@]}" -gt 0 ]; then
-		dependents=$(generated_dependents "$stubbed")
+		dependents=$(generated_dependents "$stubbed" ${features[@]+"${features[@]}"})
 		for t in "${targets[@]}"; do
+			t=${t%%@*}
 			if grep -qx -- "$t" <<<"$dependents"; then
 				{
 					echo "with-codegen-stubs: package '$t' depends on generated code; run 'make generate' first (needs Java and uv)."

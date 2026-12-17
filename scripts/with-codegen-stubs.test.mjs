@@ -74,16 +74,26 @@ test('no command is a usage error, not a re-entrant loop', () => {
 
 // A fake `cargo` on PATH: `cargo metadata` rewrites server/Cargo.lock (as a
 // real resolve against the stubs can) and prints a tiny workspace where
-// `search` needs the REST crate and `ui` needs the console crate.
+// `search` needs the REST crate and `ui` needs the console crate. `gw` needs
+// the console crate only when the resolve enables its `console` feature (a
+// `console` feature flag or --all-features reaches `cargo metadata`).
 function fakeCargo(dir) {
   const bin = join(dir, 'fakebin');
   mkdirSync(bin);
   const meta = JSON.stringify({
-    packages: [['s', 'search'], ['u', 'ui'], ['r', 'nanobpm-gateway-rest'], ['c', 'nanobpm-console-api']].map(([id, name]) => ({ id, name })),
-    resolve: { nodes: [{ id: 's', deps: [{ pkg: 'r' }] }, { id: 'u', deps: [{ pkg: 'c' }] }, { id: 'r', deps: [] }, { id: 'c', deps: [] }] },
-    workspace_members: ['s', 'u'],
+    packages: [['s', 'search'], ['u', 'ui'], ['g', 'gw'], ['r', 'nanobpm-gateway-rest'], ['c', 'nanobpm-console-api']].map(([id, name]) => ({ id, name })),
+    resolve: { nodes: [{ id: 's', deps: [{ pkg: 'r' }] }, { id: 'u', deps: [{ pkg: 'c' }] }, { id: 'g', deps: [] }, { id: 'r', deps: [] }, { id: 'c', deps: [] }] },
+    workspace_members: ['s', 'u', 'g'],
   });
-  writeFileSync(join(bin, 'cargo'), `#!/bin/sh\nif [ "$1" = metadata ]; then echo changed > Cargo.lock; echo '${meta}'; exit 0; fi\nexit 0\n`, { mode: 0o755 });
+  const withConsole = meta.replace(`{"id":"g","deps":[]}`, `{"id":"g","deps":[{"pkg":"c"}]}`);
+  writeFileSync(join(bin, 'cargo'), `#!/bin/sh
+if [ "$1" = metadata ]; then
+  echo changed > Cargo.lock
+  case " $* " in *console*|*" --all-features "*) echo '${withConsole}' ;; *) echo '${meta}' ;; esac
+  exit 0
+fi
+exit 0
+`, { mode: 0o755 });
   return { ...process.env, PATH: `${bin}:${process.env.PATH}` };
 }
 
@@ -112,6 +122,37 @@ test('only the stubbed generated crates count: real generated/ lets REST consume
     assert.match(refused.stderr, /make generate/);
     assert.equal(readFileSync(join(dir, 'generated/Cargo.toml'), 'utf8'), 'real\n');
     assert.equal(readFileSync(join(dir, 'server/Cargo.lock'), 'utf8'), 'original\n');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('feature flags reach the guard: console-enabled builds with a stubbed console crate are refused (#3446)', () => {
+  const dir = freshRepo();
+  try {
+    mkdirSync(join(dir, 'generated'));
+    writeFileSync(join(dir, 'generated/Cargo.toml'), 'real\n');
+    const env = fakeCargo(dir);
+    const w = join(dir, 'scripts', 'with-codegen-stubs.sh');
+    const check = (...args) => spawnSync(w, ['cargo', 'check', ...args], { cwd: dir, encoding: 'utf8', env });
+    assert.equal(check('-p', 'gw').status, 0, 'no console feature: gw does not need the console crate');
+    for (const flags of [['--features', 'console'], ['--features=console'], ['-F', 'gw/console'], ['-Fconsole'], ['--all-features']]) {
+      const r = check('-p', 'gw', ...flags);
+      assert.equal(r.status, 2, `${flags.join(' ')}: ${r.stderr}`);
+      assert.match(r.stderr, /make generate/);
+    }
+    assert.equal(readFileSync(join(dir, 'server/Cargo.lock'), 'utf8'), 'original\n');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('attached and version-qualified package selectors are guarded (#3446)', () => {
+  const dir = freshRepo();
+  try {
+    const env = fakeCargo(dir);
+    const w = join(dir, 'scripts', 'with-codegen-stubs.sh');
+    for (const sel of [['-pui'], ['-p', 'ui@0.1.0'], ['-pui@0.1.0'], ['--package', 'ui@0.1.0'], ['--package=ui@0.1.0']]) {
+      const r = spawnSync(w, ['cargo', 'check', ...sel], { cwd: dir, encoding: 'utf8', env });
+      assert.equal(r.status, 2, `${sel.join(' ')}: ${r.stderr}`);
+      assert.match(r.stderr, /package 'ui' depends on generated code/);
+    }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
