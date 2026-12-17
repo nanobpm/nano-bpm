@@ -152,7 +152,9 @@ the resource it targets:
 |---|---|
 | deploy (process, resources, DRG, forms, generic, bundle) | `RESOURCE` `CREATE` (`*`) |
 | delete resource | `RESOURCE` `DELETE_PROCESS` on the BPMN process id; other resources `RESOURCE` `DELETE_RESOURCE` (`*`) |
-| create process instance | `PROCESS_DEFINITION` `CREATE_PROCESS_INSTANCE` on the BPMN process id |
+| create process instance | `PROCESS_DEFINITION` `CREATE_PROCESS_INSTANCE` on the BPMN process id (creation by key: the process the key selects) |
+| delete process instance history | `PROCESS_DEFINITION` `DELETE_PROCESS_INSTANCE` on the instance's BPMN process id (`*` once the instance is evicted) |
+| delete decision instance | `DECISION_DEFINITION` `DELETE_DECISION_INSTANCE` (`*`: decision instances are not engine state) |
 | cancel / modify / suspend+resume instance | `PROCESS_DEFINITION` `CANCEL_PROCESS_INSTANCE` / `MODIFY_PROCESS_INSTANCE` / `SUSPEND_PROCESS_INSTANCE` |
 | migrate, set variables, resolve incident, every job command | `PROCESS_DEFINITION` `UPDATE_PROCESS_INSTANCE` on the instance's BPMN process id |
 | suspend/resume process definition | `PROCESS_DEFINITION` `SUSPEND_PROCESS_DEFINITION` |

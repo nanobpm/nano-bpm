@@ -442,3 +442,90 @@ fn the_admin_role_passes_every_family() {
     )
     .expect("cancel");
 }
+
+/// Creation by key authorizes the process the KEY selects (it takes
+/// precedence over `process_id`), never the supplied id.
+#[test]
+fn create_by_key_checks_the_keyed_process() {
+    let (mut engine, instance) = engine_with(ENABLED);
+    let key = {
+        let state = engine.state();
+        let i = state.instances.get(&instance).expect("instance");
+        state.definition_for(i).map(|p| p.key).expect("deployed")
+    };
+    let by_key = |id: &str| Command::CreateInstance {
+        process_id: id.into(),
+        variables: BTreeMap::new(),
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: Some(key),
+        version: None,
+    };
+    grant(
+        &mut engine,
+        "alice",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("other".into()),
+        &[P::CreateProcessInstance],
+    );
+    // Naming an authorized id does not authorize another process's key.
+    let msg = forbidden(as_user(&mut engine, "alice", by_key("other")));
+    assert!(msg.contains("order"), "{msg}");
+    grant(
+        &mut engine,
+        "alice",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("order".into()),
+        &[P::CreateProcessInstance],
+    );
+    // A legitimate keyed command with an empty id is authorized by the key.
+    as_user(&mut engine, "alice", by_key("")).expect("granted on the keyed process");
+}
+
+/// History deletion needs `DELETE_PROCESS_INSTANCE` / `DELETE_DECISION_INSTANCE`.
+#[test]
+fn history_deletion_commands_are_checked() {
+    let (mut engine, instance) = engine_with(ENABLED);
+    engine
+        .apply_command(Command::CancelInstance {
+            instance_key: instance,
+            terminate_suspended: false,
+        })
+        .expect("cancel");
+    let del = Command::DeleteProcessInstanceHistory {
+        instance_key: instance,
+    };
+    let msg = forbidden(as_user(&mut engine, "alice", del.clone()));
+    assert!(msg.contains("'DELETE_PROCESS_INSTANCE'"), "{msg}");
+    // An unresolvable (evicted/unknown) instance fails closed.
+    let msg = forbidden(as_user(
+        &mut engine,
+        "alice",
+        Command::DeleteProcessInstanceHistory {
+            instance_key: 999_999,
+        },
+    ));
+    assert!(msg.contains("'DELETE_PROCESS_INSTANCE'"), "{msg}");
+    let ddel = Command::DeleteDecisionInstance {
+        instance_key: 0,
+        decision_evaluation_key: 1,
+    };
+    let msg = forbidden(as_user(&mut engine, "alice", ddel.clone()));
+    assert!(msg.contains("'DELETE_DECISION_INSTANCE'"), "{msg}");
+    grant(
+        &mut engine,
+        "alice",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("order".into()),
+        &[P::DeleteProcessInstance],
+    );
+    as_user(&mut engine, "alice", del).expect("granted");
+    grant(
+        &mut engine,
+        "alice",
+        R::DecisionDefinition,
+        ResourceMatcher::Any,
+        &[P::DeleteDecisionInstance],
+    );
+    as_user(&mut engine, "alice", ddel).expect("granted");
+}

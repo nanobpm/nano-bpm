@@ -10899,7 +10899,9 @@ async fn operator_fix_and_retry_loop_via_shared_core() {
                 assert!(reason.contains("already resolved"), "{reason}");
             }
             ResolveIncidentOutcome::Resolved => panic!("a cleared incident re-resolved"),
-            ResolveIncidentOutcome::Unavailable(d) | ResolveIncidentOutcome::Internal(d) => {
+            ResolveIncidentOutcome::Unavailable(d)
+            | ResolveIncidentOutcome::Forbidden(d)
+            | ResolveIncidentOutcome::Internal(d) => {
                 panic!("unexpected resolve failure: {d}")
             }
         }
@@ -19638,6 +19640,7 @@ async fn history_deletion_follows_leadership_to_a_non_owning_replica() {
         TransitionInstanceOutcome::Conflict(d) => Some(format!("409 {d}")),
         TransitionInstanceOutcome::NotFound(d) => Some(format!("404 {d}")),
         TransitionInstanceOutcome::Unavailable(d) => Some(format!("503 {d}")),
+        TransitionInstanceOutcome::Forbidden(d) => Some(format!("403 {d}")),
         TransitionInstanceOutcome::Internal(d) => Some(format!("500 {d}")),
     };
     assert_eq!(

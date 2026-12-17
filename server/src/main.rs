@@ -9631,6 +9631,12 @@ impl ServerImpl {
                     detail,
                 ))
             }
+            CancelInstanceOutcome::Forbidden(detail) => {
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                    ProblemKind::Forbidden,
+                    detail,
+                ))
+            }
             CancelInstanceOutcome::Internal(detail) => {
                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
                     "Internal error",
@@ -9678,6 +9684,12 @@ impl ServerImpl {
                 }
                 TransitionInstanceOutcome::Unavailable(d) => {
                     Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(ProblemKind::Unavailable, d))
+                }
+                TransitionInstanceOutcome::Forbidden(d) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
+                        d,
+                    ))
                 }
                 TransitionInstanceOutcome::Internal(d) => {
                     Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
@@ -9727,6 +9739,7 @@ impl ServerImpl {
                     Ok(r) if r.status == 409 => Out::Conflict(peer_detail(&r)),
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry: deleting already-deleted
                     // history is a deterministic 404 / idempotent no-op (#1931).
@@ -9879,6 +9892,12 @@ impl ServerImpl {
                     detail,
                 ))
             }
+            TransitionInstanceOutcome::Forbidden(detail) => {
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                    ProblemKind::Forbidden,
+                    detail,
+                ))
+            }
             TransitionInstanceOutcome::Internal(detail) => {
                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
                     "Internal error",
@@ -9933,6 +9952,12 @@ impl ServerImpl {
             TransitionInstanceOutcome::Unavailable(detail) => {
                 Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                     ProblemKind::Unavailable,
+                    detail,
+                ))
+            }
+            TransitionInstanceOutcome::Forbidden(detail) => {
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                    ProblemKind::Forbidden,
                     detail,
                 ))
             }
@@ -10028,6 +10053,12 @@ impl ServerImpl {
                         detail,
                     ))
                 }
+                MigrateInstanceOutcome::Forbidden(detail) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
+                        detail,
+                    ))
+                }
                 MigrateInstanceOutcome::Internal(detail) => {
                     Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
                         "Internal error",
@@ -10092,6 +10123,12 @@ impl ServerImpl {
                 ModifyInstanceOutcome::Unavailable(detail) => {
                     Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                         ProblemKind::Unavailable,
+                        detail,
+                    ))
+                }
+                ModifyInstanceOutcome::Forbidden(detail) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
                         detail,
                     ))
                 }
@@ -11454,6 +11491,7 @@ impl ServerImpl {
                     Ok(r) if is_ok_status(r.status) => Out::Canceled,
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry here: this keyed command is
                     // idempotent on the owner (a re-apply is a no-op or a
@@ -11477,6 +11515,7 @@ impl ServerImpl {
             Ok(_) => Out::Canceled,
             Err((404, detail)) => Out::NotFound(detail),
             Err((503, detail)) => Out::Unavailable(detail),
+            Err((403, detail)) => Out::Forbidden(detail),
             Err((_, detail)) => Out::Internal(detail),
         }
     }
@@ -11502,6 +11541,7 @@ impl ServerImpl {
                     Ok(r) if r.status == 409 => Out::Conflict(peer_detail(&r)),
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry here: this keyed command is
                     // idempotent on the owner (a re-apply is a no-op or a
@@ -11538,6 +11578,7 @@ impl ServerImpl {
                     Ok(r) if r.status == 409 => Out::Conflict(peer_detail(&r)),
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry here: this keyed command is
                     // idempotent on the owner (a re-apply is a no-op or a
@@ -11634,6 +11675,7 @@ impl ServerImpl {
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 409 => Out::Conflict(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // A migration is not deduplicated: re-applying mappings to
                     // an already-migrated instance (e.g. `a→b, b→a`) can move
@@ -11660,6 +11702,7 @@ impl ServerImpl {
             Err((404, detail)) => Out::NotFound(detail),
             Err((409, detail)) => Out::Conflict(detail),
             Err((503, detail)) => Out::Unavailable(detail),
+            Err((403, detail)) => Out::Forbidden(detail),
             Err((_, detail)) => Out::Internal(detail),
         }
     }
@@ -11777,6 +11820,7 @@ impl ServerImpl {
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 409 => Out::NotResolvable(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry here: this keyed command is
                     // idempotent on the owner (a re-apply is a no-op or a
@@ -11806,6 +11850,7 @@ impl ServerImpl {
             Err((404, detail)) => Out::NotFound(detail),
             Err((409, detail)) => Out::NotResolvable(detail),
             Err((503, detail)) => Out::Unavailable(detail),
+            Err((403, detail)) => Out::Forbidden(detail),
             Err((_, detail)) => Out::Internal(detail),
         }
     }
@@ -11917,6 +11962,7 @@ impl ServerImpl {
                     Ok(r) if is_ok_status(r.status) => Out::Updated,
                     Ok(r) if r.status == 400 => Out::ScopeNotFound(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry here: this keyed command is
                     // idempotent on the owner (a re-apply is a no-op or a
@@ -11944,6 +11990,7 @@ impl ServerImpl {
             Ok(_) => Out::Updated,
             Err((400, detail)) => Out::ScopeNotFound(detail),
             Err((503, detail)) => Out::Unavailable(detail),
+            Err((403, detail)) => Out::Forbidden(detail),
             Err((_, detail)) => Out::Internal(detail),
         }
     }
@@ -11993,6 +12040,12 @@ impl ServerImpl {
                 ResolveIncidentOutcome::Unavailable(detail) => {
                     Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                         ProblemKind::Unavailable,
+                        detail,
+                    ))
+                }
+                ResolveIncidentOutcome::Forbidden(detail) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
                         detail,
                     ))
                 }
@@ -12055,6 +12108,12 @@ impl ServerImpl {
                 SetVariablesOutcome::Unavailable(detail) => {
                     Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                         ProblemKind::Unavailable,
+                        detail,
+                    ))
+                }
+                SetVariablesOutcome::Forbidden(detail) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
                         detail,
                     ))
                 }
@@ -22226,7 +22285,8 @@ impl ServerImpl {
             TransitionInstanceOutcome::Conflict(d)
             | TransitionInstanceOutcome::NotFound(d)
             | TransitionInstanceOutcome::Unavailable(d)
-            | TransitionInstanceOutcome::Internal(d) => Err(d),
+            | TransitionInstanceOutcome::Internal(d)
+            | TransitionInstanceOutcome::Forbidden(d) => Err(d),
         }
     }
 
@@ -24024,7 +24084,8 @@ impl ServerImpl {
                         TransitionInstanceOutcome::Conflict(d)
                         | TransitionInstanceOutcome::NotFound(d)
                         | TransitionInstanceOutcome::Unavailable(d)
-                        | TransitionInstanceOutcome::Internal(d) => Err(d),
+                        | TransitionInstanceOutcome::Internal(d)
+                        | TransitionInstanceOutcome::Forbidden(d) => Err(d),
                     }
                 },
             );
@@ -24143,7 +24204,8 @@ impl ServerImpl {
                         TransitionInstanceOutcome::Conflict(d)
                         | TransitionInstanceOutcome::NotFound(d)
                         | TransitionInstanceOutcome::Unavailable(d)
-                        | TransitionInstanceOutcome::Internal(d) => Err(d),
+                        | TransitionInstanceOutcome::Internal(d)
+                        | TransitionInstanceOutcome::Forbidden(d) => Err(d),
                     }
                 },
             );
@@ -33735,7 +33797,8 @@ impl ServerImpl {
                     CancelInstanceOutcome::Canceled => Ok(()),
                     CancelInstanceOutcome::NotFound(d)
                     | CancelInstanceOutcome::Unavailable(d)
-                    | CancelInstanceOutcome::Internal(d) => Err(d),
+                    | CancelInstanceOutcome::Internal(d)
+                    | CancelInstanceOutcome::Forbidden(d) => Err(d),
                 }
             });
         Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
@@ -34613,7 +34676,8 @@ impl ServerImpl {
                     | MigrateInstanceOutcome::NotFound(d)
                     | MigrateInstanceOutcome::Conflict(d)
                     | MigrateInstanceOutcome::Unavailable(d)
-                    | MigrateInstanceOutcome::Internal(d) => Err(d),
+                    | MigrateInstanceOutcome::Internal(d)
+                    | MigrateInstanceOutcome::Forbidden(d) => Err(d),
                 }
             }
         });
@@ -34719,7 +34783,8 @@ impl ServerImpl {
                     | ModifyInstanceOutcome::NotFound(d)
                     | ModifyInstanceOutcome::Conflict(d)
                     | ModifyInstanceOutcome::Unavailable(d)
-                    | ModifyInstanceOutcome::Internal(d) => Err(d),
+                    | ModifyInstanceOutcome::Internal(d)
+                    | ModifyInstanceOutcome::Forbidden(d) => Err(d),
                 }
             }
         });
@@ -34771,7 +34836,8 @@ impl ServerImpl {
                     ResolveIncidentOutcome::NotFound(d)
                     | ResolveIncidentOutcome::NotResolvable(d)
                     | ResolveIncidentOutcome::Unavailable(d)
-                    | ResolveIncidentOutcome::Internal(d) => Err(d),
+                    | ResolveIncidentOutcome::Internal(d)
+                    | ResolveIncidentOutcome::Forbidden(d) => Err(d),
                 }
             });
         Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
@@ -36951,6 +37017,9 @@ pub(crate) enum ResolveIncidentOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -36968,6 +37037,9 @@ pub(crate) enum CancelInstanceOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -36989,6 +37061,9 @@ pub(crate) enum MigrateInstanceOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -37009,6 +37084,9 @@ pub(crate) enum ModifyInstanceOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -37022,6 +37100,7 @@ impl ModifyInstanceOutcome {
             404 => Self::NotFound(detail),
             409 => Self::Conflict(detail),
             503 => Self::Unavailable(detail),
+            403 => Self::Forbidden(detail),
             _ => Self::Internal(detail),
         }
     }
@@ -37173,6 +37252,9 @@ pub(crate) enum TransitionInstanceOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -37186,6 +37268,7 @@ impl From<Result<(), (u16, String)>> for TransitionInstanceOutcome {
             Err((409, detail)) => TransitionInstanceOutcome::Conflict(detail),
             Err((404, detail)) => TransitionInstanceOutcome::NotFound(detail),
             Err((503, detail)) => TransitionInstanceOutcome::Unavailable(detail),
+            Err((403, detail)) => TransitionInstanceOutcome::Forbidden(detail),
             Err((_, detail)) => TransitionInstanceOutcome::Internal(detail),
         }
     }
@@ -37202,6 +37285,9 @@ pub(crate) enum SetVariablesOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -38470,6 +38556,7 @@ fn snapshot_blocker_cancel_status(outcome: &CancelInstanceOutcome) -> StatusCode
         CancelInstanceOutcome::Canceled => StatusCode::OK,
         CancelInstanceOutcome::NotFound(_) => StatusCode::NOT_FOUND,
         CancelInstanceOutcome::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        CancelInstanceOutcome::Forbidden(_) => StatusCode::FORBIDDEN,
         CancelInstanceOutcome::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -38511,7 +38598,8 @@ async fn snapshot_blocker_cancel_handler(
         CancelInstanceOutcome::Canceled => format!("cancelled instance {key}"),
         CancelInstanceOutcome::NotFound(d)
         | CancelInstanceOutcome::Unavailable(d)
-        | CancelInstanceOutcome::Internal(d) => d.clone(),
+        | CancelInstanceOutcome::Internal(d)
+        | CancelInstanceOutcome::Forbidden(d) => d.clone(),
     };
     let body = serde_json::json!({ "instanceKey": key.to_string(), "detail": detail }).to_string();
     Response::builder()
@@ -44386,7 +44474,8 @@ fn transition_batch_outcome(outcome: TransitionInstanceOutcome) -> Result<(), St
         TransitionInstanceOutcome::Conflict(d)
         | TransitionInstanceOutcome::NotFound(d)
         | TransitionInstanceOutcome::Unavailable(d)
-        | TransitionInstanceOutcome::Internal(d) => Err(d),
+        | TransitionInstanceOutcome::Internal(d)
+        | TransitionInstanceOutcome::Forbidden(d) => Err(d),
     }
 }
 

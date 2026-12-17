@@ -151,7 +151,20 @@ impl Engine {
                 )),
                 None => Req::Single(RequiredAuthorization::any(R::Resource, P::DeleteResource)),
             },
-            Command::CreateInstance { process_id, .. } => pd(P::CreateProcessInstance, process_id),
+            // Creation by key selects the definition by key (precedence over
+            // `process_id`, `command.rs`), so the key's process is what is
+            // authorized; an unknown key is rejected by the command itself.
+            Command::CreateInstance {
+                process_id,
+                process_definition_key,
+                ..
+            } => match process_definition_key.filter(|k| *k != 0) {
+                Some(key) => match self.state.process_by_key(key) {
+                    Some(p) => pd(P::CreateProcessInstance, &p.definition.id),
+                    None => Req::None,
+                },
+                None => pd(P::CreateProcessInstance, process_id),
+            },
             Command::CancelInstance { .. } => by_process(P::CancelProcessInstance),
             Command::ModifyInstance { .. } => by_process(P::ModifyProcessInstance),
             Command::SuspendInstance { .. } | Command::ResumeInstance { .. } => {
@@ -237,6 +250,24 @@ impl Engine {
                     alternatives: user_task_alternatives(command, self_target),
                 }
             }
+            // History deletion: the owning process when the instance is
+            // resident; once evicted (replica-local) the target cannot be
+            // resolved, so fail closed to a wildcard grant.
+            Command::DeleteProcessInstanceHistory { instance_key } => {
+                match self.state.instances.get(instance_key) {
+                    Some(i) => pd(P::DeleteProcessInstance, &i.process_id),
+                    None => Req::Single(RequiredAuthorization::any(
+                        R::ProcessDefinition,
+                        P::DeleteProcessInstance,
+                    )),
+                }
+            }
+            // Decision instances are not engine state, so the decision id is
+            // unresolvable here: fail closed to a wildcard grant.
+            Command::DeleteDecisionInstance { .. } => Req::Single(RequiredAuthorization::any(
+                R::DecisionDefinition,
+                P::DeleteDecisionInstance,
+            )),
             Command::Identity { command, .. } => identity_requirement(command),
             // Engine/cluster-generated commands, distributed copies, and
             // Nano-only surfaces with no Camunda permission (documented in

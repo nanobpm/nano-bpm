@@ -599,6 +599,7 @@ impl apis::instances::Instances for ServerImpl {
             // A transient Raft condition (handoff pause / leader election) is
             // retryable — surface it as 503, not a 500 internal fault.
             Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
             Out::Internal(d) => Resp::Status500_InternalError(d),
         })
     }
@@ -630,6 +631,7 @@ impl apis::instances::Instances for ServerImpl {
             Out::Canceled => Resp::Status204_TheInstanceWasCancelled,
             Out::NotFound(d) => Resp::Status404_NotFound(d),
             Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
             Out::Internal(d) => Resp::Status500_InternalError(d),
         })
     }
@@ -662,6 +664,7 @@ impl apis::instances::Instances for ServerImpl {
             Out::Conflict(d) => Resp::Status400_InvalidRequest(d),
             Out::NotFound(d) => Resp::Status404_NotFound(d),
             Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
             Out::Internal(d) => Resp::Status500_InternalError(d),
         })
     }
@@ -694,6 +697,7 @@ impl apis::instances::Instances for ServerImpl {
             Out::Conflict(d) => Resp::Status400_InvalidRequest(d),
             Out::NotFound(d) => Resp::Status404_NotFound(d),
             Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
             Out::Internal(d) => Resp::Status500_InternalError(d),
         })
     }
@@ -737,6 +741,7 @@ impl apis::instances::Instances for ServerImpl {
                 Out::Updated => Resp::Status204_TheVariablesWereMerged,
                 Out::ScopeNotFound(d) => Resp::Status404_NotFound(d),
                 Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+                Out::Forbidden(d) => Resp::Status403_Forbidden(d),
                 Out::Internal(d) => Resp::Status500_InternalError(d),
             },
         )

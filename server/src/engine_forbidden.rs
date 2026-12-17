@@ -16,12 +16,16 @@
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::StatusCode;
-use axum::http::header::CONTENT_TYPE;
+use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use axum::middleware::Next;
 use axum::response::Response;
 use nanobpmn_engine_core::ProblemKind;
 
-/// Problem bodies are small; anything larger is not an engine rejection.
+use crate::error_parity::Prefix;
+
+/// Problem bodies are small; a larger body is never an engine rejection
+/// (authorization problems carry a short, bounded message), so it is passed
+/// through untouched.
 const MAX_PROBLEM_BYTES: usize = 64 * 1024;
 
 /// Wraps `router` with [`guard`]: the single wiring point used by `main` and
@@ -57,11 +61,18 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
         return res;
     }
     let (mut parts, body) = res.into_parts();
-    let bytes = match axum::body::to_bytes(body, MAX_PROBLEM_BYTES).await {
-        Ok(b) => b,
-        // Too large (or failed to read): not an engine problem. The body is
-        // consumed, so answer the original status with an empty body.
-        Err(_) => return Response::from_parts(parts, Body::empty()),
+    // Lossless bounded inspection: a body over the cap is passed through
+    // byte-identical (the read prefix chained with the unread rest), so an
+    // unrelated large error keeps its body and its `Content-Length`.
+    let bytes = match crate::error_parity::read_prefix(body, MAX_PROBLEM_BYTES).await {
+        Ok(Prefix::Complete(b)) => b,
+        Ok(Prefix::Partial(body)) => return Response::from_parts(parts, body),
+        // A failed read leaves nothing to forward: answer the original
+        // status with an empty body and no stale length.
+        Err(_) => {
+            parts.headers.remove(CONTENT_LENGTH);
+            return Response::from_parts(parts, Body::empty());
+        }
     };
     if is_forbidden_problem(&bytes) {
         parts.status = StatusCode::FORBIDDEN;
@@ -122,6 +133,40 @@ mod tests {
         assert_eq!(call("/forbidden").await.status(), StatusCode::FORBIDDEN);
     }
 
+    /// An oversized JSON 500 is forwarded byte-identical, with its length.
+    #[tokio::test]
+    async fn an_oversized_error_body_is_passed_through_losslessly() {
+        let big = format!("{{\"pad\":\"{}\"}}", "x".repeat(MAX_PROBLEM_BYTES * 2));
+        let len = big.len();
+        let app = Router::new().route(
+            "/big",
+            get(move || {
+                let big = big.clone();
+                async move {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [(CONTENT_TYPE, "application/json")],
+                        big,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let res = layer(app)
+            .oneshot(
+                Request::get("/big")
+                    .body(Body::empty())
+                    .expect("request builds"),
+            )
+            .await
+            .expect("infallible");
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(body.len(), len, "the body is not dropped");
+    }
+
     #[tokio::test]
     async fn a_genuine_500_is_untouched() {
         assert_eq!(
@@ -141,5 +186,19 @@ mod tests {
         .problem();
         let body = serde_json::json!({"title": p.title, "status": p.status, "detail": p.detail});
         assert!(is_forbidden_problem(body.to_string().as_bytes()));
+    }
+
+    /// The shared status→outcome mappings keep an authorization denial
+    /// (`403`) distinct instead of collapsing it into `Internal` (500).
+    #[test]
+    fn outcome_mappings_preserve_forbidden() {
+        assert!(matches!(
+            crate::TransitionInstanceOutcome::from(Err((403, "no".to_string()))),
+            crate::TransitionInstanceOutcome::Forbidden(_)
+        ));
+        assert!(matches!(
+            crate::ModifyInstanceOutcome::from_status(403, "no".into()),
+            crate::ModifyInstanceOutcome::Forbidden(_)
+        ));
     }
 }
