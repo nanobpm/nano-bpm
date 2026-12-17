@@ -144,3 +144,13 @@ fn a_call_activity_child_is_not_a_root_instance() {
     let usage = engine.state().usage.totals(0, u64::MAX).overall();
     assert_eq!(usage.process_instances, 1, "only the root is billable");
 }
+
+/// A legacy `UserTaskAssigned` (no `assigned_at`) must re-serialize
+/// byte-identically, or the journal hash chain breaks on recovery (#3357).
+#[cfg(feature = "serde")]
+#[test]
+fn legacy_assignment_reserializes_without_assigned_at() {
+    let legacy = r#"{"UserTaskAssigned":{"user_task_key":1,"instance_key":2,"assignee":"a"}}"#;
+    let ev: crate::Event = serde_json::from_str(legacy).expect("legacy decodes");
+    assert_eq!(serde_json::to_string(&ev).expect("encodes"), legacy);
+}

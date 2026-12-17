@@ -36136,12 +36136,12 @@ impl ServerImpl {
                     res.status
                 ));
             }
-            let part: nanobpmn_engine_core::UsageTotals = res
+            // No payload is not evidence of zero usage: fail closed (500).
+            let body = res
                 .body
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|e| format!("malformed usage metrics from peer {node}: {e}"))?
-                .unwrap_or_default();
+                .ok_or_else(|| format!("usage metrics from peer {node} answered without a body"))?;
+            let part: nanobpmn_engine_core::UsageTotals = serde_json::from_value(body)
+                .map_err(|e| format!("malformed usage metrics from peer {node}: {e}"))?;
             totals.merge(&part);
         }
         Ok(totals)
