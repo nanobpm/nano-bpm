@@ -2434,12 +2434,13 @@ async fn handle_client_frame_body(
             start_time,
             end_time,
             assignee_after,
+            snapshot,
         } => {
             // A gateway serving `getUsageMetrics` (#3278): one page of the
             // usage ledger of this node's own partitions, after its Raft fence
             // (#3357 review), never fanned out again.
             let page = server
-                .local_usage_page(start_time, end_time, assignee_after)
+                .local_usage_page(start_time, end_time, assignee_after, snapshot)
                 .await;
             let frame = match page
                 .and_then(|p| serde_json::to_value(&p).map_err(|e| (500, e.to_string())))

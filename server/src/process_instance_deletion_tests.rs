@@ -656,7 +656,7 @@ async fn usage_metrics_fail_closed_when_the_raft_fence_fails() {
         .await,
         Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(_)
     ));
-    let peer = server.local_usage_page(0, u64::MAX, None).await;
+    let peer = server.local_usage_page(0, u64::MAX, None, None).await;
     assert!(matches!(peer, Err((503, _))), "{peer:?}");
 }
 
@@ -676,5 +676,93 @@ fn usage_metrics_peer_page_decodes_or_fails_closed() {
     assert!(
         usage_metrics_page_from_peer(2, 200, Some(serde_json::json!({"tenants": {}}))).is_err(),
         "a bare totals body (pre-paging shape) is malformed"
+    );
+}
+
+/// #3357 review: a continuation page is served only from the snapshot its
+/// first page took; an unknown or missing snapshot id is refused (409),
+/// never answered from a different snapshot.
+#[tokio::test]
+async fn usage_metrics_continuation_is_bound_to_its_snapshot() {
+    let server = ServerImpl::default();
+    let first = server
+        .local_usage_page(0, u64::MAX, None, None)
+        .await
+        .expect("first page");
+    let id = first.snapshot.expect("first page names its snapshot");
+    let cursor = Some((String::new(), String::new()));
+    let same = server
+        .local_usage_page(0, u64::MAX, cursor.clone(), Some(id))
+        .await
+        .expect("continuation of a held snapshot");
+    assert_eq!(same.snapshot, Some(id));
+    for (window_end, snap) in [
+        (u64::MAX, Some(id.wrapping_add(1))),
+        (u64::MAX, None),
+        (5, Some(id)),
+    ] {
+        let gone = server
+            .local_usage_page(0, window_end, cursor.clone(), snap)
+            .await;
+        assert!(
+            matches!(gone, Err((409, _))),
+            "{snap:?}/{window_end}: {gone:?}"
+        );
+    }
+}
+
+/// #3357 review: the gateway restarts nothing mid-way — a peer that loses
+/// its snapshot yields `SnapshotGone`, a page from another snapshot or with
+/// no snapshot id fails, and a full pass merges every page.
+#[tokio::test]
+async fn usage_metrics_peer_paging_never_mixes_snapshots() {
+    use nano_server_raft::peer::PeerResult;
+    let page = |snapshot: Option<u64>, next: Option<(&str, &str)>, user: &str| PeerResult {
+        status: 200,
+        body: Some(serde_json::json!({
+            "totals": {"tenants": {"t": {"process_instances": 0, "decision_instances": 0, "assignees": [user]}}},
+            "next": next,
+            "snapshot": snapshot,
+        })),
+    };
+    let run = |replies: Vec<PeerResult>| {
+        let replies = std::sync::Mutex::new(replies.into_iter());
+        async move {
+            collect_peer_usage_pages(2, |_, _| {
+                let r = replies.lock().unwrap().next().expect("reply");
+                async move { Ok::<_, String>(r) }
+            })
+            .await
+        }
+    };
+    let ok = run(vec![
+        page(Some(7), Some(("t", "a")), "a"),
+        page(Some(7), None, "b"),
+    ])
+    .await
+    .expect("one snapshot");
+    assert_eq!(ok.tenants["t"].assignees.len(), 2);
+    let gone = run(vec![
+        page(Some(7), Some(("t", "a")), "a"),
+        PeerResult {
+            status: 409,
+            body: Some(serde_json::json!("gone")),
+        },
+    ])
+    .await;
+    assert!(
+        matches!(gone, Err(PeerUsageError::SnapshotGone)),
+        "{gone:?}"
+    );
+    let mixed = run(vec![
+        page(Some(7), Some(("t", "a")), "a"),
+        page(Some(8), None, "b"),
+    ])
+    .await;
+    assert!(matches!(mixed, Err(PeerUsageError::Failed(_))), "{mixed:?}");
+    let unnamed = run(vec![page(None, None, "a")]).await;
+    assert!(
+        matches!(unnamed, Err(PeerUsageError::Failed(_))),
+        "{unnamed:?}"
     );
 }

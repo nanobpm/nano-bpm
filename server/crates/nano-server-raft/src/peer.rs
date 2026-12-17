@@ -1268,18 +1268,21 @@ impl PeerLink {
     /// carries one page (`{"totals": …, "next": …}`): the first page
     /// (`assignee_after: None`) the counts, every page a byte-bounded slice of
     /// the assignees after `assignee_after`, and `next` the cursor of the
-    /// following page (`None` on the last one).
+    /// following page (`None` on the last one). Continuations pass the
+    /// `snapshot` id the first page's reply carried.
     pub async fn query_usage_metrics(
         &self,
         start_time: u64,
         end_time: u64,
         assignee_after: Option<(String, String)>,
+        snapshot: Option<u64>,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::QueryUsageMetrics {
             corr,
             start_time,
             end_time,
             assignee_after,
+            snapshot,
         })
         .await
     }

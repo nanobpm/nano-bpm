@@ -112,14 +112,21 @@ impl UsageLedger {
     /// `at == 0` is an **untimed** record (an assignment journalled without
     /// `assigned_at`): it cannot be placed in a bucket, so it is not counted
     /// and the coverage becomes unknown. The next timed record re-establishes
-    /// coverage after its own bucket (the untimed one may share that bucket).
+    /// coverage after the later of its own bucket and the latest bucket already
+    /// held, so a rolled-back clock never moves coverage backwards.
     pub fn record(&mut self, at: u64, tenant: &str, record: UsageRecord) {
         if at == 0 {
             self.coverage_starts_at = COVERAGE_UNKNOWN;
             return;
         }
         if self.coverage_starts_at == COVERAGE_UNKNOWN {
-            self.coverage_starts_at = Self::bucket_of(at).saturating_add(USAGE_BUCKET_MS);
+            // Never re-establish coverage before a bucket the ledger already
+            // holds (#3357 review): logical time may roll back, and the
+            // untimed record may belong to any interval recorded so far.
+            let latest = self.buckets.keys().next_back().copied().unwrap_or(0);
+            self.coverage_starts_at = Self::bucket_of(at)
+                .max(latest)
+                .saturating_add(USAGE_BUCKET_MS);
         }
         let bucket = self
             .buckets
@@ -389,6 +396,31 @@ pub fn json_str_len(s: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
+    /// #3357 review: an untimed record must not erase the coverage floor; a
+    /// later timed record with a rolled-back clock may not re-establish
+    /// coverage before history the ledger already held (and lost).
+    #[test]
+    fn untimed_record_preserves_the_coverage_floor_across_clock_rollback() {
+        use super::*;
+        let mut ledger = UsageLedger::unknown_coverage();
+        ledger.record(2 * USAGE_BUCKET_MS + 5, "t", UsageRecord::ProcessInstance);
+        let floor = ledger.coverage_starts_at;
+        assert_eq!(floor, 3 * USAGE_BUCKET_MS);
+        ledger.record(0, "t", UsageRecord::Assignee("ann".into()));
+        assert_eq!(ledger.coverage_starts_at, COVERAGE_UNKNOWN);
+        ledger.record(USAGE_BUCKET_MS - 1, "t", UsageRecord::ProcessInstance);
+        assert!(
+            ledger.coverage_starts_at >= floor,
+            "coverage regressed to {} below the floor {floor}",
+            ledger.coverage_starts_at
+        );
+        assert!(
+            ledger
+                .totals(USAGE_BUCKET_MS, 4 * USAGE_BUCKET_MS)
+                .incomplete
+        );
+    }
+
     use super::*;
 
     /// Pages every assignee of `totals` under (`budget`, `hard`), checking

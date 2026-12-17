@@ -633,6 +633,7 @@ mod lease_contract_tests {
                 start_time: 10,
                 end_time: 20,
                 assignee_after: None,
+                snapshot: None,
             }
         ));
         assert_eq!(frame.corr(), 3);
@@ -1629,6 +1630,12 @@ pub enum ClientFrame {
         /// assignees after the cursor, so a reply always fits the transport.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         assignee_after: Option<(String, String)>,
+        /// The paging snapshot a continuation belongs to (#3357 review): the
+        /// `snapshot` id the first page's reply carried. A continuation whose
+        /// snapshot the peer no longer holds is refused (409), never answered
+        /// from a different snapshot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<u64>,
     },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a resource deletion (#1954) to its owner, which

@@ -2823,7 +2823,7 @@ pub struct ServerImpl {
     /// latency under load (#2657).
     resource_deletion_proposal_limit: std::time::Duration,
     /// The latest `QueryUsageMetrics` paging snapshot (#3357 review).
-    usage_page_snapshot: Arc<std::sync::Mutex<Option<UsagePageSnapshot>>>,
+    usage_page_snapshot: Arc<std::sync::Mutex<Vec<UsagePageSnapshot>>>,
     /// Job-statistics aggregation state (#907). Empty until that slice fills it.
     #[allow(dead_code)]
     job_statistics: JobStatisticsState,
@@ -36109,50 +36109,76 @@ impl ServerImpl {
         start: u64,
         end: u64,
     ) -> Result<nanobpmn_engine_core::UsageTotals, (u16, String)> {
+        // One deadline bounds the fence AND the low-priority actor read
+        // (#3357 review): sustained high-priority traffic must not starve
+        // the read into a hang instead of an unavailable answer.
+        let deadline = tokio::time::Instant::now() + USAGE_METRICS_FENCE_TIMEOUT;
         self.owned_partitions_raft_fence(USAGE_METRICS_FENCE_TIMEOUT)
             .await
             .map_err(|(status, detail)| (status, format!("usage metrics: {detail}")))?;
-        Ok(self.engine.usage_totals(start, end).await)
+        tokio::time::timeout_at(deadline, self.engine.usage_totals(start, end))
+            .await
+            .map_err(|_| {
+                (
+                    503,
+                    "usage metrics: the usage-ledger read did not finish in time".to_string(),
+                )
+            })
     }
 
     /// The peer side of `QueryUsageMetrics` (#3278, #3357 review): one
     /// transport-bounded [`UsageMetricsPage`] of this node's fenced totals.
+    /// The first page takes a fenced snapshot and returns its id; every
+    /// continuation names that id and is served from that very snapshot, or
+    /// refused with 409 when it is gone (expired or evicted) — never served
+    /// from a different snapshot, which would mix two sets of totals.
     pub(crate) async fn local_usage_page(
         &self,
         start: u64,
         end: u64,
         assignee_after: Option<(String, String)>,
+        snapshot: Option<u64>,
     ) -> Result<UsageMetricsPage, (u16, String)> {
-        // A continuation page reuses the fenced snapshot its first page
-        // took (#3357 review), so paging P pages aggregates once, not P
-        // times; a miss (expired, evicted by another window) re-reads fenced.
-        let cached = assignee_after.as_ref().and_then(|_| {
-            let slot = self
-                .usage_page_snapshot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            slot.as_ref()
-                .filter(|s| {
-                    s.start == start
-                        && s.end == end
-                        && s.taken.elapsed() < USAGE_METRICS_SNAPSHOT_TTL
-                })
-                .map(|s| Arc::clone(&s.totals))
-        });
-        let totals = match cached {
-            Some(totals) => totals,
-            None => {
-                let totals = Arc::new(self.local_usage_totals(start, end).await?);
-                *self
+        let (id, totals) = match &assignee_after {
+            Some(_) => {
+                let mut slots = self
                     .usage_page_snapshot
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(UsagePageSnapshot {
+                    .unwrap_or_else(|e| e.into_inner());
+                slots.retain(|s| s.taken.elapsed() < USAGE_METRICS_SNAPSHOT_TTL);
+                let hit = snapshot.and_then(|id| {
+                    slots
+                        .iter()
+                        .find(|s| s.id == id && s.start == start && s.end == end)
+                        .map(|s| (id, Arc::clone(&s.totals)))
+                });
+                hit.ok_or_else(|| {
+                    (
+                        409,
+                        "usage metrics: the paging snapshot is gone; restart from the first page"
+                            .to_string(),
+                    )
+                })?
+            }
+            None => {
+                let totals = Arc::new(self.local_usage_totals(start, end).await?);
+                let id = next_usage_snapshot_id();
+                let mut slots = self
+                    .usage_page_snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                slots.retain(|s| s.taken.elapsed() < USAGE_METRICS_SNAPSHOT_TTL);
+                while slots.len() >= USAGE_METRICS_SNAPSHOT_SLOTS {
+                    slots.remove(0);
+                }
+                slots.push(UsagePageSnapshot {
+                    id,
                     start,
                     end,
                     taken: std::time::Instant::now(),
                     totals: Arc::clone(&totals),
                 });
-                totals
+                (id, totals)
             }
         };
         let (totals, next) = totals
@@ -36162,7 +36188,11 @@ impl ServerImpl {
                 USAGE_METRICS_PAGE_HARD_LIMIT_BYTES,
             )
             .map_err(|e| (500, format!("usage metrics: {e}")))?;
-        Ok(UsageMetricsPage { totals, next })
+        Ok(UsageMetricsPage {
+            totals,
+            next,
+            snapshot: Some(id),
+        })
     }
 
     /// The cluster-wide usage totals (#3278): this node's partitions merged
@@ -36189,26 +36219,25 @@ impl ServerImpl {
                 ));
             }
             // Page through the peer's assignees (#3357 review) so no reply
-            // outgrows the transport; the cursor strictly advances, and a
-            // peer that repeats it is an error, never an endless loop.
-            let mut after: Option<(String, String)> = None;
-            loop {
-                let res = link
-                    .query_usage_metrics(start, end, after.clone())
-                    .await
-                    .map_err(|e| format!("usage metrics from peer {node} failed: {e}"))?;
-                let page = usage_metrics_page_from_peer(node, res.status, res.body)?;
-                totals.merge(&page.totals);
-                match page.next {
-                    None => break,
-                    Some(next) if after.as_ref().is_some_and(|a| &next <= a) => {
-                        return Err(format!(
-                            "usage metrics from peer {node} did not advance its page cursor"
-                        ));
-                    }
-                    Some(next) => after = Some(next),
+            // outgrows the transport. Every page comes from the snapshot the
+            // first page took; when the peer lost it (409) the peer's whole
+            // collection restarts (bounded), so pages of two snapshots never
+            // mix.
+            let mut attempt = 0;
+            let peer_totals = loop {
+                attempt += 1;
+                match collect_peer_usage_pages(node, |after, snapshot| {
+                    let link = &link;
+                    async move { link.query_usage_metrics(start, end, after, snapshot).await }
+                })
+                .await
+                {
+                    Ok(peer_totals) => break peer_totals,
+                    Err(PeerUsageError::SnapshotGone) if attempt < USAGE_METRICS_PEER_ATTEMPTS => {}
+                    Err(e) => return Err(e.describe(node)),
                 }
-            }
+            };
+            totals.merge(&peer_totals);
         }
         Ok(totals)
     }
@@ -45707,6 +45736,7 @@ const USAGE_METRICS_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::fro
 /// that window's continuation pages (#3357 review).
 #[derive(Debug)]
 pub(crate) struct UsagePageSnapshot {
+    id: u64,
     start: u64,
     end: u64,
     taken: std::time::Instant,
@@ -45721,6 +45751,103 @@ pub(crate) struct UsageMetricsPage {
     totals: nanobpmn_engine_core::UsageTotals,
     #[serde(default)]
     next: Option<(String, String)>,
+    /// The id of the snapshot this page came from; continuations name it.
+    #[serde(default)]
+    snapshot: Option<u64>,
+}
+
+/// How many paging snapshots a node holds at once (#3357 review), so
+/// concurrent collections do not evict each other's.
+const USAGE_METRICS_SNAPSHOT_SLOTS: usize = 8;
+
+/// How often a gateway restarts one peer's paging after the peer lost its
+/// snapshot (409) before failing the request.
+const USAGE_METRICS_PEER_ATTEMPTS: u32 = 3;
+
+/// A fresh paging-snapshot id: seeded from the wall clock so ids do not
+/// repeat across a restart, which empties the snapshot cache anyway.
+fn next_usage_snapshot_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+    NEXT.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        AtomicU64::new(nanos)
+    })
+    .fetch_add(1, Ordering::Relaxed)
+}
+
+/// Why collecting one peer's usage pages failed.
+#[derive(Debug)]
+enum PeerUsageError {
+    /// The peer no longer holds the paging snapshot (409): restartable.
+    SnapshotGone,
+    /// Anything else: fails the request.
+    Failed(String),
+}
+
+impl PeerUsageError {
+    fn describe(self, node: u32) -> String {
+        match self {
+            Self::SnapshotGone => {
+                format!("usage metrics from peer {node}: its paging snapshot kept expiring")
+            }
+            Self::Failed(detail) => detail,
+        }
+    }
+}
+
+/// Collects every page of one peer's usage totals (#3357 review) through
+/// `fetch(after, snapshot)`, binding each continuation to the snapshot id
+/// the first page returned. The cursor must strictly advance and every page
+/// must name the first page's snapshot; a 409 is [`PeerUsageError::SnapshotGone`].
+async fn collect_peer_usage_pages<F, Fut, E>(
+    node: u32,
+    mut fetch: F,
+) -> Result<nanobpmn_engine_core::UsageTotals, PeerUsageError>
+where
+    F: FnMut(Option<(String, String)>, Option<u64>) -> Fut,
+    Fut: std::future::Future<Output = Result<nano_server_raft::peer::PeerResult, E>>,
+    E: std::fmt::Display,
+{
+    let mut totals = nanobpmn_engine_core::UsageTotals::default();
+    let mut after: Option<(String, String)> = None;
+    let mut snapshot: Option<u64> = None;
+    loop {
+        let res = fetch(after.clone(), snapshot).await.map_err(|e| {
+            PeerUsageError::Failed(format!("usage metrics from peer {node} failed: {e}"))
+        })?;
+        if res.status == 409 && after.is_some() {
+            return Err(PeerUsageError::SnapshotGone);
+        }
+        let page = usage_metrics_page_from_peer(node, res.status, res.body)
+            .map_err(PeerUsageError::Failed)?;
+        match (snapshot, page.snapshot) {
+            (_, None) => {
+                return Err(PeerUsageError::Failed(format!(
+                    "usage metrics from peer {node} answered without a snapshot id"
+                )));
+            }
+            (Some(want), Some(got)) if want != got => {
+                return Err(PeerUsageError::Failed(format!(
+                    "usage metrics from peer {node} answered from a different snapshot"
+                )));
+            }
+            (_, Some(got)) => snapshot = Some(got),
+        }
+        totals.merge(&page.totals);
+        match page.next {
+            None => return Ok(totals),
+            Some(next) if after.as_ref().is_some_and(|a| &next <= a) => {
+                return Err(PeerUsageError::Failed(format!(
+                    "usage metrics from peer {node} did not advance its page cursor"
+                )));
+            }
+            Some(next) => after = Some(next),
+        }
+    }
 }
 
 /// Decodes a peer's `QueryUsageMetrics` reply: anything but a 200 with a
