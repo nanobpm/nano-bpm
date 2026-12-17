@@ -752,6 +752,11 @@ function playwrightModuleHandle(ts, sf) {
       // `createRequire`-made call, or `module.require`) can reach the registry
       // through a computed specifier: fail closed instead of tracking it.
       found = true;
+    } else if ((ts.isImportSpecifier(n) || ts.isExportSpecifier(n)) && [n.propertyName, n.name].some((x) => x && ts.isStringLiteralLike(x) && LOADER_NAMES.has(x.text))) {
+      // A string-named binding (`import { "createRequire" as mk } from
+      // "node:module"`) names a loader without an identifier: the local alias
+      // `mk` is the same handle, so fail closed (#3413).
+      found = true;
     } else if (ts.isElementAccessExpression(n) && loaderKey(ts, n.argumentExpression)) {
       // A string-keyed loader access (`module["require"](…)`) is the same
       // handle, and so is any computed key we cannot read statically
