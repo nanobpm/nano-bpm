@@ -7805,7 +7805,7 @@ impl ReadStore {
 /// Above this many `$in` values a pushdown predicate is skipped (left to the
 /// in-memory matcher) so the statement stays well inside SQLite's bound-
 /// parameter limit. Skipping only widens the candidate set, never narrows it.
-const PUSHDOWN_MAX_IN: usize = 500;
+pub const PUSHDOWN_MAX_IN: usize = 500;
 
 /// Indexed equality / `$in` predicates pushed down into a variables search
 /// (#1886). Each field is `None` when unconstrained, or the set of values the

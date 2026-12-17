@@ -34120,15 +34120,25 @@ impl ServerImpl {
         if incidents.is_empty() {
             return Vec::new();
         }
-        let keys: std::collections::BTreeSet<u64> = incidents.iter().map(|(_, k)| *k).collect();
-        let instances = self
-            .store
-            .process_instances_matching(&nanobpmn_read_model::RowPushdown {
-                keys: Some(keys.into_iter().collect()),
-                instance_keys: None,
-                definition_keys: None,
-                states: None,
-            });
+        let keys: Vec<u64> = incidents
+            .iter()
+            .map(|(_, k)| *k)
+            .collect::<std::collections::BTreeSet<u64>>()
+            .into_iter()
+            .collect();
+        // Chunk at the canonical pushdown limit: a larger key list would drop
+        // the `IN` predicate and scan every instance row on every shard.
+        let mut instances = Vec::new();
+        for chunk in pushdown_key_chunks(&keys) {
+            instances.extend(self.store.process_instances_matching(
+                &nanobpmn_read_model::RowPushdown {
+                    keys: Some(chunk.to_vec()),
+                    instance_keys: None,
+                    definition_keys: None,
+                    states: None,
+                },
+            ));
+        }
         join_active_incident_errors(incidents, instances)
     }
 
@@ -44368,6 +44378,12 @@ fn group_incident_errors_by_hash(errors: Vec<(String, u64)>) -> Vec<(i32, String
 /// process instances (#3286), keeping only incidents whose instance is
 /// `Active`. The instances are fetched in one batch by the caller; this is the
 /// in-memory join, so no per-incident query is issued.
+/// Split `keys` into slices no longer than the read model's keyed-pushdown
+/// limit, so every batched read keeps its exact `IN` predicate (#3286).
+fn pushdown_key_chunks(keys: &[u64]) -> std::slice::Chunks<'_, u64> {
+    keys.chunks(nanobpmn_read_model::PUSHDOWN_MAX_IN)
+}
+
 fn join_active_incident_errors(
     incidents: Vec<(String, u64)>,
     instances: Vec<readstore::ProcessInstanceRow>,
@@ -44391,6 +44407,18 @@ fn join_active_incident_errors(
 #[cfg(test)]
 mod incident_error_hash_grouping_tests {
     use super::*;
+
+    #[test]
+    fn pushdown_key_chunks_respect_the_in_limit_at_the_boundary() {
+        let max = nanobpmn_read_model::PUSHDOWN_MAX_IN;
+        for n in [0, 1, max, max + 1, 2 * max + 1] {
+            let keys: Vec<u64> = (0..n as u64).collect();
+            let chunks: Vec<&[u64]> = pushdown_key_chunks(&keys).collect();
+            assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= max));
+            assert_eq!(chunks.concat(), keys);
+            assert_eq!(chunks.len(), n.div_ceil(max));
+        }
+    }
 
     fn instance(key: u64, state: ProcessInstanceState) -> readstore::ProcessInstanceRow {
         readstore::ProcessInstanceRow {
