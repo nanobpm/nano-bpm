@@ -41285,9 +41285,6 @@ async fn main() {
             } else {
                 tracing::info!("console enabled: web UI at /console, API under /console/api");
             }
-            // One caching policy for every console response (issue #3423),
-            // installed once all `/console/*` routes are mounted.
-            console = nano_server_console::cache_policy::apply_cache_policy(console);
             // Local-operator boundary (issue #2299): one layer over the whole
             // `/console/api/**` surface (except the webhook ingress, which has
             // its own secret), so every current and future route is covered.
@@ -41351,6 +41348,12 @@ async fn main() {
             app = nano_server_net::security::console_login::apply_login_redirect(app, login);
         }
     }
+
+    // One caching policy for every console response (issue #3423). Outside the
+    // console access guards, the security gate and the login redirect, so a
+    // rejected or redirected `/console/**` response is covered too (the layer
+    // is path-scoped: non-console responses are left untouched).
+    app = nano_server_console::cache_policy::apply_cache_policy(app);
 
     // CORS (issue #2299): OFF by default — browsers apply the same-origin
     // policy, so a page on another origin cannot drive this gateway from a

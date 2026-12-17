@@ -435,8 +435,6 @@ pub async fn run(
         ));
     }
     // Same local-operator boundary as the gateway console (issue #2299).
-    // One caching policy for every console response (issue #3423).
-    let app = crate::cache_policy::apply_cache_policy(app);
     let app = crate::local_operator::apply_console_access_policy(app);
 
     let port: u16 = std::env::var("PORT")
@@ -461,6 +459,9 @@ pub async fn run(
     if let Some(login) = login {
         app = nano_server_net::security::console_login::apply_login_redirect(app, login);
     }
+    // One caching policy for every console response (issue #3423), outermost so
+    // responses rejected by the access policy, gate or login redirect carry it.
+    let app = crate::cache_policy::apply_cache_policy(app);
     let addr = std::net::SocketAddr::new(listen_ip, port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await

@@ -255,6 +255,58 @@ mod tests {
         );
     }
 
+    /// A `/console/api/**` request the local-operator guard rejects (no
+    /// loopback peer: it fails closed) still carries `no-store`, because the
+    /// policy wraps the access guard rather than sitting inside it.
+    #[tokio::test]
+    async fn rejected_console_api_request_is_no_store() {
+        let inner = crate::local_operator::with_console_access_policy(
+            crate::standalone::router(Arc::new(crate::standalone::RemoteCluster::new(Vec::new()))),
+            false,
+        );
+        let app = apply_cache_policy(inner);
+        let (status, cc) = cache_control(app, "/console/api/extensions").await;
+        assert!(
+            status.is_client_error(),
+            "guard should reject a peerless request, got {status}"
+        );
+        assert_eq!(cc.as_deref(), Some(NO_STORE));
+    }
+
+    /// Ordering guard: in each entry point the policy is installed after
+    /// (i.e. outside) every layer that can answer early — the console access
+    /// policy, the security gate and the login redirect — so rejected and
+    /// redirected console responses carry the policy too.
+    #[test]
+    fn cache_policy_wraps_every_early_return_layer() {
+        for (name, src) in [
+            ("main.rs", include_str!("../../../src/main.rs")),
+            ("standalone.rs", include_str!("standalone.rs")),
+        ] {
+            let code: String = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let Some(policy) = code.rfind("cache_policy::apply_cache_policy(") else {
+                panic!("{name} serves the console without apply_cache_policy");
+            };
+            for guard in [
+                "apply_console_access_policy(",
+                "gate::apply_gate(",
+                "console_login::apply_login_redirect(",
+            ] {
+                let Some(at) = code.rfind(guard) else {
+                    panic!("{name}: expected {guard} in the entry point");
+                };
+                assert!(
+                    at < policy,
+                    "{name}: apply_cache_policy must be installed outside {guard}"
+                );
+            }
+        }
+    }
+
     /// Wiring guard: every console entry point installs the policy.
     #[test]
     fn every_console_entry_point_installs_the_cache_policy() {
