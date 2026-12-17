@@ -225,3 +225,78 @@ fn a_pre_ledger_snapshot_restores_incomplete() {
     let restored: crate::state::State = serde_json::from_value(state).expect("state decodes");
     assert!(restored.usage.totals(0, u64::MAX - 1).incomplete);
 }
+
+/// #3357 review: a task created with a model-provided assignee counts as TU
+/// from `UserTaskCreated` alone (no assignment command), and the count
+/// survives history deletion and is rebuilt identically by replay.
+#[test]
+fn an_initially_assigned_task_counts_without_an_assignment_command() {
+    use crate::model::UserTaskProps;
+    let def = ProcessBuilder::new("preassigned")
+        .start_event("start")
+        .user_task_with(
+            "review",
+            UserTaskProps {
+                assignee: Some("carol".to_string()),
+                candidate_groups: None,
+                candidate_users: None,
+                due_date: None,
+                follow_up_date: None,
+                priority: None,
+                form_id: None,
+                form_binding_type: crate::model::BindingType::Latest,
+                form_version_tag: None,
+                external_form_reference: None,
+            },
+        )
+        .end_event("end")
+        .connect("start", "review")
+        .connect("review", "end")
+        .build()
+        .unwrap();
+    let t0 = 4 * USAGE_BUCKET_MS + 3;
+    let mut engine = Engine::new();
+    engine.now = t0;
+    let mut journal = engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let created = engine
+        .apply_command(Command::create_instance("preassigned"))
+        .unwrap();
+    assert!(created.iter().any(|e| matches!(
+        e,
+        Event::UserTaskCreated { assignee: Some(a), .. } if a == "carol"
+    )));
+    assert!(!created
+        .iter()
+        .any(|e| matches!(e, Event::UserTaskAssigned { .. })));
+    let instance = created
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+            _ => None,
+        })
+        .unwrap();
+    journal.extend(created);
+    journal.extend(
+        engine
+            .apply_command(Command::cancel_instance(instance))
+            .unwrap(),
+    );
+    journal.extend(
+        engine
+            .apply_command(Command::DeleteProcessInstanceHistory {
+                instance_key: instance,
+            })
+            .unwrap(),
+    );
+    assert!(engine.instance(instance).is_none(), "history is gone");
+
+    let ledger = &engine.state().usage;
+    let window = ledger.totals(UsageLedger::bucket_of(t0), t0);
+    assert!(window.overall().assignees.contains("carol"));
+    let replayed = Engine::replay_partition(0, journal);
+    assert_eq!(
+        &replayed.state().usage,
+        ledger,
+        "replay rebuilds the ledger"
+    );
+}
