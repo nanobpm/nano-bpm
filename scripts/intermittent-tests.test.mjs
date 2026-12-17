@@ -26,6 +26,7 @@ import {
   failureExcerpt,
   nextestBlockMask,
   namesPath,
+  namesDir,
   referencedPaths,
   testSourcePath,
   inferredIdentity,
@@ -2157,4 +2158,29 @@ test("e2eSuiteCrate: the console declares its TLS suite's crate in its real mani
   const files = ["console/package.json"];
   assert.equal(e2eSuiteCrate("console/e2e-tls/console-login.spec.ts", files, read), "nanobpm-gateway-rest-server");
   assert.equal(e2eSuiteCrate("console/e2e/call-activity-nav.spec.ts", files, read), undefined);
+});
+
+test("classify: a whole-tree guard that names the changed file's directory is the change's own red (#3425)", () => {
+  // https://github.com/nanobpm/nano-bpm/actions/runs/49990513610: the change added a stray
+  // server/crates/nano-server-raft/Cargo.lock; the dependabot guard names its directory, not the file.
+  const t = { name: "every lockfile, pom and workflow/action directory is in dependabot.yml", framework: "node", file: "scripts/dependabot-coverage.test.mjs" };
+  const excerpt = "  AssertionError [ERR_ASSERTION]: add these to .github/dependabot.yml: cargo /server/crates/nano-server-raft\n";
+  const changed = ["server/crates/nano-server-raft/Cargo.lock", "server/Cargo.toml"];
+  assert.equal(classify(t, changed, { excerpt }).intermittent, false);
+  // An unrelated change in a sibling or parent directory is still no tie.
+  assert.equal(classify(t, ["server/crates/nano-server-raft-x/src/a.rs"], { excerpt }).intermittent, true);
+  assert.equal(classify(t, ["server/Cargo.toml"], { excerpt }).intermittent, true);
+});
+
+test("namesDir: the changed file's directory, as a whole path, never the repo root", () => {
+  assert.equal(namesDir("cargo /server/crates/x\n", "server/crates/x/Cargo.lock"), true);
+  assert.equal(namesDir("cargo server/crates/x: y", "server/crates/x/Cargo.lock"), true);
+  assert.equal(namesDir("cargo /server/crates/xy", "server/crates/x/Cargo.lock"), false);
+  assert.equal(namesDir("cargo /server/crates/x/src", "server/crates/x/Cargo.lock"), false);
+  assert.equal(namesDir("npm /", "package-lock.json"), false);
+  // A single-component directory is an ordinary word: only a path form ties it.
+  assert.equal(namesDir("Error: server closed the connection", "server/README.md"), false);
+  assert.equal(namesDir("see server: down", "server/README.md"), false);
+  assert.equal(namesDir("cargo /server\n", "server/Cargo.lock"), true);
+  assert.equal(namesDir("at /home/runner/work/a/b/server: x", "server/Cargo.lock"), true);
 });
