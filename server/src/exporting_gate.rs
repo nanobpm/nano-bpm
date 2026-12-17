@@ -68,6 +68,7 @@ impl ExportingGate {
     }
 
     /// Whether a hard pause is holding batches.
+    #[cfg(test)]
     pub(crate) fn is_paused(&self) -> bool {
         self.paused
     }
@@ -79,7 +80,10 @@ impl ExportingGate {
         while let Err(e) = sink.record_exporting_phase(phase) {
             attempt += 1;
             if attempt == 1 || attempt.is_multiple_of(64) {
-                tracing::warn!(attempt, "recording exporting phase {phase:?} failed ({e}); retrying");
+                tracing::warn!(
+                    attempt,
+                    "recording exporting phase {phase:?} failed ({e}); retrying"
+                );
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -129,8 +133,7 @@ impl ExportingGate {
                 self.ready
                     .push_back(GateItem::Boot(std::mem::take(&mut self.held_boot)));
             }
-            self.ready
-                .extend(self.held.drain(..).map(GateItem::Batch));
+            self.ready.extend(self.held.drain(..).map(GateItem::Batch));
         }
         self.paused = paused;
     }
@@ -206,7 +209,10 @@ mod tests {
             })
         }
         fn record_exporting_phase(&self, phase: ExportingPhase) -> anyhow::Result<()> {
-            self.phases.lock().unwrap_or_else(|e| e.into_inner()).push(phase);
+            self.phases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(phase);
             Ok(())
         }
     }
