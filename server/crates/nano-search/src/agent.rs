@@ -1,6 +1,8 @@
 //! `searchAgentInstances` / `searchAgentInstanceHistory`: the single
 //! spec-derived implementation both the gateway and `engine-wasm` call.
 
+use std::collections::HashMap;
+
 use agent_model::Key;
 use nanobpmn_engine_core as agent_model;
 use nanobpmn_read_model as readstore;
@@ -19,37 +21,70 @@ use crate::{
 /// filter's indexed [`readstore::AgentInstancePushdown`] (a superset of the
 /// result; every filter/sort column is real), the full spec matcher, sort and
 /// page run over those, and `load` re-reads only the returned page's full rows.
+///
+/// The phases are separate reads, so the exporter can change or delete a row
+/// between them. The search is therefore optimistic: it accepts the page only
+/// when every loaded row still has exactly the summary it was matched, sorted
+/// and paged on ([`readstore::AgentInstanceRow::search_summary`]), which makes
+/// the response identical to one read from the phase-one snapshot. Otherwise
+/// it re-runs both phases, up to [`AGENT_SEARCH_ATTEMPTS`] times; if the rows
+/// keep changing, the last attempt drops every row that changed rather than
+/// serve one that may no longer match the filter.
 pub fn search_agent_instances<E>(
     body: Option<&models::AgentInstanceSearchQuery>,
-    fetch: impl FnOnce(&readstore::AgentInstancePushdown) -> Result<Vec<readstore::AgentInstanceRow>, E>,
-    load: impl FnOnce(&[Key]) -> Result<Vec<readstore::AgentInstanceRow>, E>,
+    mut fetch: impl FnMut(
+        &readstore::AgentInstancePushdown,
+    ) -> Result<Vec<readstore::AgentInstanceRow>, E>,
+    mut load: impl FnMut(&[Key]) -> Result<Vec<readstore::AgentInstanceRow>, E>,
 ) -> Result<models::AgentInstanceSearchQueryResult, SearchError<E>> {
     let filter = body.and_then(|q| q.filter.as_ref());
     let pushdown = filter
         .map(crate::pushdown::agent_instance_pushdown)
         .unwrap_or_default();
-    let summaries = fetch(&pushdown).map_err(SearchError::Store)?;
-    let (response, page_keys) = agent_instance_page(body, &summaries);
-    let full: std::collections::HashMap<Key, readstore::AgentInstanceRow> = if page_keys.is_empty()
-    {
-        std::collections::HashMap::new()
-    } else {
-        load(&page_keys)
-            .map_err(SearchError::Store)?
-            .into_iter()
+    let mut attempt = 1;
+    loop {
+        let summaries = fetch(&pushdown).map_err(SearchError::Store)?;
+        let (response, page_keys) = agent_instance_page(body, &summaries);
+        let mut full: HashMap<Key, readstore::AgentInstanceRow> = if page_keys.is_empty() {
+            HashMap::new()
+        } else {
+            load(&page_keys)
+                .map_err(SearchError::Store)?
+                .into_iter()
+                .map(|row| (row.agent_instance_key, row))
+                .collect()
+        };
+        let matched: HashMap<Key, &readstore::AgentInstanceRow> = summaries
+            .iter()
+            .filter(|row| page_keys.contains(&row.agent_instance_key))
             .map(|row| (row.agent_instance_key, row))
-            .collect()
-    };
-    // A row deleted between the two phases is dropped from the page rather
-    // than served from its payload-less summary.
-    let items: Vec<models::AgentInstanceResult> = page_keys
-        .iter()
-        .filter_map(|key| full.get(key))
-        .map(agent_instance_result)
-        .collect::<Result<_, _>>()
-        .map_err(SearchError::Projection)?;
-    Ok(models::AgentInstanceSearchQueryResult::new(response, items))
+            .collect();
+        let unchanged = |key: &Key, row: &readstore::AgentInstanceRow| {
+            matched
+                .get(key)
+                .is_some_and(|summary| row.search_summary() == **summary)
+        };
+        let consistent = page_keys
+            .iter()
+            .all(|key| full.get(key).is_some_and(|row| unchanged(key, row)));
+        if !consistent && attempt < AGENT_SEARCH_ATTEMPTS {
+            attempt += 1;
+            continue;
+        }
+        full.retain(|key, row| unchanged(key, row));
+        let items: Vec<models::AgentInstanceResult> = page_keys
+            .iter()
+            .filter_map(|key| full.get(key))
+            .map(agent_instance_result)
+            .collect::<Result<_, _>>()
+            .map_err(SearchError::Projection)?;
+        return Ok(models::AgentInstanceSearchQueryResult::new(response, items));
+    }
 }
+
+/// How many times [`search_agent_instances`] runs its two phases before it
+/// gives up on a consistent page and drops the rows that changed.
+pub const AGENT_SEARCH_ATTEMPTS: usize = 4;
 
 /// The single filter → sort → page pipeline of an agent-instance search over
 /// candidate rows: the page envelope and the returned rows' keys, in order.
@@ -750,5 +785,135 @@ mod search_pushdown_tests {
         }
         assert_eq!(pushed(&store, None), reference(&store, None));
         assert!(compared > 100);
+    }
+
+    fn idle_query() -> models::AgentInstanceSearchQuery {
+        serde_json::from_value(
+            serde_json::json!({"filter": {"status": "IDLE"}, "page": {"limit": 5}}),
+        )
+        .unwrap()
+    }
+
+    /// Runs the search with `between` applied to the store between phase one
+    /// and phase two of the FIRST attempt only.
+    fn raced(
+        store: &readstore::ReadStore,
+        body: &models::AgentInstanceSearchQuery,
+        between: impl Fn(&readstore::ReadStore, &[Key]),
+    ) -> (models::AgentInstanceSearchQueryResult, usize) {
+        let fetches = std::cell::Cell::new(0);
+        let result = search_agent_instances(
+            Some(body),
+            |p| {
+                fetches.set(fetches.get() + 1);
+                store.try_agent_instance_summaries(p)
+            },
+            |k| {
+                if fetches.get() == 1 {
+                    between(store, k);
+                }
+                store.try_agent_instances_by_keys(k)
+            },
+        )
+        .unwrap();
+        (result, fetches.get())
+    }
+
+    fn reexport(store: &readstore::ReadStore, ai: AgentInstance) {
+        let event = Event::AgentInstanceCreated {
+            instance_key: ai.process_instance_key,
+            agent_instance: ai,
+        };
+        store.export(&[&event]).unwrap();
+    }
+
+    /// #3398 race: a returned row changes status between the phases. The
+    /// search must not serve a THINKING row for an IDLE filter (nor its stale
+    /// order/cursor); it re-runs and answers from a consistent read.
+    #[test]
+    fn a_row_updated_between_phases_is_not_served_stale() {
+        let store = store();
+        let body = idle_query();
+        let (result, fetches) = raced(&store, &body, |s, keys| {
+            let mut ai = agent(keys[0]);
+            ai.status = AgentInstanceStatus::Thinking;
+            reexport(s, ai);
+        });
+        assert_eq!(fetches, 2, "an inconsistent page must re-run the search");
+        assert_eq!(result, reference(&store, Some(&body)));
+        let items = serde_json::to_value(&result.items).unwrap();
+        assert!(
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["status"] == "IDLE"),
+            "{items}"
+        );
+    }
+
+    /// #3398 race: a returned row is deleted between the phases (phase two
+    /// cannot find it). The page and its cursors must come from a read in
+    /// which every returned row exists, so the search re-runs.
+    #[test]
+    fn a_row_deleted_between_phases_does_not_leave_a_dangling_cursor() {
+        let store = store();
+        let body = idle_query();
+        let fetches = std::cell::Cell::new(0);
+        let result = search_agent_instances(
+            Some(&body),
+            |p| {
+                fetches.set(fetches.get() + 1);
+                store.try_agent_instance_summaries(p)
+            },
+            |k| {
+                let mut rows = store.try_agent_instances_by_keys(k)?;
+                if fetches.get() == 1 {
+                    rows.retain(|r| r.agent_instance_key != k[0]);
+                }
+                Ok(rows)
+            },
+        )
+        .unwrap();
+        assert_eq!(fetches.get(), 2);
+        assert_eq!(result, reference(&store, Some(&body)));
+        assert_eq!(result.items.len(), 5);
+    }
+
+    /// A row that changes on EVERY attempt is dropped, never served stale.
+    #[test]
+    fn a_row_that_keeps_changing_is_dropped_after_the_last_attempt() {
+        let store = store();
+        let body = idle_query();
+        let target: std::cell::Cell<Option<Key>> = std::cell::Cell::new(None);
+        let fetches = std::cell::Cell::new(0);
+        let result = search_agent_instances(
+            Some(&body),
+            |p| {
+                fetches.set(fetches.get() + 1);
+                store.try_agent_instance_summaries(p)
+            },
+            |k| {
+                let key = target.get().unwrap_or(k[0]);
+                target.set(Some(key));
+                let mut ai = agent(key);
+                ai.last_updated_at += fetches.get() as u64 * 1_000;
+                reexport(&store, ai);
+                store.try_agent_instances_by_keys(k)
+            },
+        )
+        .unwrap();
+        assert_eq!(fetches.get(), AGENT_SEARCH_ATTEMPTS);
+        let key = target.get().unwrap();
+        assert_eq!(result.items.len(), 4);
+        let items = serde_json::to_value(&result.items).unwrap();
+        assert!(
+            items
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["agentInstanceKey"].as_str() != Some(key.to_string().as_str())),
+            "{items}"
+        );
     }
 }

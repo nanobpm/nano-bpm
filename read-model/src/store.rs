@@ -183,7 +183,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 3102251243885059462;
+const SCHEMA_FINGERPRINT: i64 = -8393879043866647750;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -741,7 +741,20 @@ CREATE INDEX idx_agent_instances_search ON agent_instances(status, agent_definit
     process_instance_key, element_instance_key, element_id, creation_date_ms,
     last_updated_date_ms, completion_date_ms, process_definition_version,
     process_definition_version_tag, element_instance_keys_json);
-CREATE INDEX idx_agent_instances_root_process_instance ON agent_instances(root_process_instance_key);
+-- Covering lookups for the process-instance filters (#3398): same column set
+-- as `idx_agent_instances_search`, led by the filtered key, so a
+-- (root) process-instance search never reads a table row either.
+-- `agent_search_indexes_cover_the_summary_columns` pins the column sets.
+CREATE INDEX idx_agent_instances_pi_search ON agent_instances(process_instance_key, status,
+    agent_definition_key, process_definition_key, process_definition_id, tenant_id,
+    root_process_instance_key, element_instance_key, element_id, creation_date_ms,
+    last_updated_date_ms, completion_date_ms, process_definition_version,
+    process_definition_version_tag, element_instance_keys_json);
+CREATE INDEX idx_agent_instances_root_search ON agent_instances(root_process_instance_key,
+    status, agent_definition_key, process_definition_key, process_definition_id, tenant_id,
+    process_instance_key, element_instance_key, element_id, creation_date_ms,
+    last_updated_date_ms, completion_date_ms, process_definition_version,
+    process_definition_version_tag, element_instance_keys_json);
 CREATE TABLE agent_history (
     agent_history_key          INTEGER PRIMARY KEY,
     agent_instance_key         INTEGER NOT NULL,
@@ -4932,6 +4945,12 @@ pub struct ReadStore {
     /// model. See [`ReadStore::archive_terminal_instances`] /
     /// [`ReadStore::replay_terminal_archive`].
     archive_path: Option<PathBuf>,
+    /// Lazily opened read-only connection a file-backed shard's agent-instance
+    /// search reads through (#3398), so a large candidate scan never holds
+    /// `conn` and unrelated request handlers never queue behind it (WAL lets
+    /// it read concurrently with the exporter). `None` until first use; an
+    /// in-memory store has no path and reads through `conn`.
+    search_conn: Mutex<Option<Connection>>,
 }
 
 /// Result of projecting a batch of events into the read model.
@@ -4995,6 +5014,7 @@ impl ReadStore {
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             path: path.map(|p| p.to_path_buf()),
             archive_path,
+            search_conn: Mutex::new(None),
         };
         store.ensure_schema()?;
         // A persistent store whose schema already matched is opened without any
@@ -14877,6 +14897,36 @@ pub struct AgentInstanceRow {
     pub job_lease: String,
 }
 
+impl AgentInstanceRow {
+    /// This row as an agent-instance search SUMMARY row (#3398): the full row
+    /// with the payload columns [`AGENT_INSTANCE_SUMMARY_COLS`] leaves as
+    /// placeholders blanked. Two rows with equal summaries agree on every
+    /// column a search filters or sorts on. Pinned against the SQL by
+    /// `summary_row_is_the_full_row_minus_payload`.
+    pub fn search_summary(&self) -> AgentInstanceRow {
+        AgentInstanceRow {
+            agent_type: String::new(),
+            model: None,
+            provider: None,
+            system_prompt: None,
+            max_tokens: -1,
+            max_model_calls: -1,
+            max_tool_calls: -1,
+            input_tokens: 0,
+            output_tokens: 0,
+            reasoning_token_count: 0,
+            cache_creation_token_count: 0,
+            cache_read_token_count: 0,
+            model_calls: 0,
+            tool_calls: 0,
+            job_key: 0,
+            tools_json: "[]".to_string(),
+            job_lease: String::new(),
+            ..self.clone()
+        }
+    }
+}
+
 /// A projected AgentHistory turn row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentHistoryRow {
@@ -15097,10 +15147,11 @@ impl ReadStore {
             return Ok(Vec::new());
         }
         let (sql, args) = pushdown.select_sql();
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(args), map_agent_instance)?;
-        rows.collect()
+        self.with_search_conn(|conn| {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(args), map_agent_instance)?;
+            rows.collect()
+        })
     }
 
     /// The full rows of the given agent instances (the returned page of a
@@ -15109,24 +15160,54 @@ impl ReadStore {
         &self,
         keys: &[Key],
     ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
-        let mut out = Vec::with_capacity(keys.len());
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        for chunk in keys.chunks(PUSHDOWN_MAX_IN) {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {AGENT_INSTANCE_COLS} FROM agent_instances \
-                 WHERE agent_instance_key IN ({}) ORDER BY agent_instance_key",
-                vec!["?"; chunk.len()].join(",")
-            ))?;
-            let rows = stmt.query_map(
-                rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
-                map_agent_instance,
-            )?;
-            for row in rows {
-                out.push(row?);
+        let mut out = self.with_search_conn(|conn| {
+            let mut out = Vec::with_capacity(keys.len());
+            for chunk in keys.chunks(PUSHDOWN_MAX_IN) {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {AGENT_INSTANCE_COLS} FROM agent_instances \
+                     WHERE agent_instance_key IN ({}) ORDER BY agent_instance_key",
+                    vec!["?"; chunk.len()].join(",")
+                ))?;
+                let rows = stmt.query_map(
+                    rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
+                    map_agent_instance,
+                )?;
+                for row in rows {
+                    out.push(row?);
+                }
             }
-        }
+            Ok(out)
+        })?;
         out.sort_by_key(|r| r.agent_instance_key);
         Ok(out)
+    }
+
+    /// Runs an agent-instance search read (#3398) on the shard's dedicated
+    /// read-only search connection, opening it on first use, so the read never
+    /// holds the shared `conn` other request handlers and the exporter use. An
+    /// in-memory store (no path, nothing to share) reads through `conn`.
+    fn with_search_conn<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let Some(path) = self.path.as_ref() else {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            return read(&conn);
+        };
+        let mut slot = self.search_conn.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            let conn = Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            *slot = Some(conn);
+        }
+        match slot.as_ref() {
+            Some(conn) => read(conn),
+            None => Err(rusqlite::Error::InvalidQuery),
+        }
     }
 
     /// A single AgentInstance by its dedicated key.
@@ -20921,8 +21002,11 @@ mod definition_xml_tests {
         assert!(second[0].contains("o-updated"));
         assert!(store.process_instance(1).is_none());
         drop(store);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        let archive = ReadStore::terminal_archive_path(&path);
+        for base in [&path, &archive] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", base.display()));
+            }
         }
     }
 
@@ -34674,28 +34758,6 @@ mod agent_instance_search_tests {
         rows.map(Result::unwrap).collect::<Vec<_>>().join(" | ")
     }
 
-    /// The payload columns a summary row leaves as placeholders.
-    fn strip_payload(mut r: AgentInstanceRow) -> AgentInstanceRow {
-        r.agent_type = String::new();
-        r.model = None;
-        r.provider = None;
-        r.system_prompt = None;
-        r.max_tokens = -1;
-        r.max_model_calls = -1;
-        r.max_tool_calls = -1;
-        r.input_tokens = 0;
-        r.output_tokens = 0;
-        r.reasoning_token_count = 0;
-        r.cache_creation_token_count = 0;
-        r.cache_read_token_count = 0;
-        r.model_calls = 0;
-        r.tool_calls = 0;
-        r.job_key = 0;
-        r.tools_json = "[]".to_string();
-        r.job_lease = String::new();
-        r
-    }
-
     #[test]
     fn summary_row_is_the_full_row_minus_payload() {
         let store = store(40, 16);
@@ -34705,7 +34767,7 @@ mod agent_instance_search_tests {
         summaries.sort_by_key(|r| r.agent_instance_key);
         let full = store.try_agent_instances().unwrap();
         assert_eq!(summaries.len(), 40);
-        let stripped: Vec<_> = full.into_iter().map(strip_payload).collect();
+        let stripped: Vec<_> = full.iter().map(AgentInstanceRow::search_summary).collect();
         assert_eq!(summaries, stripped);
     }
 
@@ -34715,8 +34777,8 @@ mod agent_instance_search_tests {
         // Unfiltered: a scan of the covering index, never of the table.
         let p = plan(&store, &AgentInstancePushdown::default());
         assert!(
-            p.contains("USING COVERING INDEX idx_agent_instances_search"),
-            "unfiltered search must scan the covering index; plan: {p}"
+            p.contains("USING COVERING INDEX idx_agent_instances_"),
+            "unfiltered search must scan a covering index; plan: {p}"
         );
         let status = AgentInstancePushdown {
             statuses: Some(vec!["IDLE".to_string()]),
@@ -34741,14 +34803,21 @@ mod agent_instance_search_tests {
                     statuses: Some(vec!["IDLE".to_string()]),
                     ..Default::default()
                 },
-                "idx_agent_instances_",
+                "COVERING INDEX idx_agent_instances_",
+            ),
+            (
+                AgentInstancePushdown {
+                    process_instance_keys: Some(vec![1_003]),
+                    ..Default::default()
+                },
+                "COVERING INDEX idx_agent_instances_pi_search",
             ),
             (
                 AgentInstancePushdown {
                     root_process_instance_keys: Some(vec![2_003]),
                     ..Default::default()
                 },
-                "idx_agent_instances_root_process_instance",
+                "COVERING INDEX idx_agent_instances_root_search",
             ),
         ] {
             let p = plan(&store, &shape);
@@ -34756,6 +34825,78 @@ mod agent_instance_search_tests {
                 p.contains("SEARCH agent_instances") && p.contains(index) && !p.contains("SCAN"),
                 "{shape:?} must search through {index}; plan: {p}"
             );
+        }
+    }
+
+    /// A file-backed shard's search reads through its own read-only
+    /// connection (#3398), not the shared `conn`: it runs while `conn` is held
+    /// and still sees every committed export.
+    #[test]
+    fn file_backed_search_reads_on_its_own_connection() {
+        let path = super::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let export = |range: std::ops::RangeInclusive<Key>| {
+            let events: Vec<Event> = range
+                .map(|k| Event::AgentInstanceCreated {
+                    instance_key: 1_000 + k % 50,
+                    agent_instance: agent(k, 16),
+                })
+                .collect();
+            let refs: Vec<&Event> = events.iter().collect();
+            store.export(&refs).unwrap();
+        };
+        export(1..=5);
+        {
+            let _held = store.conn.lock().unwrap();
+            let rows = store
+                .try_agent_instance_summaries(&AgentInstancePushdown::default())
+                .unwrap();
+            assert_eq!(rows.len(), 5);
+            assert_eq!(store.try_agent_instances_by_keys(&[2, 4]).unwrap().len(), 2);
+        }
+        export(6..=8);
+        let rows = store
+            .try_agent_instance_summaries(&AgentInstancePushdown::default())
+            .unwrap();
+        assert_eq!(rows.len(), 8);
+        drop(store);
+        let archive = ReadStore::terminal_archive_path(&path);
+        for base in [&path, &archive] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", base.display()));
+            }
+        }
+    }
+
+    /// Every agent search index holds every real column of the summary SELECT,
+    /// so a new summary column cannot silently make a filter non-covering.
+    #[test]
+    fn agent_search_indexes_cover_the_summary_columns() {
+        let store = store(1, 16);
+        let conn = store.conn.lock().unwrap();
+        let summary: Vec<&str> = super::AGENT_INSTANCE_SUMMARY_COLS
+            .split(',')
+            .map(str::trim)
+            .filter(|c| c.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_') && !c.is_empty())
+            .filter(|c| *c != "agent_instance_key")
+            .collect();
+        assert!(summary.len() >= 14, "summary columns: {summary:?}");
+        for index in [
+            "idx_agent_instances_search",
+            "idx_agent_instances_pi_search",
+            "idx_agent_instances_root_search",
+        ] {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA index_info({index})"))
+                .unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(2))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            for c in &summary {
+                assert!(cols.iter().any(|x| x == c), "{index} lacks {c}: {cols:?}");
+            }
         }
     }
 
