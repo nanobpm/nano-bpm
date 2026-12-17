@@ -15051,6 +15051,9 @@ impl AgentSearchGuard<'_> {
 /// the page's full rows can never come from different commits.
 pub struct AgentSearchSnapshot<'s, 'a> {
     guards: &'s [AgentSearchGuard<'a>],
+    /// The shard index each phase-one candidate came from, so phase two looks
+    /// each key up on its own shard only.
+    origin: std::cell::RefCell<std::collections::HashMap<Key, usize>>,
 }
 
 impl AgentSearchSnapshot<'_, '_> {
@@ -15060,39 +15063,49 @@ impl AgentSearchSnapshot<'_, '_> {
         guards: &[AgentSearchGuard<'_>],
         read: impl FnOnce(&AgentSearchSnapshot<'_, '_>) -> Result<T, E>,
     ) -> Result<T, E> {
-        let mut begun = 0;
-        let mut began = Ok(());
-        for guard in guards {
-            began = guard.conn().and_then(|c| c.execute_batch("BEGIN"));
-            if began.is_err() {
-                break;
-            }
-            begun += 1;
+        // Rolls back every begun transaction on drop, so a panicking `read`
+        // (or any early return) never leaves a cached connection inside a
+        // transaction pinning the WAL.
+        struct Rollback<'g, 'a> {
+            guards: &'g [AgentSearchGuard<'a>],
+            begun: usize,
         }
-        let out = match began {
-            Ok(()) => {
-                // A deferred transaction takes its snapshot at its first read:
-                // pin every shard's snapshot now, before either phase runs.
-                let pinned = guards.iter().try_for_each(|g| {
-                    g.conn()?
-                        .query_row("SELECT 1 FROM sqlite_schema LIMIT 1", [], |_| Ok(()))
-                        .or_else(|e| match e {
-                            rusqlite::Error::QueryReturnedNoRows => Ok(()),
-                            e => Err(e),
-                        })
-                });
-                match pinned {
-                    Ok(()) => read(&AgentSearchSnapshot { guards }),
-                    Err(e) => Err(E::from(e)),
+        impl Drop for Rollback<'_, '_> {
+            fn drop(&mut self) {
+                for guard in self.guards.iter().take(self.begun) {
+                    if let Ok(conn) = guard.conn() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
                 }
             }
-            Err(e) => Err(E::from(e)),
-        };
-        for guard in guards.iter().take(begun) {
-            if let Ok(conn) = guard.conn() {
-                let _ = conn.execute_batch("ROLLBACK");
-            }
         }
+        let mut tx = Rollback { guards, begun: 0 };
+        for guard in guards {
+            guard
+                .conn()
+                .and_then(|c| c.execute_batch("BEGIN"))
+                .map_err(E::from)?;
+            tx.begun += 1;
+        }
+        // A deferred transaction takes its snapshot at its first read: pin
+        // every shard's snapshot now, before either phase runs.
+        guards
+            .iter()
+            .try_for_each(|g| {
+                g.conn()?
+                    .query_row("SELECT 1 FROM sqlite_schema LIMIT 1", [], |_| Ok(()))
+                    .or_else(|e| match e {
+                        rusqlite::Error::QueryReturnedNoRows => Ok(()),
+                        e => Err(e),
+                    })
+            })
+            .map_err(E::from)?;
+        let snapshot = AgentSearchSnapshot {
+            guards,
+            origin: std::cell::RefCell::new(std::collections::HashMap::new()),
+        };
+        let out = read(&snapshot);
+        drop(tx);
         out
     }
 
@@ -15102,18 +15115,39 @@ impl AgentSearchSnapshot<'_, '_> {
         pushdown: &AgentInstancePushdown,
     ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
         let mut rows = Vec::new();
-        for guard in self.guards {
-            rows.extend(agent_instance_summaries_on(guard.conn()?, pushdown)?);
+        let mut origin = self.origin.borrow_mut();
+        for (shard, guard) in self.guards.iter().enumerate() {
+            for row in agent_instance_summaries_on(guard.conn()?, pushdown)? {
+                origin.insert(row.agent_instance_key, shard);
+                rows.push(row);
+            }
         }
         Ok(rows)
     }
 
-    /// Phase two over every shard: the page's full rows.
+    /// Phase two: the page's full rows, each key looked up only on the shard
+    /// phase one found it on (a key phase one never saw is looked up on every
+    /// shard).
     pub fn by_keys(&self, keys: &[Key]) -> rusqlite::Result<Vec<AgentInstanceRow>> {
-        let mut rows = Vec::new();
-        for guard in self.guards {
-            rows.extend(agent_instances_by_keys_on(guard.conn()?, keys)?);
+        let origin = self.origin.borrow();
+        let mut per_shard: Vec<Vec<Key>> = vec![Vec::new(); self.guards.len()];
+        for &key in keys {
+            match origin.get(&key) {
+                Some(&shard) => {
+                    if let Some(bucket) = per_shard.get_mut(shard) {
+                        bucket.push(key);
+                    }
+                }
+                None => per_shard.iter_mut().for_each(|b| b.push(key)),
+            }
         }
+        let mut rows = Vec::new();
+        for (guard, bucket) in self.guards.iter().zip(&per_shard) {
+            if !bucket.is_empty() {
+                rows.extend(agent_instances_by_keys_on(guard.conn()?, bucket)?);
+            }
+        }
+        rows.sort_by_key(|r| r.agent_instance_key);
         Ok(rows)
     }
 }
@@ -35082,6 +35116,38 @@ mod agent_instance_search_tests {
         assert_eq!(store.try_agent_instances_by_keys(&[1, 3]).unwrap().len(), 1);
         drop(store);
         remove_scratch(&path);
+    }
+
+    /// #3398: a panicking search callback must still roll back its read
+    /// transaction, so the next search on the cached connection succeeds.
+    #[test]
+    fn agent_search_snapshot_rolls_back_when_the_callback_panics() {
+        for path in [Some(super::writability_tests::scratch_db()), None] {
+            let store = ReadStore::open(path.as_deref()).unwrap();
+            let event = Event::AgentInstanceCreated {
+                instance_key: 1_001,
+                agent_instance: agent(1, 16),
+            };
+            store.export(&[&event]).unwrap();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = store.with_agent_search_snapshot(|snap| -> rusqlite::Result<()> {
+                    snap.summaries(&AgentInstancePushdown::default())?;
+                    panic!("search callback panicked");
+                });
+            }));
+            assert!(panicked.is_err());
+            let rows = store
+                .with_agent_search_snapshot(|snap| {
+                    snap.summaries(&AgentInstancePushdown::default())?;
+                    snap.by_keys(&[1, 2])
+                })
+                .unwrap();
+            assert_eq!(rows.len(), 1, "the next search must succeed");
+            drop(store);
+            if let Some(path) = path {
+                remove_scratch(&path);
+            }
+        }
     }
 
     fn store_prompt_len(row: &AgentInstanceRow) -> usize {

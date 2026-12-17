@@ -20781,10 +20781,13 @@ impl ServerImpl {
         // routes. The semaphore bounds how many blocking workers it occupies.
         static AGENT_SEARCH_PERMITS: tokio::sync::Semaphore =
             tokio::sync::Semaphore::const_new(AGENT_SEARCH_CONCURRENCY);
-        let _permit = AGENT_SEARCH_PERMITS.acquire().await.map_err(|_| ())?;
+        // The permit moves into the blocking task, so a cancelled request
+        // (client disconnect) still holds it until the search really ends.
+        let permit = AGENT_SEARCH_PERMITS.acquire().await.map_err(|_| ())?;
         let store = Arc::clone(&self.store);
         let body = body.clone();
         let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             store.with_agent_search_snapshot(|snapshot| {
                 Ok(nanobpmn_search::agent::search_agent_instances(
                     body.as_ref(),
