@@ -12532,17 +12532,63 @@ impl ServerImpl {
         partition: u64,
         budget: std::time::Duration,
     ) -> bool {
-        let Some(part) = self.raft.get(partition) else {
-            return false;
-        };
+        self.confirm_local_leader_read_index(partition, budget)
+            .await
+            .is_some()
+    }
+
+    /// [`Self::confirm_local_leader_quorum`] returning the confirmed read
+    /// position (#3479): `Some(read_index)` when this node leads `partition`,
+    /// a quorum round-trip confirms it and it has applied through
+    /// `read_index` (`None` inside for an empty log); `None` when unconfirmed.
+    /// A follower that waits until it has applied `read_index` has applied
+    /// every entry committed before the probe.
+    pub(crate) async fn confirm_local_leader_read_index(
+        &self,
+        partition: u64,
+        budget: std::time::Duration,
+    ) -> Option<Option<u64>> {
+        let part = self.raft.get(partition)?;
         let me = u64::from(self.engine.topology().node_id);
         if live_current_leader(&part.raft.metrics().borrow()) != Some(me) {
-            return false;
+            return None;
         }
-        matches!(
-            tokio::time::timeout(budget, part.raft.ensure_linearizable()).await,
-            Ok(Ok(_))
-        )
+        match tokio::time::timeout(budget, part.raft.ensure_linearizable()).await {
+            Ok(Ok(read_log_id)) => Some(read_log_id.map(|l| l.index)),
+            _ => None,
+        }
+    }
+
+    /// The leader-confirmed read position of Raft `partition` as seen from a
+    /// replica that does not lead it (#3479): the current leader answers the
+    /// `ConfirmLeaderQuorum` probe with its confirmed read index. Fails when
+    /// no live leader is known, the leader is unreachable or does not
+    /// advertise the probe, or answers without a read index (an older
+    /// binary): never a guessed position.
+    async fn remote_leader_read_index(
+        &self,
+        partition: u64,
+        leader: u64,
+        budget: std::time::Duration,
+    ) -> Result<Option<u64>, String> {
+        let node = u32::try_from(leader).map_err(|_| format!("leader id {leader} out of range"))?;
+        let link = self
+            .peers
+            .link(node)
+            .await
+            .map_err(|_| format!("leader {leader} unreachable"))?;
+        if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_LEADER_QUORUM_PROBE) {
+            return Err(format!("leader {leader} cannot confirm its read position"));
+        }
+        let res = link
+            .confirm_leader_quorum(partition, budget)
+            .await
+            .map_err(|e| format!("leader {leader} probe failed: {e}"))?;
+        if res.status != 200 {
+            return Err(format!("leader {leader} did not confirm a quorum"));
+        }
+        leader_read_index_from_probe_body(res.body.as_ref())
+            .ok_or_else(|| format!("leader {leader} answered without a read index"))
     }
 
     /// License status (Zeebe `getLicense`, #2863). Nano carries no Camunda
@@ -22178,10 +22224,13 @@ impl ServerImpl {
     }
 
     /// Every partition this node OWNS (router-local) is applied through a
-    /// leader-confirmed Raft position (#2472): `ensure_linearizable` proves
-    /// this member leads the group and has applied every entry committed
-    /// before the read. A lagging owner (a follower still routed as owner, a
-    /// new leader not yet caught up, a timed-out read index) fails 503 rather
+    /// leader-confirmed Raft position (#2472): when this member leads,
+    /// `ensure_linearizable` proves it and that it has applied every entry
+    /// committed before the read. When it follows (leadership moved off the
+    /// static owner, #3479), the current leader confirms its read index over
+    /// the `ConfirmLeaderQuorum` probe and this replica waits until it has
+    /// applied through it. A lagging owner (no live leader, an unconfirmable
+    /// leader, a timed-out read index or catch-up) fails 503 rather
     /// than enumerate history that misses committed instance ends. A
     /// genuinely non-Raft deployment applies synchronously and passes; the
     /// Raft boot window (replicated, group not yet registered) fails closed.
@@ -22213,8 +22262,34 @@ impl ServerImpl {
                 }
                 continue;
             };
-            match tokio::time::timeout(timeout, part.raft.ensure_linearizable()).await {
-                Ok(Ok(_)) => {}
+            let me = u64::from(self.engine.topology().node_id);
+            let leader = live_current_leader(&part.raft.metrics().borrow());
+            let confirmed = async {
+                match leader {
+                    // The owner leads: a local read barrier.
+                    Some(l) if l == me => part
+                        .raft
+                        .ensure_linearizable()
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string()),
+                    // The owner follows (#3479): confirm the current leader's
+                    // read position, then wait until this replica has applied
+                    // through it, without requiring local leadership.
+                    Some(l) => {
+                        let read_index = self.remote_leader_read_index(p, l, timeout).await?;
+                        part.raft
+                            .wait(None)
+                            .applied_index_at_least(read_index, "owned-partition raft fence")
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    }
+                    None => Err("no live leader".to_string()),
+                }
+            };
+            match tokio::time::timeout(timeout, confirmed).await {
+                Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     return Err((
                         503,
@@ -38185,6 +38260,17 @@ pub(crate) use nanobpmn_read_model::json_to_value;
 /// needs the identical encoding); re-exported here so the gateway's REST mapping
 /// keeps a single source of truth with the projection.
 pub(crate) use nanobpmn_read_model::value_to_json;
+
+/// The read index a `ConfirmLeaderQuorum` 200 answer carries (#3479):
+/// `Some(Some(i))`, `Some(None)` for an explicitly null index (empty log), or
+/// `None` when the body has no `readIndex` key (an older leader) or a
+/// malformed one — the caller then fails closed.
+fn leader_read_index_from_probe_body(body: Option<&serde_json::Value>) -> Option<Option<u64>> {
+    match body?.get("readIndex")? {
+        serde_json::Value::Null => Some(None),
+        v => v.as_u64().map(Some),
+    }
+}
 
 /// The leader a hosted Raft group's metrics vouch for *right now*: `None` when
 /// the core has shut down or its main loop failed, because a stopped core keeps

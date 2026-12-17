@@ -1534,7 +1534,8 @@ pub enum ClientFrame {
     /// the peer whether it currently leads Raft partition `partition` AND a
     /// quorum round-trip confirms a live majority, bounded by `deadlineMs`.
     /// Local-only: the peer never re-forwards. Answered by a `CommandResult`:
-    /// 200 when confirmed, 503 otherwise. Sent only to peers advertising
+    /// 200 when confirmed (body `{"readIndex": n}`, the leader's confirmed
+    /// read position, #3479), 503 otherwise. Sent only to peers advertising
     /// [`cluster_join::FEATURE_LEADER_QUORUM_PROBE`].
     #[serde(rename_all = "camelCase")]
     ConfirmLeaderQuorum {

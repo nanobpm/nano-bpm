@@ -18756,6 +18756,70 @@ async fn rf3_transfer_leadership(nodes: [&ServerImpl; 3], p: u64, to: usize) {
     panic!("node {to} never became the agreed leader of partition {p}");
 }
 
+/// #3479: after partition 0's leadership moves off its static projection
+/// owner, the owner (now a follower) must still pass the owned-partition Raft
+/// fence: it confirms the current leader's read position through the peer
+/// probe and waits for its own apply to catch up, instead of requiring local
+/// leadership (which failed every history-deletion reconciliation pass 503).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owned_partitions_raft_fence_passes_on_a_follower_owner_after_leadership_transfer() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 0).await;
+    assert_eq!(
+        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+            .await,
+        Ok(()),
+        "the leading owner passes"
+    );
+    rf3_transfer_leadership(nodes, 0, 1).await;
+    // Commit through the new leader so the follower owner has to catch up to
+    // a position past its own last leadership term.
+    rf3_deploy(&n1, vec![rf3_callee()], Vec::new()).await;
+    let leader_applied = n1
+        .raft_registry()
+        .get(0)
+        .and_then(|p| p.raft.metrics().borrow().last_applied.map(|l| l.index));
+    assert_eq!(
+        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+            .await,
+        Ok(()),
+        "the follower owner confirms the leader's position and catches up"
+    );
+    let owner_applied = n0
+        .raft_registry()
+        .get(0)
+        .and_then(|p| p.raft.metrics().borrow().last_applied.map(|l| l.index));
+    assert!(
+        owner_applied >= leader_applied,
+        "after the fence the owner applied through the leader's position \
+         ({owner_applied:?} < {leader_applied:?})"
+    );
+    parity_shutdown(nodes, serve).await;
+}
+
+/// #3479: the probe body parser fails closed on an older leader's bodyless
+/// 200 and on a malformed index.
+#[test]
+fn leader_read_index_from_probe_body_fails_closed() {
+    use serde_json::json;
+    assert_eq!(leader_read_index_from_probe_body(None), None);
+    assert_eq!(leader_read_index_from_probe_body(Some(&json!({}))), None);
+    assert_eq!(
+        leader_read_index_from_probe_body(Some(&json!({ "readIndex": "7" }))),
+        None
+    );
+    assert_eq!(
+        leader_read_index_from_probe_body(Some(&json!({ "readIndex": null }))),
+        Some(None)
+    );
+    assert_eq!(
+        leader_read_index_from_probe_body(Some(&json!({ "readIndex": 7 }))),
+        Some(Some(7))
+    );
+}
+
 /// Whether every replica of partitions 1 and 2 lacks `process_id`.
 async fn rf3_missing_outside_partition0(nodes: [&ServerImpl; 3], process_id: &str) -> bool {
     for p in [1u64, 2] {

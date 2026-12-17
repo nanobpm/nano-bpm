@@ -2842,13 +2842,15 @@ async fn handle_client_frame_body(
             nano_server_raft::caller::spawn(async move {
                 let deadline = std::time::Duration::from_millis(deadline_ms)
                     .min(crate::write_forward_timeout());
+                // The confirmed read index rides the 200 answer (#3479) so a
+                // follower can wait until it has applied through it.
                 let confirmed = server
-                    .confirm_local_leader_quorum(partition, deadline)
+                    .confirm_local_leader_read_index(partition, deadline)
                     .await;
                 conn.send(ServerFrame::CommandResult {
                     corr,
-                    status: if confirmed { 200 } else { 503 },
-                    body: None,
+                    status: if confirmed.is_some() { 200 } else { 503 },
+                    body: confirmed.map(|idx| serde_json::json!({ "readIndex": idx })),
                 });
             });
         }
