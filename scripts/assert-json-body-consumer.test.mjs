@@ -45,24 +45,50 @@ before(() => {
   files.derived = extract(join(tmp, 'derived-spec'), join(tmp, 'derived-out'));
 });
 
-// EXTRA errors only: bodies are minimal, so missing-required lines are noise.
-function extras(which, route, body) {
+// Negative and upstream cases target [EXTRA] lines (their bodies are minimal);
+// positive derived cases use complete bodies and assert no errors at all.
+function errors(which, route, body) {
   const r = ajb.validateResponseShape(route, body, {
     responsesFilePath: files[which],
     throw: false,
     truncateValidationErrors: false,
   });
-  return (r.errors ?? []).filter((e) => e.includes('[EXTRA]'));
+  return r.errors ?? [];
 }
+const extras = (which, route, body) => errors(which, route, body).filter((e) => e.includes('[EXTRA]'));
 
 const CREATE = { path: '/process-instances', method: 'POST', status: '200' };
 const TOPOLOGY = { path: '/topology', method: 'GET', status: '200' };
 const ACTIVATE = { path: '/jobs/activation', method: 'POST', status: '200' };
 
+// Complete, valid response bodies: the positive cases must validate with NO
+// errors at all on the derived spec, so a rejected extension value (e.g. a
+// `nano` object missing its required `engine`/`falconPath`) fails the test.
+const CREATE_BODY = {
+  businessId: 'b',
+  processDefinitionId: 'p',
+  processDefinitionKey: '1',
+  processDefinitionVersion: 1,
+  processInstanceKey: '2',
+  tags: [],
+  tenantId: '<default>',
+  variables: {},
+};
+const TOPOLOGY_BODY = {
+  brokers: [],
+  clusterId: 'c',
+  clusterSize: 1,
+  gatewayVersion: '8.8.0',
+  lastCompletedChangeId: '-1',
+  partitionsCount: 1,
+  replicationFactor: 1,
+};
+const NANO = { engine: 'nanobpmn', falconPath: '/falcon' };
+
 const CASES = [
   // [name, route, body, EXTRA path, accepted on the derived spec, upstream EXTRA path]
-  ['createProcessInstance processCompleted', CREATE, { processCompleted: true }, '/processCompleted', true],
-  ['topology nano', TOPOLOGY, { nano: {} }, '/nano', true],
+  ['createProcessInstance processCompleted', CREATE, { ...CREATE_BODY, processCompleted: true }, '/processCompleted', true],
+  ['topology nano', TOPOLOGY, { ...TOPOLOGY_BODY, nano: NANO }, '/nano', true],
   // The activateJobs `leaseToken` response alias was retired (#3230): the
   // overlay no longer declares it, so the derived spec rejects it too.
   ['activateJobs leaseToken (retired alias)', ACTIVATE, { jobs: [{ leaseToken: 'a' }] }, '/jobs/0/leaseToken', false],
@@ -80,7 +106,12 @@ for (const [name, route, body, path, accepted, upstreamPath = path] of CASES) {
   test(`${name}: upstream rejects ${upstreamPath}; derived ${accepted ? 'accepts' : 'still rejects'} it`, () => {
     const hit = (errs, p) => errs.some((e) => e.startsWith(`[EXTRA] ${p} `));
     assert.ok(hit(extras('upstream', route, body), upstreamPath), `upstream: [EXTRA] ${upstreamPath}`);
-    assert.equal(hit(extras('derived', route, body), path), !accepted, `derived: ${path}`);
+    if (accepted) {
+      // Fully valid on the derived spec: no EXTRA, MISSING or type errors.
+      assert.deepEqual(errors('derived', route, body), [], `derived accepts ${path}`);
+    } else {
+      assert.ok(hit(extras('derived', route, body), path), `derived: [EXTRA] ${path}`);
+    }
   });
 }
 
