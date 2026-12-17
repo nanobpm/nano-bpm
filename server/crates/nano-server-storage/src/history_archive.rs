@@ -991,12 +991,13 @@ impl ExporterArchive {
                 .get(ARCHIVE_GENERATION_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<ArchiveGeneration>().ok());
+            // Fenced or superseded: stop until ownership is re-confirmed;
+            // only then reserve a new epoch. Fence first, so a failure to
+            // persist the observed epoch below still leaves the writer fenced.
+            self.fence = Fence::Fenced;
             if let Some(seen) = seen {
                 self.generations.advance_past(seen)?;
             }
-            // Fenced or superseded: stop until ownership is re-confirmed;
-            // only then reserve a new epoch.
-            self.fence = Fence::Fenced;
             Err(io::Error::other(ArchiveGenerationSuperseded))
         } else {
             Err(io::Error::other(format!(
@@ -2597,6 +2598,57 @@ mod tests {
                 "a deposed owner must not reserve after a failed reservation"
             );
         }
+    }
+
+    /// #3507: a 409 whose observed epoch cannot be persisted (here: the
+    /// epoch is exhausted) still fences the writer, so a retry after losing
+    /// leadership is refused locally and sends nothing.
+    #[test]
+    fn a_conflict_whose_epoch_persist_fails_still_fences() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let conflict = format!(
+            "HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: {}.0",
+            u64::MAX
+        );
+        std::thread::spawn(move || {
+            scripted(
+                &listener,
+                &[("HTTP/1.1 200 OK", "7"), (conflict.as_str(), "")],
+                &tx,
+            );
+        });
+        let leader = std::sync::Arc::new(AtomicBool::new(true));
+        let l = leader.clone();
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            0,
+            std::time::Duration::from_secs(5),
+            gens("conflict-persist-fail"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(move || l.load(Ordering::SeqCst)));
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        let err = a.append(&line, 0).unwrap_err();
+        assert!(err.to_string().contains("exhausted"), "{err}");
+        assert_eq!(a.fence, Fence::Fenced);
+        for _ in 0..2 {
+            assert!(rx.recv().is_ok());
+        }
+        leader.store(false, Ordering::SeqCst);
+        let err = a.append(&line, 0).unwrap_err();
+        assert!(
+            err.get_ref().is_some_and(|e| e.is::<ArchiveFenced>()),
+            "{err}"
+        );
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "a deposed owner must not write after a failed epoch persist"
+        );
     }
 
     /// #3507: without an owner check a fenced writer stays fenced.
