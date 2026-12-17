@@ -35,6 +35,13 @@ Set `[security.console] app-origin`. The gateway then:
   request is same-origin (a plain redirect would still count as same-site,
   coming from the console). Each console session keeps at most 8 live
   credentials per app; a refresh beyond that drops the oldest.
+- **Mints a handoff only for console-origin navigations.** The handoff start
+  mints a token only when `Sec-Fetch-Site` is `same-origin` or `none`, or the
+  header is absent. For `same-site`, `cross-site` or any unknown value it mints
+  nothing and returns a non-frameable confirmation page with a link the user
+  must follow. Accepted gap: a request with no `Sec-Fetch-Site` header (a
+  non-browser client or an old browser) is still allowed, since such a client
+  can only mint with a console session it already holds.
 - **Accepts that cookie only for that app.** The `app-session` provider admits
   the `nano_app` cookie only on the app origin and only under
   `/console/app-view/<name>/` for the app it was minted for. Everywhere else,
