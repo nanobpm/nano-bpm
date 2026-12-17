@@ -1686,6 +1686,29 @@ pub(crate) fn note_conditional_candidate_visit() {
     CONDITIONAL_CANDIDATE_VISITS.with(|c| c.set(c.get() + 1));
 }
 
+#[cfg(test)]
+thread_local! {
+    static CONDITIONAL_INDEX_BUILD_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Zeroes the [`CONDITIONAL_INDEX_BUILD_VISITS`] probe (#3102).
+#[cfg(test)]
+pub(crate) fn reset_conditional_index_build_visits() {
+    CONDITIONAL_INDEX_BUILD_VISITS.with(|c| c.set(0));
+}
+
+/// Reads the [`CONDITIONAL_INDEX_BUILD_VISITS`] probe (#3102).
+#[cfg(test)]
+pub(crate) fn conditional_index_build_visits() -> u64 {
+    CONDITIONAL_INDEX_BUILD_VISITS.with(std::cell::Cell::get)
+}
+
+/// Records one subscription scanned while (re)building the conditional index.
+#[cfg(test)]
+pub(crate) fn note_conditional_index_build_visit() {
+    CONDITIONAL_INDEX_BUILD_VISITS.with(|c| c.set(c.get() + 1));
+}
+
 /// A timer resolved at creation time (see [`Engine::resolve_timer`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedTimer {

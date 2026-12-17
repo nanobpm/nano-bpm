@@ -1776,7 +1776,7 @@ pub(crate) fn event_gateway_race_index(
 }
 
 /// Open conditional subscription keys grouped by owning instance, snapshotted
-/// once per command (see `Engine::conditional_index`). Subscriptions minted
+/// once per broadcast continuation chain (see `Engine::conditional_index`). Subscriptions minted
 /// later have keys above `watermark` and are found by a range scan; removed or
 /// settled ones are filtered by the caller's state re-check.
 #[derive(Debug)]
@@ -1789,6 +1789,8 @@ impl ConditionalIndex {
     pub(super) fn build(subs: &BTreeMap<Key, state::ConditionalSubscription>) -> Self {
         let mut by_instance: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
         for (key, sub) in subs {
+            #[cfg(test)]
+            super::resolve::note_conditional_index_build_visit();
             if sub.state == state::MessageSubscriptionState::Open {
                 by_instance.entry(sub.instance_key).or_default().push(*key);
             }
