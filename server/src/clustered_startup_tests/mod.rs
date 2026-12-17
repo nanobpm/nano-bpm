@@ -16446,6 +16446,28 @@ fn cluster_variable_writes_refused_on_untagged_multi_partition_journal() {
     check_cluster_variable_journal_mode(false, 3).expect("segmented / in-memory ok");
 }
 
+/// #3276: exporting-phase writes fail closed on the untagged multi-partition
+/// legacy journal (`ExportingPhaseSet` has no partition key, so recovery would
+/// route every phase to partition 0), and soft pause is refused everywhere.
+#[test]
+fn exporting_phase_writes_refused_on_untagged_multi_partition_journal_and_soft_pause() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    for phase in [P::Paused, P::Exporting] {
+        let (status, msg) = check_exporting_phase_request(phase, true, 3)
+            .expect_err("untagged multi-partition refused");
+        assert_eq!(status, 503);
+        assert!(msg.contains("NANOBPMN_JOURNAL_SEGMENTED=0"), "{msg}");
+        check_exporting_phase_request(phase, true, 1).expect("single-partition legacy ok");
+        check_exporting_phase_request(phase, false, 3).expect("segmented / in-memory ok");
+    }
+    for (legacy, partitions) in [(false, 1), (false, 3), (true, 1), (true, 3)] {
+        let (status, msg) = check_exporting_phase_request(P::SoftPaused, legacy, partitions)
+            .expect_err("soft pause refused");
+        assert_eq!(status, 503);
+        assert!(msg.contains("soft pause"), "{msg}");
+    }
+}
+
 #[test]
 fn raft_refuses_unsegmented_journal() {
     // #1405: a Raft node on the legacy unsegmented journal fails at startup.
