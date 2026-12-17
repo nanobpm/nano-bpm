@@ -86,5 +86,10 @@
     "dompurify": "^3.5.1",
     "cross-spawn": "^7.1.2",
     "js-yaml": "$js-yaml"
+  },
+  "nanobpm": {
+    "e2eCrates": {
+      "e2e-tls": "nanobpm-gateway-rest-server"
+    }
   }
 }
