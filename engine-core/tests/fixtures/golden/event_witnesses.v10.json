@@ -792,6 +792,7 @@
   },
   {
     "HistoryCleanupDeferral": {
+      "operation_reference": 77,
       "partition": 0,
       "pending": true,
       "resource_key": 28

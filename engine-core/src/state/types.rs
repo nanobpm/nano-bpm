@@ -3539,6 +3539,16 @@ pub struct State {
         serde(default, skip_serializing_if = "BTreeSet::is_empty")
     )]
     pub deferred_history_cleanups: BTreeSet<Key>,
+    /// #3480: the `operationReference` of each pending deferred cleanup in
+    /// [`Self::deferred_history_cleanups`] whose deletion request carried
+    /// one, so the deferred history batch and its completion carry it.
+    /// Omitted when empty, so older snapshots deserialize with none and
+    /// unaffected snapshots keep their bytes.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub deferred_history_cleanup_references: BTreeMap<Key, i64>,
     /// One-way latch (#3273): this partition has applied a
     /// `HistoryCleanupDeferral` record. See
     /// `Engine::resource_deletion_deferred_history_ever_used`. Omitted while
@@ -5849,6 +5859,14 @@ impl State {
     /// Whether the history cleanup of `resource_key` is deferred (#3273).
     pub fn has_deferred_history_cleanup(&self, resource_key: Key) -> bool {
         self.deferred_history_cleanups.contains(&resource_key)
+    }
+
+    /// The `operationReference` of the deletion request that deferred the
+    /// history cleanup of `resource_key` (#3480), if it carried one.
+    pub fn deferred_history_cleanup_reference(&self, resource_key: Key) -> Option<i64> {
+        self.deferred_history_cleanup_references
+            .get(&resource_key)
+            .copied()
     }
 
     /// Whether the deletion of `resource_key` recorded a durable

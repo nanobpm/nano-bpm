@@ -3885,6 +3885,7 @@ impl Engine {
                             partition: self.partition_id,
                             resource_key,
                             pending: false,
+                            operation_reference: None,
                         },
                     );
                 }
@@ -4201,6 +4202,7 @@ impl Engine {
                                     partition: self.partition_id,
                                     resource_key,
                                     pending: true,
+                                    operation_reference: self.operation_reference,
                                 },
                             );
                         }

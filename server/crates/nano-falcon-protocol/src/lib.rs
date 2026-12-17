@@ -253,13 +253,20 @@ mod lease_contract_tests {
             resource_key,
             operation_reference,
             delete_history,
+            history_disposition,
         } = &frame
         else {
             panic!("decodes as a resource-deletion forward");
         };
         assert_eq!(
-            (*corr, *resource_key, *operation_reference, *delete_history),
-            (5, 42, None, false)
+            (
+                *corr,
+                *resource_key,
+                *operation_reference,
+                *delete_history,
+                *history_disposition
+            ),
+            (5, 42, None, false, false)
         );
         assert!(!frame.is_public());
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
@@ -286,6 +293,20 @@ mod lease_contract_tests {
             panic!("decodes as a resource-deletion forward");
         };
         assert!(*delete_history);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        // #3476: the disposition request rides additively too.
+        let wire = serde_json::json!({
+            "type": "deleteResource", "corr": 5, "resourceKey": 42, "historyDisposition": true
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        let ClientFrame::DeleteResource {
+            history_disposition,
+            ..
+        } = &frame
+        else {
+            panic!("decodes as a resource-deletion forward");
+        };
+        assert!(*history_disposition);
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
@@ -1455,6 +1476,14 @@ pub enum ClientFrame {
         /// serde-defaulted: an older peer's frame decodes as `false`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         delete_history: bool,
+        /// The gateway asks for the owner's `deleteHistory` cleanup
+        /// disposition (#3476): the 200 body is then
+        /// `{"kind": .., "historyCleanupDeferred": bool}` instead of the bare
+        /// kind. Additive and serde-defaulted: an older gateway's frame
+        /// decodes as `false` (bare kind reply), and an older owner ignores
+        /// the flag and answers the bare kind, which the gateway accepts.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        history_disposition: bool,
     },
     /// **Intra-cluster only.** A gateway forwards a by-key process-instance
     /// resumption to the peer that owns the instance's partition. Answered by a

@@ -2417,18 +2417,23 @@ async fn handle_client_frame_body(
             resource_key,
             operation_reference,
             delete_history,
+            history_disposition,
         } => {
             // A non-owner gateway forwarded this to the deploy-partition owner
             // (#1954). Apply it locally only: a node that no longer owns
-            // partition 0 answers 503 and never forwards again.
+            // partition 0 answers 503 and never forwards again. The owner's
+            // cleanup disposition rides the reply when asked (#3476).
             let frame = match server
-                .delete_resource_local(resource_key, operation_reference, delete_history)
+                .delete_resource_owned(resource_key, operation_reference, delete_history)
                 .await
             {
-                Ok(kind) => ServerFrame::CommandResult {
+                Ok(outcome) => ServerFrame::CommandResult {
                     corr,
                     status: 200,
-                    body: serde_json::to_value(kind).ok(),
+                    body: crate::resource_deletion_disposition::encode_forwarded_deletion(
+                        outcome,
+                        history_disposition,
+                    ),
                 },
                 Err((status, message)) => ServerFrame::CommandResult {
                     corr,

@@ -1114,7 +1114,9 @@ impl PeerLink {
     /// Forwards a resource deletion (#1954) to this peer (the deploy-partition
     /// owner), which applies it like a deployment and fans it out. A 200 reply
     /// carries the deleted resource's kind. `operation_reference` is stamped
-    /// on every record the deletion produces.
+    /// on every record the deletion produces. It always asks for the owner's
+    /// `deleteHistory` cleanup disposition (#3476): an upgraded owner then
+    /// answers `{"kind", "historyCleanupDeferred"}`, an older one the bare kind.
     pub async fn delete_resource(
         &self,
         resource_key: u64,
@@ -1126,6 +1128,7 @@ impl PeerLink {
             resource_key,
             operation_reference,
             delete_history,
+            history_disposition: true,
         })
         .await
     }

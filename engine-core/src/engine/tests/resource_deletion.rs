@@ -2534,6 +2534,7 @@ fn deferred_history_cleanup_completes_only_after_every_partition_finalizes() {
         partition: 0,
         resource_key: v1,
         pending: true,
+        operation_reference: None,
     }));
     assert!(engine.state().has_deferred_history_cleanup(v1));
     assert!(engine.resource_deletion_deferred_history_ever_used());
@@ -2571,6 +2572,7 @@ fn deferred_history_cleanup_completes_only_after_every_partition_finalizes() {
             partition: 0,
             resource_key: v1,
             pending: false,
+            operation_reference: None,
         }]
     );
     assert!(!engine.state().has_deferred_history_cleanup(v1));
@@ -2609,6 +2611,160 @@ fn deferred_history_cleanup_completes_only_after_every_partition_finalizes() {
         );
         assert!(!engine.resource_deletion_deferred_history_ever_used());
     }
+}
+
+/// #3480: a deferred `deleteHistory` cleanup persists the deletion
+/// request's `operationReference` with the deferral, so it survives a
+/// restart (journal replay) and stamps the completion records; completion
+/// drops it. A request without a reference defers with none.
+#[test]
+fn deferred_history_cleanup_persists_operation_reference() {
+    const REF: i64 = 4242;
+    let mut engine = Engine::new();
+    engine.set_num_partitions(2);
+    let mut journal = Vec::new();
+    let run = |engine: &mut Engine, journal: &mut Vec<Event>, c: Command, r: Option<i64>| {
+        let recs = engine.apply_command_records_at(c, 0, r).unwrap();
+        journal.extend(recs.iter().map(|rec| rec.event.clone()));
+        recs
+    };
+    let v1 = {
+        let recs = run(
+            &mut engine,
+            &mut journal,
+            Command::DeployProcess(orders("a")),
+            None,
+        );
+        recs.iter()
+            .find_map(|r| match &r.event {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let created: Vec<Event> = run(
+        &mut engine,
+        &mut journal,
+        Command::CreateInstance {
+            process_id: String::new(),
+            variables: Default::default(),
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: Some(v1),
+            version: None,
+        },
+        None,
+    )
+    .into_iter()
+    .map(|r| r.event)
+    .collect();
+    let pi = instance_key(&created);
+    let begun: Vec<Event> = run(
+        &mut engine,
+        &mut journal,
+        Command::BeginResourceDeletion {
+            resource_key: v1,
+            drain: true,
+        },
+        Some(REF),
+    )
+    .into_iter()
+    .map(|r| r.event)
+    .collect();
+    let attempt = fenced_attempt(&begun).unwrap();
+    let decided = run(
+        &mut engine,
+        &mut journal,
+        Command::DeleteResource {
+            resource_key: v1,
+            distributed: None,
+            attempt,
+            delete_history: true,
+            drain: true,
+        },
+        Some(REF),
+    );
+    let deferral = decided
+        .iter()
+        .find(|r| matches!(r.event, Event::HistoryCleanupDeferral { .. }))
+        .expect("deferred");
+    assert_eq!(
+        deferral.event,
+        Event::HistoryCleanupDeferral {
+            partition: 0,
+            resource_key: v1,
+            pending: true,
+            operation_reference: Some(REF),
+        }
+    );
+    // The journal envelope carries it too.
+    assert_eq!(deferral.operation_reference, Some(REF));
+    assert_eq!(
+        engine.state().deferred_history_cleanup_reference(v1),
+        Some(REF)
+    );
+    // Restart: the replica recovers the reference with the deferral.
+    let mut replica = Engine::replay(journal.clone());
+    replica.set_num_partitions(2);
+    assert_eq!(
+        replica.state().deferred_history_cleanup_reference(v1),
+        Some(REF)
+    );
+    // Restart from a snapshot taken while the cleanup is pending: compaction
+    // drops the deferral event from the replay log, so the snapshot alone
+    // must carry the reference. Finish the cleanup on the restored engine.
+    let snap = engine.snapshot();
+    #[cfg(feature = "serde")]
+    let snap = serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+    let mut engine = Engine::from_snapshot(snap);
+    engine.set_num_partitions(2);
+    assert_eq!(
+        engine.state().deferred_history_cleanup_reference(v1),
+        Some(REF)
+    );
+    run(
+        &mut engine,
+        &mut journal,
+        Command::CancelInstance {
+            instance_key: pi,
+            terminate_suspended: false,
+        },
+        None,
+    );
+    run(
+        &mut engine,
+        &mut journal,
+        Command::AckResourceDeletionRelease {
+            resource_key: v1,
+            target: 1,
+            through: attempt,
+            tombstone: true,
+        },
+        None,
+    );
+    assert_eq!(engine.state().deferred_history_cleanups_ready(), vec![v1]);
+    // The host completes with the persisted reference (as the server does).
+    let reference = engine.state().deferred_history_cleanup_reference(v1);
+    let completed = run(
+        &mut engine,
+        &mut journal,
+        Command::CompleteDeferredHistoryCleanup { resource_key: v1 },
+        reference,
+    );
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0].operation_reference, Some(REF));
+    assert!(matches!(
+        completed[0].event,
+        Event::HistoryCleanupDeferral { pending: false, .. }
+    ));
+    assert_eq!(engine.state().deferred_history_cleanup_reference(v1), None);
+    assert!(engine
+        .state()
+        .deferred_history_cleanup_references
+        .is_empty());
 }
 
 /// #3273: restart durability with the cleanup STILL PENDING. At every point
@@ -2730,6 +2886,7 @@ fn pending_deferred_history_cleanup_survives_a_restart_and_completes_once() {
                 partition: 0,
                 resource_key: v1,
                 pending: false,
+                operation_reference: None,
             }],
             "{restart_at}"
         );

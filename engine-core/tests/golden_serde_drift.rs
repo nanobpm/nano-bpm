@@ -1873,11 +1873,13 @@ fn build_event_witnesses() -> Vec<Event> {
             partition: 0,
             resource_key: 28,
             pending: true,
+            operation_reference: Some(77),
         },
         Event::HistoryCleanupDeferral {
             partition: 0,
             resource_key: 28,
             pending: false,
+            operation_reference: None,
         },
     ];
     out.extend(identity_witnesses());
