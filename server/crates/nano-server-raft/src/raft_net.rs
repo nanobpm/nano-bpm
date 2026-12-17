@@ -738,23 +738,29 @@ impl PartitionConnection {
     }
 }
 
-impl RaftNetwork<RaftConfig> for PartitionConnection {
-    async fn append_entries(
-        &mut self,
+impl PartitionConnection {
+    /// Sends an AppendEntries within the decoded-RPC byte `cap` (#2302 review,
+    /// #3399). openraft 0.10 removed the `PayloadTooLarge` retry, so an
+    /// oversized request is shrunk here to its largest fitting prefix and ONLY
+    /// that prefix is sent; the follower's answer is reported against what it
+    /// received (see [`prefix_response`]), so a success acknowledges just the
+    /// prefix and openraft sends the remainder as a fresh request. Never
+    /// sending a tail fragment means no response can refer to a `prev_log_id`
+    /// other than the original request's (a tail's `Conflict` forwarded for a
+    /// request with `prev_log_id = None` panics openraft-legacy's adapter).
+    /// The size check runs on the blocking pool (it walks the whole payload,
+    /// like the codec, #1933).
+    async fn append_entries_capped(
+        &self,
         req: AppendEntriesRequest<RaftConfig>,
-        option: RPCOption,
+        option: &RPCOption,
+        cap: usize,
     ) -> Result<AppendEntriesResponse<RaftConfig>, RPCError<RaftConfig, RaftError<RaftConfig>>>
     {
-        // Exact byte bound before sending (#2302 review): an AppendEntries
-        // over the decoded-RPC cap is rejected by every follower, so split it
-        // here and send the pieces in order (openraft 0.10 removed the
-        // `PayloadTooLarge` retry, #3399). Measured on the blocking pool (it
-        // walks the whole payload, like the codec, #1933).
-        let cap = max_rpc_payload_bytes();
-        // Pieces still to send, in order; the front is sent next.
-        let mut pending = vec![req];
-        let mut last = AppendEntriesResponse::Success;
-        while let Some(next) = pending.pop() {
+        let mut next = req;
+        // `Some(last)` once `next` is a strict prefix of the original request.
+        let mut truncated: Option<Option<crate::oraft::LogId>> = None;
+        let rpc = loop {
             let rpc = RaftRpcRequest::AppendEntries(next);
             let checked = if rpc.heavy_codec() {
                 tokio::task::spawn_blocking(move || check_append_entries_size(rpc, cap))
@@ -767,14 +773,13 @@ impl RaftNetwork<RaftConfig> for PartitionConnection {
             } else {
                 Ok(rpc)
             };
-            let rpc = match checked.map_err(|b| *b) {
-                Ok(rpc) => rpc,
+            match checked.map_err(|b| *b) {
+                Ok(rpc) => break rpc,
                 Err((hint, RaftRpcRequest::AppendEntries(oversized))) => {
                     match split_append_entries(oversized, hint) {
-                        Some((head, tail)) => {
-                            pending.push(tail);
-                            pending.push(head);
-                            continue;
+                        Some((head, _tail)) => {
+                            truncated = Some(head.entries.last().map(|e| e.log_id));
+                            next = head;
                         }
                         None => {
                             return Err(self.unreachable::<openraft::error::Infallible>(
@@ -786,23 +791,46 @@ impl RaftNetwork<RaftConfig> for PartitionConnection {
                     }
                 }
                 Err((_, _)) => return Err(self.mismatch::<openraft::error::Infallible>()),
-            };
-            let resp = self
-                .send(rpc, &option)
-                .await
-                .map_err(|e| self.failed::<openraft::error::Infallible>(e))?;
-            match resp {
-                // A piece that is not a full success (conflict, higher vote,
-                // partial) answers for the whole request: openraft resends
-                // from what the follower reports.
-                RaftRpcResponse::AppendEntries(AppendEntriesResponse::Success) => {
-                    last = AppendEntriesResponse::Success;
-                }
-                RaftRpcResponse::AppendEntries(r) => return Ok(r),
-                _ => return Err(self.mismatch::<openraft::error::Infallible>()),
             }
+        };
+        let resp = self
+            .send(rpc, option)
+            .await
+            .map_err(|e| self.failed::<openraft::error::Infallible>(e))?;
+        match resp {
+            RaftRpcResponse::AppendEntries(r) => Ok(prefix_response(r, truncated)),
+            _ => Err(self.mismatch::<openraft::error::Infallible>()),
         }
-        Ok(last)
+    }
+}
+
+/// Maps the follower's answer to a (possibly truncated) AppendEntries back to
+/// the response for the ORIGINAL request (#3399). `truncated` is `None` when
+/// the whole request was sent, else `Some(last log id of the sent prefix)`.
+/// A full success on a prefix acknowledges only that prefix
+/// (`PartialSuccess`), so openraft re-sends the rest. Every other answer is
+/// forwarded unchanged: the prefix keeps the original `prev_log_id` and vote,
+/// so a `Conflict`, `HigherVote` or `PartialSuccess` means the same for the
+/// original request.
+pub(crate) fn prefix_response(
+    resp: AppendEntriesResponse<RaftConfig>,
+    truncated: Option<Option<crate::oraft::LogId>>,
+) -> AppendEntriesResponse<RaftConfig> {
+    match (resp, truncated) {
+        (AppendEntriesResponse::Success, Some(last)) => AppendEntriesResponse::PartialSuccess(last),
+        (r, _) => r,
+    }
+}
+
+impl RaftNetwork<RaftConfig> for PartitionConnection {
+    async fn append_entries(
+        &mut self,
+        req: AppendEntriesRequest<RaftConfig>,
+        option: RPCOption,
+    ) -> Result<AppendEntriesResponse<RaftConfig>, RPCError<RaftConfig, RaftError<RaftConfig>>>
+    {
+        self.append_entries_capped(req, &option, max_rpc_payload_bytes())
+            .await
     }
 
     async fn vote(
@@ -2770,6 +2798,143 @@ mod codec_tests {
             entries,
             leader_commit: None,
         })
+    }
+
+    /// Records every AppendEntries it receives and answers with a fixed reply.
+    struct RecordingTransport {
+        sent: Mutex<Vec<AppendEntriesRequest<RaftConfig>>>,
+        reply: AppendEntriesResponse<RaftConfig>,
+    }
+
+    impl RaftTransport for RecordingTransport {
+        fn send<'a>(
+            &'a self,
+            _target: NodeId,
+            _partition: u64,
+            req: RaftRpcRequest,
+        ) -> BoxFuture<'a, Result<RaftRpcResponse, TransportError>> {
+            Box::pin(async move {
+                match req {
+                    RaftRpcRequest::AppendEntries(r) => {
+                        self.sent.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+                        Ok(RaftRpcResponse::AppendEntries(self.reply.clone()))
+                    }
+                    _ => Err(TransportError("unexpected rpc".into())),
+                }
+            })
+        }
+    }
+
+    fn connection(
+        reply: AppendEntriesResponse<RaftConfig>,
+    ) -> (PartitionConnection, Arc<RecordingTransport>) {
+        let t = Arc::new(RecordingTransport {
+            sent: Mutex::new(Vec::new()),
+            reply,
+        });
+        let conn = PartitionConnection {
+            transport: t.clone(),
+            partition: 0,
+            target: 2,
+            snapshot_progress: Arc::new(SnapshotSendProgress::default()),
+            outbound_open: Arc::new(AtomicBool::new(true)),
+        };
+        (conn, t)
+    }
+
+    fn ae(req: RaftRpcRequest) -> AppendEntriesRequest<RaftConfig> {
+        match req {
+            RaftRpcRequest::AppendEntries(r) => r,
+            _ => panic!("not append-entries"),
+        }
+    }
+
+    /// Sends an oversized 3-entry request (cap fits fewer) with `reply` and
+    /// returns (response, the requests that reached the wire, cap).
+    async fn send_oversized(
+        reply: AppendEntriesResponse<RaftConfig>,
+    ) -> (
+        AppendEntriesResponse<RaftConfig>,
+        Vec<AppendEntriesRequest<RaftConfig>>,
+        usize,
+    ) {
+        let req = heavy_append_entries(3, 96 * 1024);
+        let len = serialized_json_len(&req).expect("len");
+        let cap = usize::try_from(len * 2 / 3 + 1024).expect("cap");
+        let (conn, t) = connection(reply);
+        let option = RPCOption::new(std::time::Duration::from_secs(5));
+        let resp = conn
+            .append_entries_capped(ae(req), &option, cap)
+            .await
+            .expect("send");
+        let sent = std::mem::take(&mut *t.sent.lock().unwrap_or_else(|e| e.into_inner()));
+        (resp, sent, cap)
+    }
+
+    /// #3421 review: an oversized request sends ONE fitting prefix that keeps
+    /// the original `prev_log_id`, in order, and a success acknowledges only
+    /// that prefix, so openraft sends the remainder itself.
+    #[tokio::test]
+    async fn oversized_append_entries_sends_only_a_fitting_prefix() {
+        let (resp, sent, cap) = send_oversized(AppendEntriesResponse::Success).await;
+        assert_eq!(sent.len(), 1, "only the prefix reaches the wire");
+        let head = &sent[0];
+        let full = ae(heavy_append_entries(3, 96 * 1024));
+        assert_eq!(head.prev_log_id, full.prev_log_id);
+        assert!(!head.entries.is_empty() && head.entries.len() < full.entries.len());
+        for (a, b) in head.entries.iter().zip(full.entries.iter()) {
+            assert_eq!(a.log_id, b.log_id, "prefix keeps entry order");
+        }
+        let len = serialized_json_len(&RaftRpcRequest::AppendEntries(head.clone())).expect("len");
+        assert!(len <= cap as u64, "{len} > {cap}");
+        let last = head.entries.last().map(|e| e.log_id);
+        assert_eq!(resp, AppendEntriesResponse::PartialSuccess(last));
+    }
+
+    /// A conflict, higher vote or partial success on the prefix refers to the
+    /// original `prev_log_id`/vote and is forwarded unchanged; the adapter can
+    /// convert it without panicking.
+    #[tokio::test]
+    async fn oversized_append_entries_forwards_non_success_replies() {
+        let partial = AppendEntriesResponse::PartialSuccess(None);
+        let higher = AppendEntriesResponse::HigherVote(crate::oraft::Vote::new(9, 3));
+        for reply in [AppendEntriesResponse::Conflict, partial, higher] {
+            let (resp, sent, _) = send_oversized(reply.clone()).await;
+            assert_eq!(sent.len(), 1);
+            assert_eq!(resp, reply);
+        }
+    }
+
+    /// A request that fits is sent whole and its success stays a full success.
+    #[tokio::test]
+    async fn fitting_append_entries_is_sent_whole() {
+        let (conn, t) = connection(AppendEntriesResponse::Success);
+        let option = RPCOption::new(std::time::Duration::from_secs(5));
+        let resp = conn
+            .append_entries_capped(ae(heavy_append_entries(3, 64)), &option, usize::MAX)
+            .await
+            .expect("send");
+        assert_eq!(resp, AppendEntriesResponse::Success);
+        let sent = t.sent.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].entries.len(), 3);
+    }
+
+    #[test]
+    fn prefix_response_acknowledges_only_the_prefix() {
+        let id = Some(crate::oraft::LogId::new(crate::oraft::leader_id(1, 0), 2));
+        assert_eq!(
+            prefix_response(AppendEntriesResponse::Success, None),
+            AppendEntriesResponse::Success
+        );
+        assert_eq!(
+            prefix_response(AppendEntriesResponse::Success, Some(id)),
+            AppendEntriesResponse::PartialSuccess(id)
+        );
+        assert_eq!(
+            prefix_response(AppendEntriesResponse::Conflict, Some(id)),
+            AppendEntriesResponse::Conflict
+        );
     }
 
     thread_local! {
