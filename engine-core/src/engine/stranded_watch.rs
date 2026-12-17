@@ -308,36 +308,10 @@ impl Engine {
         if self.stranded_watch.busy_elements.contains_key(&parent) {
             return;
         }
-        let Some(p) = self.state.instances.get(&parent) else {
+        if !self.state.instances.contains_key(&parent) {
             return;
-        };
-        let mut busy = BTreeSet::new();
-        for job in self
-            .state
-            .jobs_by_instance
-            .get(&parent)
-            .into_iter()
-            .flatten()
-            .filter_map(|k| self.state.jobs.get(k))
-        {
-            if matches!(
-                job.state,
-                crate::state::JobState::Created
-                    | crate::state::JobState::Activated
-                    | crate::state::JobState::Failed
-            ) {
-                busy.insert(job.element_instance_key);
-            }
         }
-        for incident in p
-            .incidents
-            .iter()
-            .filter_map(|k| self.state.incidents.get(k))
-        {
-            if incident.state == crate::state::IncidentState::Active {
-                busy.insert(incident.element_instance_key);
-            }
-        }
+        let busy = self.pending_work_elements(parent);
         self.stranded_watch.busy_elements.insert(parent, busy);
         self.stranded_watch.last_work_scans = self.stranded_watch.last_work_scans.saturating_add(1);
     }
@@ -669,5 +643,73 @@ mod tests {
         watch.forget(parent, None);
         assert!(!watch.held_children.contains_key(&parent));
         assert!(watch.dirty.contains(&a) && watch.dirty.contains(&b));
+    }
+
+    /// #3352 review: the watch's per-refresh memo and the repair path's
+    /// direct check must answer "owns pending work" identically for every
+    /// job state and incident state — both derive from
+    /// `pending_work_elements`, and this pins that.
+    #[test]
+    fn memo_and_direct_pending_work_agree_for_every_job_state() {
+        use crate::command::Command;
+        use crate::model::ProcessBuilder;
+        use crate::state::JobState;
+        let mut engine = Engine::new();
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .service_task("t", "w")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .unwrap();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let parent = engine
+            .apply_command(Command::CreateInstance {
+                process_id: "p".to_string(),
+                variables: Default::default(),
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: None,
+                version: None,
+            })
+            .unwrap()
+            .iter()
+            .find_map(|e| match e {
+                crate::event::Event::ProcessInstanceCreated { instance_key, .. } => {
+                    Some(*instance_key)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let job_key = *engine.state.jobs_by_instance[&parent]
+            .iter()
+            .next()
+            .unwrap();
+        let eik = engine.state.jobs[&job_key].element_instance_key;
+        // A completed "child" of `parent`, so the memo is filled for it.
+        let child: Key = 9_999_999;
+        let mut c = engine.state.instances[&parent].clone();
+        c.key = child;
+        c.state = ProcessInstanceState::Completed;
+        c.parent_process_instance_key = Some(parent);
+        c.parent_element_instance_key = Some(eik);
+        engine.state.instances.insert(child, c);
+        for (state, pending) in [
+            (JobState::Created, true),
+            (JobState::Activated, true),
+            (JobState::Failed, true),
+            (JobState::Completed, false),
+        ] {
+            engine.state.jobs.get_mut(&job_key).unwrap().state = state;
+            engine.stranded_watch.busy_elements.clear();
+            engine.memo_parent_work(child);
+            let memo = engine.stranded_watch.busy_elements[&parent].contains(&eik);
+            let direct = engine.element_owns_pending_work(parent, eik);
+            assert_eq!(memo, direct, "{state:?}");
+            assert_eq!(direct, pending, "{state:?}");
+            let whole = engine.instance_owns_pending_work(&engine.state.instances[&parent]);
+            assert_eq!(whole, pending, "{state:?}");
+        }
     }
 }

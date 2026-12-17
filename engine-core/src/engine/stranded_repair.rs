@@ -4,7 +4,7 @@
 //! engine state, and replays the decided repair as ordinary steps. See the
 //! kernel module for the failure mode this guards.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use super::stranded_completion::{self, Facts, Lifecycle, Repair};
 use super::{Engine, Step};
@@ -223,34 +223,48 @@ impl Engine {
             })
     }
 
+    /// The element instances of `instance_key` that own pending work: a job
+    /// that is still pending (created, locked or failed) or an open
+    /// incident. The single source of truth for "owns pending work" — the
+    /// repair path and the stranded watch's per-refresh memo both derive
+    /// from it, so they cannot disagree (#3244).
+    pub(super) fn pending_work_elements(&self, instance_key: Key) -> BTreeSet<Key> {
+        let mut busy = BTreeSet::new();
+        for job in self
+            .state
+            .jobs_by_instance
+            .get(&instance_key)
+            .into_iter()
+            .flatten()
+            .filter_map(|k| self.state.jobs.get(k))
+        {
+            if matches!(
+                job.state,
+                state::JobState::Created | state::JobState::Activated | state::JobState::Failed
+            ) {
+                busy.insert(job.element_instance_key);
+            }
+        }
+        if let Some(instance) = self.state.instances.get(&instance_key) {
+            for incident in instance
+                .incidents
+                .iter()
+                .filter_map(|k| self.state.incidents.get(k))
+            {
+                if incident.state == state::IncidentState::Active {
+                    busy.insert(incident.element_instance_key);
+                }
+            }
+        }
+        busy
+    }
+
     /// Whether `instance` owns a job that is still pending (created, locked or
     /// failed) or an open incident — the legitimate reasons an end event can
     /// rest ACTIVATED (an end-event execution listener, a failed output
     /// mapping).
     pub(super) fn instance_owns_pending_work(&self, instance: &state::ProcessInstance) -> bool {
-        let pending_job = self
-            .state
-            .jobs_by_instance
-            .get(&instance.key)
-            .into_iter()
-            .flatten()
-            .any(|k| {
-                self.state.jobs.get(k).is_some_and(|j| {
-                    matches!(
-                        j.state,
-                        state::JobState::Created
-                            | state::JobState::Activated
-                            | state::JobState::Failed
-                    )
-                })
-            });
-        pending_job
-            || instance.incidents.iter().any(|k| {
-                self.state
-                    .incidents
-                    .get(k)
-                    .is_some_and(|i| i.state == state::IncidentState::Active)
-            })
+        !self.pending_work_elements(instance.key).is_empty()
     }
 
     /// Whether the element instance `eik` of `instance_key` owns a pending job
@@ -258,31 +272,7 @@ impl Engine {
     /// mapping or an end execution listener after its child completed. Such a
     /// token is parked legitimately and must not be released by the net.
     pub(super) fn element_owns_pending_work(&self, instance_key: Key, eik: Key) -> bool {
-        let pending_job = self
-            .state
-            .jobs_by_instance
-            .get(&instance_key)
-            .into_iter()
-            .flatten()
-            .any(|k| {
-                self.state.jobs.get(k).is_some_and(|j| {
-                    j.element_instance_key == eik
-                        && matches!(
-                            j.state,
-                            state::JobState::Created
-                                | state::JobState::Activated
-                                | state::JobState::Failed
-                        )
-                })
-            });
-        pending_job
-            || self.state.instances.get(&instance_key).is_some_and(|p| {
-                p.incidents.iter().any(|k| {
-                    self.state.incidents.get(k).is_some_and(|i| {
-                        i.element_instance_key == eik && i.state == state::IncidentState::Active
-                    })
-                })
-            })
+        self.pending_work_elements(instance_key).contains(&eik)
     }
 
     /// Live children of `parent` parked on its call-activity token `call_eik`.
