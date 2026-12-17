@@ -8902,7 +8902,7 @@ mod tests {
             engine.evict_instance(instance),
             "completed instance evicted"
         );
-        assert!(engine.state().instances.get(&instance).is_none());
+        assert!(!engine.state().instances.contains_key(&instance));
 
         reseed_from_engine_state(&store, 100, engine.state(), &[]).unwrap();
         assert_eq!(
