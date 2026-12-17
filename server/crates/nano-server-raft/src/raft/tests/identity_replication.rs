@@ -313,11 +313,10 @@ async fn snapshot_only_recovery_keeps_identity_admission() {
 
     // Compact partition 1 so the identity log is gone: a new replica can
     // only learn identity (and its revision watermark) from the snapshot.
-    let applied = target.compaction_indices().0;
-    assert_eq!(
-        target.compact_to_applied(5_000).await.expect("compact"),
-        applied
-    );
+    // Use the index the compaction reports: the Raft metrics snapshot may
+    // not yet publish the last applied entry (OpenRaft answers the write
+    // before flushing metrics), so reading it here would race.
+    let applied = target.compact_to_applied(5_000).await.expect("compact");
     let fresh_engine = DeepthiHandle::spawn(Journal::in_memory_partition(1), 0, None);
     let fresh = RaftPartition::bootstrap_member(1, 1, fresh_engine.clone(), transport, None, true)
         .await
