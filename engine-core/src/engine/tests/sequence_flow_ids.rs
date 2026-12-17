@@ -74,8 +74,7 @@ fn a_builder_flow_without_an_id_takes_none() {
     let events = engine
         .apply_command(Command::create_instance("plain"))
         .unwrap();
-    assert!(events.iter().any(|e| matches!(
-        e,
-        Event::SequenceFlowTaken { flow_id: None, .. }
-    )));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::SequenceFlowTaken { flow_id: None, .. })));
 }

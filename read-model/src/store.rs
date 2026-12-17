@@ -30609,7 +30609,12 @@ mod history_deletion_tests {
             to: "e".to_string(),
             flow_id: id.map(str::to_string),
         };
-        let journal = [flow(5, Some("f1")), flow(5, None), flow(6, Some("f1")), flow(9, Some("f1"))];
+        let journal = [
+            flow(5, Some("f1")),
+            flow(5, None),
+            flow(6, Some("f1")),
+            flow(9, Some("f1")),
+        ];
         assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
         assert_eq!(store.sequence_flow_ids_taken(5), vec!["f1".to_string()]);
         assert_eq!(

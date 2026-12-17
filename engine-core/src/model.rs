@@ -283,7 +283,10 @@ pub struct SequenceFlow {
     /// exactly, even when two flows share endpoints. `None` for a
     /// programmatically built flow without an id, or a definition persisted
     /// before the field existed.
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub id: Option<ElementId>,
 }
 
@@ -1743,7 +1746,10 @@ pub struct AdHocInnerFlow {
     pub condition: Option<Condition>,
     /// The BPMN `sequenceFlow` id (#3241); `None` for a definition persisted
     /// before the field existed.
-    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "Option::is_none"))]
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
     pub id: Option<ElementId>,
 }
 

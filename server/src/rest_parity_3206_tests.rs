@@ -51,7 +51,10 @@ fn sequence_flow_ids_prefer_recorded_ids() {
         sequence_flow_ids(TWIN, &ids(&["gone", "up"]), &[]),
         vec!["up", "gone"]
     );
-    assert_eq!(sequence_flow_ids("<not xml", &ids(&["up"]), &[]), vec!["up"]);
+    assert_eq!(
+        sequence_flow_ids("<not xml", &ids(&["up"]), &[]),
+        vec!["up"]
+    );
 }
 
 #[test]

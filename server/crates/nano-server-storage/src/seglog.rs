@@ -7541,7 +7541,10 @@ mod tests {
         )
         .expect("catch up");
         assert_eq!(store.exported_position(), events.len());
-        assert_eq!(store.sequence_flow_ids_taken(instance), vec!["f1".to_string()]);
+        assert_eq!(
+            store.sequence_flow_ids_taken(instance),
+            vec!["f1".to_string()]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

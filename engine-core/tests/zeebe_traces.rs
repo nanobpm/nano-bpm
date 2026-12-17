@@ -1148,7 +1148,12 @@ impl<'a> NanoRun<'a> {
             } => {
                 let id = flow_id
                     .clone()
-                    .or_else(|| self.sc.flows.get(&(from.to_string(), to.to_string())).cloned())
+                    .or_else(|| {
+                        self.sc
+                            .flows
+                            .get(&(from.to_string(), to.to_string()))
+                            .cloned()
+                    })
                     .unwrap_or_else(|| format!("?{from}->{to}"));
                 vec![event(
                     "PROCESS_INSTANCE",

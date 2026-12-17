@@ -3176,11 +3176,11 @@ impl Engine {
         index: usize,
         scope: Key,
     ) -> (Vec<Event>, Step) {
+        let process = self.process_of_instance(instance_key);
         #[allow(
             clippy::expect_used,
             reason = "a taken flow is an outgoing flow of `from`"
         )]
-        let process = self.process_of_instance(instance_key);
         let (to, flow) = process
             .and_then(|p| p.incoming_flow(from, index))
             .expect("a taken flow is an outgoing flow of `from` in the instance's definition");
