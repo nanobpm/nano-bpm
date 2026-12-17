@@ -647,3 +647,84 @@ fn conditional_evaluation_authorizes_temporal_conditions() {
         "the condition held"
     );
 }
+
+/// Authorization and planning resolve the SAME starts even when conditions
+/// consume replicated `random number()` draws: a definition with several
+/// random-consuming starts must not shift a later definition's draw between
+/// the check and the plan, or that definition could start without a grant
+/// (#3409 review). Swept over many seeds; both outcomes must occur.
+#[test]
+fn conditional_evaluation_authorizes_random_draws_across_multiple_starts() {
+    let (mut engine, _) = engine_with(ENABLED);
+    let multi = ProcessBuilder::new("a_multi")
+        .conditional_start_event("s1", "=random number() >= 0")
+        .conditional_start_event("s2", "=random number() >= 0")
+        .end_event("end")
+        .connect("s1", "end")
+        .connect("s2", "end")
+        .build()
+        .expect("valid model");
+    let rand = ProcessBuilder::new("b_rand")
+        .conditional_start_event("cs", "=random number() < 0.5")
+        .end_event("end")
+        .connect("cs", "end")
+        .build()
+        .expect("valid model");
+    for d in [multi, rand] {
+        engine
+            .apply_command(Command::DeployProcess(d))
+            .expect("deploy");
+    }
+    grant(
+        &mut engine,
+        "alice",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("a_multi".into()),
+        &[P::CreateProcessInstance],
+    );
+    let (mut allowed, mut denied) = (0, 0);
+    for i in 0..64i64 {
+        // Advance the key counter, so each evaluation draws from a new seed.
+        let filler = ProcessBuilder::new(format!("filler_{i}"))
+            .start_event("s")
+            .end_event("end")
+            .connect("s", "end")
+            .build()
+            .expect("valid model");
+        engine
+            .apply_command(Command::DeployProcess(filler))
+            .expect("deploy");
+        let started_b = |e: &Engine| {
+            e.state()
+                .instances
+                .values()
+                .filter(|inst| inst.process_id == "b_rand")
+                .count()
+        };
+        let before = (engine.state().instances.len(), started_b(&engine));
+        let eval = Command::EvaluateConditionalStartEvents {
+            variables: BTreeMap::from([("i".to_string(), crate::model::Value::Int(i))]),
+            process_definition_key: None,
+        };
+        match as_user(&mut engine, "alice", eval) {
+            Ok(_) => {
+                allowed += 1;
+                assert_eq!(
+                    started_b(&engine),
+                    before.1,
+                    "b_rand started without a grant"
+                );
+            }
+            Err(e) => {
+                let msg = forbidden(Err(e));
+                assert!(msg.contains("b_rand"), "{msg}");
+                denied += 1;
+                assert_eq!(engine.state().instances.len(), before.0, "nothing started");
+            }
+        }
+    }
+    assert!(
+        allowed > 0 && denied > 0,
+        "allowed={allowed} denied={denied}"
+    );
+}

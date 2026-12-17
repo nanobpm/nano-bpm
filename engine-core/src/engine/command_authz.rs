@@ -184,17 +184,18 @@ impl Engine {
                     None => Req::None,
                 },
                 None => {
-                    let mut ids: Vec<&str> = self
-                        .state
-                        .processes
-                        .values()
-                        // Only definitions the evaluation could start:
-                        // suspended and draining ones are skipped by it.
-                        .filter(|p| !self.state.suspended_process_definitions.contains(&p.key))
-                        .filter(|p| !self.state.draining_resource_deletions.contains_key(&p.key))
-                        .filter(|p| command::conditional_start_matches(&p.definition, variables))
-                        .map(|p| p.definition.id.as_str())
-                        .collect();
+                    // The exact starts planning will mint, from the one
+                    // shared resolution (same order, same FEEL draws). A
+                    // resolution error fails the command itself, before
+                    // anything is minted, so it needs no grant here.
+                    let mut ids: Vec<String> = Vec::new();
+                    if let Ok(planned) = self.resolve_conditional_starts(variables, None) {
+                        for (_, id, starts) in planned {
+                            if !starts.is_empty() {
+                                ids.push(id);
+                            }
+                        }
+                    }
                     ids.sort_unstable();
                     ids.dedup();
                     Req::All(
