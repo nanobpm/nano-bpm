@@ -330,17 +330,44 @@ impl RemoteFiles {
             .write(true)
             .create_new(true)
             .open(&path)?;
+        // A complete download must hold at least what the listing advertised
+        // (up to `cap`): files only grow, so a shorter body (an empty or
+        // truncated manifest ending at a line boundary) would make missing
+        // entries look like a complete archive and turn misses into
+        // definitive 404s. Fail closed: the file is unavailable.
+        let listed = self.list(deadline)?.get(name).copied().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("not listed: {name}"))
+        })?;
+        let expected = listed.min(cap);
         let mut file = std::io::BufWriter::new(created);
+        let mut got = 0u64;
         let whole = self.get(
             self.url(Some(name))?,
             cap,
             deadline,
             |_| Ok(()),
-            |c| file.write_all(c),
+            |c| {
+                got = got.saturating_add(u64::try_from(c.len()).unwrap_or(u64::MAX));
+                file.write_all(c)
+            },
         )?;
         file.flush()?;
+        if whole {
+            check_complete(name, got, expected)?;
+        }
         Ok((path, whole))
     }
+}
+
+/// A download that ended (HTTP EOF) with fewer than the `expected` bytes the
+/// listing advertised is truncated: an error, never a complete file.
+fn check_complete(name: &str, got: u64, expected: u64) -> io::Result<()> {
+    if got < expected {
+        return Err(io::Error::other(format!(
+            "archive file {name} truncated: got {got} of {expected} listed bytes"
+        )));
+    }
+    Ok(())
 }
 
 /// Creates a fresh staging directory under `base`, exclusively (never reusing
@@ -472,6 +499,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_download_shorter_than_listed_is_rejected() {
+        assert!(check_complete("manifest-p1.ndjson", 0, 10).is_err());
+        assert!(check_complete("manifest-p1.ndjson", 9, 10).is_err());
+        assert!(check_complete("manifest-p1.ndjson", 10, 10).is_ok());
+        // Grown since the listing: fine.
+        assert!(check_complete("manifest-p1.ndjson", 12, 10).is_ok());
+    }
 
     #[test]
     fn only_bare_archive_names_are_servable() {

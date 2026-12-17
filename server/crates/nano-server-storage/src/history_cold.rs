@@ -2885,6 +2885,12 @@ mod tests {
     /// (`GET /archive/files`, `GET /archive/files/{name}`) over `dir`,
     /// requiring `secret`. Serves until the test process exits.
     fn serve_archive(dir: &Path, secret: &'static str) -> String {
+        serve_archive_with(dir, secret, false)
+    }
+
+    /// [`serve_archive`], optionally serving every manifest empty while the
+    /// listing still advertises its real size (a truncated download).
+    fn serve_archive_with(dir: &Path, secret: &'static str, empty_manifests: bool) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2914,6 +2920,9 @@ mod tests {
                     ("200 OK", serde_json::to_vec(&listing).unwrap())
                 } else if let Some(name) = path.strip_prefix("/archive/files/") {
                     match std::fs::read(dir.join(name)) {
+                        Ok(_) if empty_manifests && name.starts_with("manifest-") => {
+                            ("200 OK", Vec::new())
+                        }
                         Ok(b) => ("200 OK", b),
                         Err(_) => ("404 Not Found", Vec::new()),
                     }
@@ -2973,6 +2982,19 @@ mod tests {
             archive_generation_in(&remote, Duration::from_secs(5)),
             archive_generation(d.path())
         );
+    }
+
+    /// A manifest download shorter than its listed size (here: empty) is
+    /// unavailable, never an empty archive: the miss is not definitive.
+    #[test]
+    fn a_truncated_remote_manifest_is_unavailable_not_empty() {
+        let d = tmp();
+        seeded(d.path());
+        let remote = exporter(serve_archive_with(d.path(), "s3cret", true), "s3cret");
+        let (found, cov) = find_instance_in(&remote, &all, 10, &ColdBudget::default());
+        assert!(found.is_none());
+        assert!(!cov.complete(), "{cov:?}");
+        assert!(!cov.unavailable.is_empty(), "{cov:?}");
     }
 
     /// The same budget bounds a remote read: a segment that would exceed
