@@ -515,6 +515,14 @@ pub enum JobState {
     Completed,
 }
 
+impl JobState {
+    /// Whether the job is still live (not terminal): `Created`, `Activated`
+    /// or `Failed` (parked on an incident).
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Created | Self::Activated | Self::Failed)
+    }
+}
+
 /// What a job represents. Ordinary service-task jobs are [`JobKind::BpmnElement`]
 /// (the default, so records serialized before this field existed load as such);
 /// [`JobKind::ExecutionListener`] jobs are the sequential execution-listener
@@ -1218,6 +1226,85 @@ pub struct ProcessInstance {
     /// `agent_instances`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub agent_history: BTreeMap<Key, Vec<crate::agent::AgentHistoryRecord>>,
+    /// Migration provenance (#3391): one entry per `ProcessInstanceMigrated`
+    /// applied to this instance, oldest first. Each entry lists the keys of the
+    /// instance's dependent rows (element instances, jobs, open user tasks,
+    /// active incidents) that were LIVE when that migration moved them, so a
+    /// snapshot-adopting read model can tell a row settled before a migration
+    /// (keeps its source identity) from one settled after it (takes the
+    /// target identity) — see [`ProcessInstance::migrated_identity_of`].
+    ///
+    /// Bounded: a key still live at a later migration is dropped from every
+    /// earlier entry (the latest entry naming it decides), and an earlier
+    /// entry left empty is dropped. So each row key is stored at most once,
+    /// in the last migration it was live for, and the log never outgrows
+    /// the rows the instance ever had live across its migrations.
+    ///
+    /// Additive: `serde(default)` and omitted when empty, so snapshots written
+    /// before #3391 (and instances never migrated) decode with an empty log
+    /// and serialize byte-identically. An empty log means "no provenance":
+    /// consumers fall back to the pre-#3391 behaviour.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub migrations: Vec<InstanceMigrationRecord>,
+}
+
+/// One entry of [`ProcessInstance::migrations`] (#3391).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InstanceMigrationRecord {
+    /// The process id the migration moved the instance to.
+    pub target_process_id: String,
+    /// The definition key the migration moved the instance to.
+    pub target_process_definition_key: Key,
+    /// Sorted keys of the dependent rows live at this migration and not live
+    /// at any later one.
+    pub carried_keys: Vec<Key>,
+}
+
+impl ProcessInstance {
+    /// Records a migration to `(target_process_id, target_definition_key)`
+    /// that carried the `live` row keys (#3391), pruning `live` from every
+    /// earlier entry and dropping earlier entries left empty.
+    pub fn record_migration(
+        &mut self,
+        target_process_id: &str,
+        target_process_definition_key: Key,
+        mut live: Vec<Key>,
+    ) {
+        live.sort_unstable();
+        live.dedup();
+        for entry in &mut self.migrations {
+            entry
+                .carried_keys
+                .retain(|k| live.binary_search(k).is_err());
+        }
+        self.migrations.retain(|e| !e.carried_keys.is_empty());
+        self.migrations.push(InstanceMigrationRecord {
+            target_process_id: target_process_id.to_string(),
+            target_process_definition_key,
+            carried_keys: live,
+        });
+    }
+
+    /// The identity a dependent row `key` settled under, per the migration
+    /// log (#3391): `Some((process_id, definition_key))` of the latest
+    /// migration that carried it, or `None` when no logged migration carried
+    /// it (it settled before them, or the log is empty).
+    pub fn migrated_identity_of(&self, key: Key) -> Option<(&str, Key)> {
+        self.migrations
+            .iter()
+            .rev()
+            .find(|e| e.carried_keys.binary_search(&key).is_ok())
+            .map(|e| {
+                (
+                    e.target_process_id.as_str(),
+                    e.target_process_definition_key,
+                )
+            })
+    }
 }
 
 /// An instance's compensable subscriptions, in completion order (oldest

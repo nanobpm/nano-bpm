@@ -161,6 +161,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 compensation_waits: BTreeMap::new(),
                 agent_instances: BTreeMap::new(),
                 agent_history: BTreeMap::new(),
+                migrations: Vec::new(),
             });
         }
 
@@ -568,7 +569,41 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             } else {
                 Vec::new()
             };
+            // #3391: migration provenance — the dependent rows this migration
+            // carries (live now), so a snapshot-adopting read model re-homes
+            // only rows settled AFTER it. Gathered before borrowing mutably.
+            let carried: Vec<Key> = state
+                .instances
+                .get(instance_key)
+                .map(|i| {
+                    let mut keys: Vec<Key> = i.active.keys().copied().collect();
+                    keys.extend(i.incidents.iter().copied());
+                    keys.extend(
+                        state
+                            .jobs
+                            .values()
+                            .filter(|j| j.instance_key == *instance_key && j.state.is_live())
+                            .map(|j| j.key),
+                    );
+                    keys.extend(
+                        state
+                            .user_tasks
+                            .values()
+                            .filter(|t| {
+                                t.instance_key == *instance_key
+                                    && t.state == crate::state::UserTaskState::Created
+                            })
+                            .map(|t| t.key),
+                    );
+                    keys
+                })
+                .unwrap_or_default();
             if let Some(instance) = state.instances.get_mut(instance_key) {
+                instance.record_migration(
+                    target_process_id,
+                    *target_process_definition_key,
+                    carried,
+                );
                 instance.latched_activations.extend(newly_latched);
                 for mi in instance.multi_instances.values_mut() {
                     remap_id(&mut mi.element_id);

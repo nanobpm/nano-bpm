@@ -1527,6 +1527,16 @@
         "join_flow_arrivals": [],
         "join_instances": [],
         "key": 90,
+        "migrations": [
+          {
+            "carried_keys": [
+              92,
+              93
+            ],
+            "target_process_definition_key": 95,
+            "target_process_id": "order-v2"
+          }
+        ],
         "multi_instances": {},
         "parent_element_instance_key": null,
         "parent_process_instance_key": null,

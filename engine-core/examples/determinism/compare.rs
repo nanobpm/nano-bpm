@@ -391,6 +391,9 @@ pub const INSTANCE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ),
     ("agent_instances", FieldRule::KeyedMap),
     ("agent_history", FieldRule::KeyedMap),
+    // #3391 migration provenance: definition keys and `carried_keys` are
+    // canonicalized as nested key references.
+    ("migrations", FieldRule::Exact),
 ];
 
 /// Every serialized field of `MultiInstanceState` (`src/state/types.rs`).

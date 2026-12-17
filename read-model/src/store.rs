@@ -9459,6 +9459,11 @@ fn reconcile_instance_fields(
          (process_definition_id IS NOT ?2 OR process_definition_key IS NOT ?3)",
         params![key, inst.process_id, def_key],
     )?;
+    if !inst.migrations.is_empty() {
+        // #3391: the instance carries migration provenance, so each live
+        // dependent row is re-homed to the identity it settled under.
+        return rehome_rows_by_provenance(tx, state, inst, &def_key, version);
+    }
     if moved == 0 {
         return Ok(());
     }
@@ -9505,6 +9510,130 @@ fn reconcile_instance_fields(
         ],
     )?;
     Ok(())
+}
+
+/// Re-homes the read model's LIVE dependent rows of a migrated instance by
+/// its migration log (#3391). A row still live in `state` takes the instance's
+/// current identity; a row `state` has settled takes the target of the latest
+/// logged migration that carried it (it settled after that migration); a row
+/// no logged migration carried settled before them and keeps its identity.
+/// Settled read-model rows are never touched.
+fn rehome_rows_by_provenance(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    inst: &nanobpmn_engine_core::ProcessInstance,
+    def_key: &str,
+    version: i32,
+) -> rusqlite::Result<()> {
+    let key = inst.key as i64;
+    // (table, key column, live-row predicate, has a version column, live-in-state test)
+    type LiveInState<'a> = &'a dyn Fn(Key) -> bool;
+    let elem_live = |k: Key| inst.active.contains_key(&k);
+    let job_live = |k: Key| state.jobs.get(&k).is_some_and(|j| j.state.is_live());
+    let task_live = |k: Key| {
+        state
+            .user_tasks
+            .get(&k)
+            .is_some_and(|t| t.state == UserTaskState::Created)
+    };
+    let incident_live = |k: Key| inst.incidents.contains(&k);
+    let element_active = element_instance_state_code(ElementInstanceState::Active);
+    let job_completed = job_state_code(JobState::Completed);
+    let job_canceled = job_state_code(JobState::Canceled);
+    let task_created = user_task_state_code(UserTaskState::Created);
+    let incident_active = incident_state_code(IncidentState::Active);
+    let tables: [(&str, &str, String, bool, LiveInState<'_>); 4] = [
+        (
+            "element_instances",
+            "element_instance_key",
+            format!("state = {element_active}"),
+            false,
+            &elem_live,
+        ),
+        (
+            "jobs",
+            "key",
+            format!("end_ms IS NULL AND state NOT IN ({job_completed}, {job_canceled})"),
+            false,
+            &job_live,
+        ),
+        (
+            "user_tasks",
+            "key",
+            format!("state = {task_created}"),
+            true,
+            &task_live,
+        ),
+        (
+            "incidents",
+            "key",
+            format!("state = {incident_active}"),
+            false,
+            &incident_live,
+        ),
+    ];
+    for (table, key_col, live_pred, versioned, live_in_state) in tables {
+        let rows: Vec<i64> = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {key_col} FROM {table} WHERE instance_key = ?1 AND {live_pred}"
+            ))?;
+            let rows = stmt.query_map(params![key], |r| r.get::<_, i64>(0))?;
+            rows.collect::<rusqlite::Result<Vec<i64>>>()?
+        };
+        for row in rows {
+            let row_key = row as Key;
+            let (pid, dkey, ver) = if live_in_state(row_key) {
+                (inst.process_id.clone(), def_key.to_string(), version)
+            } else if let Some((pid, dkey)) = inst.migrated_identity_of(row_key) {
+                let ver = definition_version(tx, state, dkey)?;
+                (pid.to_string(), dkey.to_string(), ver)
+            } else {
+                continue;
+            };
+            if versioned {
+                tx.cexecute(
+                    &format!(
+                        "UPDATE {table} SET process_definition_id = ?2, \
+                         process_definition_key = ?3, process_definition_version = ?4 \
+                         WHERE {key_col} = ?1"
+                    ),
+                    params![row, pid, dkey, ver],
+                )?;
+            } else {
+                tx.cexecute(
+                    &format!(
+                        "UPDATE {table} SET process_definition_id = ?2, \
+                         process_definition_key = ?3 WHERE {key_col} = ?1"
+                    ),
+                    params![row, pid, dkey],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The version of definition `def_key`, from `state` (live or archived) or
+/// the projected definitions; `0` when neither knows it.
+fn definition_version(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+    def_key: Key,
+) -> rusqlite::Result<i32> {
+    if let Some(d) = state
+        .process_by_key(def_key)
+        .or_else(|| state.deleted_resource_archive.processes.get(&def_key))
+    {
+        return Ok(d.version);
+    }
+    Ok(tx
+        .cquery_row(
+            "SELECT version FROM process_definitions WHERE key = ?1",
+            params![def_key as i64],
+            |r| r.get::<_, i32>(0),
+        )
+        .optional()?
+        .unwrap_or(0))
 }
 
 /// Refreshes the snapshot-owned mutable fields of every adopted user task
@@ -14820,6 +14949,7 @@ mod writability_tests {
             agent_instances: Default::default(),
             esp_held_payloads: Default::default(),
             agent_history: Default::default(),
+            migrations: Vec::new(),
             last_root_completed: None,
         };
         inst.active.insert(7_701, "t".to_string());
@@ -16173,6 +16303,94 @@ mod definition_xml_tests {
         assert_eq!(pi.process_definition_key, target.to_string());
     }
 
+    /// #3391: "complete `t`, THEN migrate to B" seen only in a snapshot must
+    /// leave the completed `t` (job and element instance) on A, where event
+    /// projection leaves it, while `u` (live at the migration) moves to B.
+    /// The same snapshot with its migration log stripped (a pre-#3391
+    /// snapshot) keeps the legacy rehome-all behaviour.
+    #[test]
+    fn snapshot_only_migration_after_completion_keeps_settled_row_on_source() {
+        use nanobpmn_engine_core::{Command, Engine, Event};
+
+        for legacy in [false, true] {
+            let mut engine = Engine::new();
+            let mut events: Vec<Event> = Vec::new();
+            for id in ["pa", "pb"] {
+                events.extend(
+                    engine
+                        .apply_command(Command::DeployProcess(same_ids_definition(id)))
+                        .unwrap(),
+                );
+            }
+            events.extend(
+                engine
+                    .apply_command(Command::create_instance("pa"))
+                    .unwrap(),
+            );
+            let inst = *engine.state().instances.keys().next().unwrap();
+            let source = engine.state().processes.get("pa").unwrap().key;
+            let target = engine.state().processes.get("pb").unwrap().key;
+            let job_t = *engine.state().jobs.keys().next().unwrap();
+
+            let store = ReadStore::open(None).unwrap();
+            let refs: Vec<&Event> = events.iter().collect();
+            store.export(&refs).unwrap();
+
+            // Leader only: complete `t`, then migrate (identity mapping).
+            engine
+                .apply_command(Command::activate_jobs("worker", "w", 1, 60_000, 1))
+                .unwrap();
+            engine.apply_command(Command::complete_job(job_t)).unwrap();
+            engine
+                .apply_command(Command::migrate_instance(
+                    inst,
+                    target,
+                    vec![
+                        ("t".to_string(), "t".to_string()),
+                        ("u".to_string(), "u".to_string()),
+                    ],
+                ))
+                .unwrap();
+            let mut state = engine.state().clone();
+            assert_eq!(state.instances[&inst].migrations.len(), 1);
+            if legacy {
+                state.instances.get_mut(&inst).unwrap().migrations.clear();
+            }
+            store.reconcile_from_engine_state(&state).unwrap();
+
+            let expect_t = if legacy { target } else { source };
+            let jobs = store.jobs();
+            assert!(jobs.len() >= 2, "both jobs are projected: {}", jobs.len());
+            for job in &jobs {
+                let want = if job.key == job_t { expect_t } else { target };
+                assert_eq!(
+                    job.process_definition_key,
+                    want.to_string(),
+                    "legacy={legacy}: job {} (state {:?})",
+                    job.key,
+                    job.state
+                );
+            }
+            if !legacy {
+                let t_elems: Vec<_> = store
+                    .element_instances()
+                    .into_iter()
+                    .filter(|e| e.element_id == "t")
+                    .collect();
+                assert!(!t_elems.is_empty());
+                for e in t_elems {
+                    assert_eq!(e.process_definition_key, source.to_string());
+                }
+            }
+            let pi = store
+                .process_instances()
+                .into_iter()
+                .find(|p| p.key == inst)
+                .unwrap();
+            assert_eq!(pi.process_definition_key, target.to_string());
+        }
+    }
+
     /// #3104 review: a legacy UNPINNED instance migrated (snapshot only) to a
     /// definition the read model has not projected yet must not have its rows
     /// stamped with the `-1` fallback identity by the pre-seed re-home.
@@ -16559,6 +16777,7 @@ mod definition_xml_tests {
             compensation_waits: Default::default(),
             agent_instances: Default::default(),
             agent_history: Default::default(),
+            migrations: Vec::new(),
             last_root_completed: None,
         };
         inst.active.insert(7_701, "t".to_string());
@@ -16832,6 +17051,7 @@ mod definition_xml_tests {
             compensation_waits: Default::default(),
             agent_instances: Default::default(),
             agent_history: Default::default(),
+            migrations: Vec::new(),
             last_root_completed: None,
         };
         inst.active.insert(7_601, "t".to_string());

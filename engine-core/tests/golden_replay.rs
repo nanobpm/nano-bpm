@@ -251,6 +251,14 @@ fn archived_format_journals_remain_replayable_after_version_bumps() {
                 instance.terminated_epoch = *epoch;
             }
         }
+        // Likewise the #3391 migration log: archived snapshots predate it
+        // and load it empty, but replay records it from the journal's own
+        // `ProcessInstanceMigrated` events.
+        for (key, instance) in expected_state.instances.iter_mut() {
+            if let Some(replayed_instance) = replayed_state.instances.get(key) {
+                instance.migrations = replayed_instance.migrations.clone();
+            }
+        }
         assert_eq!(
             &replayed_state, &expected_state,
             "archived format {version}"
