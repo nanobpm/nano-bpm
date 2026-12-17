@@ -549,3 +549,63 @@ fn history_deletion_commands_are_checked() {
     );
     as_user(&mut engine, "alice", ddel).expect("granted");
 }
+
+/// Conditional evaluation creates instances, so it needs
+/// `CREATE_PROCESS_INSTANCE` on every definition it would start — keyed or
+/// unkeyed — and refuses before minting anything (#3409 review).
+#[test]
+fn conditional_evaluation_needs_create_process_instance_on_every_match() {
+    let (mut engine, _) = engine_with(ENABLED);
+    let conditional = |id: &str, condition: &str| {
+        ProcessBuilder::new(id)
+            .conditional_start_event("cs", condition)
+            .end_event("end")
+            .connect("cs", "end")
+            .build()
+            .expect("valid model")
+    };
+    for (id, condition) in [
+        ("cond_a", "=go"),
+        ("cond_b", "=go"),
+        ("cond_never", "=false"),
+    ] {
+        engine
+            .apply_command(Command::DeployProcess(conditional(id, condition)))
+            .expect("deploy");
+    }
+    let key_a = engine
+        .state()
+        .processes
+        .values()
+        .find(|p| p.definition.id == "cond_a")
+        .map(|p| p.key)
+        .expect("deployed");
+    let eval = |key: Option<Key>| Command::EvaluateConditionalStartEvents {
+        variables: BTreeMap::from([("go".to_string(), Value::Bool(true))]),
+        process_definition_key: key,
+    };
+    // No grant: both the keyed and the unkeyed form are refused.
+    let msg = forbidden(as_user(&mut engine, "alice", eval(Some(key_a))));
+    assert!(msg.contains("cond_a"), "{msg}");
+    forbidden(as_user(&mut engine, "alice", eval(None)));
+    grant(
+        &mut engine,
+        "alice",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("cond_a".into()),
+        &[P::CreateProcessInstance],
+    );
+    as_user(&mut engine, "alice", eval(Some(key_a))).expect("granted on the keyed process");
+    // Unkeyed: `cond_b` also matches and is not granted, so nothing starts.
+    let msg = forbidden(as_user(&mut engine, "alice", eval(None)));
+    assert!(msg.contains("cond_b"), "{msg}");
+    // A definition whose condition does not hold needs no grant.
+    grant(
+        &mut engine,
+        "alice",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("cond_b".into()),
+        &[P::CreateProcessInstance],
+    );
+    as_user(&mut engine, "alice", eval(None)).expect("every matched process granted");
+}

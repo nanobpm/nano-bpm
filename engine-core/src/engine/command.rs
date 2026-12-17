@@ -3242,11 +3242,9 @@ impl Engine {
                 // start would be lost. Refuse the whole evaluation retryably,
                 // before minting anything, exactly as the scoped form does.
                 for (definition_key, definition) in &candidates {
-                    if self.state.creation_blocked_by_deletion(definition_key) && definition.elements.values().any(|e| {
-                        e.parent.is_none()
-                            && matches!(&e.kind, ElementKind::ConditionalStartEvent { condition }
-                                if conditional_start_holds(condition, &variables))
-                    }) {
+                    if self.state.creation_blocked_by_deletion(definition_key)
+                        && conditional_start_matches(definition, &variables)
+                    {
                         return Err(self.creation_refusal(*definition_key));
                     }
                 }
@@ -7722,6 +7720,19 @@ pub(super) fn job_backoff_elapsed(job: &state::Job, now: u64) -> bool {
 /// that errors or is non-boolean is simply not satisfied — the same
 /// wait-until reading the conditional catch event applies. The single
 /// evaluation site for both the fence pre-check (#2279) and the start loop.
+/// Whether `definition` has a root conditional start event whose condition
+/// holds for `variables` — a definition the evaluation would start.
+pub(super) fn conditional_start_matches(
+    definition: &ProcessDefinition,
+    variables: &BTreeMap<String, Value>,
+) -> bool {
+    definition.elements.values().any(|e| {
+        e.parent.is_none()
+            && matches!(&e.kind, ElementKind::ConditionalStartEvent { condition }
+                if conditional_start_holds(condition, variables))
+    })
+}
+
 fn conditional_start_holds(condition: &str, variables: &BTreeMap<String, Value>) -> bool {
     matches!(crate::feel::eval_bool(condition, variables), Ok(true))
 }

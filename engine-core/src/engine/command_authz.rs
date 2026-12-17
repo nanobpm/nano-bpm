@@ -46,6 +46,10 @@ pub(crate) enum CommandRequirement {
         user_task_key: Key,
         alternatives: Vec<UserTaskAlt>,
     },
+    /// Every listed permission, checked in order; the first refusal wins
+    /// (a conditional evaluation needs `CREATE_PROCESS_INSTANCE` on each
+    /// definition it would start).
+    All(Vec<RequiredAuthorization>),
 }
 
 fn pd(permission: P, process_id: &str) -> CommandRequirement {
@@ -164,6 +168,47 @@ impl Engine {
                     None => Req::None,
                 },
                 None => pd(P::CreateProcessInstance, process_id),
+            },
+            // A conditional evaluation creates an instance on every
+            // definition whose root conditional start holds, so each one
+            // needs `CREATE_PROCESS_INSTANCE` (spec/conditionals.yaml: 403 on
+            // any unauthorized match), checked before anything is minted.
+            // The keyed form is authorized on the keyed definition; an
+            // unknown key is rejected by the command itself.
+            Command::EvaluateConditionalStartEvents {
+                variables,
+                process_definition_key,
+            } => match process_definition_key {
+                Some(key) => match self.state.process_by_key(*key) {
+                    Some(p) => pd(P::CreateProcessInstance, &p.definition.id),
+                    None => Req::None,
+                },
+                None => {
+                    let mut ids: Vec<&str> = self
+                        .state
+                        .processes
+                        .values()
+                        // Only definitions the evaluation could start:
+                        // suspended and draining ones are skipped by it.
+                        .filter(|p| !self.state.suspended_process_definitions.contains(&p.key))
+                        .filter(|p| !self.state.draining_resource_deletions.contains_key(&p.key))
+                        .filter(|p| command::conditional_start_matches(&p.definition, variables))
+                        .map(|p| p.definition.id.as_str())
+                        .collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    Req::All(
+                        ids.into_iter()
+                            .map(|id| {
+                                RequiredAuthorization::new(
+                                    R::ProcessDefinition,
+                                    P::CreateProcessInstance,
+                                    id,
+                                )
+                            })
+                            .collect(),
+                    )
+                }
             },
             Command::CancelInstance { .. } => by_process(P::CancelProcessInstance),
             Command::ModifyInstance { .. } => by_process(P::ModifyProcessInstance),
@@ -296,6 +341,9 @@ impl Engine {
             CommandRequirement::Single(required) => {
                 authz::check(identity, &policy, who, &required, None)
             }
+            CommandRequirement::All(required) => required
+                .iter()
+                .try_for_each(|r| authz::check(identity, &policy, who, r, None)),
             CommandRequirement::Identity(required) => {
                 authz::check(identity, &policy, who, &required, None).map_err(|e| {
                     if e == AuthorizationRejection::permission(&required) {
