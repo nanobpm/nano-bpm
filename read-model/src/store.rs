@@ -9630,18 +9630,33 @@ fn rehome_rows_by_provenance(
         ),
     ];
     for (table, key_col, live_pred, versioned, live_in_state) in tables {
-        let rows: Vec<(i64, bool)> = {
+        let rows: Vec<(i64, bool, Option<String>)> = {
             let mut stmt = tx.prepare(&format!(
-                "SELECT {key_col}, ({live_pred}) FROM {table} WHERE instance_key = ?1"
+                "SELECT {key_col}, ({live_pred}), CAST(process_definition_key AS TEXT) \
+                 FROM {table} WHERE instance_key = ?1"
             ))?;
             let rows = stmt.query_map(params![key], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
             })?;
-            rows.collect::<rusqlite::Result<Vec<(i64, bool)>>>()?
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        for (row, live_here) in rows {
+        for (row, live_here, row_def_key) in rows {
             let row_key = row as Key;
-            if let Some(m) = logged.get(&row_key) {
+            // A `kept` entry records where a row the migration did NOT move
+            // stayed; it only seeds a row still carrying the instance's
+            // current identity (a rehome-all seed) and never overwrites a
+            // known, older provenance (#3391 review).
+            let logged_here = logged
+                .get(&row_key)
+                .filter(|m| !m.kept || row_def_key.as_deref() == Some(def_key));
+            if logged.get(&row_key).is_some_and(|m| m.kept) && logged_here.is_none() {
+                continue;
+            }
+            if let Some(m) = logged_here {
                 let dkey = m.definition_key.to_string();
                 if table == "element_instances" {
                     // The target's metadata from `state` first — live OR
@@ -16630,6 +16645,69 @@ mod definition_xml_tests {
                 );
             }
         }
+    }
+
+    /// #3391 review: `t` completes on A, a PRE-UPGRADE (unlogged) migration
+    /// moves only `u` to B, then a logged B→C moves only `u` again and logs
+    /// `t` as `kept` on B. A follower that saw `t` settle on A must keep it on
+    /// A (as replay does) — a `kept` entry never overwrites a known identity.
+    #[test]
+    fn kept_entry_never_overwrites_follower_source_identity() {
+        use nanobpmn_engine_core::{Command, Engine, Event};
+        let mut engine = Engine::new();
+        let mut events: Vec<Event> = Vec::new();
+        for id in ["pa", "pb", "pc"] {
+            run_cmd(
+                &mut engine,
+                &mut events,
+                Command::DeployProcess(same_ids_definition(id)),
+            );
+        }
+        run_cmd(&mut engine, &mut events, Command::create_instance("pa"));
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let job_t = *engine.state().jobs.keys().next().unwrap();
+        complete_live_job(&mut engine, &mut events);
+        let b = def_key_of(&engine, "pb");
+        run_cmd(
+            &mut engine,
+            &mut events,
+            Command::migrate_instance(inst, b, mapping(&[("u", "u")])),
+        );
+        // Simulate the pre-upgrade leader: the A→B handoff left no log.
+        let mut snap = engine.snapshot();
+        snap.state
+            .instances
+            .get_mut(&inst)
+            .unwrap()
+            .migrations
+            .clear();
+        let mut engine = Engine::from_snapshot(snap);
+        let seen = events.len();
+        let c = def_key_of(&engine, "pc");
+        run_cmd(
+            &mut engine,
+            &mut events,
+            Command::migrate_instance(inst, c, mapping(&[("u", "u")])),
+        );
+
+        let follower = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events[..seen].iter().collect();
+        follower.export(&refs).unwrap();
+        follower
+            .reconcile_from_engine_state(engine.state())
+            .unwrap();
+        let replay = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events.iter().collect();
+        replay.export(&refs).unwrap();
+        let on = |s: &ReadStore| {
+            s.jobs()
+                .into_iter()
+                .find(|j| j.key == job_t)
+                .unwrap()
+                .process_definition_id
+        };
+        assert_eq!(on(&replay), "pa", "replay keeps `t` on A");
+        assert_eq!(on(&follower), "pa", "snapshot adoption keeps `t` on A");
     }
 
     /// #3391 review: an EXPLICITLY mapped completed job (`t → t`) is moved to

@@ -1305,6 +1305,10 @@ pub struct MigratedIdentity<'a> {
     pub definition_key: Key,
     /// The row's element id after that migration's remap.
     pub element_id: &'a str,
+    /// `true` when the entry is a `kept` row (left on the source identity,
+    /// not moved): its provenance only seeds a row that carries the
+    /// instance's current identity, never overwrites a known one (#3391 review).
+    pub kept: bool,
 }
 
 impl ProcessInstance {
@@ -1342,13 +1346,17 @@ impl ProcessInstance {
         let carried = sorted(rows);
         let mut kept = sorted(kept);
         let named = |v: &[CarriedRow], k: Key| v.binary_search_by_key(&k, |c| c.key).is_ok();
+        // Every key an earlier entry names, collected once (#3391 review): a
+        // per-row scan of the log is quadratic in the number of migrations.
+        let earlier: std::collections::BTreeSet<Key> = self
+            .migrations
+            .iter()
+            .flat_map(|e| e.carried.iter().chain(e.kept.iter()).map(|r| r.key))
+            .collect();
         kept.retain(|r| {
             source_process_definition_key != 0
                 && !named(&carried, r.key)
-                && !self
-                    .migrations
-                    .iter()
-                    .any(|e| named(&e.carried, r.key) || named(&e.kept, r.key))
+                && !earlier.contains(&r.key)
         });
         for entry in &mut self.migrations {
             entry.carried.retain(|r| !named(&carried, r.key));
@@ -1380,6 +1388,7 @@ impl ProcessInstance {
                         process_id: e.target_process_id.as_str(),
                         definition_key: e.target_process_definition_key,
                         element_id: c.element_id.as_str(),
+                        kept: false,
                     },
                 );
             }
@@ -1390,6 +1399,7 @@ impl ProcessInstance {
                         process_id: e.source_process_id.as_str(),
                         definition_key: e.source_process_definition_key,
                         element_id: c.element_id.as_str(),
+                        kept: true,
                     },
                 );
             }
@@ -1413,12 +1423,14 @@ impl ProcessInstance {
                     process_id: e.target_process_id.as_str(),
                     definition_key: e.target_process_definition_key,
                     element_id: c.element_id.as_str(),
+                    kept: false,
                 })
                 .or_else(|| {
                     find(&e.kept, key).map(|c| MigratedIdentity {
                         process_id: e.source_process_id.as_str(),
                         definition_key: e.source_process_definition_key,
                         element_id: c.element_id.as_str(),
+                        kept: true,
                     })
                 })
         })
