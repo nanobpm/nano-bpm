@@ -8697,14 +8697,16 @@ fn definition_element_rows(
 /// whose definition was deleted before the upgrade (its `definition_elements`
 /// rows are gone, its history is kept) is identified instead by a retained
 /// `<container>#innerInstance` child row scoped to it — matched by ONE
-/// uncorrelated subquery (a single scan of the `#innerInstance` rows plus a
-/// primary-key lookup of each parent), so the migration stays linear in the
+/// uncorrelated subquery ([`LEGACY_ADHOC_PARENT_KEYS_SQL`]: a single scan of
+/// `element_instances` plus a primary-key lookup of each parent), so the migration stays linear in the
 /// history size rather than rescanning it per `SERVICE_TASK` row. Only the
 /// `element_type` column moves: keys, states, dates and `exported_position`
 /// are untouched, so no reprojection is needed.
 fn retype_legacy_adhoc_containers(conn: &Connection) -> rusqlite::Result<()> {
+    let started = std::time::Instant::now();
+    tracing::info!("read-model migration: retyping legacy ad-hoc containers (schema v37)");
     let postfix = nanobpmn_engine_core::ADHOC_INNER_INSTANCE_ID_POSTFIX;
-    conn.execute(
+    let definitions = conn.execute(
         "UPDATE definition_elements SET element_type = 'AD_HOC_SUB_PROCESS' \
          WHERE element_type = 'SERVICE_TASK' AND EXISTS ( \
            SELECT 1 FROM definition_elements inner_row \
@@ -8712,24 +8714,41 @@ fn retype_legacy_adhoc_containers(conn: &Connection) -> rusqlite::Result<()> {
              AND inner_row.element_id = definition_elements.element_id || ?1)",
         params![postfix],
     )?;
-    conn.execute(
-        "UPDATE element_instances SET element_type = 'AD_HOC_SUB_PROCESS' \
-         WHERE element_type = 'SERVICE_TASK' AND (EXISTS ( \
-           SELECT 1 FROM definition_elements d \
-           WHERE d.process_definition_key = CAST(element_instances.process_definition_key AS INTEGER) \
-             AND d.element_id = element_instances.element_id \
-             AND d.element_type = 'AD_HOC_SUB_PROCESS') \
-         OR element_instance_key IN ( \
-           SELECT p.element_instance_key FROM element_instances inner_ei \
-           JOIN element_instances p ON p.element_instance_key = inner_ei.scope_key \
-           WHERE inner_ei.element_id LIKE '%' || ?1 \
-             AND p.element_type = 'SERVICE_TASK' \
-             AND inner_ei.instance_key = p.instance_key \
-             AND inner_ei.element_id = p.element_id || ?1))",
+    let instances = conn.execute(
+        &format!(
+            "UPDATE element_instances SET element_type = 'AD_HOC_SUB_PROCESS' \
+             WHERE element_type = 'SERVICE_TASK' AND (EXISTS ( \
+               SELECT 1 FROM definition_elements d \
+               WHERE d.process_definition_key = CAST(element_instances.process_definition_key AS INTEGER) \
+                 AND d.element_id = element_instances.element_id \
+                 AND d.element_type = 'AD_HOC_SUB_PROCESS') \
+             OR element_instance_key IN ({LEGACY_ADHOC_PARENT_KEYS_SQL}))"
+        ),
         params![postfix],
     )?;
+    tracing::info!(
+        definition_rows = definitions,
+        element_instance_rows = instances,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "read-model migration: retyped legacy ad-hoc containers (schema v37)"
+    );
     Ok(())
 }
+
+/// The `element_instance_key`s of `SERVICE_TASK` rows that own a retained
+/// `<container>#innerInstance` child (`?1` = the postfix). #3396: the
+/// `CROSS JOIN` pins the join order so SQLite drives from the rare inner rows
+/// (one scan of `element_instances`) and looks each parent up by primary key.
+/// A plain `JOIN` let the planner (no `sqlite_stat1`) scan every parent and
+/// fetch every element row of its instance — quadratic per instance, hours on
+/// a large store. The plan is pinned by a test.
+const LEGACY_ADHOC_PARENT_KEYS_SQL: &str = "SELECT p.element_instance_key \
+     FROM element_instances inner_ei \
+     CROSS JOIN element_instances p ON p.element_instance_key = inner_ei.scope_key \
+     WHERE inner_ei.element_id LIKE '%' || ?1 \
+       AND p.element_type = 'SERVICE_TASK' \
+       AND inner_ei.instance_key = p.instance_key \
+       AND inner_ei.element_id = p.element_id || ?1";
 
 fn element_type_name(element: &nanobpmn_engine_core::Element) -> &'static str {
     match element.kind {
@@ -14570,6 +14589,115 @@ mod writability_tests {
         assert_eq!(def_ty(5, "AI_Agent"), "AD_HOC_SUB_PROCESS");
         assert_eq!(def_ty(5, "Plain"), "SERVICE_TASK");
         assert_eq!(def_ty(6, "AI_Agent"), "SERVICE_TASK");
+        drop(store);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+        std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    /// #3396: the deleted-definition arm of the v37 retype must drive from the
+    /// `#innerInstance` rows and look parents up by primary key. A plain join
+    /// let SQLite scan every `SERVICE_TASK` and fetch every row of its
+    /// instance (quadratic per instance: ~7 h on a 1.4 M-row store).
+    #[test]
+    fn adhoc_retype_parent_lookup_plan_is_linear() {
+        let store = ReadStore::open(None).expect("open");
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                super::LEGACY_ADHOC_PARENT_KEYS_SQL
+            ))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(
+                rusqlite::params![nanobpmn_engine_core::ADHOC_INNER_INSTANCE_ID_POSTFIX],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(plan.len(), 2, "plan: {plan:?}");
+        assert!(plan[0].starts_with("SCAN inner_ei"), "plan: {plan:?}");
+        assert!(
+            plan[1].starts_with("SEARCH p USING INTEGER PRIMARY KEY"),
+            "plan: {plan:?}"
+        );
+    }
+
+    /// #3396: a store at schema < 37 with one large instance (10 k elements,
+    /// a third of them service tasks, a few real ad-hoc containers) migrates
+    /// in well under a second and retypes exactly the container rows.
+    #[test]
+    fn adhoc_retype_migration_is_fast_on_a_large_instance() {
+        let path = scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).expect("fresh open");
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut ins = tx
+                    .prepare(
+                        "INSERT INTO element_instances (element_instance_key, instance_key, \
+                         process_definition_id, process_definition_key, element_id, element_name, \
+                         element_type, state, start_date_ms, end_date_ms, scope_key) \
+                         VALUES (?1, 1, 'big', '9', ?2, NULL, ?3, 1, 10, 20, ?4)",
+                    )
+                    .unwrap();
+                for k in 0..10_000i64 {
+                    let key = 1_000 + k;
+                    if k % 3 == 0 {
+                        ins.execute(rusqlite::params![key, format!("T{k}"), "SERVICE_TASK", 1])
+                            .unwrap();
+                    } else if k % 300 == 1 {
+                        // The `#innerInstance` child of the service task `key - 1`.
+                        ins.execute(rusqlite::params![
+                            key,
+                            format!("T{}#innerInstance", k - 1),
+                            "AD_HOC_SUB_PROCESS_INNER_INSTANCE",
+                            key - 1
+                        ])
+                        .unwrap();
+                    } else {
+                        ins.execute(rusqlite::params![key, format!("E{k}"), "USER_TASK", 1])
+                            .unwrap();
+                    }
+                }
+                tx.execute("UPDATE meta SET v = 36 WHERE k = 'schema_version'", [])
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let started = std::time::Instant::now();
+        let store = ReadStore::open(Some(&path)).expect("migration on open");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "took {elapsed:?}"
+        );
+        let count = |ty: &str| -> i64 {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM element_instances WHERE element_type = ?1",
+                    rusqlite::params![ty],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        // k in 0..10000 step 300 → 34 containers; 3334 service tasks in all.
+        assert_eq!(count("AD_HOC_SUB_PROCESS"), 34);
+        assert_eq!(count("SERVICE_TASK"), 3_334 - 34);
+        assert_eq!(
+            store.element_instance(1_000).unwrap().element_type,
+            "AD_HOC_SUB_PROCESS"
+        );
+        assert_eq!(
+            store.element_instance(1_003).unwrap().element_type,
+            "SERVICE_TASK"
+        );
         drop(store);
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
