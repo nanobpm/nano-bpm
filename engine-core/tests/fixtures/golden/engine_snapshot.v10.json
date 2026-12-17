@@ -1539,6 +1539,8 @@
                 "key": 93
               }
             ],
+            "source_process_definition_key": 2,
+            "source_process_id": "order",
             "target_process_definition_key": 95,
             "target_process_id": "order-v2"
           }

@@ -1264,6 +1264,24 @@ pub struct InstanceMigrationRecord {
     /// sorted by key, each with the element id it carries AFTER this
     /// migration's remap (a renamed element names its target id).
     pub carried: Vec<CarriedRow>,
+    /// The process id the instance had BEFORE this migration (#3391 review).
+    /// Empty in a record written before the field existed.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub source_process_id: String,
+    /// The definition key the instance had BEFORE this migration.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub source_process_definition_key: Key,
+    /// The jobs, user tasks and incidents of the instance this migration did
+    /// NOT re-home (their element is unmapped), sorted by key, each with its
+    /// unchanged element id: replay keeps them on the source identity, so a
+    /// snapshot-adopting read model that never saw them must not seed them
+    /// under the instance's later identity (#3391 review). Pruned like
+    /// `carried`: the latest entry naming a key decides.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub kept: Vec<CarriedRow>,
 }
 
 /// One dependent row a logged migration re-homed (#3391).
@@ -1290,33 +1308,81 @@ pub struct MigratedIdentity<'a> {
 }
 
 impl ProcessInstance {
-    /// Records a migration to `(target_process_id, target_definition_key)`
-    /// that re-homed the `rows` `(key, mapped element id)` (#3391), pruning
-    /// those keys from every earlier entry and dropping earlier entries left
-    /// empty. A duplicate key keeps its first element id.
+    /// Records a migration from the instance's CURRENT identity to
+    /// `(target_process_id, target_definition_key)` that re-homed the `rows`
+    /// `(key, mapped element id)` and left the `kept` rows `(key, element id)`
+    /// on the source identity (#3391), pruning those keys from every earlier
+    /// entry and dropping earlier entries left empty. A duplicate key keeps
+    /// its first element id; a key in both lists counts as re-homed.
     pub fn record_migration(
         &mut self,
         target_process_id: &str,
         target_process_definition_key: Key,
         rows: Vec<(Key, ElementId)>,
+        kept: Vec<(Key, ElementId)>,
     ) {
-        let mut carried: Vec<CarriedRow> = rows
-            .into_iter()
-            .map(|(key, element_id)| CarriedRow { key, element_id })
-            .collect();
-        carried.sort_by_key(|r| r.key);
-        carried.dedup_by_key(|r| r.key);
+        let sorted = |rows: Vec<(Key, ElementId)>| {
+            let mut v: Vec<CarriedRow> = rows
+                .into_iter()
+                .map(|(key, element_id)| CarriedRow { key, element_id })
+                .collect();
+            v.sort_by_key(|r| r.key);
+            v.dedup_by_key(|r| r.key);
+            v
+        };
+        let carried = sorted(rows);
+        let mut kept = sorted(kept);
+        let named = |v: &[CarriedRow], k: Key| v.binary_search_by_key(&k, |c| c.key).is_ok();
+        kept.retain(|r| !named(&carried, r.key));
         for entry in &mut self.migrations {
             entry
                 .carried
-                .retain(|r| carried.binary_search_by_key(&r.key, |c| c.key).is_err());
+                .retain(|r| !named(&carried, r.key) && !named(&kept, r.key));
+            entry
+                .kept
+                .retain(|r| !named(&carried, r.key) && !named(&kept, r.key));
         }
-        self.migrations.retain(|e| !e.carried.is_empty());
+        self.migrations
+            .retain(|e| !e.carried.is_empty() || !e.kept.is_empty());
         self.migrations.push(InstanceMigrationRecord {
             target_process_id: target_process_id.to_string(),
             target_process_definition_key,
             carried,
+            source_process_id: self.process_id.clone(),
+            source_process_definition_key: self.process_definition_key,
+            kept,
         });
+    }
+
+    /// Every row the migration log names, with the identity it takes
+    /// (#3391): built in one pass, oldest entry first so the latest entry
+    /// naming a key wins. Use this instead of repeated
+    /// [`Self::migrated_identity_of`] calls when resolving many rows.
+    pub fn migrated_identities(&self) -> BTreeMap<Key, MigratedIdentity<'_>> {
+        let mut out = BTreeMap::new();
+        for e in &self.migrations {
+            for c in &e.carried {
+                out.insert(
+                    c.key,
+                    MigratedIdentity {
+                        process_id: e.target_process_id.as_str(),
+                        definition_key: e.target_process_definition_key,
+                        element_id: c.element_id.as_str(),
+                    },
+                );
+            }
+            for c in &e.kept {
+                out.insert(
+                    c.key,
+                    MigratedIdentity {
+                        process_id: e.source_process_id.as_str(),
+                        definition_key: e.source_process_definition_key,
+                        element_id: c.element_id.as_str(),
+                    },
+                );
+            }
+        }
+        out
     }
 
     /// The identity a dependent row `key` takes per the migration log
@@ -1324,15 +1390,24 @@ impl ProcessInstance {
     /// element id that migration mapped it to; `None` when no logged
     /// migration re-homed it (or the log is empty).
     pub fn migrated_identity_of(&self, key: Key) -> Option<MigratedIdentity<'_>> {
-        self.migrations.iter().rev().find_map(|e| {
-            e.carried
-                .binary_search_by_key(&key, |c| c.key)
+        fn find(v: &[CarriedRow], key: Key) -> Option<&CarriedRow> {
+            v.binary_search_by_key(&key, |c| c.key)
                 .ok()
-                .and_then(|i| e.carried.get(i))
+                .and_then(|i| v.get(i))
+        }
+        self.migrations.iter().rev().find_map(|e| {
+            find(&e.carried, key)
                 .map(|c| MigratedIdentity {
                     process_id: e.target_process_id.as_str(),
                     definition_key: e.target_process_definition_key,
                     element_id: c.element_id.as_str(),
+                })
+                .or_else(|| {
+                    find(&e.kept, key).map(|c| MigratedIdentity {
+                        process_id: e.source_process_id.as_str(),
+                        definition_key: e.source_process_definition_key,
+                        element_id: c.element_id.as_str(),
+                    })
                 })
         })
     }

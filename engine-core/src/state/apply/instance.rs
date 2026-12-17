@@ -575,7 +575,8 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             // task and incident of the instance (any state) on a mapped
             // element. Gathered before the remap and the mutable borrow.
             let mapped = |id: &str| remap.get(id).map(|t| (*t).to_string());
-            let carried: Vec<(Key, ElementId)> = state
+            type Rows = Vec<(Key, ElementId)>;
+            let (carried, kept): (Rows, Rows) = state
                 .instances
                 .get(instance_key)
                 .map(|i| {
@@ -584,24 +585,28 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                         .iter()
                         .map(|(k, id)| (*k, mapped(id).unwrap_or_else(|| id.clone())))
                         .collect();
-                    let owned =
-                        |ik: Key, id: &str| (ik == *instance_key).then(|| mapped(id)).flatten();
-                    for j in state.jobs.values() {
-                        if let Some(t) = owned(j.instance_key, &j.element_id) {
-                            rows.push((j.key, t));
+                    // A job / task / incident on an UNMAPPED element stays on
+                    // the source identity under replay: log it as kept.
+                    let mut kept: Vec<(Key, ElementId)> = Vec::new();
+                    let mut sort = |k: Key, ik: Key, id: &str| {
+                        if ik != *instance_key {
+                            return;
                         }
+                        match mapped(id) {
+                            Some(t) => rows.push((k, t)),
+                            None => kept.push((k, id.to_string())),
+                        }
+                    };
+                    for j in state.jobs.values() {
+                        sort(j.key, j.instance_key, &j.element_id);
                     }
                     for t in state.user_tasks.values() {
-                        if let Some(m) = owned(t.instance_key, &t.element_id) {
-                            rows.push((t.key, m));
-                        }
+                        sort(t.key, t.instance_key, &t.element_id);
                     }
                     for inc in state.incidents.values() {
-                        if let Some(m) = owned(inc.instance_key, &inc.element_id) {
-                            rows.push((inc.key, m));
-                        }
+                        sort(inc.key, inc.instance_key, &inc.element_id);
                     }
-                    rows
+                    (rows, kept)
                 })
                 .unwrap_or_default();
             if let Some(instance) = state.instances.get_mut(instance_key) {
@@ -609,6 +614,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                     target_process_id,
                     *target_process_definition_key,
                     carried,
+                    kept,
                 );
                 instance.latched_activations.extend(newly_latched);
                 for mi in instance.multi_instances.values_mut() {

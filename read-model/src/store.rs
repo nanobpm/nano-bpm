@@ -5802,6 +5802,10 @@ impl ReadStore {
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         project_engine_state(&tx, state, now_ms())?;
+        // #3391 review: boot recovery after compaction seeds every row under
+        // the instance's CURRENT identity; a row the migration log names
+        // takes the identity it settled under instead, as replay would.
+        rehome_logged_rows(&tx, state)?;
         tx.commit()?;
         Ok(())
     }
@@ -9352,12 +9356,14 @@ fn reconcile_mapped_element_ids(
     // #3391: a row the instance's migration log names is re-homed (identity
     // AND element id) by `rehome_rows_by_provenance`; pairing it with the
     // instance's CURRENT identity here would undo that.
-    let logged = |instance_key: Key, row: Key| {
-        state
-            .instances
-            .get(&instance_key)
-            .is_some_and(|i| i.migrated_identity_of(row).is_some())
-    };
+    // One lookup per migrated instance, built once (#3391 review: a per-row
+    // scan of the log is quadratic in the number of migrations).
+    let logged_rows: std::collections::HashSet<Key> = state
+        .instances
+        .values()
+        .flat_map(|i| i.migrated_identities().into_keys())
+        .collect();
+    let logged = |_instance_key: Key, row: Key| logged_rows.contains(&row);
     for job in state.jobs.values() {
         if logged(job.instance_key, job.key) {
             continue;
@@ -9530,6 +9536,26 @@ fn reconcile_instance_fields(
     Ok(())
 }
 
+/// Applies the migration log of every migrated instance to its seeded rows
+/// (#3391) — the boot reseed's counterpart of the re-home the runtime
+/// adoption does in [`reconcile_instance_fields`].
+fn rehome_logged_rows(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<()> {
+    for inst in state.instances.values() {
+        if inst.migrations.is_empty() {
+            continue;
+        }
+        let (def_key, version) = instance_identity(tx, state, inst)?;
+        if def_key == "-1" {
+            continue;
+        }
+        rehome_rows_by_provenance(tx, state, inst, &def_key, version)?;
+    }
+    Ok(())
+}
+
 /// Re-homes the dependent rows of a migrated instance by its migration log
 /// (#3391), exactly where replaying the migration events would:
 ///
@@ -9551,6 +9577,9 @@ fn rehome_rows_by_provenance(
     version: i32,
 ) -> rusqlite::Result<()> {
     let key = inst.key as i64;
+    // Built once per instance (#3391 review): a per-row scan of the log is
+    // quadratic in the number of migrations.
+    let logged = inst.migrated_identities();
     // (table, key column, live-row predicate, has a version column, live-in-state test)
     type LiveInState<'a> = &'a dyn Fn(Key) -> bool;
     let elem_live = |k: Key| inst.active.contains_key(&k);
@@ -9609,21 +9638,53 @@ fn rehome_rows_by_provenance(
         };
         for (row, live_here) in rows {
             let row_key = row as Key;
-            if let Some(m) = inst.migrated_identity_of(row_key) {
+            if let Some(m) = logged.get(&row_key) {
                 let dkey = m.definition_key.to_string();
                 if table == "element_instances" {
+                    // The target's metadata from `state` first — live OR
+                    // archived (a deleted definition with history retained
+                    // has no `definition_elements` rows, #3391 review) —
+                    // then from the projected definitions.
+                    let from_state = state
+                        .process_by_key(m.definition_key)
+                        .or_else(|| {
+                            state
+                                .deleted_resource_archive
+                                .processes
+                                .get(&m.definition_key)
+                        })
+                        .and_then(|d| {
+                            definition_element_rows(&d.definition)
+                                .into_iter()
+                                .find(|(id, _, _)| id == m.element_id)
+                        });
+                    let (found, ty, name) = match from_state {
+                        Some((_, ty, name)) => (true, Some(ty), name),
+                        None => (false, None, None),
+                    };
                     tx.cexecute(
                         "UPDATE element_instances SET element_id = ?2, \
                          process_definition_id = ?3, process_definition_key = ?4, \
-                         element_type = COALESCE((SELECT d.element_type FROM definition_elements d \
-                             WHERE d.process_definition_key = ?5 AND d.element_id = ?2), element_type), \
-                         element_name = CASE WHEN EXISTS (SELECT 1 FROM definition_elements d \
+                         element_type = CASE WHEN ?6 THEN ?7 ELSE \
+                             COALESCE((SELECT d.element_type FROM definition_elements d \
+                             WHERE d.process_definition_key = ?5 AND d.element_id = ?2), element_type) END, \
+                         element_name = CASE WHEN ?6 THEN ?8 \
+                             WHEN EXISTS (SELECT 1 FROM definition_elements d \
                              WHERE d.process_definition_key = ?5 AND d.element_id = ?2) \
                              THEN (SELECT d.element_name FROM definition_elements d \
                              WHERE d.process_definition_key = ?5 AND d.element_id = ?2) \
                              ELSE element_name END \
                          WHERE element_instance_key = ?1",
-                        params![row, m.element_id, m.process_id, dkey, m.definition_key as i64],
+                        params![
+                            row,
+                            m.element_id,
+                            m.process_id,
+                            dkey,
+                            m.definition_key as i64,
+                            found,
+                            ty,
+                            name
+                        ],
                     )?;
                 } else if versioned {
                     let ver = definition_version(tx, state, m.definition_key)?;
@@ -16468,6 +16529,12 @@ mod definition_xml_tests {
             for row in &got {
                 assert!(expected.contains(row), "{row} not in replay: {expected:?}");
             }
+            // #3391 review: the boot reseed after compaction (a fresh store
+            // seeded from the same snapshot) must place every job as replay
+            // does too.
+            let reseeded = ReadStore::open(None).unwrap();
+            reseeded.seed_from_engine_state(&state).unwrap();
+            assert_eq!(jobs(&identity_rows(&reseeded)), jobs(&expected), "reseed");
         }
         (follower, expected)
     }
@@ -16522,9 +16589,11 @@ mod definition_xml_tests {
     fn snapshot_only_migration_after_completion_keeps_settled_row_on_source() {
         use nanobpmn_engine_core::Command;
         let defs = [same_ids_definition("pa"), same_ids_definition("pb")];
-        for legacy in [false, true] {
+        // #3391 review: also when the follower never saw `t`'s creation, so
+        // the seed inserts it — the log keeps it on its source identity.
+        for (legacy, seen_create) in [(false, true), (true, true), (false, false)] {
             let mut job_t = 0;
-            let (follower, _) = snapshot_vs_replay(&defs, true, legacy, |engine, inst| {
+            let (follower, _) = snapshot_vs_replay(&defs, seen_create, legacy, |engine, inst| {
                 let mut ev = Vec::new();
                 job_t = *engine.state().jobs.keys().next().unwrap();
                 complete_live_job(engine, &mut ev);
@@ -16546,7 +16615,7 @@ mod definition_xml_tests {
                 };
                 assert_eq!(
                     job.process_definition_id, want,
-                    "legacy={legacy}: job {}",
+                    "legacy={legacy} seen_create={seen_create}: job {}",
                     job.key
                 );
             }
@@ -16623,6 +16692,56 @@ mod definition_xml_tests {
                 assert_eq!(t2_elem[0].process_definition_id, "pb");
             }
         }
+    }
+
+    /// #3391 review: the follower missed B's deployment, and B was deleted
+    /// with history retained before the follower adopts the snapshot. The
+    /// element row re-homed to B (renamed `t → t2`) must still take B's
+    /// element name — from the archived definition — as replay gives it.
+    #[test]
+    fn snapshot_rehome_to_deleted_definition_resolves_archived_element_name() {
+        use nanobpmn_engine_core::Command;
+        let named_b = ProcessBuilder::new("pb")
+            .start_event("s")
+            .service_task("t2", "worker")
+            .with_name("t2", "Renamed task")
+            .service_task("u", "worker")
+            .end_event("e")
+            .connect("s", "t2")
+            .connect("t2", "u")
+            .connect("u", "e")
+            .build()
+            .unwrap();
+        let defs = [ids_definition("pa", "t", "u")];
+        let (follower, _) = snapshot_vs_replay(&defs, true, false, |engine, inst| {
+            let mut ev = Vec::new();
+            run_cmd(engine, &mut ev, Command::DeployProcess(named_b));
+            let b = def_key_of(engine, "pb");
+            run_cmd(
+                engine,
+                &mut ev,
+                Command::migrate_instance(inst, b, mapping(&[("t", "t2"), ("u", "u")])),
+            );
+            run_cmd(
+                engine,
+                &mut ev,
+                Command::DeleteResource {
+                    resource_key: b,
+                    distributed: None,
+                    attempt: 0,
+                    delete_history: false,
+                    drain: true,
+                },
+            );
+            ev
+        });
+        let t2: Vec<_> = follower
+            .element_instances()
+            .into_iter()
+            .filter(|e| e.element_id == "t2")
+            .collect();
+        assert_eq!(t2.len(), 1);
+        assert_eq!(t2[0].element_name.as_deref(), Some("Renamed task"));
     }
 
     /// #3391 review: the follower missed the job's creation — the job moved

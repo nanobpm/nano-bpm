@@ -95,8 +95,8 @@ fn migration_log_is_bounded_and_resolves_latest_carrier() {
             )
         })
     };
-    inst.record_migration("pb", 2, rows(&[12, 10, 11], "t2"));
-    inst.record_migration("pc", 3, rows(&[12, 13], "t3"));
+    inst.record_migration("pb", 2, rows(&[12, 10, 11], "t2"), Vec::new());
+    inst.record_migration("pc", 3, rows(&[12, 13], "t3"), Vec::new());
     assert_eq!(inst.migrations.len(), 2);
     let kept: Vec<u64> = inst.migrations[0].carried.iter().map(|r| r.key).collect();
     assert_eq!(kept, vec![10, 11], "sorted, and pruned of re-carried keys");
@@ -105,7 +105,7 @@ fn migration_log_is_bounded_and_resolves_latest_carrier() {
     assert_eq!(ident(&inst, 9), None);
 
     // Every earlier key re-carried: the earlier entry empties and is dropped.
-    inst.record_migration("pd", 4, rows(&[10, 11, 12, 13], "t4"));
+    inst.record_migration("pd", 4, rows(&[10, 11, 12, 13], "t4"), Vec::new());
     assert_eq!(inst.migrations.len(), 1);
     assert_eq!(ident(&inst, 11), Some(("pd".into(), 4, "t4".into())));
 }
@@ -171,4 +171,62 @@ fn migration_log_carries_mapped_settled_jobs_with_their_mapped_ids() {
             Some(id.as_str())
         );
     }
+}
+
+/// #3391 review: a completed job on an element the migration does NOT map is
+/// left on the source identity by replay, so the log records it as kept (with
+/// the source identity) — a snapshot-adopting read model that never saw the
+/// job must not seed it under the instance's new definition. The source-side
+/// fields are additive: an entry written before them still decodes.
+#[test]
+fn migration_log_keeps_unmapped_settled_jobs_on_the_source_identity() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(def("pa")))
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(def("pb")))
+        .unwrap();
+    engine
+        .apply_command(Command::create_instance("pa"))
+        .unwrap();
+    let inst = *engine.state().instances.keys().next().unwrap();
+    let source = engine.state().processes.get("pa").unwrap().key;
+    let job_t = *engine.state().jobs.keys().next().unwrap();
+    engine
+        .apply_command(Command::activate_jobs("worker", "w", 1, 60_000, 1))
+        .unwrap();
+    engine.apply_command(Command::complete_job(job_t)).unwrap();
+    let target = engine.state().processes.get("pb").unwrap().key;
+    engine
+        .apply_command(Command::migrate_instance(
+            inst,
+            target,
+            vec![("u".to_string(), "u".to_string())],
+        ))
+        .unwrap();
+    let i = &engine.state().instances[&inst];
+    let m = i.migrated_identity_of(job_t).expect("unmapped job kept");
+    assert_eq!(
+        (m.process_id, m.definition_key, m.element_id),
+        ("pa", source, "t")
+    );
+    // The one-pass lookup agrees with the per-key one for every logged row.
+    let all = i.migrated_identities();
+    assert!(!all.is_empty());
+    for (k, ident) in &all {
+        assert_eq!(i.migrated_identity_of(*k).as_ref(), Some(ident));
+    }
+
+    // An entry serialized before the source/kept fields loads with defaults.
+    let mut json = serde_json::to_value(i).unwrap();
+    for e in json["migrations"].as_array_mut().unwrap() {
+        let o = e.as_object_mut().unwrap();
+        o.remove("source_process_id");
+        o.remove("source_process_definition_key");
+        o.remove("kept");
+    }
+    let back: ProcessInstance = serde_json::from_value(json).unwrap();
+    assert!(back.migrations.iter().all(|e| e.kept.is_empty()));
+    assert_eq!(back.migrated_identity_of(job_t), None);
 }
