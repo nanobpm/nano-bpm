@@ -284,7 +284,17 @@ export default function Extensions() {
         // replacement listing lands, so Install/Update is never re-enabled
         // against the pre-action listing (#3261).
         const replacement = await awaitSupersedingListing(queryClient);
-        if (replacement && mounted.current.live) setMarket(replacement.entries);
+        if (!mounted.current.live) return;
+        if (replacement) setMarket(replacement.entries);
+        else {
+          // No successful post-action refresh (failed, or skipped while the
+          // badge query is disabled): drop the pre-action listing rather than
+          // re-enable Install/Update against it.
+          setMarket(null);
+          setMarketErr(
+            "Could not refresh the marketplace listing after the change. Use Check now to retry.",
+          );
+        }
       }
     } catch (e) {
       // A failed post-mutation reload after unmount must still refresh the

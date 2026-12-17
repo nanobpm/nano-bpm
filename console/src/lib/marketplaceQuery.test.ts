@@ -367,3 +367,22 @@ test("a superseded post-mutation reload awaits the pending replacement listing (
   unsub();
   qc.clear();
 });
+
+test("a superseded post-mutation reload never returns stale data when the replacement fails or is skipped (#3261)", async () => {
+  // Failed replacement.
+  let fail = false;
+  const get = (): Promise<never> =>
+    fail ? Promise.reject(new Error("boom")) : Promise.resolve(listing(1));
+  const { qc, unsub } = await badge(get);
+  fail = true;
+  void invalidateMarketplace(qc);
+  assert.equal(await awaitSupersedingListing(qc), undefined);
+  unsub();
+  qc.clear();
+  // Skipped replacement: no active (enabled) observer refetches.
+  const qc2 = new QueryClient();
+  qc2.setQueryData(MARKETPLACE_QUERY_KEY, listing(1));
+  void invalidateMarketplace(qc2);
+  assert.equal(await awaitSupersedingListing(qc2), undefined);
+  qc2.clear();
+});

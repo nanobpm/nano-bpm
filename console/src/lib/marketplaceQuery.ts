@@ -158,6 +158,7 @@ let latestInvalidation: Promise<void> = Promise.resolve();
  * listing it settled on. A post-mutation reload must not resolve before the
  * replacement lands: its caller re-enables Install/Update on resolve, and the
  * view would still hold the pre-action listing, permitting a duplicate action.
+ * Resolves `undefined` when no successful post-action refresh landed.
  */
 export async function awaitSupersedingListing(
   qc: QueryClient,
@@ -167,7 +168,14 @@ export async function awaitSupersedingListing(
     gen = invalidationGen;
     await latestInvalidation;
   } while (gen !== invalidationGen);
-  return qc.getQueryData<GetMarketplaceResponse>(MARKETPLACE_QUERY_KEY);
+  // Only a SUCCESSFUL refetch clears `isInvalidated`. A failed refetch, or one
+  // skipped because the badge query is disabled (hidden tab, non-studio),
+  // leaves the pre-action listing marked invalidated: never hand that back as
+  // the replacement, or the caller re-enables actions against stale data.
+  const state = qc.getQueryState<GetMarketplaceResponse>(MARKETPLACE_QUERY_KEY);
+  if (!state || state.isInvalidated || state.data === undefined)
+    return undefined;
+  return state.data;
 }
 
 /**
