@@ -123,7 +123,7 @@ if [ "$stubbed" != '[]' ]; then
 	if [ "${#targets[@]}" -gt 0 ]; then
 		dependents=$(generated_dependents "$stubbed")
 		for t in "${targets[@]}"; do
-			if printf '%s\n' "$dependents" | grep -qx "$t"; then
+			if grep -qx -- "$t" <<<"$dependents"; then
 				{
 					echo "with-codegen-stubs: package '$t' depends on generated code; run 'make generate' first (needs Java and uv)."
 					echo "Packages that need 'make generate':"
