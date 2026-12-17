@@ -6164,6 +6164,25 @@ fn run_after_durable(commit: Commit, effects: impl FnOnce() + Send + 'static) ->
     Commit::from_ack(observed)
 }
 
+/// The tail of a detached Raft job proposal (#3270): awaits the applied
+/// write's durability and runs `on_durable` INSIDE the detached owner, then
+/// yields a settled (`Ready`) receipt. After a caller timeout Tokio drops the
+/// task's output; a Pending `Commit` there would trip the #1855 drop bomb and
+/// strand its effects, so the output must never carry one.
+async fn settle_job_proposal(
+    outcome: JobStreamOutcome,
+    on_durable: Option<JobEffects>,
+) -> JobStreamOutcome {
+    let (events, commit) = outcome?;
+    if !commit.wait_durable().await {
+        return Err((503, crate::falcon::JOB_COMMAND_NOT_DURABLE.to_string()));
+    }
+    if let Some(effects) = on_durable {
+        effects(&events);
+    }
+    Ok((events, Commit::ready()))
+}
+
 #[cfg(test)]
 mod await_job_command_durable_tests;
 
@@ -31968,14 +31987,7 @@ impl ServerImpl {
                 .await;
             // The effects ride on the detached proposal, so they still run when
             // the caller's bounded wait gave up first (#3270).
-            match (outcome, on_durable) {
-                (Ok((events, commit)), Some(effects)) => {
-                    let applied = Arc::clone(&events);
-                    let commit = run_after_durable(commit, move || effects(&applied));
-                    Ok((events, commit))
-                }
-                (outcome, _) => outcome,
-            }
+            settle_job_proposal(outcome, on_durable).await
         });
         bound_job_proposal(proposal, crate::falcon::job_ack_timeout()).await
     }
@@ -32226,7 +32238,13 @@ impl ServerImpl {
             // The stream CompleteJob path owns the stream-completion diagnostic
             // (`record_stream_outcome = true`). #1306.
             return self
-                .propose_job_command_bounded(job_key, command, true, None, None)
+                .propose_job_command_bounded(
+                    job_key,
+                    command,
+                    true,
+                    None,
+                    Some(self.stream_job_effects(None)),
+                )
                 .await;
         }
         let result = self.apply_job_command_direct(job_key, command).await;
@@ -32235,7 +32253,41 @@ impl ServerImpl {
             self.observe_job_sojourn(events, now_millis());
             self.record_adhoc_events(events);
         }
-        Self::map_job_events(result)
+        self.settle_stream_direct(Self::map_job_events(result), None)
+    }
+
+    /// THE post-durability effects of a stream job command (#3270): settlement
+    /// accounting (an idempotent replay, #1181, settles nothing and is not
+    /// counted), the long-poll wake and, for a `FailJob` (`backoff`), the
+    /// backoff wake. They ride on the write's durability — the Raft detached
+    /// proposal or the direct commit — never on the reply, so a write that turns
+    /// durable after a 503 timeout still settles; [`crate::falcon`] runs none.
+    fn stream_job_effects(&self, backoff: Option<(i32, i64)>) -> JobEffects {
+        let server = self.clone();
+        Box::new(move |events: &[Event]| {
+            if settles_a_job(events) {
+                server.note_job_completion("stream");
+            }
+            server.signal_jobs_available();
+            if let Some((retries, retry_back_off)) = backoff {
+                server.signal_jobs_available_after_backoff(retries, retry_back_off);
+            }
+        })
+    }
+
+    /// Attaches [`Self::stream_job_effects`] to a direct-path stream outcome's
+    /// commit (#3270).
+    fn settle_stream_direct(
+        &self,
+        outcome: JobStreamOutcome,
+        backoff: Option<(i32, i64)>,
+    ) -> JobStreamOutcome {
+        outcome.map(|(events, commit)| {
+            let effects = self.stream_job_effects(backoff);
+            let applied = Arc::clone(&events);
+            let commit = run_after_durable(commit, move || effects(&applied));
+            (events, commit)
+        })
     }
 
     /// Routes the cross-partition follow-ups of a pipelined (group-commit)
@@ -32297,23 +32349,25 @@ impl ServerImpl {
             ),
             lease_token,
         );
-        let outcome = if self.raft_replicated() {
+        if self.raft_replicated() {
             self.propose_job_command_bounded(
-                job_key, command,
+                job_key,
+                command,
                 // `stream_complete_outcome_total` is a CompleteJob-only
                 // diagnostic (metrics.rs); a FailJob outcome must not be
                 // recorded as a CompleteJob outcome. #1306.
-                false, None, None,
+                false,
+                None,
+                Some(self.stream_job_effects(Some((retries, retry_back_off)))),
             )
             .await
         } else {
             let result = self.apply_job_command_direct(job_key, command).await;
-            Self::map_job_events(self.gate_stream_routing(result))
-        };
-        if outcome.is_ok() {
-            self.signal_jobs_available_after_backoff(retries, retry_back_off);
+            self.settle_stream_direct(
+                Self::map_job_events(self.gate_stream_routing(result)),
+                Some((retries, retry_back_off)),
+            )
         }
-        outcome
     }
 
     /// Stream `ThrowError`. Returns the [`Commit`] for off-path pipelining; see
@@ -32344,7 +32398,7 @@ impl ServerImpl {
                     // recorded as a CompleteJob outcome. #1306.
                     false,
                     None,
-                    None,
+                    Some(self.stream_job_effects(None)),
                 )
                 .await;
         }
@@ -32357,7 +32411,7 @@ impl ServerImpl {
                 ),
             )
             .await;
-        Self::map_job_events(self.gate_stream_routing(result))
+        self.settle_stream_direct(Self::map_job_events(self.gate_stream_routing(result)), None)
     }
 
     /// Activates up to `max_jobs` of `job_type` for `worker` and returns the

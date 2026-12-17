@@ -52,7 +52,6 @@ use tokio::sync::mpsc;
 
 use crate::ServerImpl;
 use crate::journal::{Commit, DurableWait};
-use crate::settles_a_job;
 
 /// Per-connection submission-credit window (creates the client may have in flight
 /// before it must wait for the server to replenish). Overridable via
@@ -2018,7 +2017,6 @@ async fn handle_client_frame(
                 let vars = to_engine_vars(variables);
                 if !server.raft_replicated() {
                     pipeline_job_command(
-                        server,
                         conn,
                         corr,
                         server
@@ -2049,7 +2047,7 @@ async fn handle_client_frame(
                                 business_id,
                             )
                             .await;
-                        pipeline_job_command(&server, &conn, corr, outcome);
+                        pipeline_job_command(&conn, corr, outcome);
                     });
                 }
             }
@@ -2105,7 +2103,7 @@ async fn handle_client_frame(
                             vars,
                         )
                         .await;
-                    pipeline_job_command(server, conn, corr, outcome);
+                    pipeline_job_command(conn, corr, outcome);
                 } else {
                     let server = server.clone();
                     let conn = conn.clone();
@@ -2120,7 +2118,7 @@ async fn handle_client_frame(
                                 vars,
                             )
                             .await;
-                        pipeline_job_command(&server, &conn, corr, outcome);
+                        pipeline_job_command(&conn, corr, outcome);
                     });
                 }
             }
@@ -2171,7 +2169,7 @@ async fn handle_client_frame(
                             vars,
                         )
                         .await;
-                    pipeline_job_command(server, conn, corr, outcome);
+                    pipeline_job_command(conn, corr, outcome);
                 } else {
                     let server = server.clone();
                     let conn = conn.clone();
@@ -2185,7 +2183,7 @@ async fn handle_client_frame(
                                 vars,
                             )
                             .await;
-                        pipeline_job_command(&server, &conn, corr, outcome);
+                        pipeline_job_command(&conn, corr, outcome);
                     });
                 }
             }
@@ -3368,26 +3366,16 @@ async fn handle_client_frame(
 ///   and are replied inline (synchronous failure, no durability concern).
 ///
 /// See README.md "Stream durability: pipelined group commit".
-fn pipeline_job_command(
-    server: &ServerImpl,
-    conn: &Arc<Connection>,
-    corr: u64,
-    outcome: crate::JobStreamOutcome,
-) {
+fn pipeline_job_command(conn: &Arc<Connection>, corr: u64, outcome: crate::JobStreamOutcome) {
     match outcome {
-        Ok((events, commit)) => {
-            // An idempotent settlement replay (#1181) is answered 200 but
-            // settles nothing — no terminal job event — so it must not be
-            // counted again in the completion metrics (and the drain guard's
-            // completion-rate estimate).
-            if settles_a_job(&events) {
-                server.note_job_completion("stream");
-            }
-            let server = server.clone();
+        Ok((_events, commit)) => {
+            // Settlement accounting and poller wakes are NOT run here: they ride
+            // on the write's durability inside the stream command itself
+            // (`ServerImpl::stream_job_effects`, #3270), so a write that turns
+            // durable after this reply timed out still settles exactly once.
             let conn = conn.clone();
             nano_server_raft::caller::spawn(async move {
                 let (status, body) = job_command_reply(commit).await;
-                server.signal_jobs_available();
                 conn.send(ServerFrame::CommandResult { corr, status, body });
             });
         }

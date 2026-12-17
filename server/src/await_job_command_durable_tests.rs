@@ -1,5 +1,7 @@
 //! #3270: bounded job-command durability waits (`await_job_command_durable`).
 
+use std::sync::Arc;
+
 use tokio::sync::oneshot;
 
 use super::{Commit, await_job_command_durable};
@@ -210,4 +212,76 @@ async fn effects_follow_durability_only() {
         tokio::task::yield_now().await;
     }
     assert_eq!(runs.load(Ordering::SeqCst), 1);
+}
+
+/// #3270 review: a detached Raft proposal's output is dropped by Tokio after a
+/// caller timeout, so it must carry a settled receipt (never a Pending commit,
+/// which panics on drop in debug), and its effects run once, on durability.
+#[tokio::test]
+async fn settled_job_proposal_yields_a_droppable_receipt_after_its_effects() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&ran);
+    let effects: super::JobEffects = Box::new(move |_| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let task = tokio::spawn(super::settle_job_proposal(
+        Ok((Arc::new(Vec::new()), Commit::from_ack(rx))),
+        Some(effects),
+    ));
+    tokio::task::yield_now().await;
+    assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+    tx.send(()).unwrap();
+    let (_, receipt) = task.await.unwrap().unwrap();
+    assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // Dropping the receipt unwaited must not trip the #1855 drop bomb.
+    drop(receipt);
+}
+
+/// A write whose writer vanished unacknowledged is a 503 with no effects.
+#[tokio::test]
+async fn unacknowledged_job_proposal_is_a_503_without_effects() {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    drop(tx);
+    let effects: super::JobEffects = Box::new(|_| panic!("effects must not run"));
+    let out = super::settle_job_proposal(
+        Ok((Arc::new(Vec::new()), Commit::from_ack(rx))),
+        Some(effects),
+    )
+    .await;
+    assert_eq!(out.err().map(|(s, _)| s), Some(503));
+}
+
+/// #3270 review: stream settlements carry their accounting and wakes on the
+/// write's durability (both the Raft and the direct path), never on the
+/// Falcon reply, so a late-durable write still settles exactly once.
+#[test]
+fn stream_job_commands_settle_on_durability_not_on_the_reply() {
+    let main = include_str!("main.rs");
+    for name in [
+        "complete_job_for_stream_with_lease(",
+        "fail_job_for_stream_with_lease(",
+        "throw_error_for_stream_with_lease(",
+    ] {
+        let start = main.find(&format!("pub(crate) async fn {name}")).unwrap();
+        let rest = &main[start + 10..];
+        let body = &rest[..rest
+            .find("\n    pub(crate) async fn ")
+            .or_else(|| rest.find("\n    fn "))
+            .unwrap()];
+        assert!(
+            body.contains("Some(self.stream_job_effects("),
+            "{name} Raft path must attach stream_job_effects"
+        );
+        assert!(
+            body.contains("self.settle_stream_direct("),
+            "{name} direct path must attach stream_job_effects"
+        );
+        assert!(!body.contains(", None, None)"), "{name} drops its effects");
+    }
+    let falcon = include_str!("falcon.rs");
+    let start = falcon.find("fn pipeline_job_command(").unwrap();
+    let body = &falcon[start..start + falcon[start..].find("\n}\n").unwrap()];
+    assert!(!body.contains(concat!("note_job_", "completion")));
+    assert!(!body.contains(concat!("signal_jobs_", "available")));
 }
