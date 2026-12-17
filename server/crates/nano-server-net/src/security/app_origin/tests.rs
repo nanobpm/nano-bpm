@@ -504,6 +504,9 @@ fn app_origin_in_allowed_origins_is_rejected() {
     for bad in [
         &["https://apps.example.com"][..],
         &[" https://apps.example.com/ "][..],
+        // `null` names no caller (sandboxed iframes, file://): never trusted.
+        &["null"][..],
+        &["https://other.example.com", " null "][..],
     ] {
         assert!(build(bad).is_err(), "{bad:?}");
     }

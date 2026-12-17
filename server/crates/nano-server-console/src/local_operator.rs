@@ -203,7 +203,7 @@ pub fn has_gateway_credentials(
     });
     let has_session_cookie = SESSION_COOKIES
         .iter()
-        .any(|c| session::cookie_value(headers, c).is_some());
+        .any(|c| session::cookie_values(headers, c).next().is_some());
     let cert_principal = principal.is_some_and(|p| p.provider == client_cert::NAME);
     credentialed
         && (cert_principal || headers.contains_key(axum::http::header::AUTHORIZATION))
@@ -955,6 +955,19 @@ mod tests {
         let user = Principal::new("u", PrincipalKind::User, "basic");
         assert!(has_gateway_credentials(Some(&user), &bearer));
         assert!(!has_gateway_credentials(Some(&user), &with_app_cookie));
+        // Review #3371: an empty duplicate first must not hide a live session
+        // cookie behind it (parent-domain shadowing), for either cookie kind.
+        for name in [
+            APP_COOKIE,
+            nano_server_net::security::session::SESSION_COOKIE,
+        ] {
+            let mut dup = bearer.clone();
+            dup.insert(
+                header::COOKIE,
+                format!("{name}=; {name}=live").parse().unwrap(),
+            );
+            assert!(!has_gateway_credentials(Some(&user), &dup), "{name}");
+        }
         for provider in [APP_NAME, SESSION_NAME] {
             let p = Principal::new("u", PrincipalKind::User, provider);
             assert!(!has_gateway_credentials(Some(&p), &bearer), "{provider}");

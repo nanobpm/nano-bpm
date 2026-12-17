@@ -257,6 +257,16 @@ impl ConsoleLogin {
                 let origin = super::app_origin::AppOrigin::parse(raw)?;
                 // An allow-listed app origin may call /v2 cross-origin with the
                 // console cookie, which is what the isolation exists to stop.
+                // `null` names no caller (sandboxed iframes, file://, opaque
+                // redirects): trusting it would admit an app UI too.
+                if crate::remote_auth::origin_is_allow_listed(allowed_origins, "null") {
+                    return Err(ConfigError::Invalid(
+                        "`security.console.app-origin` is set but `null` is a CORS allowed \
+                         origin: the console session would trust requests from opaque origins, \
+                         including sandboxed app UIs"
+                            .to_owned(),
+                    ));
+                }
                 if crate::remote_auth::origin_is_allow_listed(allowed_origins, origin.origin()) {
                     return Err(ConfigError::Invalid(format!(
                         "`security.console.app-origin` `{}` must not also be a CORS allowed \
