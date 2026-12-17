@@ -18022,7 +18022,8 @@ impl ServerImpl {
     /// archived evaluation key is a root decision-definition key minted on the
     /// deployment partition, so `read_route` names the wrong node. Every
     /// forward it sends carries `no_fan_out`, and a receiver of such a frame
-    /// calls this with `fan_out = false`: it resolves from its own read model
+    /// (and every inbound by-key frame, marker or not, since an older peer
+    /// ignores the marker) calls this with `fan_out = false`: it resolves from its own read model
     /// and answers 404 on a miss, so the fan-out is never recursive.
     pub(crate) async fn delete_decision_instance_resolving(
         &self,

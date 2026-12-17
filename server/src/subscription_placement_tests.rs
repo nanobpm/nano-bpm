@@ -6866,25 +6866,11 @@ async fn decision_instance_deletion_without_local_rows_forwards_to_the_owner() {
     assert_eq!(err.0, 404, "{err:?}");
 }
 
-/// #3140: a legacy (pre-#1292) archived evaluation key is a root
-/// decision-definition key minted on the DEPLOYMENT partition, not on the
-/// evaluation's instance partition. A gateway holding no row must not route
-/// it by the key's partition alone (that is the gateway itself here, so it
-/// used to answer a false 404 while the archive lives on the peer): it
-/// discovers the holders cluster-wide and deletes there.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rowless_gateway_deletes_a_legacy_archived_evaluation_on_its_holder() {
-    let (n0, n1) = two_node_cluster().await;
-    let p0 = n0.engine.topology().local_partitions()[0];
-    let p1 = n1.engine.topology().local_partitions()[0];
-    // Minted on the gateway's own (deployment) partition ...
-    let legacy = nanobpmn_engine_core::compose_key(p0, 4_600);
-    assert_eq!(n0.read_route(legacy), None, "precondition: routes locally");
-    // ... but archived under an instance on the peer's partition.
-    let instance = nanobpmn_engine_core::compose_key(p1, 4_601);
-    // A real legacy row: its evaluation key IS its root decision-definition
-    // key (the alias a filtered batch listing deliberately never selects).
-    let row = match standalone_evaluation(legacy) {
+/// A real legacy (pre-#1292) archived row: its evaluation key IS its root
+/// decision-definition key `legacy` (the alias a filtered batch listing
+/// deliberately never selects), owned by process instance `instance`.
+fn legacy_evaluation_row(legacy: u64, instance: u64) -> Event {
+    match standalone_evaluation(legacy) {
         Event::DecisionEvaluated {
             decision_id,
             decision_output,
@@ -6910,7 +6896,58 @@ async fn rowless_gateway_deletes_a_legacy_archived_evaluation_on_its_holder() {
             decision_requirements_id,
         },
         other => other,
-    };
+    }
+}
+
+/// #3140 review: an OLDER peer ignores `no_fan_out` and, on a miss, routes
+/// the by-key probe back to the key's owner WITHOUT the marker. An inbound
+/// by-key frame must therefore be resolved locally only, marker or not —
+/// else the owner fans out again and the probes recurse until they time out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inbound_by_key_decision_deletion_never_fans_out_without_the_marker() {
+    let (n0, n1) = two_node_cluster().await;
+    let p0 = n0.engine.topology().local_partitions()[0];
+    let p1 = n1.engine.topology().local_partitions()[0];
+    let legacy = nanobpmn_engine_core::compose_key(p0, 4_700);
+    let instance = nanobpmn_engine_core::compose_key(p1, 4_701);
+    n1.store
+        .shard_for_partition(p1)
+        .expect("holder shard")
+        .export(&[&legacy_evaluation_row(legacy, instance)])
+        .expect("holder rows");
+    let n0_id = n1.engine.peer_nodes()[0];
+    let link = n1.peer_link(n0_id).await.expect("link to node 0");
+    // The frame an older peer sends: by key, no `no_fan_out` marker.
+    let reply = link
+        .delete_decision_instance(legacy.to_string(), String::new(), None, false)
+        .await
+        .expect("node 0 answers");
+    assert_eq!(reply.status, 404, "an inbound by-key miss must not fan out");
+    assert!(
+        !n1.store
+            .decision_instances_by_evaluation_key(legacy)
+            .is_empty(),
+        "no recursive fan-out reached the holder"
+    );
+}
+
+/// #3140: a legacy (pre-#1292) archived evaluation key is a root
+/// decision-definition key minted on the DEPLOYMENT partition, not on the
+/// evaluation's instance partition. A gateway holding no row must not route
+/// it by the key's partition alone (that is the gateway itself here, so it
+/// used to answer a false 404 while the archive lives on the peer): it
+/// discovers the holders cluster-wide and deletes there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rowless_gateway_deletes_a_legacy_archived_evaluation_on_its_holder() {
+    let (n0, n1) = two_node_cluster().await;
+    let p0 = n0.engine.topology().local_partitions()[0];
+    let p1 = n1.engine.topology().local_partitions()[0];
+    // Minted on the gateway's own (deployment) partition ...
+    let legacy = nanobpmn_engine_core::compose_key(p0, 4_600);
+    assert_eq!(n0.read_route(legacy), None, "precondition: routes locally");
+    // ... but archived under an instance on the peer's partition.
+    let instance = nanobpmn_engine_core::compose_key(p1, 4_601);
+    let row = legacy_evaluation_row(legacy, instance);
     n1.store
         .shard_for_partition(p1)
         .expect("holder shard")

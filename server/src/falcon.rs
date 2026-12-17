@@ -2649,8 +2649,13 @@ async fn handle_client_frame(
             decision_evaluation_key,
             instance_key,
             operation_reference,
-            no_fan_out,
+            no_fan_out: _,
         } => {
+            // #3140 review: an inbound by-key frame is ALWAYS resolved
+            // locally (never fanned out), marker or not — an older peer
+            // ignores `no_fan_out` and can route a probe back here without
+            // it, so honouring a missing marker would recurse. Only the
+            // gateway that received the client request fans out.
             // An empty `instance_key` (#2478 review): the gateway holds no row
             // of the evaluation, so this owner resolves it from its read
             // model (forwarding on to the partition leader if needed).
@@ -2659,11 +2664,7 @@ async fn handle_client_frame(
                 match instance_key {
                     None => {
                         server
-                            .delete_decision_instance_resolving(
-                                key,
-                                operation_reference,
-                                !no_fan_out,
-                            )
+                            .delete_decision_instance_resolving(key, operation_reference, false)
                             .await
                     }
                     Some(parsed) => {
