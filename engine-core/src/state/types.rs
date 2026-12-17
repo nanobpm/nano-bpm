@@ -5554,6 +5554,19 @@ impl State {
     /// instance was created on, even after a newer version is redeployed (Zeebe
     /// parity). Falls back to the latest-by-id index for instances (or snapshots)
     /// created before version pinning, whose `process_definition_key` is `0`.
+    /// The source definition key a migration logs for `instance` (#3391):
+    /// the pinned key whenever it is nonzero — even when that definition was
+    /// deleted, so a later version is never logged as the source — and the
+    /// latest deployment by process id only for a legacy unpinned instance.
+    pub fn migration_source_key(&self, instance: &ProcessInstance) -> Key {
+        if instance.process_definition_key != 0 {
+            return instance.process_definition_key;
+        }
+        self.processes
+            .get(&instance.process_id)
+            .map_or(0, |d| d.key)
+    }
+
     pub fn definition_for(&self, instance: &ProcessInstance) -> Option<&DeployedProcess> {
         if instance.process_definition_key != 0 {
             if let Some(deployed) = self.process_versions.get(&instance.process_definition_key) {

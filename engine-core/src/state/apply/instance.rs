@@ -612,11 +612,13 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             // The source definition resolved before the identity changes,
             // as the migration planner does: a legacy unpinned instance
             // (`process_definition_key == 0`) resolves by process id.
+            // A pinned instance keeps its pinned key even when that
+            // definition was deleted: falling back to the latest version by
+            // process id would log the wrong source identity.
             let source_key = state
                 .instances
                 .get(instance_key)
-                .and_then(|i| state.definition_for(i))
-                .map_or(0, |d| d.key);
+                .map_or(0, |i| state.migration_source_key(i));
             if let Some(instance) = state.instances.get_mut(instance_key) {
                 instance.record_migration(
                     target_process_id,

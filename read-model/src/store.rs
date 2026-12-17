@@ -9341,9 +9341,25 @@ fn reconcile_mapped_element_ids(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
 ) -> rusqlite::Result<()> {
+    // #3391: a row the instance's migration log names is re-homed (identity
+    // AND element id) by `rehome_rows_by_provenance`; pairing it with the
+    // instance's CURRENT identity here would undo that.
+    // One lookup per migrated instance, built once (#3391 review: a per-row
+    // scan of the log is quadratic in the number of migrations).
+    let logged_rows: std::collections::HashSet<Key> = state
+        .instances
+        .values()
+        .flat_map(|i| i.migrated_identities().into_keys())
+        .collect();
+    let logged = |_instance_key: Key, row: Key| logged_rows.contains(&row);
     let active_el = element_instance_state_code(ElementInstanceState::Active);
     for inst in state.instances.values() {
         for (eik, element_id) in &inst.active {
+            // A logged element keeps the name its provenance restored (e.g.
+            // from an archived definition after a deletion copy).
+            if logged(inst.key, *eik) {
+                continue;
+            }
             tx.cexecute(
                 "UPDATE element_instances SET element_id = ?2, \
                  element_type = COALESCE((SELECT d.element_type FROM definition_elements d \
@@ -9359,17 +9375,6 @@ fn reconcile_mapped_element_ids(
             )?;
         }
     }
-    // #3391: a row the instance's migration log names is re-homed (identity
-    // AND element id) by `rehome_rows_by_provenance`; pairing it with the
-    // instance's CURRENT identity here would undo that.
-    // One lookup per migrated instance, built once (#3391 review: a per-row
-    // scan of the log is quadratic in the number of migrations).
-    let logged_rows: std::collections::HashSet<Key> = state
-        .instances
-        .values()
-        .flat_map(|i| i.migrated_identities().into_keys())
-        .collect();
-    let logged = |_instance_key: Key, row: Key| logged_rows.contains(&row);
     for job in state.jobs.values() {
         if logged(job.instance_key, job.key) {
             continue;
@@ -9572,18 +9577,29 @@ fn known_migrated_rows(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
 ) -> rusqlite::Result<KnownRows> {
+    // Only `kept` keys are ever consulted (#3391 review): probe just those,
+    // so adoption memory does not grow with unrelated row history.
     let mut known = std::collections::HashSet::new();
     for inst in state.instances.values() {
-        if inst.migrations.is_empty() {
+        let kept: Vec<i64> = inst
+            .migrations
+            .iter()
+            .flat_map(|e| e.kept.iter().map(|c| c.key as i64))
+            .collect();
+        if kept.is_empty() {
             continue;
         }
         for (table, key_col) in MIGRATED_ROW_TABLES {
+            if table == "element_instances" {
+                continue;
+            }
             let mut stmt = tx.prepare(&format!(
-                "SELECT {key_col} FROM {table} WHERE instance_key = ?1"
+                "SELECT 1 FROM {table} WHERE {key_col} = ?1 AND instance_key = ?2"
             ))?;
-            let keys = stmt.query_map(params![inst.key as i64], |r| r.get::<_, i64>(0))?;
-            for k in keys {
-                known.insert((table, k?));
+            for k in &kept {
+                if stmt.exists(params![*k, inst.key as i64])? {
+                    known.insert((table, *k));
+                }
             }
         }
     }
@@ -9702,9 +9718,10 @@ fn rehome_rows_by_provenance(
         ),
     ];
     for (table, key_col, live_pred, versioned, live_in_state) in tables {
-        let rows: Vec<(i64, bool, Option<String>)> = {
+        type Row = (i64, bool, Option<String>, Option<String>);
+        let rows: Vec<Row> = {
             let mut stmt = tx.prepare(&format!(
-                "SELECT {key_col}, ({live_pred}), CAST(process_definition_key AS TEXT) \
+                "SELECT {key_col}, ({live_pred}), CAST(process_definition_key AS TEXT), element_id \
                  FROM {table} WHERE instance_key = ?1"
             ))?;
             let rows = stmt.query_map(params![key], |r| {
@@ -9712,11 +9729,12 @@ fn rehome_rows_by_provenance(
                     r.get::<_, i64>(0)?,
                     r.get::<_, bool>(1)?,
                     r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
                 ))
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        for (row, live_here, row_def_key) in rows {
+        for (row, live_here, row_def_key, row_element_id) in rows {
             let row_key = row as Key;
             // A `kept` entry records where a row the migration did NOT move
             // stayed; it only seeds a row the seed just inserted under the
@@ -9724,8 +9742,16 @@ fn rehome_rows_by_provenance(
             // follower projected from events — even one whose identity
             // happens to equal the current one after a return migration
             // (#3391 review).
+            // A follower-projected row whose element id differs from the
+            // kept one missed an earlier (e.g. renaming) migration: it is
+            // stale, so the kept entry repairs it (#3391 review).
             let logged_here = logged.get(&row_key).filter(|m| {
-                !m.kept || (!known.contains(table, row) && row_def_key.as_deref() == Some(def_key))
+                !m.kept
+                    || if known.contains(table, row) {
+                        row_element_id.as_deref() != Some(m.element_id)
+                    } else {
+                        row_def_key.as_deref() == Some(def_key)
+                    }
             });
             if logged.get(&row_key).is_some_and(|m| m.kept) && logged_here.is_none() {
                 continue;
@@ -16907,6 +16933,52 @@ mod definition_xml_tests {
                     drain: true,
                 },
             );
+            ev
+        });
+        let t2: Vec<_> = follower
+            .element_instances()
+            .into_iter()
+            .filter(|e| e.element_id == "t2")
+            .collect();
+        assert_eq!(t2.len(), 1);
+        assert_eq!(t2[0].element_name.as_deref(), Some("Renamed task"));
+    }
+
+    /// #3391 review: a legacy (unstamped) deletion copy archives B while the
+    /// migrated element is still ACTIVE. The active-element repair must not
+    /// clear the name the archived definition restores, as replay keeps it.
+    #[test]
+    fn snapshot_rehome_keeps_archived_name_of_active_element_after_legacy_delete() {
+        use nanobpmn_engine_core::DeletedResourceKind;
+        use nanobpmn_engine_core::{Command, Event};
+        let named_b = ProcessBuilder::new("pb")
+            .start_event("s")
+            .service_task("t2", "worker")
+            .with_name("t2", "Renamed task")
+            .service_task("u", "worker")
+            .end_event("e")
+            .connect("s", "t2")
+            .connect("t2", "u")
+            .connect("u", "e")
+            .build()
+            .unwrap();
+        let defs = [ids_definition("pa", "t", "u")];
+        let (follower, _) = snapshot_vs_replay(&defs, true, false, |engine, inst| {
+            let mut ev = Vec::new();
+            run_cmd(engine, &mut ev, Command::DeployProcess(named_b));
+            let b = def_key_of(engine, "pb");
+            run_cmd(
+                engine,
+                &mut ev,
+                Command::migrate_instance(inst, b, mapping(&[("t", "t2"), ("u", "u")])),
+            );
+            let deleted = Event::ResourceDeleted {
+                resource_key: b,
+                kind: DeletedResourceKind::Process,
+                delete_history: false,
+            };
+            engine.apply_replayed_events([deleted.clone()]);
+            ev.push(deleted);
             ev
         });
         let t2: Vec<_> = follower

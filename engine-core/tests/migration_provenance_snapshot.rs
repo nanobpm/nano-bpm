@@ -265,3 +265,41 @@ fn migration_log_keeps_unmapped_settled_jobs_on_the_source_identity() {
     assert!(back.migrations.iter().all(|e| e.kept.is_empty()));
     assert_eq!(back.migrated_identity_of(job_t), None);
 }
+
+/// #3391 review: a pinned instance whose definition was deleted logs its
+/// PINNED key as the migration source, never the latest version by id; only
+/// a legacy unpinned instance resolves by process id.
+#[test]
+fn migration_source_key_uses_pinned_key_even_when_deleted() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(def("pa")))
+        .unwrap();
+    engine
+        .apply_command(Command::create_instance("pa"))
+        .unwrap();
+    let inst = *engine.state().instances.keys().next().unwrap();
+    let v1 = engine.state().instances[&inst].process_definition_key;
+    let changed = ProcessBuilder::new("pa")
+        .start_event("s")
+        .service_task("t", "worker")
+        .end_event("e")
+        .connect("s", "t")
+        .connect("t", "e")
+        .build()
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(changed))
+        .unwrap();
+    let v2 = engine.state().processes.get("pa").unwrap().key;
+    assert_ne!(v1, v2);
+
+    let mut state = engine.state().clone();
+    state.process_versions.remove(&v1);
+    let pinned = state.instances[&inst].clone();
+    assert_eq!(state.migration_source_key(&pinned), v1);
+
+    let mut legacy = pinned;
+    legacy.process_definition_key = 0;
+    assert_eq!(state.migration_source_key(&legacy), v2);
+}
