@@ -257,7 +257,7 @@ impl Engine {
     /// or an open incident — e.g. a call activity held by a failed output
     /// mapping or an end execution listener after its child completed. Such a
     /// token is parked legitimately and must not be released by the net.
-    fn element_owns_pending_work(&self, instance_key: Key, eik: Key) -> bool {
+    pub(super) fn element_owns_pending_work(&self, instance_key: Key, eik: Key) -> bool {
         let pending_job = self
             .state
             .jobs_by_instance
