@@ -115,10 +115,15 @@ gateway does:
   drops any `Set-Cookie` from an app that names `__Host-nano_session`,
   `__Host-nano_login`, `__Host-nano_app` or `nano_app`
   (in any letter case), on either origin, so
-  an app cannot log the user out or plant a session. Cookies an app sets on
-  the app origin are host-only to it and never reach the console host; the
-  `__Host-` prefix also forbids a `Domain` cookie that would shadow the console
-  session from the app origin.
+  an app cannot log the user out or plant a session. Only the gateway's own
+  `__Host-` cookies are guaranteed host-only: the `__Host-` prefix forbids a
+  `Domain` attribute, so nothing on the app origin can shadow the console
+  session. Every other `Set-Cookie` an app sends is forwarded unchanged,
+  including its `Domain` attribute, so an app can set an ordinary cookie for a
+  parent domain that also covers the console host. The separate origin does
+  not protect such cookies: keep any other cookie that must stay away from
+  apps (for example a reverse proxy's session cookie) host-only or
+  `__Host-`-prefixed.
 
 ## Operator setup
 
