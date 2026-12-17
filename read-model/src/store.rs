@@ -2143,6 +2143,22 @@ fn resolve_decision_deletion(
             }
             continue;
         }
+        // Retracting `k` also retracts every legacy alias whose activation
+        // is `k` (a legacy replay derives `k == e`), so a derived key must
+        // not be queued while such an alias is protected (#3165 review).
+        if instance_key != 0
+            && (protected_activations.contains(&k)
+                || later.activation_after(instance_key, k, pos)
+                || legacy_alias_evaluated_after(
+                    conn,
+                    archived,
+                    instance_key,
+                    k,
+                    deletion_position,
+                )?)
+        {
+            continue;
+        }
         if seen.insert(k) {
             keys.push(k);
         }
@@ -2209,6 +2225,45 @@ fn legacy_copy_exists(
                 instance_key as i64,
                 element_instance_key as i64,
                 before
+            ])?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a legacy-keyed alias (keyed by its root definition key) of
+/// activation `element_instance_key` was evaluated after the deletion
+/// (#3165 review): retracting a key equal to that activation id would
+/// retract the alias too.
+fn legacy_alias_evaluated_after(
+    conn: &Connection,
+    archived: bool,
+    instance_key: Key,
+    element_instance_key: Key,
+    deletion_position: Option<u64>,
+) -> rusqlite::Result<bool> {
+    let Some(d) = deletion_position else {
+        return Ok(false);
+    };
+    let schemas: &[&str] = if archived {
+        &["main", "terminal_archive"]
+    } else {
+        &["main"]
+    };
+    for schema in schemas {
+        let found = conn
+            .prepare_cached(&format!(
+                "SELECT 1 FROM {schema}.decision_instances \
+                 WHERE instance_key = ?1 AND element_instance_key = ?2 \
+                   AND decision_evaluation_key = root_decision_key \
+                   AND event_position <> 0 AND event_position > ?3"
+            ))?
+            .exists(params![
+                instance_key as i64,
+                element_instance_key as i64,
+                d as i64
             ])?;
         if found {
             return Ok(true);
@@ -20751,6 +20806,56 @@ mod decision_deletion_tests {
             assert!(
                 !r.keys.contains(&60),
                 "queued a protected activation: {:?}",
+                r.keys
+            );
+        }
+    }
+
+    /// #3165 review: a legacy replay derives an evaluation key equal to its
+    /// activation (`k == e`); retracting that key also retracts the legacy
+    /// alias of the activation, so a derived copy before the deletion must
+    /// not queue its key while a root-keyed alias is positioned after it —
+    /// whether the deletion names the concrete key or the root key.
+    #[test]
+    fn derived_key_not_queued_when_legacy_alias_evaluated_after_deletion() {
+        for by_root in [false, true] {
+            let store = ReadStore::open(None).unwrap();
+            let [created, _] = instance(5);
+            store.export(&[&created, &evaluated_in(5, 60, 60)]).unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "UPDATE decision_instances SET event_position = 0; \
+                 CREATE TEMP TABLE legacy AS SELECT * FROM decision_instances \
+                   WHERE decision_evaluation_key = 60; \
+                 UPDATE legacy SET eval_instance_key = 'legacy-60', \
+                   decision_evaluation_key = root_decision_key, event_position = 20; \
+                 INSERT INTO decision_instances SELECT * FROM legacy;",
+            )
+            .unwrap();
+            let target: i64 = if by_root {
+                conn.query_row(
+                    "SELECT root_decision_key FROM decision_instances WHERE decision_evaluation_key = 60",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            } else {
+                60
+            };
+            let later = super::LaterEvaluations::of(&[]);
+            let r = super::resolve_decision_deletion(
+                &conn,
+                false,
+                5,
+                target as u64,
+                &later,
+                0,
+                Some(10),
+            )
+            .unwrap();
+            assert!(
+                !r.keys.contains(&60),
+                "queued a key retracting a protected alias (by_root={by_root}): {:?}",
                 r.keys
             );
         }
