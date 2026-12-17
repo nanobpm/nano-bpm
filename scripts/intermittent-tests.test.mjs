@@ -1319,16 +1319,19 @@ test("classify: a change to the app or a bundled file: package ties its Playwrig
   }
   // The TLS suite drives the Rust gateway: a gateway (or path-dep) source change is related (#2855).
   {
-    assert.equal(e2eSuiteCrate("console/e2e-tls/console-login.spec.ts"), "nanobpm-gateway-rest-server");
-    assert.equal(e2eSuiteCrate("console/e2e/call-activity-nav.spec.ts"), undefined);
-    assert.equal(e2eSuiteCrate("console/e2e-tlsx/a.spec.ts"), undefined);
+    // The tie is declared in the e2e package's own manifest (#3445).
+    const m = JSON.stringify({ nanobpm: { e2eCrates: { "e2e-tls": "nanobpm-gateway-rest-server" } } });
+    const rm = (p) => (p === "console/package.json" ? m : null);
+    assert.equal(e2eSuiteCrate("console/e2e-tls/console-login.spec.ts", repoFiles, rm), "nanobpm-gateway-rest-server");
+    assert.equal(e2eSuiteCrate("console/e2e/call-activity-nav.spec.ts", repoFiles, rm), undefined);
+    assert.equal(e2eSuiteCrate("console/e2e-tlsx/a.spec.ts", repoFiles, rm), undefined);
     const cargo = {
       "server/Cargo.toml": `[package]\nname = "nanobpm-gateway-rest-server"\n[dependencies]\nnano-server-net = { path = "crates/nano-server-net" }\n`,
       "server/crates/nano-server-net/Cargo.toml": `[package]\nname = "nano-server-net"\n`,
       "website/Cargo.toml": `[package]\nname = "unrelated"\n`,
     };
     const files = [...repoFiles, ...Object.keys(cargo), "console/e2e-tls/console-login.spec.ts"];
-    const crateDirs = rustPathDepDirs(e2eSuiteCrate("console/e2e-tls/console-login.spec.ts"), files, (p) => cargo[p] ?? null);
+    const crateDirs = rustPathDepDirs(e2eSuiteCrate("console/e2e-tls/console-login.spec.ts", repoFiles, rm), files, (p) => cargo[p] ?? null);
     const tls = { name: "console-login.spec.ts > login", framework: "junit", file: "console/e2e-tls/console-login.spec.ts" };
     const c = { repoFiles: files, subjectDirs: ["console"], crateDirs };
     assert.equal(classify(tls, ["server/src/security_gate.rs"], c).intermittent, false);
@@ -2109,4 +2112,46 @@ test("a missing parser module fails loudly with the npm ci hint, not an uncertai
     __setTypescriptModuleForTest(null);
   }
   assert.deepEqual(playwrightTestDirs(`import { defineConfig } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e" });`), ["./e2e"]);
+});
+
+test("e2eSuiteCrate: an e2e package declares the Rust crate it drives in package.json (#3445)", () => {
+  const files = ["e2e/security-basic/package.json", "e2e/security-basic/playwright.config.ts", "e2e/security-basic/basic.spec.ts", "e2e/other/package.json", "e2e/other/a.spec.ts"];
+  const whole = JSON.stringify({ nanobpm: { e2eCrates: { ".": "nanobpm-gateway-rest-server" } } });
+  const read = (p) => (p === "e2e/security-basic/package.json" ? whole : p === "e2e/other/package.json" ? "{}" : null);
+  assert.equal(e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, read), "nanobpm-gateway-rest-server");
+  // No declaration, or no package at all: no crate tie.
+  assert.equal(e2eSuiteCrate("e2e/other/a.spec.ts", files, read), undefined);
+  assert.equal(e2eSuiteCrate("nowhere/a.spec.ts", files, read), undefined);
+  assert.equal(e2eSuiteCrate(undefined, files, read), undefined);
+  // The deepest matching testDir wins.
+  const nested = JSON.stringify({ nanobpm: { e2eCrates: { ".": "a", "e2e/deep": "b" } } });
+  const fs2 = ["pkg/package.json", "pkg/e2e/deep/x.spec.ts", "pkg/e2e/y.spec.ts"];
+  assert.equal(e2eSuiteCrate("pkg/e2e/deep/x.spec.ts", fs2, () => nested), "b");
+  assert.equal(e2eSuiteCrate("pkg/e2e/y.spec.ts", fs2, () => nested), "a");
+  // Uncertainty fails safe (a real red), never drops the tie silently.
+  assert.throws(() => e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, () => null), /cannot read/);
+  assert.throws(() => e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, () => "{"), /cannot parse/);
+  assert.throws(() => e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, () => JSON.stringify({ nanobpm: { e2eCrates: ["x"] } })), /must be an object/);
+  assert.throws(() => e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, () => JSON.stringify({ nanobpm: { e2eCrates: { ".": 3 } } })), /crate name/);
+  assert.throws(() => e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, () => JSON.stringify({ nanobpm: { e2eCrates: { "../../..": "x" } } })), /leaves the repository/);
+  // A gateway-only change is attributed to the suite through the crate's closure.
+  const cargo = {
+    "server/Cargo.toml": `[package]\nname = "nanobpm-gateway-rest-server"\n[dependencies]\nnano-server-net = { path = "crates/nano-server-net" }\n`,
+    "server/crates/nano-server-net/Cargo.toml": `[package]\nname = "nano-server-net"\n`,
+  };
+  const all = [...files, ...Object.keys(cargo)];
+  const crateDirs = rustPathDepDirs(e2eSuiteCrate("e2e/security-basic/basic.spec.ts", all, read), all, (p) => cargo[p] ?? null);
+  const t = { name: "basic.spec.ts > login", framework: "playwright", file: "e2e/security-basic/basic.spec.ts" };
+  const ctx = { repoFiles: all, subjectDirs: ["e2e/security-basic"], crateDirs };
+  assert.equal(classify(t, ["server/crates/nano-server-net/src/security/basic.rs"], ctx).intermittent, false);
+  assert.equal(classify(t, ["website/src/index.ts"], ctx).intermittent, true);
+});
+
+test("e2eSuiteCrate: the console declares its TLS suite's crate in its real manifest (#3445)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const root = new URL("../", import.meta.url);
+  const read = (p) => readFileSync(new URL(p, root), "utf8");
+  const files = ["console/package.json"];
+  assert.equal(e2eSuiteCrate("console/e2e-tls/console-login.spec.ts", files, read), "nanobpm-gateway-rest-server");
+  assert.equal(e2eSuiteCrate("console/e2e/call-activity-nav.spec.ts", files, read), undefined);
 });

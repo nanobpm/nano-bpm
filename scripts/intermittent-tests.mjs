@@ -1188,18 +1188,46 @@ export function playwrightTestDirs(text) {
   }
 }
 /**
- * Browser e2e suites that drive a Rust binary rather than (only) their
- * package's own app (#2855): the console login TLS suite runs the native
- * gateway. A spec under `testDir` is attributed to `crate`'s whole Cargo
- * path-dependency closure as well as its package's subject dirs, so a gateway
- * change that breaks it is the change's own, never filed as intermittent.
+ * The Rust crate a browser e2e spec drives, or undefined (#2855, #3445).
+ *
+ * An e2e package declares the crates its suites drive in its own
+ * `package.json` — the single source of truth, next to the suite — as
+ * `"nanobpm": { "e2eCrates": { "<testDir>": "<crate>" } }`, where `<testDir>`
+ * is relative to the package (`"."` for every spec in it). A spec under such a
+ * testDir is attributed to the crate's whole Cargo path-dependency closure as
+ * well as its package's subject dirs, so a gateway (`server/`) change that
+ * breaks it is the change's own, never filed as intermittent. The deepest
+ * matching testDir wins. A declaration that cannot be read with certainty (an
+ * unreadable or malformed manifest, a malformed `e2eCrates`) THROWS (to
+ * failSafe: a real red), never silently drops the tie.
  */
-export const E2E_SUITE_CRATES = Object.freeze([{ testDir: "console/e2e-tls", crate: "nanobpm-gateway-rest-server" }]);
-
-/** The Rust crate a browser e2e spec drives (E2E_SUITE_CRATES), or undefined. */
-export function e2eSuiteCrate(srcPath) {
+export function e2eSuiteCrate(srcPath, repoFiles, readFile) {
   if (!srcPath) return undefined;
-  return E2E_SUITE_CRATES.find((s) => srcPath.startsWith(`${s.testDir}/`))?.crate;
+  const files = new Set(repoFiles ?? []);
+  let d = dirOf(srcPath);
+  while (d !== "" && !files.has(inDir(d, "package.json"))) d = dirOf(d);
+  const manifestPath = inDir(d, "package.json");
+  if (!files.has(manifestPath)) return undefined;
+  const text = readFile(manifestPath);
+  if (typeof text !== "string") throw new Error(`cannot read ${manifestPath}: e2e crate attribution is uncertain`);
+  let manifest;
+  try {
+    manifest = JSON.parse(text);
+  } catch {
+    throw new Error(`cannot parse ${manifestPath}: e2e crate attribution is uncertain`);
+  }
+  const decl = manifest?.nanobpm?.e2eCrates;
+  if (decl === undefined) return undefined;
+  if (!decl || typeof decl !== "object" || Array.isArray(decl)) throw new Error(`${manifestPath}: nanobpm.e2eCrates must be an object of testDir -> crate`);
+  let best;
+  for (const [rel, crate] of Object.entries(decl)) {
+    if (typeof crate !== "string" || crate === "") throw new Error(`${manifestPath}: nanobpm.e2eCrates["${rel}"] must be a crate name`);
+    const td = resolveRel(d, rel);
+    if (td === null) throw new Error(`${manifestPath}: nanobpm.e2eCrates testDir "${rel}" leaves the repository`);
+    if (!(td === "" || srcPath.startsWith(`${td}/`))) continue;
+    if (!best || td.length > best.td.length) best = { td, crate };
+  }
+  return best?.crate;
 }
 
 export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
@@ -2040,7 +2068,7 @@ export function suspectClassifier({ changed, ctxFor, repoFiles: listFiles, fileA
     const browser = t.framework === "junit" || t.framework === "playwright";
     const subjectDirs = !browser ? [] : e2eSubjectDirs(srcPath, repoFiles, cachedFileAt);
     const rust = (t.framework === "nextest" || t.framework === "cargo") && t.binary;
-    const suiteCrate = browser ? e2eSuiteCrate(srcPath) : undefined;
+    const suiteCrate = browser && subjectDirs.length > 0 ? e2eSuiteCrate(srcPath, repoFiles, cachedFileAt) : undefined;
     let crateDirs = rust ? closureOf(t.binary.split("::")[0]) : undefined;
     if (suiteCrate) {
       crateDirs = closureOf(suiteCrate);
