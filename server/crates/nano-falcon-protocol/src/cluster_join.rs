@@ -433,6 +433,13 @@ pub const FEATURE_IDENTITY_REVISION: &str = "identity-revision-v1";
 /// this probe; a leader that does not advertise it is never probed, so the
 /// follower fails closed (reports that partition as unconfirmed).
 pub const FEATURE_LEADER_QUORUM_PROBE: &str = "leader-quorum-probe-v1";
+/// Follower read index (#3529): this binary answers the intra-cluster
+/// `RaftReadIndex` frame with a leader-confirmed read index while it leads
+/// the partition. A router owner that is a Raft follower of its partition
+/// (leadership moved by a failover) proves it is caught up through this
+/// read index before it lists `deleteHistory` history; a leader that does
+/// not advertise it is never asked, so the follower fails closed (503).
+pub const FEATURE_RAFT_READ_INDEX: &str = "raft-read-index-v1";
 /// Sliced deployment installs (#3166): this binary reassembles the
 /// intra-cluster `InstallDeploymentSlice` frames of an `InstallDeployment`
 /// too large for one cluster WebSocket frame (the identity whole-state
@@ -501,6 +508,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_ADHOC_SCRIPT_TOOLS,
     FEATURE_RECEIVE_TASK,
     FEATURE_FANOUT_BYTE_BOUNDS,
+    FEATURE_RAFT_READ_INDEX,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

@@ -18779,6 +18779,54 @@ async fn rf3_transfer_leadership(nodes: [&ServerImpl; 3], p: u64, to: usize) {
     panic!("node {to} never became the agreed leader of partition {p}");
 }
 
+/// #3529: a router owner that is a Raft FOLLOWER of its partition (leadership
+/// moved off it by a failover) must still pass the owned-partition fence: it
+/// proves it is caught up through a read index taken from the live leader,
+/// so `deleteHistory` history listing stays live without moving leadership
+/// back to the router owners.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_owned_partition_fence_passes_on_a_follower_router_owner() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    // Every node owns partition `node_id` (p % 3); move each partition's
+    // leadership off its router owner.
+    rf3_transfer_leadership(nodes, 0, 1).await;
+    rf3_transfer_leadership(nodes, 1, 2).await;
+    rf3_transfer_leadership(nodes, 2, 0).await;
+    for (i, node) in nodes.iter().enumerate() {
+        assert_eq!(
+            node.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+                .await,
+            Ok(()),
+            "node {i} (a follower of the partition it owns) passes the fence"
+        );
+    }
+    parity_shutdown(nodes, serve).await;
+}
+
+/// #3529: a `RaftReadIndex` answer body decodes only in its exact shape;
+/// anything else fails the follower fence closed.
+#[test]
+fn raft_read_index_body_decodes_only_its_exact_shape() {
+    use serde_json::json;
+    assert_eq!(
+        parse_read_index_body(Some(&json!({"readIndex": 42}))),
+        Some(Some(42))
+    );
+    assert_eq!(
+        parse_read_index_body(Some(&json!({"readIndex": null}))),
+        Some(None)
+    );
+    assert_eq!(parse_read_index_body(None), None);
+    assert_eq!(parse_read_index_body(Some(&json!({}))), None);
+    assert_eq!(parse_read_index_body(Some(&json!({"readIndex": -1}))), None);
+    assert_eq!(
+        parse_read_index_body(Some(&json!({"readIndex": "7"}))),
+        None
+    );
+}
+
 /// Whether every replica of partitions 1 and 2 lacks `process_id`.
 async fn rf3_missing_outside_partition0(nodes: [&ServerImpl; 3], process_id: &str) -> bool {
     for p in [1u64, 2] {

@@ -223,6 +223,27 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #3529: the follower read-index request round-trips on the wire in its
+    /// camelCase spelling.
+    #[test]
+    fn raft_read_index_round_trips_on_the_wire() {
+        let wire = serde_json::json!({
+            "type": "raftReadIndex", "corr": 7, "partition": 1, "deadlineMs": 500
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        let ClientFrame::RaftReadIndex {
+            corr,
+            partition,
+            deadline_ms,
+        } = &frame
+        else {
+            panic!("decodes as a read-index request");
+        };
+        assert_eq!((*corr, *partition, *deadline_ms), (7, 1, 500));
+        assert_eq!(frame.corr(), 7);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #2925: the leader-quorum probe round-trips on the wire in its camelCase
     /// spelling.
     #[test]
@@ -1594,6 +1615,22 @@ pub enum ClientFrame {
         correlation_key: String,
         deadline_ms: u64,
     },
+    /// **Intra-cluster only.** Follower read index (#3529): asks the peer for
+    /// a linearizable read index of Raft partition `partition`, which it
+    /// answers only while it leads the partition AND a quorum round-trip
+    /// confirms a live majority, bounded by `deadlineMs`. Local-only: the peer
+    /// never re-forwards. Answered by a `CommandResult`: 200 with body
+    /// `{"readIndex": <u64 or null>}` (`null` while nothing is committed) when confirmed, 503
+    /// otherwise. The asker (a follower) then waits until it has applied
+    /// through `readIndex`, which proves its state machine holds every entry
+    /// committed before the request. Sent only to peers advertising
+    /// [`cluster_join::FEATURE_RAFT_READ_INDEX`].
+    #[serde(rename_all = "camelCase")]
+    RaftReadIndex {
+        corr: u64,
+        partition: u64,
+        deadline_ms: u64,
+    },
     /// **Intra-cluster only.** Leader-quorum probe (#2863, #2925 review): asks
     /// the peer whether it currently leads Raft partition `partition` AND a
     /// quorum round-trip confirms a live majority, bounded by `deadlineMs`.
@@ -2130,6 +2167,7 @@ impl ClientFrame {
             Self::RouteSubscription { corr, .. } => *corr,
             Self::AwaitPendingOpens { corr, .. } => *corr,
             Self::ConfirmLeaderQuorum { corr, .. } => *corr,
+            Self::RaftReadIndex { corr, .. } => *corr,
             Self::UpdateJobRetries { corr, .. } => *corr,
             Self::UpdateJobTimeout { corr, .. } => *corr,
             Self::UpdateJob { corr, .. } => *corr,

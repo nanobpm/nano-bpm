@@ -22312,10 +22312,13 @@ impl ServerImpl {
     }
 
     /// Every partition this node OWNS (router-local) is applied through a
-    /// leader-confirmed Raft position (#2472): `ensure_linearizable` proves
-    /// this member leads the group and has applied every entry committed
-    /// before the read. A lagging owner (a follower still routed as owner, a
-    /// new leader not yet caught up, a timed-out read index) fails 503 rather
+    /// leader-confirmed Raft position (#2472): on a member that leads the
+    /// group, `ensure_linearizable` proves it has applied every entry
+    /// committed before the read; on a member that FOLLOWS it (a failover
+    /// moved leadership off the router owner, #3529), the live leader's
+    /// `RaftReadIndex` answer gives the read index and the member waits until
+    /// it has applied through it. A lagging owner (no live leader, an
+    /// unreachable or older leader, a timed-out read index) fails 503 rather
     /// than enumerate history that misses committed instance ends. A
     /// genuinely non-Raft deployment applies synchronously and passes; the
     /// Raft boot window (replicated, group not yet registered) fails closed.
@@ -22347,30 +22350,137 @@ impl ServerImpl {
                 }
                 continue;
             };
-            match tokio::time::timeout(timeout, part.raft.ensure_linearizable()).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    return Err((
-                        503,
-                        format!(
-                            "partition {p} cannot confirm a leader-applied position ({e}); \
-                             nothing was deleted, retry later"
-                        ),
-                    ));
+            let me = u64::from(self.engine.topology().node_id);
+            let leader = live_current_leader(&part.raft.metrics().borrow());
+            if leader == Some(me) {
+                match tokio::time::timeout(timeout, part.raft.ensure_linearizable()).await {
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(e)) => {
+                        return Err((
+                            503,
+                            format!(
+                                "partition {p} cannot confirm a leader-applied position ({e}); \
+                                 nothing was deleted, retry later"
+                            ),
+                        ));
+                    }
+                    Err(_) => {
+                        return Err((
+                            503,
+                            format!(
+                                "partition {p} did not apply through a leader-confirmed position \
+                                 within {} ms; nothing was deleted, retry later",
+                                timeout.as_millis()
+                            ),
+                        ));
+                    }
                 }
-                Err(_) => {
-                    return Err((
-                        503,
-                        format!(
-                            "partition {p} did not apply through a leader-confirmed position \
-                             within {} ms; nothing was deleted, retry later",
-                            timeout.as_millis()
-                        ),
-                    ));
-                }
+            }
+            // #3529: this router owner FOLLOWS its partition (a failover
+            // moved leadership off it). It proves it is caught up through a
+            // read index taken from the live leader, then waits until it has
+            // applied through it, so history listing stays live without
+            // moving leadership back.
+            let deadline = tokio::time::Instant::now() + timeout;
+            let read_index = match leader {
+                None => Err("it has no live leader".to_string()),
+                Some(l) => self.remote_leader_read_index(p, l, deadline).await,
+            };
+            let read_index = read_index.map_err(|why| {
+                (
+                    503,
+                    format!(
+                        "partition {p} cannot confirm a leader-applied position ({why}); \
+                         nothing was deleted, retry later"
+                    ),
+                )
+            })?;
+            let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if part
+                .raft
+                .wait(Some(budget))
+                .applied_index_at_least(read_index, "follower read index (#3529)")
+                .await
+                .is_err()
+            {
+                return Err((
+                    503,
+                    format!(
+                        "partition {p} did not apply through a leader-confirmed position \
+                         within {} ms; nothing was deleted, retry later",
+                        timeout.as_millis()
+                    ),
+                ));
             }
         }
         Ok(())
+    }
+
+    /// A leader-confirmed read index of Raft `partition` from its live
+    /// `leader` (a peer) before `deadline`, over the `RaftReadIndex` peer
+    /// request (#3529). A leader that is unreachable, does not advertise
+    /// [`FEATURE_RAFT_READ_INDEX`](nano_falcon_protocol::cluster_join::FEATURE_RAFT_READ_INDEX),
+    /// answers anything but 200 or a malformed body fails closed (`Err`
+    /// with the reason).
+    async fn remote_leader_read_index(
+        &self,
+        partition: u64,
+        leader: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<u64>, String> {
+        let node = u32::try_from(leader).map_err(|_| format!("leader {leader} is out of range"))?;
+        let link = self
+            .peers
+            .link(node)
+            .await
+            .map_err(|e| format!("leader {leader} unreachable: {e:?}"))?;
+        if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_RAFT_READ_INDEX) {
+            return Err(format!(
+                "leader {leader} cannot serve a read index yet (rolling upgrade in progress)"
+            ));
+        }
+        let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let res = link
+            .raft_read_index(partition, budget)
+            .await
+            .map_err(|e| format!("read index from leader {leader} failed: {e}"))?;
+        if res.status != 200 {
+            return Err(format!(
+                "leader {leader} answered {}: {}",
+                res.status,
+                res.body.map(|b| b.to_string()).unwrap_or_default()
+            ));
+        }
+        parse_read_index_body(res.body.as_ref())
+            .ok_or_else(|| format!("malformed read index from leader {leader}"))
+    }
+
+    /// The local half of the `RaftReadIndex` peer request (#3529): this
+    /// node's leader-confirmed read index of Raft `partition` within
+    /// `budget`, or why it cannot give one (it does not host or lead the
+    /// partition, or the quorum round-trip failed or timed out).
+    pub(crate) async fn local_leader_read_index(
+        &self,
+        partition: u64,
+        budget: std::time::Duration,
+    ) -> Result<Option<u64>, String> {
+        let Some(part) = self.raft.get(partition) else {
+            return Err(format!("this node does not host partition {partition}"));
+        };
+        let me = u64::from(self.engine.topology().node_id);
+        if live_current_leader(&part.raft.metrics().borrow()) != Some(me) {
+            return Err(format!("this node does not lead partition {partition}"));
+        }
+        match tokio::time::timeout(budget, part.raft.get_read_log_id()).await {
+            Ok(Ok((read_log_id, _applied))) => Ok(read_log_id.map(|l| l.index)),
+            Ok(Err(e)) => Err(format!(
+                "partition {partition} leadership not confirmed: {e}"
+            )),
+            Err(_) => Err(format!(
+                "partition {partition} leadership not confirmed within {} ms",
+                budget.as_millis()
+            )),
+        }
     }
 
     /// The read-model barrier behind every history enumeration (#2472,
@@ -38602,6 +38712,17 @@ pub(crate) use nanobpmn_read_model::value_to_json;
 /// its last `current_leader` (openraft's shutdown path updates only `state` and
 /// `running_state`), so reading `current_leader` alone would report a dead
 /// group as led (#2925 review).
+/// The read index of a `RaftReadIndex` answer body (#3529):
+/// `{"readIndex": n}` or `{"readIndex": null}` (nothing committed yet).
+/// `None` for any other shape, so a malformed answer fails closed.
+fn parse_read_index_body(body: Option<&serde_json::Value>) -> Option<Option<u64>> {
+    let v = body?.get("readIndex")?;
+    if v.is_null() {
+        return Some(None);
+    }
+    v.as_u64().map(Some)
+}
+
 fn live_current_leader(m: &openraft::RaftMetrics<u64, openraft::BasicNode>) -> Option<u64> {
     if m.state == openraft::ServerState::Shutdown || m.running_state.is_err() {
         return None;

@@ -407,6 +407,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::RouteSubscription { .. }
         | F::AwaitPendingOpens { .. }
         | F::ConfirmLeaderQuorum { .. }
+        | F::RaftReadIndex { .. }
         | F::Raft { .. }
         | F::LeaseDigest { .. }
         | F::RetirementDigest { .. }

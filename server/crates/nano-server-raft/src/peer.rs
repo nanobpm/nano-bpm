@@ -1611,6 +1611,27 @@ impl PeerLink {
         .await
     }
 
+    /// Follower read index (#3529): asks this peer, the leader of Raft
+    /// `partition`, for a leader-confirmed read index within `deadline`. The
+    /// request is bounded by `deadline` plus the fast write-forward margin.
+    /// Answered 200 with `{"readIndex": n}`, or 503 when the peer does not
+    /// lead with a live majority.
+    pub async fn raft_read_index(
+        &self,
+        partition: u64,
+        deadline: Duration,
+    ) -> Result<PeerResult, PeerError> {
+        let deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
+        self.request_within(await_pending_opens_budget(deadline), |corr| {
+            ClientFrame::RaftReadIndex {
+                corr,
+                partition,
+                deadline_ms,
+            }
+        })
+        .await
+    }
+
     /// Forwards a job-retries update to the peer that owns the job's partition.
     pub async fn update_job_retries(
         &self,

@@ -1562,6 +1562,7 @@ async fn handle_client_frame_body(
         ClientFrame::RouteSubscription { .. } => "route_subscription",
         ClientFrame::AwaitPendingOpens { .. } => "await_pending_opens",
         ClientFrame::ConfirmLeaderQuorum { .. } => "confirm_leader_quorum",
+        ClientFrame::RaftReadIndex { .. } => "raft_read_index",
         ClientFrame::UpdateJobRetries { .. } => "update_job_retries",
         ClientFrame::UpdateJobTimeout { .. } => "update_job_timeout",
         ClientFrame::UpdateJob { .. } => "update_job",
@@ -2884,6 +2885,36 @@ async fn handle_client_frame_body(
                     status: if confirmed { 200 } else { 503 },
                     body: None,
                 });
+            });
+        }
+        ClientFrame::RaftReadIndex {
+            corr,
+            partition,
+            deadline_ms,
+        } => {
+            // Follower read index (#3529): answered from THIS node's Raft
+            // group only (never re-forwarded), and only while it leads with
+            // a live majority. Spawned so the bounded quorum round-trip never
+            // stalls the reader loop; the deadline is capped by this node's
+            // own forward budget.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let deadline = std::time::Duration::from_millis(deadline_ms)
+                    .min(crate::write_forward_timeout());
+                let frame = match server.local_leader_read_index(partition, deadline).await {
+                    Ok(read_index) => ServerFrame::CommandResult {
+                        corr,
+                        status: 200,
+                        body: Some(serde_json::json!({ "readIndex": read_index })),
+                    },
+                    Err(message) => ServerFrame::CommandResult {
+                        corr,
+                        status: 503,
+                        body: Some(Value::String(message)),
+                    },
+                };
+                conn.send(frame);
             });
         }
         ClientFrame::UpdateJobRetries {
