@@ -44,6 +44,7 @@ use tokio::sync::broadcast;
 
 pub mod agent_brief;
 pub mod app_log;
+pub mod cache_policy;
 pub mod config;
 pub mod connectors;
 use nano_data_envelope as envelope_scan;
@@ -4686,7 +4687,6 @@ async fn workers_export(Json(body): Json<ExportWorkersBody>) -> Response {
                     header::CONTENT_DISPOSITION,
                     format!("attachment; filename=\"{}\"", worker_export::zip_filename()),
                 ),
-                (header::CACHE_CONTROL, "no-store".to_string()),
             ],
             zip,
         )
@@ -8453,7 +8453,6 @@ async fn project_export(Path(name): Path<String>, Query(q): Query<ExportQuery>) 
                         projects::export_filename(&name)
                     ),
                 ),
-                (header::CACHE_CONTROL, "no-store".to_string()),
             ],
             zip,
         )

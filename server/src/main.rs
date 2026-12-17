@@ -41285,6 +41285,9 @@ async fn main() {
             } else {
                 tracing::info!("console enabled: web UI at /console, API under /console/api");
             }
+            // One caching policy for every console response (issue #3423),
+            // installed once all `/console/*` routes are mounted.
+            console = nano_server_console::cache_policy::apply_cache_policy(console);
             // Local-operator boundary (issue #2299): one layer over the whole
             // `/console/api/**` surface (except the webhook ingress, which has
             // its own secret), so every current and future route is covered.
