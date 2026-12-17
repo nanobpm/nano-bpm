@@ -460,16 +460,23 @@ pub fn match_global_task_listener_event_types(
             values.iter().any(|v| *v == want)
         }
         models::GlobalTaskListenerEventTypeFilterProperty::AdvancedGlobalTaskListenerEventTypeFilter(a) => {
-            let ops = ops!(
+            let mut ops = ops!(
                 a,
                 |e: &models::GlobalTaskListenerEventTypeEnum| e.to_string(),
                 like_no_notin
             );
             if values.is_empty() {
-                ops.matches(None)
-            } else {
-                values.iter().any(|v| ops.matches(Some(*v)))
+                return ops.matches(None);
             }
+            // `$neq` is an exclusion over the whole set: a listener subscribed
+            // to the excluded type never matches, even when another of its
+            // types differs from it. The positive operators stay existential.
+            if let Some(neq) = ops.neq.take()
+                && values.iter().any(|v| *v == neq)
+            {
+                return false;
+            }
+            values.iter().any(|v| ops.matches(Some(*v)))
         }
     })
 }
@@ -1794,6 +1801,36 @@ pub fn match_audit_entity_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3277: `$neq` on a set-valued field excludes a listener carrying the
+    /// value among others; positive operators remain existential.
+    #[test]
+    fn event_type_neq_excludes_over_the_whole_set() {
+        let f = |j: serde_json::Value| -> Option<Vec<models::GlobalTaskListenerEventTypeFilterProperty>> {
+            Some(vec![serde_json::from_value(j).unwrap()])
+        };
+        let mixed = ["creating", "completing"];
+        assert!(!match_global_task_listener_event_types(
+            &f(serde_json::json!({"$neq": "creating"})),
+            &mixed
+        ));
+        assert!(match_global_task_listener_event_types(
+            &f(serde_json::json!({"$neq": "assigning"})),
+            &mixed
+        ));
+        assert!(match_global_task_listener_event_types(
+            &f(serde_json::json!({"$eq": "completing"})),
+            &mixed
+        ));
+        assert!(!match_global_task_listener_event_types(
+            &f(serde_json::json!({"$eq": "completing", "$neq": "creating"})),
+            &mixed
+        ));
+        assert!(match_global_task_listener_event_types(
+            &f(serde_json::json!({"$in": ["creating"]})),
+            &mixed
+        ));
+    }
 
     /// #2705 defect-class guard: an absent value is matched by every
     /// operator conjunctively, exactly as [`Ops::matches`] does.
