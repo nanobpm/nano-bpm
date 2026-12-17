@@ -449,7 +449,11 @@ pub enum DeferredCleanupStep {
 /// the deployment partition holds the resource's tombstone (its own drain
 /// finalized); `copy_owed`: some other partition's deletion copy (its
 /// finalize) is still owed in the release outbox (#2447, #3209).
-pub fn deferred_cleanup_step(deferred: bool, tombstoned: bool, copy_owed: bool) -> DeferredCleanupStep {
+pub fn deferred_cleanup_step(
+    deferred: bool,
+    tombstoned: bool,
+    copy_owed: bool,
+) -> DeferredCleanupStep {
     if !deferred {
         DeferredCleanupStep::NotDeferred
     } else if tombstoned && !copy_owed {

@@ -2308,9 +2308,7 @@ impl Command {
             }
             Command::AckResourceDeletionRelease { .. } => "ack_resource_deletion_release",
             Command::FinalizeResourceDeletion { .. } => "finalize_resource_deletion",
-            Command::CompleteDeferredHistoryCleanup { .. } => {
-                "complete_deferred_history_cleanup"
-            }
+            Command::CompleteDeferredHistoryCleanup { .. } => "complete_deferred_history_cleanup",
             Command::CreateClusterVariable { .. } => "create_cluster_variable",
             Command::UpdateClusterVariable { .. } => "update_cluster_variable",
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",
