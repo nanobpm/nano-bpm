@@ -10032,6 +10032,12 @@ impl<'a> MigrationProvenance<'a> {
     fn derive(state: &'a nanobpmn_engine_core::State) -> Self {
         #[cfg(test)]
         PROVENANCE_DERIVATIONS.with(|c| c.set(c.get() + 1));
+        #[cfg(test)]
+        PROVENANCE_PROBE.with(|p| {
+            if let Some(probe) = p.borrow_mut().as_mut() {
+                probe();
+            }
+        });
         let mut by_instance = std::collections::HashMap::new();
         let mut logged_rows = std::collections::HashSet::new();
         let mut element_meta = std::collections::HashMap::new();
@@ -10060,6 +10066,11 @@ impl<'a> MigrationProvenance<'a> {
 thread_local! {
     /// How many times this thread derived a [`MigrationProvenance`] (#3491).
     static PROVENANCE_DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A test probe run at every [`MigrationProvenance::derive`] (#3491
+    /// review): lets a test observe the lock state at derivation time.
+    #[allow(clippy::type_complexity, reason = "test-only probe slot")]
+    static PROVENANCE_PROBE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The element metadata of definition `key` from `state` — live OR archived
@@ -17267,35 +17278,126 @@ mod definition_xml_tests {
         }
     }
 
-    /// #3491: snapshot adoption derives the migration provenance of an
-    /// instance with a long migrated history exactly ONCE per install, before
-    /// the shard write lock is taken — never per reconcile pass under it —
-    /// and the result is unchanged (replay parity of every job row).
+    /// A chain `s -> t0 .. t{n-1} -> e` of service tasks, the same ids under
+    /// every `process_id`, so each migration can map ids one-to-one.
+    fn chain_definition(process_id: &str, n: usize) -> ProcessDefinition {
+        let mut b = ProcessBuilder::new(process_id).start_event("s");
+        for i in 0..n {
+            b = b.service_task(format!("t{i}"), "worker");
+        }
+        b = b.end_event("e");
+        let mut prev = "s".to_string();
+        for i in 0..n {
+            let id = format!("t{i}");
+            b = b.connect(&prev, &id);
+            prev = id;
+        }
+        b.connect(&prev, "e").build().unwrap()
+    }
+
+    /// Steps of the #3491 fixture: each completes the live job (a fresh row
+    /// the next migration does NOT name, so it stays logged under the
+    /// identity it settled with) and migrates to the other definition, so
+    /// the retained log grows with one distinct entry per migration.
+    const HISTORY_STEPS: usize = 20;
+
+    fn grow_distinct_migration_history(
+        engine: &mut nanobpmn_engine_core::Engine,
+        inst: nanobpmn_engine_core::Key,
+    ) -> Vec<nanobpmn_engine_core::Event> {
+        use nanobpmn_engine_core::Command;
+        let mut ev = Vec::new();
+        let (a, b) = (def_key_of(engine, "pa"), def_key_of(engine, "pb"));
+        let ids: Vec<(String, String)> = (0..=HISTORY_STEPS)
+            .map(|i| (format!("t{i}"), format!("t{i}")))
+            .collect();
+        for i in 0..HISTORY_STEPS {
+            complete_live_job(engine, &mut ev);
+            let target = if i % 2 == 0 { b } else { a };
+            run_cmd(
+                engine,
+                &mut ev,
+                Command::migrate_instance(inst, target, ids.clone()),
+            );
+        }
+        ev
+    }
+
+    fn history_definitions() -> [ProcessDefinition; 2] {
+        [
+            chain_definition("pa", HISTORY_STEPS + 1),
+            chain_definition("pb", HISTORY_STEPS + 1),
+        ]
+    }
+
+    /// #3491: snapshot adoption of an instance with a long migrated history
+    /// — distinct retained provenance per migration (#3491 review: repeated
+    /// row keys prune to one entry) — derives that provenance exactly ONCE
+    /// per install, and the result is unchanged (replay parity of every job
+    /// row, on adoption and on the boot reseed).
     #[test]
     fn snapshot_install_derives_provenance_once_outside_write_lock() {
-        use nanobpmn_engine_core::Command;
-        let defs = [same_ids_definition("pa"), same_ids_definition("pb")];
-        let mut derived = 0;
+        let defs = history_definitions();
+        let mut retained = 0;
         let (follower, _) = snapshot_vs_replay(&defs, true, false, |engine, inst| {
-            let mut ev = Vec::new();
-            let (a, b) = (def_key_of(engine, "pa"), def_key_of(engine, "pb"));
-            for i in 0..40 {
-                let target = if i % 2 == 0 { b } else { a };
-                run_cmd(
-                    engine,
-                    &mut ev,
-                    Command::migrate_instance(inst, target, mapping(&[("t", "t"), ("u", "u")])),
-                );
-            }
-            assert!(!engine.state().instances[&inst].migrations.is_empty());
+            let ev = grow_distinct_migration_history(engine, inst);
+            retained = engine.state().instances[&inst].migrations.len();
             crate::store::PROVENANCE_DERIVATIONS.with(|c| c.set(0));
             ev
         });
-        crate::store::PROVENANCE_DERIVATIONS.with(|c| derived = c.get());
+        assert!(
+            retained >= HISTORY_STEPS,
+            "fixture must retain a long history, got {retained} entries"
+        );
+        let derived = crate::store::PROVENANCE_DERIVATIONS.with(|c| c.get());
         // One per install: the runtime adoption, then the boot reseed that
         // `snapshot_vs_replay` also checks.
         assert_eq!(derived, 2, "one derivation per snapshot install");
         assert!(!follower.jobs().is_empty());
+    }
+
+    /// #3491 review: the provenance derivation runs while the shard write
+    /// lock is FREE, for both the runtime reconciliation and the boot seed —
+    /// a counter alone would still pass if it moved under the lock.
+    #[test]
+    fn provenance_derivation_runs_without_the_projection_write_lock() {
+        use nanobpmn_engine_core::{Command, Engine};
+        let mut engine = Engine::new();
+        for d in history_definitions() {
+            engine.apply_command(Command::DeployProcess(d)).unwrap();
+        }
+        engine
+            .apply_command(Command::create_instance("pa"))
+            .unwrap();
+        let inst = *engine.state().instances.keys().next().unwrap();
+        grow_distinct_migration_history(&mut engine, inst);
+        let state = engine.state().clone();
+        assert!(state.instances[&inst].migrations.len() >= HISTORY_STEPS);
+
+        // Leaked so the 'static probe can borrow the store's lock.
+        let runtime: &'static ReadStore = Box::leak(Box::new(ReadStore::open(None).unwrap()));
+        let boot: &'static ReadStore = Box::leak(Box::new(ReadStore::open(None).unwrap()));
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        for (name, store) in [("reconcile", runtime), ("seed", boot)] {
+            let log = seen.clone();
+            crate::store::PROVENANCE_PROBE.with(|p| {
+                *p.borrow_mut() = Some(Box::new(move || {
+                    log.borrow_mut()
+                        .push((name, store.write_lock.try_lock().is_ok()));
+                }));
+            });
+            if name == "reconcile" {
+                store.reconcile_from_engine_state(&state).unwrap();
+            } else {
+                store.seed_from_engine_state(&state).unwrap();
+            }
+        }
+        crate::store::PROVENANCE_PROBE.with(|p| *p.borrow_mut() = None);
+        assert_eq!(
+            *seen.borrow(),
+            vec![("reconcile", true), ("seed", true)],
+            "derivation must run once per install with the write lock free"
+        );
     }
 
     /// #3391 review: a settled user task keeps its LOGGED definition version
