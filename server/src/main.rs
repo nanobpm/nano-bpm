@@ -79,38 +79,12 @@ fn loopback_peers_warning(internal_addr: std::net::SocketAddr, unreachable: &[&s
 }
 
 #[cfg(test)]
-mod loopback_peers_warning_tests {
-    use tracing_test::traced_test;
-
-    /// Configured peer credentials never reach the captured log line.
-    #[traced_test]
-    #[test]
-    fn loopback_warning_redacts_peer_credentials() {
-        let addr: std::net::SocketAddr = "127.0.0.1:9080".parse().unwrap();
-        let peers = ["http://alice:hunter2@10.0.0.2:8080/?token=s3cr3t"];
-        let msg = super::loopback_peers_warning(addr, &peers);
-        tracing::warn!("{msg}");
-        assert!(logs_contain("10.0.0.2:8080"));
-        assert!(!logs_contain("hunter2"));
-        assert!(!logs_contain("alice"));
-        assert!(!logs_contain("s3cr3t"));
-    }
-}
+mod loopback_peers_warning_tests;
 
 #[cfg(test)]
 mod peer_forward_tests;
 #[cfg(test)]
-mod test_peer_url {
-    /// The `NANOBPMN_NODES` base URL of an in-process test node whose `/cluster`
-    /// listener is bound on loopback `internal_port`: peers dial the derived
-    /// internal port (#2674), so the advertised port is its inverse.
-    pub(crate) fn peer_url(internal_port: u16) -> String {
-        let port =
-            nano_server_net::cluster_channel_kernel::advertised_port_for_internal(internal_port)
-                .expect("an ephemeral port lies above the cluster port offset");
-        format!("http://127.0.0.1:{port}")
-    }
-}
+mod test_peer_url;
 #[cfg(test)]
 mod wasm_conformance_tests;
 
@@ -2036,51 +2010,7 @@ fn parse_iso8601_duration_ms(s: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
-mod duration_and_metric_tests {
-    use super::{parse_iso8601_duration_ms, status_metric, types};
-
-    #[test]
-    fn parses_canonical_components() {
-        assert_eq!(parse_iso8601_duration_ms("PT1H"), Some(3_600_000));
-        assert_eq!(parse_iso8601_duration_ms("PT30M"), Some(1_800_000));
-        assert_eq!(parse_iso8601_duration_ms("PT15S"), Some(15_000));
-        assert_eq!(
-            parse_iso8601_duration_ms("PT1H30M15S"),
-            Some(3_600_000 + 1_800_000 + 15_000)
-        );
-    }
-
-    #[test]
-    fn rejects_duplicate_units() {
-        assert_eq!(parse_iso8601_duration_ms("PT1H2H"), None);
-        assert_eq!(parse_iso8601_duration_ms("PT1M1M"), None);
-        assert_eq!(parse_iso8601_duration_ms("PT1S1S"), None);
-    }
-
-    #[test]
-    fn rejects_out_of_order_units() {
-        assert_eq!(parse_iso8601_duration_ms("PT1S1H"), None);
-        assert_eq!(parse_iso8601_duration_ms("PT1M1H"), None);
-        assert_eq!(parse_iso8601_duration_ms("PT1S1M"), None);
-    }
-
-    #[test]
-    fn rejects_malformed_and_empty() {
-        assert_eq!(parse_iso8601_duration_ms("PT"), None);
-        assert_eq!(parse_iso8601_duration_ms("PT0S"), None);
-        assert_eq!(parse_iso8601_duration_ms("P1D"), None);
-        assert_eq!(parse_iso8601_duration_ms("PT1X"), None);
-    }
-
-    #[test]
-    fn status_metric_clamps_count_instead_of_wrapping() {
-        // A `u64 as i64` cast of `u64::MAX` wraps to -1; the clamp must instead
-        // saturate to `i64::MAX` so the public API never returns a negative count.
-        let metric = status_metric((u64::MAX, None));
-        assert_eq!(metric.count, i64::MAX);
-        assert!(matches!(metric.last_updated_at, types::Nullable::Null));
-    }
-}
+mod duration_and_metric_tests;
 
 /// Pure decision behind `ServerImpl::deploys_through_raft` (#2224): partition
 /// 0's member is registered, OR the node runs Raft and is in partition 0's
@@ -4056,22 +3986,7 @@ fn identity_sync_backoff(failed_passes: u32) -> std::time::Duration {
 }
 
 #[cfg(test)]
-mod identity_sync_backoff_tests {
-    use super::*;
-
-    #[test]
-    fn backoff_doubles_from_retry_and_saturates_at_max() {
-        assert_eq!(identity_sync_backoff(0), IDENTITY_SYNC_RETRY);
-        assert_eq!(identity_sync_backoff(1), IDENTITY_SYNC_RETRY);
-        assert_eq!(identity_sync_backoff(2), IDENTITY_SYNC_RETRY * 2);
-        assert_eq!(identity_sync_backoff(3), IDENTITY_SYNC_RETRY * 4);
-        assert_eq!(identity_sync_backoff(10), IDENTITY_SYNC_RETRY_MAX);
-        assert_eq!(identity_sync_backoff(u32::MAX), IDENTITY_SYNC_RETRY_MAX);
-        // A permanently-down peer is retried far less often than every
-        // attempt limit, so the pump never dominates the node.
-        assert!(IDENTITY_SYNC_RETRY_MAX > IDENTITY_SYNC_ATTEMPT_LIMIT * 4);
-    }
-}
+mod identity_sync_backoff_tests;
 
 /// Whether a failed identity install proves the used link's socket is dead or
 /// stalled, so it must be retired and the next pass redials (#2805 review).
@@ -4167,105 +4082,7 @@ async fn deliver_seed_batches<B, S, SF, R, RF, P, PF>(
 }
 
 #[cfg(test)]
-mod identity_sync_reply_tests {
-    use super::*;
-
-    /// #3053 review: a 422 after an earlier batch was acknowledged makes the
-    /// sender recapture and restart from batch zero with the FRESH batches,
-    /// never resending the stale one or resuming at the old index.
-    #[tokio::test]
-    async fn an_incomplete_seed_merge_recaptures_and_restarts_from_batch_zero() {
-        let sent = std::sync::Mutex::new(Vec::<&str>::new());
-        let refreshes = std::sync::Mutex::new(0usize);
-        let mut batches = vec!["stale-0", "stale-1", "stale-2"];
-        deliver_seed_batches(
-            &mut batches,
-            |b| {
-                let mut log = sent.lock().unwrap_or_else(|e| e.into_inner());
-                log.push(b);
-                let reply = match b {
-                    "stale-1" => SeedBatchReply::Incomplete,
-                    _ => SeedBatchReply::Acknowledged,
-                };
-                async move { reply }
-            },
-            || {
-                *refreshes.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-                async { vec!["fresh-0", "fresh-1"] }
-            },
-            || async {},
-        )
-        .await;
-        assert_eq!(*refreshes.lock().unwrap_or_else(|e| e.into_inner()), 1);
-        assert_eq!(
-            *sent.lock().unwrap_or_else(|e| e.into_inner()),
-            vec!["stale-0", "stale-1", "fresh-0", "fresh-1"]
-        );
-        assert_eq!(batches, vec!["fresh-0", "fresh-1"]);
-    }
-
-    /// A plain refusal resends the same batch without recapturing.
-    #[tokio::test]
-    async fn a_refused_seed_batch_is_resent_without_refresh() {
-        let sent = std::sync::Mutex::new(Vec::<&str>::new());
-        let mut batches = vec!["a", "b"];
-        deliver_seed_batches(
-            &mut batches,
-            |b| {
-                let mut log = sent.lock().unwrap_or_else(|e| e.into_inner());
-                let first_b = b == "b" && !log.contains(&"b");
-                log.push(b);
-                let reply = if first_b {
-                    SeedBatchReply::Retry("503".into())
-                } else {
-                    SeedBatchReply::Acknowledged
-                };
-                async move { reply }
-            },
-            || async { panic!("a refusal must not recapture") },
-            || async {},
-        )
-        .await;
-        assert_eq!(
-            *sent.lock().unwrap_or_else(|e| e.into_inner()),
-            vec!["a", "b", "b"]
-        );
-    }
-
-    #[test]
-    fn only_a_200_install_acknowledges() {
-        assert!(identity_sync_reply_outcome(200).is_ok());
-        for status in [400, 409, 500, 503] {
-            assert!(identity_sync_reply_outcome(status).is_err(), "{status}");
-        }
-    }
-
-    #[test]
-    fn a_seed_batch_is_acknowledged_only_by_200() {
-        assert_eq!(seed_batch_reply_outcome(200), SeedBatchReply::Acknowledged);
-        for status in [400, 409, 413, 500, 503] {
-            assert!(
-                matches!(seed_batch_reply_outcome(status), SeedBatchReply::Retry(_)),
-                "{status}"
-            );
-        }
-        // #3053: an incomplete identity merge is never an acknowledgment.
-        assert!(identity_sync_reply_outcome(IDENTITY_SYNC_INCOMPLETE_STATUS).is_err());
-        assert_eq!(
-            seed_batch_reply_outcome(IDENTITY_SYNC_INCOMPLETE_STATUS),
-            SeedBatchReply::Incomplete
-        );
-    }
-
-    #[test]
-    fn only_a_dead_or_stalled_socket_retires_the_link() {
-        use nano_server_raft::peer::PeerError;
-        assert!(identity_sync_retires_link(&PeerError::Timeout));
-        assert!(identity_sync_retires_link(&PeerError::Closed));
-        assert!(!identity_sync_retires_link(&PeerError::NotSent));
-        assert!(!identity_sync_retires_link(&PeerError::Connect("x".into())));
-    }
-}
+mod identity_sync_reply_tests;
 
 /// Bounds one identity redelivery to one peer (#2805), including how long
 /// a mixed-version dial may hold `deploy_pipeline`.
@@ -6354,46 +6171,10 @@ fn parse_history_archive_max_body(raw: Option<&str>) -> usize {
 }
 
 #[cfg(test)]
-mod history_archive_max_body_tests {
-    use nano_server_storage::history_archive::DEFAULT_EXPORTER_ARCHIVE_MAX_BODY;
-
-    use super::parse_history_archive_max_body;
-
-    #[test]
-    fn parses_bytes_with_default_for_absent_invalid_or_zero() {
-        let d = DEFAULT_EXPORTER_ARCHIVE_MAX_BODY;
-        assert_eq!(parse_history_archive_max_body(None), d);
-        assert_eq!(parse_history_archive_max_body(Some("x")), d);
-        assert_eq!(parse_history_archive_max_body(Some("0")), d);
-        assert_eq!(parse_history_archive_max_body(Some(" 1048576 ")), 1_048_576);
-    }
-}
+mod history_archive_max_body_tests;
 
 #[cfg(test)]
-mod history_archive_timeout_tests {
-    use std::time::Duration;
-
-    use nano_server_storage::history_archive::DEFAULT_APPEND_TIMEOUT;
-
-    use super::parse_history_archive_timeout;
-
-    #[test]
-    fn parses_seconds_with_a_floor_and_default() {
-        assert_eq!(parse_history_archive_timeout(None), DEFAULT_APPEND_TIMEOUT);
-        assert_eq!(
-            parse_history_archive_timeout(Some("x")),
-            DEFAULT_APPEND_TIMEOUT
-        );
-        assert_eq!(
-            parse_history_archive_timeout(Some("5")),
-            Duration::from_secs(5)
-        );
-        assert_eq!(
-            parse_history_archive_timeout(Some("0")),
-            Duration::from_secs(1)
-        );
-    }
-}
+mod history_archive_timeout_tests;
 
 impl AsRef<ServerImpl> for ServerImpl {
     fn as_ref(&self) -> &ServerImpl {
@@ -6514,22 +6295,7 @@ fn rejection(kind: ProblemKind, detail: String) -> models::ProblemDetail {
 }
 
 #[cfg(test)]
-mod peer_transport_failure_title_tests {
-    use nano_server_raft::peer::PeerError;
-
-    use super::*;
-
-    /// A pre-send job-forward failure is the retryable 503 and must carry the
-    /// same canonical title as every other forwarded 503 (no title drift).
-    #[test]
-    fn pre_send_forward_failure_uses_canonical_unavailable_title() {
-        for e in [PeerError::NotSent, PeerError::Connect("x".into())] {
-            let p = peer_transport_failure(1, 2, &e, |p| p, |_| panic!("expected 503 path"));
-            assert_eq!(p.status, ProblemKind::Unavailable.status());
-            assert_eq!(p.title, ProblemKind::Unavailable.title());
-        }
-    }
-}
+mod peer_transport_failure_title_tests;
 
 /// Builds the `ProblemDetail` for a **deployment** rejection with Zeebe/C8
 /// parity (Magikcraft/nano-bpm#793).
@@ -8092,140 +7858,10 @@ fn history_budget_bytes(
 }
 
 #[cfg(test)]
-mod disk_pressure_rail_tests {
-    use nano_server_storage::disk_pressure::DiskPressure;
-
-    use super::{disk_pressure_shed_reason, observe_disk_pressure};
-
-    #[test]
-    fn creates_are_rejected_only_while_below_the_reserve() {
-        // A local tracker, never the process-global one, so this cannot shed
-        // creates in concurrently running tests.
-        let p = DiskPressure::new();
-        p.set_reserve(2 * 1024 * 1024 * 1024);
-        observe_disk_pressure(&p, Some(10 * 1024 * 1024 * 1024));
-        assert_eq!(disk_pressure_shed_reason(&p), None);
-        observe_disk_pressure(&p, Some(1024 * 1024 * 1024));
-        let reason = disk_pressure_shed_reason(&p).expect("below reserve sheds");
-        assert!(reason.contains("1024 MiB"), "{reason}");
-        assert!(reason.contains("2048 MiB"), "{reason}");
-        observe_disk_pressure(&p, Some(3 * 1024 * 1024 * 1024));
-        assert_eq!(disk_pressure_shed_reason(&p), None);
-    }
-
-    #[test]
-    fn the_tightest_measurable_volume_decides() {
-        assert_eq!(super::min_known_free(&[Some(10), Some(3)]), Some(3));
-        assert_eq!(super::min_known_free(&[None, Some(7)]), Some(7));
-        assert_eq!(super::min_known_free(&[None, None]), None);
-        assert_eq!(super::min_known_free(&[]), None);
-    }
-
-    #[test]
-    fn forwarded_creates_obey_disk_pressure_without_placement_protection() {
-        let p = DiskPressure::new();
-        p.set_reserve(2 * 1024 * 1024 * 1024);
-        observe_disk_pressure(&p, Some(1024 * 1024 * 1024));
-        let (status, reason) = super::forwarded_create_admission(false, || None, &p)
-            .expect("degraded owner rejects forwarded creates");
-        assert_eq!(status, 503);
-        assert!(reason.starts_with("Disk pressure"), "{reason}");
-        // Placement protection on: the full gate (which includes the rail)
-        // decides and its shed is rerouteable.
-        let (_, rerouted) =
-            super::forwarded_create_admission(true, || Some("x".to_string()), &p).unwrap();
-        assert!(
-            rerouted.starts_with(super::PLACEMENT_SHED_MARKER),
-            "{rerouted}"
-        );
-        observe_disk_pressure(&p, Some(3 * 1024 * 1024 * 1024));
-        assert_eq!(super::forwarded_create_admission(false, || None, &p), None);
-    }
-
-    #[test]
-    fn an_unarmed_rail_never_sheds() {
-        let p = DiskPressure::new();
-        observe_disk_pressure(&p, Some(0));
-        assert_eq!(disk_pressure_shed_reason(&p), None);
-    }
-}
+mod disk_pressure_rail_tests;
 
 #[cfg(test)]
-mod history_budget_tests {
-    use super::{default_history_reserve_bytes, history_budget_bytes};
-
-    const GB: u64 = 1_000_000_000;
-    const GIB: u64 = 1024 * 1024 * 1024;
-
-    #[test]
-    fn engine_host_budget_fits_in_free_space() {
-        // #1781 observed: 25 GB root, 10 GB free, 1.5 GB read model. The old
-        // formula gave ~15 GB (> free). Now: 1.5 + (10 - 2.5) = 9 GB.
-        let cap = 25 * GB;
-        let reserve = default_history_reserve_bytes(cap);
-        assert_eq!(reserve, cap / 100 * 10);
-        let budget = history_budget_bytes(cap, 10 * GB, 1_500_000_000, 0, reserve);
-        assert!(budget < 10 * GB, "budget {budget} must fit in free space");
-        assert_eq!(budget, 1_500_000_000 + 10 * GB - reserve);
-    }
-
-    #[test]
-    fn capacity_share_caps_a_mostly_empty_disk() {
-        let cap = 1000 * GB;
-        let budget = history_budget_bytes(cap, 990 * GB, 0, 0, 100 * GB);
-        assert_eq!(budget, cap / 100 * 60);
-    }
-
-    #[test]
-    fn free_below_reserve_leaves_only_the_current_store() {
-        assert_eq!(
-            history_budget_bytes(100 * GB, GB, 3 * GB, 0, 10 * GB),
-            3 * GB
-        );
-    }
-
-    #[test]
-    fn terminal_archive_footprint_is_deducted_from_the_share() {
-        // #2274: the never-pruned terminal archive counts against the history
-        // share, so a mostly empty disk caps the evictable read model at
-        // share - archive rather than letting both grow to the full share.
-        let cap = 1000 * GB;
-        let share = cap / 100 * 60;
-        let budget = history_budget_bytes(cap, 990 * GB, 0, 50 * GB, 100 * GB);
-        assert_eq!(budget, share - 50 * GB);
-        // An archive larger than the share leaves no evictable budget.
-        assert_eq!(history_budget_bytes(cap, 990 * GB, 0, cap, 100 * GB), 0);
-    }
-
-    #[test]
-    fn saturates_instead_of_overflowing() {
-        assert_eq!(
-            history_budget_bytes(u64::MAX, u64::MAX, u64::MAX, 0, 0),
-            u64::MAX / 100 * 60
-        );
-    }
-
-    #[test]
-    fn volume_dir_of_bare_relative_file_is_measurable() {
-        let d = super::volume_dir_of(std::path::Path::new("read-model.sqlite"));
-        assert_eq!(d, std::path::PathBuf::from("."));
-        #[cfg(unix)]
-        assert!(super::disk_space_bytes(&d).is_some());
-        assert_eq!(
-            super::volume_dir_of(std::path::Path::new("a/b.db")),
-            std::path::PathBuf::from("a")
-        );
-    }
-
-    #[test]
-    fn reserve_is_floored_and_capped() {
-        assert_eq!(default_history_reserve_bytes(1000 * GB), 100 * GB);
-        assert_eq!(default_history_reserve_bytes(10 * GB), 2 * GIB);
-        // A 3 GiB dev disk: the 2 GiB floor is capped to half the volume.
-        assert_eq!(default_history_reserve_bytes(3 * GIB), 3 * GIB / 2);
-        assert_eq!(default_history_reserve_bytes(0), 0);
-    }
-}
+mod history_budget_tests;
 
 /// `(available, total)` bytes of the volume holding `path`, via `statvfs`, or
 /// `None` when it can't be read. `available` is what an unprivileged writer can
@@ -8987,76 +8623,7 @@ fn pick_successor(replicas: &[u32], reachable: &[bool], num_nodes: u32, p: u64) 
 }
 
 #[cfg(test)]
-mod successor_balance_tests {
-    use super::pick_successor;
-
-    /// RF3, 3 nodes. Owner is node `p % 3`; replica order is
-    /// `[owner, owner+1, owner+2]`. When node 2 (owner of 2,5,8,11) dies, its
-    /// four orphaned partitions must fan out 2/2 across the two survivors —
-    /// NOT all land on node 0 (the old first-reachable behaviour).
-    #[test]
-    fn dead_owner_partitions_split_evenly_across_survivors() {
-        let num_nodes = 3;
-        // node 2 down, nodes 0 and 1 up.
-        let assign = |p: u64| {
-            let owner = (p % 3) as u32;
-            let replicas: Vec<u32> = (0..3).map(|i| (owner + i) % 3).collect();
-            let reachable: Vec<bool> = replicas.iter().map(|&n| n != 2).collect();
-            pick_successor(&replicas, &reachable, num_nodes, p)
-        };
-        let mut counts = [0usize; 3];
-        for p in [2u64, 5, 8, 11] {
-            let s = assign(p).expect("a survivor is reachable");
-            assert_ne!(s, 2, "never promote the dead owner");
-            counts[s as usize] += 1;
-        }
-        assert_eq!(counts[0], 2, "node0 should inherit 2 of node2's partitions");
-        assert_eq!(counts[1], 2, "node1 should inherit 2 of node2's partitions");
-    }
-
-    /// A reachable owner is always the successor — a live head is never displaced.
-    #[test]
-    fn reachable_owner_is_never_displaced() {
-        let replicas = [2u32, 0, 1];
-        let reachable = [true, true, true];
-        assert_eq!(pick_successor(&replicas, &reachable, 3, 8), Some(2));
-    }
-
-    /// All survivors compute the same successor for a given partition (agreement),
-    /// so at most one node promotes.
-    #[test]
-    fn all_survivors_agree_on_the_successor() {
-        // Owner (node2) down; nodes 0 and 1 evaluate the same inputs.
-        let replicas = [2u32, 0, 1];
-        let reachable = [false, true, true];
-        for p in [2u64, 5, 8, 11] {
-            let pick = pick_successor(&replicas, &reachable, 3, p);
-            // Deterministic function of shared inputs → identical on every node.
-            assert_eq!(pick, pick_successor(&replicas, &reachable, 3, p));
-            assert!(matches!(pick, Some(0) | Some(1)));
-        }
-    }
-
-    /// With only one survivor reachable, it inherits everything (no even split
-    /// possible) but the dead owner is still never chosen.
-    #[test]
-    fn single_survivor_inherits_all() {
-        let replicas = [2u32, 0, 1];
-        // Only node 1 up.
-        let reachable = [false, false, true];
-        for p in [2u64, 5, 8, 11] {
-            assert_eq!(pick_successor(&replicas, &reachable, 3, p), Some(1));
-        }
-    }
-
-    /// No reachable replica → no successor.
-    #[test]
-    fn no_reachable_replica_yields_none() {
-        let replicas = [2u32, 0, 1];
-        let reachable = [false, false, false];
-        assert_eq!(pick_successor(&replicas, &reachable, 3, 5), None);
-    }
-}
+mod successor_balance_tests;
 
 /// Resolves a create request's `(by_id, by_key, by_version)` selector against
 /// the engine state to `(process_id, selector_key, selector_version)` for a
@@ -9152,120 +8719,10 @@ fn create_instance_rejection_response(
 }
 
 #[cfg(test)]
-mod deletion_preflight_outcome_tests {
-    use nanobpmn_engine_core::EngineError;
-    use nanobpmn_engine_core::identity::authz::AuthorizationRejectionType;
-
-    use super::deletion_preflight_outcome;
-
-    /// #2828 review: an unauthorized caller fails fast with 403, and a
-    /// preflight that times out or cannot read the partition refuses (503)
-    /// instead of letting the deletion attempt and its fences — which block
-    /// instance creation for everyone — be committed.
-    #[test]
-    fn refuses_unauthorized_and_fails_closed_on_timeout() {
-        let refused = deletion_preflight_outcome(Some(Err(EngineError::AuthorizationRejected {
-            kind: AuthorizationRejectionType::Forbidden,
-            message: "no DELETE_PROCESS".into(),
-        })));
-        assert_eq!(refused.map_err(|(s, _)| s), Err(403));
-        let timed_out = deletion_preflight_outcome(None);
-        assert_eq!(timed_out.map_err(|(s, _)| s), Err(503));
-        assert_eq!(deletion_preflight_outcome(Some(Ok(()))), Ok(()));
-    }
-}
+mod deletion_preflight_outcome_tests;
 
 #[cfg(test)]
-mod create_instance_rejection_tests {
-    use apis::process_instance::CreateProcessInstanceResponse as Resp;
-    use nanobpmn_engine_core::EngineError;
-
-    use super::*;
-
-    /// #1981: an UNAVAILABLE engine rejection on the direct create path is a
-    /// retryable 503 with the shared `UNAVAILABLE` title — not an HTTP 500.
-    #[test]
-    fn unavailable_create_rejection_is_503() {
-        let e = EngineError::InstanceUnavailable { instance_key: 7 };
-        match create_instance_rejection_response(CreateRejection::from(e.problem())) {
-            Resp::Status503_TheServiceIsCurrentlyUnavailable(p) => {
-                assert_eq!(p.status, 503);
-                assert_eq!(p.title, "UNAVAILABLE");
-                assert_eq!(p.detail, e.problem().detail);
-            }
-            other => panic!("expected 503, got {other:?}"),
-        }
-    }
-
-    /// Every rejection class lands on the generated variant of its status,
-    /// with the shared class title (the create endpoint has no 404 variant).
-    #[test]
-    fn every_problem_kind_maps_to_its_create_variant() {
-        for kind in ProblemKind::ALL {
-            let r = CreateRejection {
-                status: kind.status(),
-                title: kind.title(),
-                detail: "d".into(),
-            };
-            let (status, title) = match create_instance_rejection_response(r) {
-                Resp::Status400_TheProvidedDataIsNotValid(p) => (p.status, p.title),
-                Resp::Status409_TheProcessInstanceCreationWasRejectedDueToABusinessIDUniquenessConflict(p) => {
-                    (p.status, p.title)
-                }
-                Resp::Status503_TheServiceIsCurrentlyUnavailable(p) => (p.status, p.title),
-                // No 403 variant: the body keeps its 403 status and
-                // `engine_forbidden::layer` answers it with HTTP 403 (#2828).
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)
-                    if kind == ProblemKind::Forbidden =>
-                {
-                    (p.status, p.title)
-                }
-                other => panic!("{kind:?}: unexpected variant {other:?}"),
-            };
-            match kind {
-                ProblemKind::NotFound => {
-                    assert_eq!((status, title.as_str()), (400, "INVALID_ARGUMENT"));
-                }
-                _ => assert_eq!((status, title.as_str()), (kind.status(), kind.title())),
-            }
-        }
-    }
-
-    /// #1981 review: a peer's forwarded business-ID conflict is the same 409
-    /// variant, with the same title, as the local engine rejection, so the
-    /// response never depends on which node received the create.
-    #[test]
-    fn forwarded_create_conflict_matches_local_rejection() {
-        let e = EngineError::BusinessIdAlreadyAssigned { instance_key: 7 };
-        let local = create_instance_rejection_response(CreateRejection::from(e.problem()));
-        let forwarded = forwarded_create_conflict(e.problem().detail);
-        for r in [local, forwarded] {
-            match r {
-                Resp::Status409_TheProcessInstanceCreationWasRejectedDueToABusinessIDUniquenessConflict(p) => {
-                    assert_eq!((p.status, p.title.as_str()), (409, ProblemKind::InvalidState.title()));
-                }
-                other => panic!("expected 409, got {other:?}"),
-            }
-        }
-    }
-
-    /// Non-engine create failures keep their status; an unknown status is 500.
-    #[test]
-    fn non_engine_rejections_keep_their_status() {
-        assert_eq!(
-            CreateRejection::from((503, "x".to_string())).title,
-            "UNAVAILABLE"
-        );
-        assert_eq!(
-            CreateRejection::from((400, "x".to_string())).title,
-            "INVALID_ARGUMENT"
-        );
-        assert!(matches!(
-            create_instance_rejection_response(CreateRejection::from((500, "x".to_string()))),
-            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(_)
-        ));
-    }
-}
+mod create_instance_rejection_tests;
 
 fn resolve_create_selector(
     state: &nanobpmn_engine_core::State,
@@ -32604,55 +32061,7 @@ fn coalesce_routable_batches(batches: Vec<RoutableBatch>) -> Vec<RoutableBatch> 
 }
 
 #[cfg(test)]
-mod coalesce_routable_batches_tests {
-    use super::*;
-
-    fn ev(signal_key: u64) -> Event {
-        Event::SignalBroadcast {
-            signal_key,
-            signal_name: "s".into(),
-        }
-    }
-
-    fn keys(batches: &[RoutableBatch]) -> Vec<(Vec<u64>, Option<i64>)> {
-        batches
-            .iter()
-            .map(|(events, r)| {
-                let ks = events
-                    .iter()
-                    .map(|e| match e {
-                        Event::SignalBroadcast { signal_key, .. } => *signal_key,
-                        _ => unreachable!(),
-                    })
-                    .collect();
-                (ks, *r)
-            })
-            .collect()
-    }
-
-    /// #2578 review: an earlier tagged chunk must stay ahead of a later
-    /// untagged one (grouping by reference used to route untagged first).
-    #[test]
-    fn preserves_order_across_references() {
-        let out = coalesce_routable_batches(vec![
-            (vec![ev(1)], Some(7)),
-            (vec![ev(2)], None),
-            (vec![ev(3)], None),
-            (vec![], Some(7)),
-            (vec![ev(4)], Some(7)),
-            (vec![ev(5)], Some(8)),
-        ]);
-        assert_eq!(
-            keys(&out),
-            vec![
-                (vec![1], Some(7)),
-                (vec![2, 3], None),
-                (vec![4], Some(7)),
-                (vec![5], Some(8)),
-            ]
-        );
-    }
-}
+mod coalesce_routable_batches_tests;
 
 /// Engine-facing helpers used by the WebSocket Falcon protocol (`falcon`).
 /// They mirror the core of the REST handlers above but return plain data instead
@@ -37956,40 +37365,7 @@ fn backoff_wake_delays_remaining(events: &[Event], now: u64) -> Vec<Duration> {
 }
 
 #[cfg(test)]
-mod backoff_wake_delays_remaining_tests {
-    use super::*;
-
-    fn failed(retries: i32, until: Option<u64>) -> Event {
-        Event::JobFailed {
-            job_key: 1,
-            instance_key: 2,
-            retries,
-            worker: None,
-            error_message: None,
-            retry_backoff_until: until,
-        }
-    }
-
-    /// #3274 review: a 10 s backoff applied at t=0 whose ack turns durable at
-    /// t=5 s must wake at the 10 s deadline (5 s remaining), not at 15 s.
-    #[test]
-    fn delayed_ack_wakes_at_the_absolute_deadline() {
-        let delays = backoff_wake_delays_remaining(&[failed(2, Some(10_000))], 5_000);
-        assert_eq!(delays, vec![Duration::from_millis(5_001)]);
-    }
-
-    #[test]
-    fn deadline_already_passed_wakes_after_slack_only() {
-        let delays = backoff_wake_delays_remaining(&[failed(1, Some(10_000))], 20_000);
-        assert_eq!(delays, vec![Duration::from_millis(1)]);
-    }
-
-    #[test]
-    fn no_wake_without_deadline_or_retries() {
-        let events = [failed(2, None), failed(0, Some(10_000))];
-        assert!(backoff_wake_delays_remaining(&events, 0).is_empty());
-    }
-}
+mod backoff_wake_delays_remaining_tests;
 
 /// Whether `command` is drain-side work (activation or a job settlement) for the
 /// drain-stall guard's in-flight demand signal.
@@ -39028,28 +38404,7 @@ fn signal_fanout_should_retry(
 }
 
 #[cfg(test)]
-mod signal_fanout_retry_tests {
-    use super::signal_fanout_should_retry as retry;
-
-    /// #2168 adversarial review: p0 applied (key known), p1 timed out
-    /// (indeterminate), p2 owed after a leadership gap -> keep retrying p2.
-    #[test]
-    fn keyed_ambiguous_fanout_still_retries_owed_partitions() {
-        assert!(retry(1, true, true, 1, 8));
-    }
-
-    #[test]
-    fn unkeyed_ambiguous_fanout_stops() {
-        assert!(!retry(1, false, true, 1, 8));
-    }
-
-    #[test]
-    fn stops_when_nothing_owed_or_attempts_exhausted() {
-        assert!(!retry(0, true, false, 1, 8));
-        assert!(!retry(2, true, false, 8, 8));
-        assert!(retry(2, false, false, 7, 8));
-    }
-}
+mod signal_fanout_retry_tests;
 
 /// The peer `BroadcastSignal` reply field carrying a definite rejection's
 /// detail (#2609): the one spelling the peer handler writes and the
@@ -39810,43 +39165,7 @@ mod journal_snapshot_trigger {
     }
 
     #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn disabled_unless_explicitly_opted_in() {
-            assert!(!enabled_by(None));
-            for v in ["", "0", "false", "yes", "TRUE1"] {
-                assert!(!enabled_by(Some(v)), "{v:?} must not enable");
-            }
-            assert!(enabled_by(Some("1")));
-            assert!(enabled_by(Some("true")));
-        }
-
-        #[tokio::test]
-        async fn no_loop_is_unavailable() {
-            assert_eq!(trigger_on(None).await, Trigger::Unavailable);
-        }
-
-        #[tokio::test]
-        async fn second_pending_request_is_refused_not_parked() {
-            let (tx, mut rx) = mpsc::channel::<Reply>(1);
-            let (first, _done) = oneshot::channel();
-            tx.try_send(first).unwrap();
-            assert_eq!(trigger_on(Some(&tx)).await, Trigger::Busy);
-            let pending = rx.recv().await.unwrap();
-            let t = tokio::spawn({
-                let tx = tx.clone();
-                async move { trigger_on(Some(&tx)).await }
-            });
-            let reply = rx.recv().await.unwrap();
-            reply.send(vec![(0, 7)]).unwrap();
-            assert_eq!(t.await.unwrap(), Trigger::Covered(vec![(0, 7)]));
-            drop(pending);
-            drop(rx);
-            assert_eq!(trigger_on(Some(&tx)).await, Trigger::Unavailable);
-        }
-    }
+    mod tests;
 }
 
 // #1386 — admin tooling for snapshot blockers (follow-up to #1383).
@@ -40829,104 +40148,7 @@ async fn console_observe_guard(
 }
 
 #[cfg(all(test, feature = "console"))]
-mod console_observe_guard_tests {
-    use axum::http::Method;
-
-    use super::{is_console_authoring_path, observe_should_block};
-
-    #[test]
-    fn observability_reads_pass() {
-        for path in [
-            "/console/api/topology",
-            "/console/api/cluster/health",
-            "/console/api/cluster/metrics",
-            "/console/api/metrics",
-            "/console/api/provisioning",
-            "/console/api/instances",
-            "/console/api/instances/42",
-            "/console/api/traces",
-            "/console/api/traces/7/otel",
-            "/console/api/workers",
-            "/console/api/workers/pay/logs",
-            "/console/api/config/server",
-            "/console/api/server/update",
-            "/console/api/stream",
-        ] {
-            assert!(
-                !observe_should_block(path, &Method::GET),
-                "GET {path} must be allowed in observe"
-            );
-        }
-    }
-
-    #[test]
-    fn authoring_reads_are_blocked() {
-        for path in [
-            "/console/api/models",
-            "/console/api/models/order.bpmn",
-            "/console/api/projects",
-            "/console/api/projects/acme",
-            "/console/api/projects/acme/files",
-            "/console/api/lib",
-            "/console/api/lib/file",
-            "/console/api/extensions",
-            "/console/api/extensions/marketplace",
-            "/console/api/worker-sdk",
-            "/console/api/urban-types",
-            "/console/api/urban-types/index.d.ts",
-            "/console/api/config/ide",
-        ] {
-            assert!(
-                observe_should_block(path, &Method::GET),
-                "GET {path} must be blocked (authoring) in observe"
-            );
-        }
-    }
-
-    #[test]
-    fn mutations_are_blocked_everywhere_under_api() {
-        for method in [Method::POST, Method::PUT, Method::DELETE, Method::PATCH] {
-            assert!(observe_should_block(
-                "/console/api/workers/pay/start",
-                &method
-            ));
-            assert!(observe_should_block(
-                "/console/api/config/server/sla",
-                &method
-            ));
-            // even an otherwise-observability path is frozen against writes
-            assert!(observe_should_block("/console/api/topology", &method));
-        }
-    }
-
-    #[test]
-    fn non_api_paths_always_pass() {
-        for path in [
-            "/console",
-            "/console/index.html",
-            "/console/assets/app.js",
-            "/",
-        ] {
-            assert!(!observe_should_block(path, &Method::GET));
-            assert!(!observe_should_block(path, &Method::POST));
-        }
-    }
-
-    #[test]
-    fn authoring_prefix_respects_segment_boundary() {
-        assert!(is_console_authoring_path("/console/api/models"));
-        assert!(is_console_authoring_path("/console/api/models/x"));
-        // a sibling resource that merely shares a textual prefix must not match
-        assert!(!is_console_authoring_path("/console/api/models-report"));
-        // config/server is observability; config/ide is authoring
-        assert!(!is_console_authoring_path("/console/api/config/server"));
-        assert!(is_console_authoring_path("/console/api/config/ide"));
-        // the server-side HTTP client (issue #2299) is refused in observe mode
-        assert!(is_console_authoring_path(
-            "/console/api/gateway-proxy/v2/topology"
-        ));
-    }
-}
+mod console_observe_guard_tests;
 
 /// The non-GET, project-scoped console endpoints that stay *allowed* while an
 /// app is running (issue #889). `tail` is the sub-path after the project name,
@@ -41073,73 +40295,7 @@ mod snapshot_health_tick_tests;
 mod snapshot_blockers_admin_tests;
 
 #[cfg(test)]
-mod adhoc_metrics_tests {
-    use super::Event;
-    use super::adhoc_event_kind;
-
-    #[test]
-    fn classifies_adhoc_lifecycle_events() {
-        assert_eq!(
-            adhoc_event_kind(&Event::AdHocToolActivated {
-                instance_key: 1,
-                container_key: 2,
-                child_key: 3,
-                local_variables: Default::default(),
-                path_seed: Default::default(),
-            }),
-            Some("tool_activation")
-        );
-        assert_eq!(
-            adhoc_event_kind(&Event::AdHocIterated {
-                instance_key: 1,
-                container_key: 2,
-            }),
-            Some("agent_iteration")
-        );
-        assert_eq!(
-            adhoc_event_kind(&Event::AdHocCompleted {
-                instance_key: 1,
-                container_key: 2,
-                cancelled: false,
-            }),
-            Some("completion")
-        );
-        assert_eq!(
-            adhoc_event_kind(&Event::AdHocCompleted {
-                instance_key: 1,
-                container_key: 2,
-                cancelled: true,
-            }),
-            Some("cancellation")
-        );
-    }
-
-    #[test]
-    fn ignores_non_adhoc_events() {
-        assert_eq!(
-            adhoc_event_kind(&Event::AdHocToolCompleted {
-                instance_key: 1,
-                container_key: 2,
-                child_key: 3,
-                output: None,
-            }),
-            None,
-            "tool completion is captured by ElementCompleted, not a counter"
-        );
-        assert_eq!(
-            adhoc_event_kind(&Event::JobCompleted {
-                job_key: 1,
-                instance_key: 2,
-                created_at: 0,
-                job_type: String::new(),
-                worker: None,
-                completed_at: 0,
-                deadline: None,
-            }),
-            None
-        );
-    }
-}
+mod adhoc_metrics_tests;
 
 /// The `TCP_NODELAY` serve listener and the `ConnectInfo` peer newtype were
 /// extracted into the `nano-server-net` leaf crate (ADR 0064 Phase 3) so the
@@ -44630,253 +43786,23 @@ mod clustered_startup_tests;
 mod subscription_placement_tests;
 
 #[cfg(test)]
-mod data_dir_tests {
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    use super::ensure_data_dir;
-
-    static COUNTER: AtomicU32 = AtomicU32::new(0);
-
-    /// A unique, non-existent path under the system temp dir. Caller owns cleanup.
-    fn scratch(suffix: &str) -> PathBuf {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "nanobpm-ddir-{}-{}-{}",
-            std::process::id(),
-            n,
-            suffix
-        ))
-    }
-
-    #[test]
-    fn existing_directory_is_accepted() {
-        let dir = scratch("existing");
-        std::fs::create_dir(&dir).unwrap();
-        assert!(ensure_data_dir(&dir).is_ok());
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn single_missing_level_is_created() {
-        let dir = scratch("leaf");
-        assert!(!dir.exists());
-        assert!(ensure_data_dir(&dir).is_ok());
-        assert!(dir.is_dir());
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn multi_level_missing_path_is_rejected() {
-        let base = scratch("missing-parent");
-        let deep = base.join("a").join("b");
-        let err = ensure_data_dir(&deep).expect_err("should reject a missing parent");
-        assert!(err.contains("neither does its parent"), "got: {err}");
-        // Nothing should have been created.
-        assert!(!base.exists());
-    }
-
-    #[test]
-    fn path_pointing_at_a_file_is_rejected() {
-        let file = scratch("not-a-dir");
-        std::fs::write(&file, b"x").unwrap();
-        let err = ensure_data_dir(&file).expect_err("a file is not a usable data dir");
-        assert!(err.contains("not a directory"), "got: {err}");
-        std::fs::remove_file(&file).ok();
-    }
-}
+mod data_dir_tests;
 
 #[cfg(test)]
 mod parse_deploy_resources_tests;
 
 #[cfg(test)]
-mod variable_record_projection_tests {
-    use nanobpmn_search::variable::variable_search_result;
-
-    use super::*;
-
-    fn row(instance_key: u64, scope_key: u64, name: &str, value: &str) -> readstore::VariableRow {
-        readstore::VariableRow {
-            key: 9000,
-            instance_key,
-            scope_key,
-            name: name.to_string(),
-            value: value.to_string(),
-            process_definition_id: "loan".to_string(),
-            process_definition_key: "42".to_string(),
-        }
-    }
-
-    /// A Zeebe VARIABLE record carries `scopeKey` distinct from
-    /// `processInstanceKey` for a nested scope (sub-process / MI body / child
-    /// element instance). Both REST projections must surface that split rather
-    /// than collapsing the scope onto the instance.
-    #[test]
-    fn variable_search_result_reports_the_nested_scope_key() {
-        let v = row(1001, 2001, "approved", "true");
-        let r = variable_search_result(&v, false);
-        assert_eq!(r.scope_key, models::ScopeKey("2001".to_string()));
-        assert_eq!(
-            r.process_instance_key,
-            models::ProcessInstanceKey("1001".to_string())
-        );
-        assert_ne!(r.scope_key.0, r.process_instance_key.0);
-    }
-
-    #[test]
-    fn variable_result_reports_the_nested_scope_key() {
-        let v = row(1001, 2001, "approved", "true");
-        let r = variable_result(&v);
-        assert_eq!(r.scope_key, models::ScopeKey("2001".to_string()));
-        assert_eq!(
-            r.process_instance_key,
-            models::ProcessInstanceKey("1001".to_string())
-        );
-    }
-
-    /// Root-scope variables report `scopeKey == processInstanceKey`, matching
-    /// Zeebe's shape for process-level variables.
-    #[test]
-    fn root_scope_variable_reports_scope_equal_to_instance() {
-        let v = row(1001, 1001, "amount", "500");
-        let r = variable_search_result(&v, false);
-        assert_eq!(r.scope_key.0, r.process_instance_key.0);
-        assert_eq!(r.scope_key, models::ScopeKey("1001".to_string()));
-    }
-}
+mod variable_record_projection_tests;
 
 #[cfg(test)]
-mod adhoc_result_mapping_tests {
-    use super::*;
-
-    /// An ordinary completion (no `result`) maps to `None`, so the non-agentic
-    /// path builds a plain `complete_job_with` command.
-    #[test]
-    fn plain_completion_has_no_adhoc_result() {
-        assert!(adhoc_result_from_completion(&None).is_none());
-        let body = models::JobCompletionRequest {
-            business_id: None,
-            job_lease_token: None,
-            lease_token: None,
-            variables: None,
-            result: None,
-        };
-        assert!(adhoc_result_from_completion(&Some(body)).is_none());
-    }
-
-    /// A `userTask` result is not an ad-hoc result.
-    #[test]
-    fn user_task_result_is_not_an_adhoc_result() {
-        let body = models::JobCompletionRequest {
-            business_id: None,
-            job_lease_token: None,
-            lease_token: None,
-            variables: None,
-            result: Some(models::JobResult::JobResultUserTask(
-                models::JobResultUserTask::new(),
-            )),
-        };
-        assert!(adhoc_result_from_completion(&Some(body)).is_none());
-    }
-
-    /// The Camunda `adHocSubProcess` `JobResult` maps field-for-field onto the
-    /// engine's `AdHocJobResult`, including per-element activation variables.
-    #[test]
-    fn adhoc_result_maps_activate_elements_and_flags() {
-        let mut vars = std::collections::HashMap::new();
-        vars.insert(
-            "query".to_string(),
-            types::Object(serde_json::json!("bananas")),
-        );
-        let element = models::JobResultActivateElement {
-            element_id: Some("Search_Recipe".to_string()),
-            variables: Some(types::Nullable::Present(vars)),
-        };
-        let adhoc = models::JobResultAdHocSubProcess {
-            activate_elements: Some(vec![element]),
-            is_completion_condition_fulfilled: Some(true),
-            is_cancel_remaining_instances: Some(false),
-            r_type: Some("adHocSubProcess".to_string()),
-        };
-        let body = models::JobCompletionRequest {
-            business_id: None,
-            job_lease_token: None,
-            lease_token: None,
-            variables: None,
-            result: Some(models::JobResult::JobResultAdHocSubProcess(adhoc)),
-        };
-
-        let mapped = adhoc_result_from_completion(&Some(body)).expect("adhoc result");
-        assert_eq!(mapped.activate_elements.len(), 1);
-        assert_eq!(mapped.activate_elements[0].element_id, "Search_Recipe");
-        assert_eq!(
-            mapped.activate_elements[0].variables.get("query"),
-            Some(&Value::Str("bananas".to_string()))
-        );
-        assert!(mapped.completion_condition_fulfilled);
-        assert!(!mapped.cancel_remaining_instances);
-        assert!(!mapped.is_empty());
-    }
-}
+mod adhoc_result_mapping_tests;
 
 /// #2177 upgrade harness: a previous-release peer answers forwarded reads in
 /// the shape of ITS spec, without fields this build's spec has since made
 /// required (the nullable `storageOrdinal`). Peer-body decoding must accept
 /// that shape (absent → null) and must still reject a missing non-nullable field.
 #[cfg(test)]
-mod peer_body_decode_tests {
-    use super::*;
-
-    /// A `ProcessInstanceResult` exactly as a pre-8.11-spec peer serializes it.
-    fn old_peer_process_instance() -> serde_json::Value {
-        serde_json::json!({
-            "processDefinitionId": "demo",
-            "processDefinitionName": null,
-            "processDefinitionVersion": 1,
-            "processDefinitionVersionTag": null,
-            "startDate": "2026-12-01T00:00:00Z",
-            "endDate": null,
-            "state": "ACTIVE",
-            "suspendedDate": null,
-            "hasIncident": false,
-            "tenantId": "<default>",
-            "processInstanceKey": "2251799813685249",
-            "processDefinitionKey": "1",
-            "parentProcessInstanceKey": null,
-            "parentElementInstanceKey": null,
-            "rootProcessInstanceKey": null,
-            "tags": [],
-            "businessId": null
-        })
-    }
-
-    #[test]
-    fn old_peer_body_without_a_newly_required_nullable_field_decodes() {
-        // The strict decode is what turned forwarded reads into 500s.
-        assert!(
-            serde_json::from_value::<models::ProcessInstanceResult>(old_peer_process_instance())
-                .is_err()
-        );
-        let r: models::ProcessInstanceResult =
-            decode_peer_body(old_peer_process_instance()).expect("old peer shape decodes");
-        assert!(matches!(r.storage_ordinal, types::Nullable::Null));
-        let v: Vec<models::ProcessInstanceResult> =
-            decode_peer_vec(serde_json::Value::Array(vec![
-                old_peer_process_instance(),
-                old_peer_process_instance(),
-            ]))
-            .expect("old peer array decodes");
-        assert_eq!(v.len(), 2);
-    }
-
-    #[test]
-    fn a_missing_non_nullable_field_is_still_rejected() {
-        let mut body = old_peer_process_instance();
-        body.as_object_mut()
-            .map(|o| o.remove("processDefinitionId"));
-        assert!(decode_peer_body::<models::ProcessInstanceResult>(body).is_err());
-    }
-}
+mod peer_body_decode_tests;
 
 #[cfg(test)]
 mod task_result_mapping_tests;
@@ -44907,90 +43833,7 @@ mod call_activity_hierarchy_read_model_tests;
 
 #[cfg(test)]
 #[cfg(feature = "console")]
-mod provisioning_endpoint_tests {
-    //! Issue #1294: the console's TypeScript contract for
-    //! `/console/api/provisioning` (`console/src/lib/api.ts`) is hand-written, so
-    //! a serde rename on the Rust side would silently drift the wire shape the
-    //! panel parses. The `provisioning.rs` unit tests call `compute` directly
-    //! and never exercise the route or its serialized body — this test drives
-    //! the actual axum route and pins the serialized field names: camelCase on
-    //! the advice/recommendation fields, kebab-case on the class/confidence
-    //! enums.
-    use nano_provisioning_advisor::{Advice, Class, Confidence, Recommendation};
-    use tower::ServiceExt;
-
-    #[tokio::test]
-    async fn provisioning_endpoint_serializes_the_documented_contract() {
-        let app = axum::Router::new().route(
-            "/console/api/provisioning",
-            axum::routing::get(|| async {
-                axum::Json(Advice {
-                    server_bound: true,
-                    writer_busy_ratio: 0.93,
-                    ceiling_throughput: true,
-                    pending_create_queue: 7,
-                    shed_delta: 2,
-                    window_s: 1.0,
-                    recommendations: vec![Recommendation {
-                        job_type: "pay:invoices".to_string(),
-                        class: Class::UnderProvisioned,
-                        confidence: Confidence::High,
-                        backlog: 200,
-                        backlog_slope_per_s: 100.0,
-                        drain_per_s: 200.0,
-                        workers: 4,
-                        suggest_worker_delta: 2,
-                        rationale: "backlog growing; add ~2 workers.".to_string(),
-                    }],
-                })
-            }),
-        );
-
-        let response = app
-            .oneshot(
-                axum::http::Request::builder()
-                    .uri("/console/api/provisioning")
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .expect("route responds");
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body reads");
-        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("valid JSON");
-
-        // camelCase top-level advice fields — the exact names the hand-written
-        // `ProvisioningAdvice` interface in console/src/lib/api.ts reads.
-        assert_eq!(body["serverBound"], true);
-        assert_eq!(body["writerBusyRatio"], 0.93);
-        assert_eq!(body["ceilingThroughput"], true);
-        assert_eq!(body["pendingCreateQueue"], 7);
-        assert_eq!(body["shedDelta"], 2);
-        assert_eq!(body["windowS"], 1.0);
-        assert!(
-            body.get("server_bound").is_none(),
-            "snake_case leak — serde rename_all camelCase must hold"
-        );
-
-        // camelCase recommendation fields + kebab-case enums.
-        let rec = &body["recommendations"][0];
-        assert_eq!(rec["jobType"], "pay:invoices");
-        assert_eq!(rec["class"], "under-provisioned");
-        assert_eq!(rec["confidence"], "high");
-        assert_eq!(rec["backlog"], 200);
-        assert_eq!(rec["backlogSlopePerS"], 100.0);
-        assert_eq!(rec["drainPerS"], 200.0);
-        assert_eq!(rec["workers"], 4);
-        assert_eq!(rec["suggestWorkerDelta"], 2);
-        assert_eq!(rec["rationale"], "backlog growing; add ~2 workers.");
-        assert!(
-            rec.get("job_type").is_none() && rec.get("suggest_worker_delta").is_none(),
-            "snake_case leak in the recommendation payload"
-        );
-    }
-}
+mod provisioning_endpoint_tests;
 
 #[cfg(test)]
 mod no_direct_engine_apply_guard;
@@ -45160,89 +44003,10 @@ fn is_definite_rejection(status: u16) -> bool {
 }
 
 #[cfg(test)]
-mod definite_rejection_tests {
-    use super::is_definite_rejection;
-
-    #[test]
-    fn only_mapped_refusals_are_definite() {
-        assert!(is_definite_rejection(400));
-        assert!(is_definite_rejection(409));
-        for s in [200u16, 401, 403, 404, 408, 413, 429, 500, 502, 503, 504] {
-            assert!(
-                !is_definite_rejection(s),
-                "{s} must not be a definite rejection"
-            );
-        }
-    }
-}
+mod definite_rejection_tests;
 
 #[cfg(test)]
-mod keyed_continuation_scope_tests {
-    use super::*;
-
-    /// #2828 review: only the first accepting target runs as the caller;
-    /// every later target continues an accepted publication, so it runs
-    /// unattributed and is never re-authorized (a policy flip between the
-    /// two applies cannot refuse a half-delivered publication). A target
-    /// that is not here or rejects does not count as acceptance.
-    /// #2828 review: the split publish (hash-partition pre-flight, then a
-    /// fresh partition-0 apply, then peer sends) carries acceptance across
-    /// calls through this one helper: before acceptance it runs as the
-    /// caller, after it unattributed.
-    #[tokio::test]
-    async fn continuation_runs_as_caller_until_accepted() {
-        let caller = nanobpmn_engine_core::CallerClaims {
-            authorized_username: Some("alice".into()),
-            ..Default::default()
-        };
-        let who = || async {
-            nano_server_storage::caller_scope::current().and_then(|c| c.authorized_username)
-        };
-        let (before, after) = nano_server_storage::caller_scope::scope(Some(caller), async {
-            (
-                continue_if_accepted(false, who()).await,
-                continue_if_accepted(true, who()).await,
-            )
-        })
-        .await;
-        assert_eq!(before.as_deref(), Some("alice"));
-        assert_eq!(after, None);
-    }
-
-    #[tokio::test]
-    async fn later_targets_continue_unattributed_after_the_first_accepts() {
-        let caller = nanobpmn_engine_core::CallerClaims {
-            authorized_username: Some("alice".into()),
-            ..Default::default()
-        };
-        let seen = std::sync::Mutex::new(Vec::new());
-        let out = nano_server_storage::caller_scope::scope(
-            Some(caller),
-            apply_keyed_targets(vec![3, 1, 0, 2], Some(7), message_key_of, |target, _| {
-                let seen = &seen;
-                async move {
-                    let who = nano_server_storage::caller_scope::current()
-                        .and_then(|c| c.authorized_username);
-                    seen.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push((target, who));
-                    if target == 3 {
-                        RoutedApply::NotHere
-                    } else {
-                        RoutedApply::Applied(Vec::new())
-                    }
-                }
-            }),
-        )
-        .await;
-        assert_eq!(out.applied, vec![1, 0, 2]);
-        let alice = Some("alice".to_string());
-        assert_eq!(
-            seen.into_inner().unwrap_or_else(|e| e.into_inner()),
-            vec![(3, alice.clone()), (1, alice), (0, None), (2, None)],
-        );
-    }
-}
+mod keyed_continuation_scope_tests;
 
 /// Runs `fut` as the ambient caller until the request has been accepted
 /// somewhere, and unattributed (internal, never re-authorized) once it has
@@ -45525,26 +44289,7 @@ fn correlation_definition_attribution(
 }
 
 #[cfg(test)]
-mod correlation_attribution_tests {
-    use super::correlation_definition_attribution as attr;
-
-    #[test]
-    fn falls_back_when_snapshot_definition_is_unresolvable() {
-        let mut ids = std::collections::HashMap::new();
-        ids.insert("1".to_string(), "source");
-        let current = ("current".to_string(), "2".to_string());
-        assert_eq!(
-            attr(Some(&"1".to_string()), &ids, "current", "2"),
-            ("source".to_string(), "1".to_string())
-        );
-        assert_eq!(
-            attr(Some(&"9".to_string()), &ids, "current", "2"),
-            current,
-            "an unresolvable snapshot falls back instead of dropping the row"
-        );
-        assert_eq!(attr(None, &ids, "current", "2"), current);
-    }
-}
+mod correlation_attribution_tests;
 
 /// Bound on the read-model projection barrier a `deleteHistory` resource
 /// deletion waits on before enumerating the history to delete (#2395).
@@ -45562,19 +44307,7 @@ fn history_cleanup_retry_outcome(
 }
 
 #[cfg(test)]
-mod read_exporter_cfg_log_tests {
-    use super::ReadExporterCfg;
-
-    /// Every exporter-endpoint log site renders through `endpoint_for_log`,
-    /// which must never leak userinfo or query credentials (issue #2302).
-    #[test]
-    fn endpoint_for_log_redacts_credentials() {
-        let shown =
-            ReadExporterCfg::endpoint_for_log(Some("https://user:pw@exp.example/ingest?token=abc"));
-        assert!(!shown.contains("pw") && !shown.contains("abc") && !shown.contains("user"));
-        assert_eq!(ReadExporterCfg::endpoint_for_log(None), "<unset>");
-    }
-}
+mod read_exporter_cfg_log_tests;
 
 /// The per-partition copy that delivers one owed release-outbox record
 /// (#2447): the deletion copy for an owed tombstone (it also lifts any
@@ -45628,91 +44361,10 @@ fn install_commit_outcome(
 }
 
 #[cfg(test)]
-mod install_commit_outcome_tests {
-    use nanobpmn_engine_core::InstallStage;
-
-    use super::install_commit_outcome;
-
-    #[test]
-    fn a_commit_that_published_nothing_is_a_superseded_unit() {
-        let unit = InstallStage::Commit { unit: 5, seq: 1 };
-        assert_eq!(install_commit_outcome(unit, &[]).map_err(|e| e.0), Err(409));
-        let cleared = [nanobpmn_engine_core::Event::DeploymentInstallStagingCleared {}];
-        assert!(install_commit_outcome(unit, &cleared).is_ok());
-        // A refused Commit that still drained an unrelated event (any event
-        // other than the clear marker) is NOT a published unit.
-        let unrelated =
-            [nanobpmn_engine_core::Event::EventGatewayRuntimeActivated { partition: 1 }];
-        assert_eq!(
-            install_commit_outcome(unit, &unrelated).map_err(|e| e.0),
-            Err(409)
-        );
-        assert!(install_commit_outcome(InstallStage::Publish, &[]).is_ok());
-        assert!(install_commit_outcome(InstallStage::Continue { unit: 5, seq: 1 }, &[]).is_ok());
-    }
-
-    /// #2423: a marker-published commit is proven only by ITS unit's
-    /// `DeploymentInstallCommitted`; a refused one (or a legacy clear) is a
-    /// superseded unit (409), so the reconciler retries instead of treating
-    /// the unit as installed.
-    #[test]
-    fn a_marked_commit_is_proven_only_by_its_own_marker() {
-        use nanobpmn_engine_core::Event;
-        let unit = InstallStage::MarkedCommit { unit: 5, seq: 1 };
-        assert_eq!(install_commit_outcome(unit, &[]).map_err(|e| e.0), Err(409));
-        let cleared = [Event::DeploymentInstallStagingCleared {}];
-        assert_eq!(
-            install_commit_outcome(unit, &cleared).map_err(|e| e.0),
-            Err(409)
-        );
-        let other = [Event::DeploymentInstallCommitted { unit: 6, seq: 1 }];
-        assert_eq!(
-            install_commit_outcome(unit, &other).map_err(|e| e.0),
-            Err(409)
-        );
-        let own = [Event::DeploymentInstallCommitted { unit: 5, seq: 1 }];
-        assert!(install_commit_outcome(unit, &own).is_ok());
-        assert!(
-            install_commit_outcome(InstallStage::MarkedContinue { unit: 5, seq: 1 }, &[]).is_ok()
-        );
-    }
-}
+mod install_commit_outcome_tests;
 
 #[cfg(test)]
-mod shared_shutdown_tests {
-    use super::shutdown_wait;
-
-    /// One shutdown notification must release every listener waiting on it
-    /// (the gateway and its loopback companion), so `main` can await both.
-    #[tokio::test]
-    async fn one_shutdown_notification_releases_every_waiter() {
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        let a = tokio::spawn(shutdown_wait(rx.clone()));
-        let b = tokio::spawn(shutdown_wait(rx));
-        tokio::task::yield_now().await;
-        assert!(
-            !a.is_finished() && !b.is_finished(),
-            "must wait for the signal"
-        );
-        tx.send(true).expect("receivers alive");
-        let both = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            a.await.expect("a");
-            b.await.expect("b");
-        });
-        assert!(both.await.is_ok(), "both halves drain on one notification");
-    }
-
-    /// A dropped sender (the plaintext server panicked/returned) still
-    /// releases the TLS half instead of wedging shutdown forever.
-    #[tokio::test]
-    async fn dropped_sender_releases_waiter() {
-        let (tx, rx) = tokio::sync::watch::channel(false);
-        drop(tx);
-        tokio::time::timeout(std::time::Duration::from_secs(5), shutdown_wait(rx))
-            .await
-            .expect("released");
-    }
-}
+mod shared_shutdown_tests;
 
 #[cfg(test)]
 #[path = "audit_log_tests.rs"]
@@ -46096,94 +44748,7 @@ fn join_active_incident_errors<T>(
 }
 
 #[cfg(test)]
-mod incident_error_hash_grouping_tests {
-    use super::*;
-
-    #[test]
-    fn pushdown_key_chunks_respect_the_in_limit_at_the_boundary() {
-        let max = nanobpmn_read_model::PUSHDOWN_MAX_IN;
-        for n in [0, 1, max, max + 1, 2 * max + 1] {
-            let keys: Vec<u64> = (0..n as u64).collect();
-            let chunks: Vec<&[u64]> = pushdown_key_chunks(&keys).collect();
-            assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= max));
-            assert_eq!(chunks.concat(), keys);
-            assert_eq!(chunks.len(), n.div_ceil(max));
-        }
-    }
-
-    fn instance(key: u64, state: ProcessInstanceState) -> readstore::ProcessInstanceRow {
-        readstore::ProcessInstanceRow {
-            key,
-            process_id: "p".to_string(),
-            process_definition_id: "p".to_string(),
-            process_definition_key: "1".to_string(),
-            version: 1,
-            state,
-            start_date_ms: 0,
-            has_incident: true,
-            tags: Vec::new(),
-            business_id: None,
-            parent_process_instance_key: None,
-            parent_element_instance_key: None,
-            suspended_date_ms: None,
-        }
-    }
-
-    /// #3286: incidents join to one batched instance read in memory; only
-    /// incidents of `Active` instances survive, each keeping its message.
-    #[test]
-    fn active_incident_join_keeps_only_active_owners() {
-        let joined = join_active_incident_errors(
-            vec![
-                ("a".to_string(), 1),
-                ("b".to_string(), 1),
-                ("c".to_string(), 2),
-                ("d".to_string(), 3),
-            ],
-            vec![
-                instance(1, ProcessInstanceState::Active),
-                instance(2, ProcessInstanceState::Completed),
-            ],
-        );
-        let got: Vec<(String, u64)> = joined.into_iter().map(|(m, i)| (m, i.key)).collect();
-        assert_eq!(got, vec![("a".to_string(), 1), ("b".to_string(), 1)]);
-    }
-
-    /// #3286: the definition-statistics filter rejects both batch-operation
-    /// ids (400 per spec/process-instances.yaml) and accepts either alone.
-    #[test]
-    fn statistics_filter_rejects_conflicting_batch_operation_ids() {
-        let parse = |v: serde_json::Value| -> models::ProcessDefinitionStatisticsFilter {
-            serde_json::from_value(v).expect("filter")
-        };
-        let both = parse(serde_json::json!({"batchOperationId": "1", "batchOperationKey": "2"}));
-        let err = statistics_instance_filter(Some(&both), "7").expect_err("conflict is a 400");
-        assert!(err.contains("Provide only one of batchOperationId and batchOperationKey"));
-        for one in [
-            serde_json::json!({"batchOperationId": "1"}),
-            serde_json::json!({"batchOperationKey": "2"}),
-        ] {
-            assert!(statistics_instance_filter(Some(&parse(one)), "7").is_ok());
-        }
-    }
-
-    #[test]
-    fn colliding_messages_group_into_one_row() {
-        assert_eq!(java_string_hash("Aa"), java_string_hash("BB"));
-        let rows = group_incident_errors_by_hash(vec![
-            ("BB".to_string(), 2),
-            ("Aa".to_string(), 1),
-            ("Aa".to_string(), 1),
-            ("other".to_string(), 3),
-        ]);
-        assert_eq!(rows.len(), 2);
-        let collided = rows.iter().find(|r| r.0 == java_string_hash("Aa")).cloned();
-        assert_eq!(
-            collided,
-            Some((java_string_hash("Aa"), "Aa".to_string(), 2))
-        );
-    }
-}
+mod incident_error_hash_grouping_tests;
 
 /// Java's `String.hashCode` over UTF-16 code units — the `errorHashCode`
 /// Camunda reports for an incident error message (#3206).
@@ -46393,105 +44958,7 @@ fn identity_command_removes(command: &nanobpmn_engine_core::identity::IdentityCo
 }
 
 #[cfg(test)]
-mod identity_stamp_kernel_tests {
-    use super::identity_stamp_kernel;
-
-    #[test]
-    fn stamping_is_one_way_once_latched() {
-        assert_eq!(
-            identity_stamp_kernel(true, Some(false), true, false),
-            Ok(true)
-        );
-        assert_eq!(identity_stamp_kernel(true, None, false, false), Ok(true));
-        assert_eq!(
-            identity_stamp_kernel(false, Some(false), true, false),
-            Ok(false)
-        );
-        // Latched (or unknown) and a peer unreachable: refuse, never revision 0.
-        assert_eq!(
-            identity_stamp_kernel(false, Some(true), true, false).map_err(|e| e.0),
-            Err(503)
-        );
-        assert_eq!(
-            identity_stamp_kernel(false, None, true, false).map_err(|e| e.0),
-            Err(503)
-        );
-    }
-
-    /// #2805 mixed-version: a delete is refused 503 while any peer lacks
-    /// identity-revision-v1, and the sync is never sent to a legacy peer,
-    /// so a delayed unguarded sync cannot resurrect it. Non-removals still
-    /// proceed unstamped; once every peer supports revisions, deletes stamp.
-    #[test]
-    fn mixed_version_delete_and_sync_fail_closed() {
-        assert_eq!(
-            identity_stamp_kernel(false, Some(false), true, true).map_err(|e| e.0),
-            Err(503)
-        );
-        assert_eq!(
-            identity_stamp_kernel(false, Some(false), true, false),
-            Ok(false)
-        );
-        assert_eq!(
-            identity_stamp_kernel(true, Some(false), true, true),
-            Ok(true)
-        );
-        assert!(!super::identity_sync_peer_allowed(true, false));
-        assert!(!super::identity_sync_peer_allowed(false, true));
-        assert!(!super::identity_sync_peer_allowed(false, false));
-        assert!(super::identity_sync_peer_allowed(true, true));
-    }
-
-    /// #2805: without Raft the peer startup seed carries no identity record
-    /// (delivery is left to the guarded pump); under Raft it keeps them.
-    #[test]
-    fn peer_seed_excludes_identity_without_raft() {
-        let state = nanobpmn_engine_core::State {
-            staged_identity_ever_used: true,
-            ..Default::default()
-        };
-        let identity = super::identity_sync_events(&state);
-        assert!(!identity.is_empty(), "test needs identity records");
-        let is_identity = |e: &super::Event| matches!(e, super::Event::IdentityChanged { .. });
-        let without = super::peer_seed_events(&state, false);
-        assert!(!without.iter().any(is_identity));
-        assert_eq!(
-            without.len() + identity.len(),
-            super::deployment_replication_events_from_state(&state).len()
-        );
-        assert!(
-            super::peer_seed_events(&state, true)
-                .iter()
-                .any(is_identity)
-        );
-    }
-
-    #[test]
-    fn removals_are_classified() {
-        use nanobpmn_engine_core::identity::IdentityCommand as C;
-        let user = || "u".to_string();
-        assert!(super::identity_command_removes(&C::DeleteUser {
-            username: user()
-        }));
-        assert!(!super::identity_command_removes(&C::UpdateUser {
-            username: user(),
-            name: None,
-            email: None,
-            password_hash: None,
-        }));
-    }
-
-    /// #2803 review: an unset latch read by a new partition-0 leader before
-    /// its read barrier (a committed stamped entry possibly unapplied) is
-    /// unknown, so it refuses rather than permitting an unstamped change.
-    #[test]
-    fn unset_latch_without_read_barrier_fails_closed() {
-        assert_eq!(
-            identity_stamp_kernel(false, Some(false), false, false).map_err(|e| e.0),
-            Err(503)
-        );
-    }
-}
+mod identity_stamp_kernel_tests;
 
 /// Whether [`ServerImpl::matched_message_subscriptions`] derives the settled
 /// (`CORRELATED`) subscriptions from the correlation history (#3211).
@@ -46737,17 +45204,7 @@ fn version_pinned_unplaceable() -> apis::process_instance::CreateProcessInstance
 }
 
 #[cfg(test)]
-mod create_placement_tests {
-    use super::CreatePlacement;
-
-    #[test]
-    fn version_pinned_create_never_forwards() {
-        assert!(!CreatePlacement::Cluster.pinned_to(Some(1)).may_forward());
-        assert!(!CreatePlacement::Local.pinned_to(Some(2)).may_forward());
-        assert!(CreatePlacement::Cluster.pinned_to(None).may_forward());
-        assert!(!CreatePlacement::Local.pinned_to(None).may_forward());
-    }
-}
+mod create_placement_tests;
 
 /// #3140 review: during rowless by-key discovery, the routed node is skipped
 /// only when ITS OWN routed probe deleted. A peer's success must never
@@ -46758,16 +45215,4 @@ fn skip_routed_retry(routed_probe_deleted: bool, is_routed_node: bool) -> bool {
 }
 
 #[cfg(test)]
-mod skip_routed_retry_tests {
-    use super::skip_routed_retry;
-
-    #[test]
-    fn routed_node_is_retried_unless_its_own_probe_deleted() {
-        // Routed probe 404'd (a peer may have succeeded): retry it.
-        assert!(!skip_routed_retry(false, true));
-        // Routed probe deleted: skip only the routed node.
-        assert!(skip_routed_retry(true, true));
-        assert!(!skip_routed_retry(true, false));
-        assert!(!skip_routed_retry(false, false));
-    }
-}
+mod skip_routed_retry_tests;

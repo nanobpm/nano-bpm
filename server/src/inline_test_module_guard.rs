@@ -1,12 +1,10 @@
-//! #2868 guard (ADR 0064 phase 4): `server/src/main.rs` must not grow large
-//! inline `#[cfg(test)]` modules again. Test suites live in sibling files
-//! (`#[cfg(test)] mod x;` + `server/src/x.rs`) so `main.rs` stays navigable
-//! and test edits do not churn the production file. Small pure-function
-//! suites (at most [`MAX_INLINE_TEST_MODULE_LINES`] lines) may stay inline.
-
-/// Longest inline `#[cfg(test)]` module body (`mod x {` … `}` inclusive)
-/// allowed in `main.rs`.
-const MAX_INLINE_TEST_MODULE_LINES: usize = 100;
+//! #2868 / #3379 guard (ADR 0064 phase 4): `server/src/main.rs` contains no
+//! inline `#[cfg(test)]` modules, of any size. Tests for `main.rs` go in a
+//! sibling file: declare `#[cfg(test)] mod x;` in `main.rs` and put the code
+//! in `server/src/x.rs` (a module nested in an inline `mod outer { … }` goes
+//! in `server/src/outer/x.rs`). This keeps `main.rs` navigable, keeps test
+//! edits out of the production file, and leaves no size limit to cross
+//! partway through a PR.
 
 /// An inline `#[cfg(test)]` module found in a source file.
 #[derive(Debug, PartialEq, Eq)]
@@ -65,9 +63,22 @@ fn inline_test_modules(src: &str) -> Vec<InlineTestModule> {
         let Some(rest) = decl.strip_prefix("mod ") else {
             continue;
         };
-        let Some(name) = rest.trim_end().strip_suffix('{') else {
+        let rest = rest.trim_end();
+        if rest.ends_with(';') {
+            continue; // out-of-line `mod name;`
+        }
+        let Some((name, after)) = rest.split_once('{') else {
             continue;
         };
+        if !after.trim().is_empty() {
+            // Opened and closed on one line: `mod name {}` / `mod name { ... }`.
+            found.push(InlineTestModule {
+                name: name.trim().to_string(),
+                line: j + 1,
+                len: 1,
+            });
+            continue;
+        }
         let close = format!("{indent}}}");
         let mut k = j + 1;
         while k < lines.len() && lines[k] != close {
@@ -82,69 +93,66 @@ fn inline_test_modules(src: &str) -> Vec<InlineTestModule> {
     found
 }
 
-/// The inline test modules in `src` longer than the limit.
-fn oversized_inline_test_modules(src: &str) -> Vec<InlineTestModule> {
-    inline_test_modules(src)
-        .into_iter()
-        .filter(|m| m.len > MAX_INLINE_TEST_MODULE_LINES)
-        .collect()
-}
-
-fn module_of(lines: usize) -> String {
-    let mut s = String::from("fn prod() {}\n\n#[cfg(test)]\nmod big_tests {\n");
-    for n in 0..lines.saturating_sub(2) {
-        s.push_str(&format!("    // line {n}\n"));
-    }
-    s.push_str("}\n");
-    s
+fn main_rs_rule_message(offenders: &[InlineTestModule]) -> String {
+    format!(
+        "server/src/main.rs must not contain inline #[cfg(test)] modules; found {offenders:?}. \
+         Tests for main.rs go in a sibling file: replace each `mod <name> {{ ... }}` with \
+         `#[cfg(test)] mod <name>;` and move the body to server/src/<name>.rs \
+         (ADR 0064 phase 4, #2868, #3379)."
+    )
 }
 
 #[test]
-fn main_rs_has_no_oversized_inline_test_modules() {
-    let offenders = oversized_inline_test_modules(include_str!("main.rs"));
-    assert!(
-        offenders.is_empty(),
-        "server/src/main.rs has inline #[cfg(test)] modules longer than \
-         {MAX_INLINE_TEST_MODULE_LINES} lines: {offenders:?}. Put each in its own \
-         file: replace the body with `#[cfg(test)] mod <name>;` and move the code \
-         verbatim to server/src/<name>.rs (ADR 0064 phase 4, #2868)."
-    );
+fn main_rs_has_no_inline_test_modules() {
+    let offenders = inline_test_modules(include_str!("main.rs"));
+    assert!(offenders.is_empty(), "{}", main_rs_rule_message(&offenders));
 }
 
 #[test]
-fn guard_flags_a_module_over_the_limit() {
-    let src = module_of(MAX_INLINE_TEST_MODULE_LINES + 1);
+fn guard_flags_a_one_line_inline_module() {
+    let src = "fn prod() {}\n\n#[cfg(test)]\nmod tiny_tests {}\n";
+    // A single-line `mod x {}` has no `{` line end; the guard must still see it.
     assert_eq!(
-        oversized_inline_test_modules(&src),
+        inline_test_modules(src),
         vec![InlineTestModule {
-            name: "big_tests".to_string(),
+            name: "tiny_tests".to_string(),
             line: 4,
-            len: MAX_INLINE_TEST_MODULE_LINES + 1,
+            len: 1,
         }]
     );
 }
 
 #[test]
-fn guard_accepts_a_module_at_the_limit() {
-    let src = module_of(MAX_INLINE_TEST_MODULE_LINES);
-    assert_eq!(inline_test_modules(&src).len(), 1);
-    assert!(oversized_inline_test_modules(&src).is_empty());
+fn guard_flags_a_short_multi_line_inline_module() {
+    let src = "fn prod() {}\n\n#[cfg(test)]\nmod small_tests {\n    #[test]\n    fn t() {}\n}\n";
+    assert_eq!(
+        inline_test_modules(src),
+        vec![InlineTestModule {
+            name: "small_tests".to_string(),
+            line: 4,
+            len: 4,
+        }]
+    );
 }
 
 #[test]
 fn guard_ignores_out_of_line_modules_and_flags_nested_ones() {
-    let mut src = String::from(
-        "#[cfg(test)]\nmod elsewhere;\n\nmod prod {\n    #[cfg(test)]\n    #[allow(dead_code)]\n    mod tests {\n",
+    let src = "#[cfg(test)]\nmod elsewhere;\n#[cfg(test)]\npub(crate) mod also_elsewhere;\n\nmod prod {\n    #[cfg(test)]\n    mod out_of_line;\n    #[cfg(test)]\n    #[allow(dead_code)]\n    mod tests {\n        fn f() {}\n    }\n}\n";
+    let found = inline_test_modules(src);
+    assert_eq!(
+        found,
+        vec![InlineTestModule {
+            name: "tests".to_string(),
+            line: 11,
+            len: 3,
+        }]
     );
-    for _ in 0..MAX_INLINE_TEST_MODULE_LINES {
-        src.push_str("        fn f() {}\n");
-    }
-    src.push_str("    }\n}\n");
-    let found = oversized_inline_test_modules(&src);
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].name, "tests");
-    assert_eq!(found[0].line, 7);
-    assert_eq!(found[0].len, MAX_INLINE_TEST_MODULE_LINES + 2);
+}
+
+#[test]
+fn guard_ignores_non_test_inline_modules() {
+    let src = "mod prod {\n    fn f() {}\n}\n#[cfg(feature = \"console\")]\nmod console {\n}\n";
+    assert!(inline_test_modules(src).is_empty());
 }
 
 #[test]
@@ -154,7 +162,6 @@ fn guard_recognises_compound_test_cfgs() {
     assert!(is_test_cfg("#[cfg(any(unix, test))]"));
     assert!(!is_test_cfg("#[cfg(feature = \"test_utils\")]"));
     assert!(!is_test_cfg("#[cfg(feature = \"console\")]"));
-    let src = module_of(MAX_INLINE_TEST_MODULE_LINES + 1)
-        .replace("#[cfg(test)]", "#[cfg(all(test, feature = \"console\"))]");
-    assert_eq!(oversized_inline_test_modules(&src).len(), 1);
+    let src = "#[cfg(all(test, feature = \"console\"))]\nmod c_tests {\n}\n";
+    assert_eq!(inline_test_modules(src).len(), 1);
 }
