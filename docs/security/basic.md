@@ -80,3 +80,11 @@ With `basic` enabled, a `401` carries `WWW-Authenticate: Basic realm="nano",
 charset="UTF-8"` (before `Bearer`), so browsers prompt for credentials. Password
 verification runs on a bounded blocking pool, never on the async request
 workers, so a flood of Basic requests cannot stall unrelated traffic.
+
+## Browser checks
+
+`e2e/security-basic` runs these rules in a real browser behind a
+TLS-terminating proxy: cached Basic credentials work same-origin and are refused
+on cross-origin fetches, cross-site form posts and cross-origin WebSocket
+upgrades; console sign-in and logout; and live credential changes. See its
+README for how to run it.

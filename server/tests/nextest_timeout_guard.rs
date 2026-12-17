@@ -117,6 +117,7 @@ fn ci_workflow_server_gate_is_split_and_aggregated() {
         "  server-clippy:\n",
         "  server-build:\n",
         "  server-test:\n",
+        "  server-security-e2e:\n",
     ] {
         assert!(text.contains(job), "missing job {job:?}");
     }
@@ -127,7 +128,7 @@ fn ci_workflow_server_gate_is_split_and_aggregated() {
         .expect("aggregate server job present");
     assert!(
         agg.contains(
-            "needs: [changes, server-clippy, server-build, server-test, console-login-e2e]"
+            "needs: [changes, server-clippy, server-build, server-test, console-login-e2e, server-security-e2e]"
         )
     );
     assert!(agg.contains("if: ${{ always() && "));
@@ -135,7 +136,7 @@ fn ci_workflow_server_gate_is_split_and_aggregated() {
     // every member's result (the whole `needs` context) and name each member.
     assert!(agg.contains("NEEDS: ${{ toJSON(needs) }}"));
     assert!(agg.contains(
-        "run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test console-login-e2e"
+        "run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test console-login-e2e server-security-e2e"
     ));
     // The archived tests read the gitignored build/spec/ tree at runtime, so
     // server-build must ship it and server-test must restore it (#2422).
