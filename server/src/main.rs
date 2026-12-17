@@ -18017,8 +18017,8 @@ impl ServerImpl {
     /// [`Self::delete_decision_instance_core`] with explicit control of the
     /// by-key miss (#3140). With `fan_out`, a gateway holding no row of the
     /// evaluation first forwards to the key's partition owner and, when that
-    /// owner answers 404, discovers the holders cluster-wide (archive-aware,
-    /// [`Self::cluster_decision_evaluation_holders`]) — a legacy (pre-#1292)
+    /// owner answers 404, asks every peer to resolve the exact key from its
+    /// own archive-aware read model — a legacy (pre-#1292)
     /// archived evaluation key is a root decision-definition key minted on the
     /// deployment partition, so `read_route` names the wrong node. Every
     /// forward it sends carries `no_fan_out`, and a receiver of such a frame
@@ -18080,41 +18080,40 @@ impl ServerImpl {
                 return Err(not_found());
             }
             // #3140: a legacy archived key routes to the deployment partition,
-            // not the evaluation's owner. Discover every holder cluster-wide
-            // and delete on each (none of them fans out again).
-            let mut filter = models::DecisionInstanceFilter::new();
-            filter.decision_evaluation_key = Some(models::DecisionEvaluationKey(
-                decision_evaluation_key.to_string(),
-            ));
-            let holders = self.cluster_decision_evaluation_holders(&filter).await?;
+            // not the evaluation's owner. Ask EVERY peer (the routed one
+            // included: its read model may have projected the row since the
+            // probe) to resolve the exact key from its own archive-aware read
+            // model. No listing is used: the filtered-batch listing never
+            // selects a root-key alias, which is exactly a legacy key. Each
+            // forward carries `no_fan_out`, so no receiver fans out again.
             let mut deleted = false;
-            for holder in holders.get(&decision_evaluation_key).into_iter().flatten() {
-                let res = match holder {
-                    // A local row appeared after the miss: resolve it here.
-                    None => {
-                        Box::pin(self.delete_decision_instance_resolving(
-                            decision_evaluation_key,
-                            operation_reference,
-                            false,
-                        ))
-                        .await
-                    }
-                    Some(node) if Some(*node) == routed => continue,
-                    Some(node) => {
-                        self.forward_decision_instance_deletion(
-                            *node,
-                            None,
-                            decision_evaluation_key,
-                            operation_reference,
-                        )
-                        .await
-                    }
-                };
-                match res {
+            for node in self.engine.peer_nodes() {
+                match self
+                    .forward_decision_instance_deletion(
+                        node,
+                        None,
+                        decision_evaluation_key,
+                        operation_reference,
+                    )
+                    .await
+                {
                     Ok(()) => deleted = true,
                     Err((404, _)) => {}
                     Err(e) => return Err(e),
                 }
+            }
+            // A local row may have been projected after the miss; legacy
+            // keys can be held on several nodes, so delete it here too.
+            match Box::pin(self.delete_decision_instance_resolving(
+                decision_evaluation_key,
+                operation_reference,
+                false,
+            ))
+            .await
+            {
+                Ok(()) => deleted = true,
+                Err((404, _)) => {}
+                Err(e) => return Err(e),
             }
             return if deleted { Ok(()) } else { Err(not_found()) };
         }

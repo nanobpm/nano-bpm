@@ -6882,9 +6882,10 @@ async fn rowless_gateway_deletes_a_legacy_archived_evaluation_on_its_holder() {
     assert_eq!(n0.read_route(legacy), None, "precondition: routes locally");
     // ... but archived under an instance on the peer's partition.
     let instance = nanobpmn_engine_core::compose_key(p1, 4_601);
+    // A real legacy row: its evaluation key IS its root decision-definition
+    // key (the alias a filtered batch listing deliberately never selects).
     let row = match standalone_evaluation(legacy) {
         Event::DecisionEvaluated {
-            decision_key,
             decision_id,
             decision_output,
             evaluated_decisions,
@@ -6898,7 +6899,7 @@ async fn rowless_gateway_deletes_a_legacy_archived_evaluation_on_its_holder() {
             instance_key: instance,
             element_instance_key: instance + 1,
             element_id: "brt".to_string(),
-            decision_key,
+            decision_key: legacy,
             decision_id,
             decision_output,
             evaluated_decisions,
