@@ -1108,16 +1108,21 @@ mod tests {
         const LIMIT: usize = 3;
         ADMISSION.set_max(LIMIT);
         static PEAK: AtomicUsize = AtomicUsize::new(0);
-        let gate = std::sync::Arc::new(std::sync::Barrier::new(LIMIT + 1));
+        // Per-task release channels (#3159), not a shared barrier: if an
+        // assertion below panics before the release, unwinding drops
+        // `releases`, every blocked read's `recv` returns `Err`, and the
+        // blocking tasks exit — so runtime shutdown cannot hang.
+        let mut releases = Vec::new();
         let mut tasks = Vec::new();
         for _ in 0..LIMIT {
-            let gate = gate.clone();
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            releases.push(release);
             tasks.push(tokio::spawn(run_cold_in(
                 &ADMISSION,
                 ColdBudget::default(),
                 move |_| {
                     PEAK.fetch_max(ADMISSION.in_flight(), Ordering::AcqRel);
-                    gate.wait();
+                    let _ = gate.recv();
                 },
             )));
         }
@@ -1140,7 +1145,7 @@ mod tests {
                 Some(Truncation::Busy.as_str())
             );
         }
-        gate.wait();
+        drop(releases);
         for t in tasks {
             assert!(t.await.unwrap().is_ok());
         }
