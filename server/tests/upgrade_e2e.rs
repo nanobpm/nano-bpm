@@ -1347,8 +1347,15 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
         "the old binary exited successfully on post-latch data\n{}",
         tail(&old_log)
     );
+    // Either refusal is correct downgrade protection: a journal carrying a
+    // record the old binary cannot decode fails closed on replay, while a
+    // journal it CAN still read (this scenario deploys only `demo`, so e.g.
+    // the `adhoc-script-tools-v1` cell leaves no undecodable record) is
+    // refused by the committed-cluster-version check (#2404).
     assert!(
-        old_log.contains("cannot replay") && old_log.contains("fail-closed"),
+        (old_log.contains("cannot replay") && old_log.contains("fail-closed"))
+            || (old_log.contains("committed cluster version")
+                && old_log.contains("downgrading is not supported")),
         "the old binary did not refuse post-latch data with a clear error\n{}",
         tail(&old_log)
     );
