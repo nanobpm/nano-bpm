@@ -304,6 +304,7 @@ impl ConsoleLogin {
         super::session::SessionProvider {
             store: self.sessions(),
             allowed_origins: self.allowed_origins.clone(),
+            require_provenance: self.apps.is_some(),
         }
     }
 

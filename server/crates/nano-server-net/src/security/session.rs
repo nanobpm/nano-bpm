@@ -341,6 +341,20 @@ pub struct SessionProvider {
     pub store: std::sync::Arc<SessionStore>,
     /// Operator-allowed cross-origin browser origins (as for Basic).
     pub allowed_origins: Vec<String>,
+    /// App UI isolation is on (#2854): a session-cookie request must carry a
+    /// provenance signal (`Origin`, `Sec-Fetch-Site` or `Referer`). A sibling
+    /// app host receives the `SameSite=Lax` console cookie on same-site
+    /// requests, so a request with none of the three cannot be told apart
+    /// from one an app made, and is refused. Off: unchanged behaviour.
+    pub require_provenance: bool,
+}
+
+/// Whether the request carries any browser provenance header.
+fn has_provenance(req: &RequestParts<'_>) -> bool {
+    use axum::http::header;
+    req.headers.contains_key(header::ORIGIN)
+        || req.headers.contains_key("sec-fetch-site")
+        || req.headers.contains_key(header::REFERER)
 }
 
 /// The `Referer` fallback for a session-cookie request that carries neither
@@ -386,6 +400,7 @@ impl AuthProvider for SessionProvider {
         let principal = self.store.lookup(id)?;
         if !super::basic::browser_origin_permitted(req, &self.allowed_origins)
             || !referer_permitted(req)
+            || (self.require_provenance && !has_provenance(req))
         {
             return Some(Err(AuthError::new(
                 NAME,
@@ -422,6 +437,7 @@ mod tests {
         let p = SessionProvider {
             store,
             allowed_origins: vec![],
+            require_provenance: false,
         };
         let mut h = axum::http::HeaderMap::new();
         h.insert(
@@ -548,6 +564,7 @@ mod tests {
         let p = SessionProvider {
             store: store.clone(),
             allowed_origins: vec![],
+            require_provenance: false,
         };
         let n = store.create(alice(), None).unwrap();
         let mut h = axum::http::HeaderMap::new();
@@ -604,6 +621,34 @@ mod tests {
         }
         h.remove("referer");
         h.remove("host");
+        // Isolation off: no provenance header at all is still admitted.
+        assert_eq!(
+            auth(&h).unwrap().unwrap(),
+            alice(),
+            "no provenance, isolation off"
+        );
+        // Isolation on: a live console cookie with Origin, Referer and
+        // Sec-Fetch-Site all absent is refused (#2854); any one signal
+        // that passes its own check is admitted.
+        let iso = SessionProvider {
+            store: store.clone(),
+            allowed_origins: vec![],
+            require_provenance: true,
+        };
+        let iso_auth = |h: &axum::http::HeaderMap| {
+            iso.authenticate(&RequestParts::new(h, None, "/v2/topology", None))
+        };
+        assert!(
+            iso_auth(&h).unwrap().is_err(),
+            "no provenance, isolation on"
+        );
+        h.insert("sec-fetch-site", "same-origin".parse().unwrap());
+        assert_eq!(
+            iso_auth(&h).unwrap().unwrap(),
+            alice(),
+            "same-origin, isolation on"
+        );
+        h.remove("sec-fetch-site");
         store.remove(&n.id);
         assert!(auth(&h).is_none(), "after logout");
     }

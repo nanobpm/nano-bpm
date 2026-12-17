@@ -1395,7 +1395,9 @@ fn app_view_public_prefix(name: &str) -> String {
 /// `content-security-policy*`) that would otherwise stop the console from
 /// embedding the app, and `service-worker-allowed` (a framed app must not be
 /// able to widen a service-worker scope beyond its own proxy path onto the
-/// console origin). CSP is dropped wholesale rather than surgically edited: an
+/// console origin), and `clear-site-data` (its `"cookies"` directive clears
+/// cookies for the whole registered domain, so an app could wipe the
+/// console's session cookie despite `set-cookie` filtering). CSP is dropped wholesale rather than surgically edited: an
 /// app's own CSP has no authority over the console origin that now frames it,
 /// and partial rewriting is error-prone. `content-encoding` is deliberately
 /// NOT stripped — reqwest doesn't decode it, so the relayed bytes still match.
@@ -1414,6 +1416,7 @@ fn app_view_strip_response_header(name: &str) -> bool {
             | "content-security-policy"
             | "content-security-policy-report-only"
             | "service-worker-allowed"
+            | "clear-site-data"
     )
 }
 
@@ -6027,6 +6030,7 @@ mod app_view_proxy_tests {
             "content-security-policy",
             "content-security-policy-report-only",
             "service-worker-allowed",
+            "clear-site-data",
             "content-length",
             "connection",
         ] {
