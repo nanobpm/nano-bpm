@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   e2eSubjectDirs,
+  e2eSuiteCrate,
   rustPathDepDirs,
   playwrightTestDirs,
   __setTypescriptModuleForTest,
@@ -1307,6 +1308,33 @@ test("classify: a change to the app or a bundled file: package ties its Playwrig
   assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, (p) => (p.endsWith("playwright.config.ts") ? cfg : null)), ["console"]);
   // An unreadable config fails safe: the lookup throws (to failSafe: a real red).
   assert.throws(() => e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, () => null), /cannot determine/);
+  // A named config variant (playwright.<name>.config.*) is recognized too (#2855).
+  {
+    const files = [...repoFiles, "console/playwright.tls.config.ts", "console/e2e-tls/login.spec.ts"];
+    const tlsCfg = `import { defineConfig } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e-tls" });`;
+    const r = (p) => (p === "console/playwright.tls.config.ts" ? tlsCfg : read(p));
+    assert.deepEqual(e2eSubjectDirs("console/e2e-tls/login.spec.ts", files, r), ["console", "process-explorer", "engine-wasm/pkg"]);
+    assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", files, r), ["console", "process-explorer", "engine-wasm/pkg"]);
+    assert.throws(() => e2eSubjectDirs("console/e2e-tls/login.spec.ts", files, (p) => (p === "console/playwright.tls.config.ts" ? null : read(p))), /cannot determine/);
+  }
+  // The TLS suite drives the Rust gateway: a gateway (or path-dep) source change is related (#2855).
+  {
+    assert.equal(e2eSuiteCrate("console/e2e-tls/console-login.spec.ts"), "nanobpm-gateway-rest-server");
+    assert.equal(e2eSuiteCrate("console/e2e/call-activity-nav.spec.ts"), undefined);
+    assert.equal(e2eSuiteCrate("console/e2e-tlsx/a.spec.ts"), undefined);
+    const cargo = {
+      "server/Cargo.toml": `[package]\nname = "nanobpm-gateway-rest-server"\n[dependencies]\nnano-server-net = { path = "crates/nano-server-net" }\n`,
+      "server/crates/nano-server-net/Cargo.toml": `[package]\nname = "nano-server-net"\n`,
+      "website/Cargo.toml": `[package]\nname = "unrelated"\n`,
+    };
+    const files = [...repoFiles, ...Object.keys(cargo), "console/e2e-tls/console-login.spec.ts"];
+    const crateDirs = rustPathDepDirs(e2eSuiteCrate("console/e2e-tls/console-login.spec.ts"), files, (p) => cargo[p] ?? null);
+    const tls = { name: "console-login.spec.ts > login", framework: "junit", file: "console/e2e-tls/console-login.spec.ts" };
+    const c = { repoFiles: files, subjectDirs: ["console"], crateDirs };
+    assert.equal(classify(tls, ["server/src/security_gate.rs"], c).intermittent, false);
+    assert.equal(classify(tls, ["server/crates/nano-server-net/src/security/session.rs"], c).intermittent, false);
+    assert.equal(classify(tls, ["website/src/index.ts"], c).intermittent, true);
+  }
   // A same-package non-browser junit test (node:test outside testDir) is not tied.
   assert.deepEqual(e2eSubjectDirs("console/src/lib/chunkReload.test.ts", repoFiles, read), []);
   const unit = { name: "chunkReload.test.ts > x", framework: "junit", file: "console/src/lib/chunkReload.test.ts" };
