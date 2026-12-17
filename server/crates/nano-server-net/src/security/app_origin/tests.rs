@@ -772,3 +772,51 @@ fn indexes_are_released_with_their_entries() {
     }
     assert!(s.by_session.is_empty(), "per-session index released");
 }
+
+/// A handoff is minted only for a console-origin or user-typed navigation.
+/// A sibling same-site host (or any other site) starting the handoff gets a
+/// non-frameable confirmation page and nothing is minted, so it cannot
+/// issue an app session without a console-origin action.
+#[tokio::test]
+async fn handoff_mints_only_for_console_origin_provenance() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let start = "/console/auth/app-handoff/acme?next=%2Fconsole%2Fapp-view%2Facme%2Fx";
+    for site in ["same-site", "cross-site", "bogus"] {
+        let req = Request::get(start)
+            .header(header::HOST, CONSOLE_HOST)
+            .header("sec-fetch-site", site)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let r = send(&app, req).await;
+        assert_eq!(r.status(), StatusCode::OK, "{site}");
+        assert!(r.headers().get(header::LOCATION).is_none(), "{site}");
+        assert_eq!(r.headers()["x-frame-options"], "DENY");
+        let csp = r.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("frame-ancestors 'none'"), "{csp}");
+        let page = body(r).await;
+        assert!(!page.contains("token="), "{page}");
+        assert!(
+            page.contains("href=\"/console/auth/app-handoff/acme?next=/console/app-view/acme/x\""),
+            "{page}"
+        );
+        assert!(!page.contains("http-equiv"), "no auto-navigation: {page}");
+    }
+    assert_eq!(login.app_sessions().unwrap().sizes().0, 0, "nothing minted");
+    for site in ["same-origin", "none"] {
+        let req = Request::get(start)
+            .header(header::HOST, CONSOLE_HOST)
+            .header("sec-fetch-site", site)
+            .header(header::COOKIE, &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let r = send(&app, req).await;
+        assert_eq!(r.status(), StatusCode::SEE_OTHER, "{site}");
+        assert!(location(&r).contains("/redeem?token="), "{site}");
+    }
+}

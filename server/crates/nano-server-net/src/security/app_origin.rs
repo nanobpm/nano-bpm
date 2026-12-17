@@ -590,6 +590,14 @@ async fn handoff_start(
         return refused(StatusCode::BAD_REQUEST, "invalid app name");
     }
     let next = sanitize_next(&name, q.next.as_deref());
+    if !console_provenance(&headers) {
+        // Started from another site (a sibling same-site host included): mint
+        // nothing, ask the user to continue from a console-origin page.
+        return confirm_page(&format!(
+            "{HANDOFF_PREFIX}{name}?next={}",
+            super::console_login::query_encode(&next)
+        ));
+    }
     let Some(sid) = cookie_value(&headers, SESSION_COOKIE) else {
         return see_other(&format!(
             "{}?return={}",
@@ -641,6 +649,44 @@ async fn handoff_redeem(
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
     resp
+}
+
+/// Whether a handoff request was started by the console origin itself or by
+/// the user (typed URL, bookmark). Fails closed: any other `Sec-Fetch-Site`
+/// value (`same-site`, `cross-site`, unknown) is refused. A request without
+/// the header (a non-browser client, or a browser too old to send it) is
+/// allowed, as no page of another origin can strip it from a modern browser.
+fn console_provenance(headers: &HeaderMap) -> bool {
+    match headers.get("sec-fetch-site") {
+        None => true,
+        Some(v) => matches!(v.to_str(), Ok("same-origin" | "none")),
+    }
+}
+
+/// A non-frameable console-origin page with a link that restarts the handoff
+/// at `to`: clicking it is a same-origin navigation, so an app on a sibling
+/// host can only get a session when the user chooses to continue.
+fn confirm_page(to: &str) -> Response {
+    let esc = html_escape(to);
+    let body = format!(
+        "<!doctype html><meta charset=\"utf-8\">\
+         <p>Open this app with your console session?</p>\
+         <a href=\"{esc}\">Continue</a>"
+    );
+    let mut resp = (StatusCode::OK, body).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ),
+    );
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    no_store(resp)
 }
 
 /// A frameable app-origin page that navigates to `to` (an app-origin path).
