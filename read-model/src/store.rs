@@ -2127,6 +2127,9 @@ fn resolve_decision_deletion(
         // re-evaluated later (#2478 review). Queue its activation identity
         // instead, which retracts exactly this activation's copies.
         if legacy && identity {
+            if activation_evaluated_after(conn, archived, instance_key, e, deletion_position)? {
+                continue;
+            }
             if seen.insert(e) {
                 keys.push(e);
             }
@@ -2142,6 +2145,7 @@ fn resolve_decision_deletion(
             && !seen.contains(&e)
             && !later.activation_after(instance_key, e, pos)
             && legacy_copy_exists(conn, archived, instance_key, e, deletion_position)?
+            && !activation_evaluated_after(conn, archived, instance_key, e, deletion_position)?
         {
             seen.insert(e);
             keys.push(e);
@@ -2197,6 +2201,45 @@ fn legacy_copy_exists(
                 instance_key as i64,
                 element_instance_key as i64,
                 before
+            ])?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether ANY copy (modern or legacy, live or, with `archived`, archived)
+/// of activation `element_instance_key` was evaluated after the deletion
+/// (#3165 review). Queuing the activation identity retracts every legacy
+/// copy of it, so positional evidence must be checked across all of the
+/// activation's rows, not only those the deleted key happened to match.
+fn activation_evaluated_after(
+    conn: &Connection,
+    archived: bool,
+    instance_key: Key,
+    element_instance_key: Key,
+    deletion_position: Option<u64>,
+) -> rusqlite::Result<bool> {
+    let Some(d) = deletion_position else {
+        return Ok(false);
+    };
+    let schemas: &[&str] = if archived {
+        &["main", "terminal_archive"]
+    } else {
+        &["main"]
+    };
+    for schema in schemas {
+        let found = conn
+            .prepare_cached(&format!(
+                "SELECT 1 FROM {schema}.decision_instances \
+                 WHERE instance_key = ?1 AND element_instance_key = ?2 \
+                   AND event_position <> 0 AND event_position > ?3"
+            ))?
+            .exists(params![
+                instance_key as i64,
+                element_instance_key as i64,
+                d as i64
             ])?;
         if found {
             return Ok(true);
@@ -20649,6 +20692,60 @@ mod decision_deletion_tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3165 review: a concrete-key deletion's matched rows omit sibling
+    /// rows of the same activation, so a position-0 legacy alias may not be
+    /// queued when ANY copy of that activation (a mixed-position legacy alias
+    /// or a later modern evaluation) is positioned after the deletion.
+    #[test]
+    fn legacy_alias_not_queued_when_activation_evaluated_after_deletion() {
+        for later_legacy in [false, true] {
+            let store = ReadStore::open(None).unwrap();
+            let [created, _] = instance(5);
+            store
+                .export(&[
+                    &created,
+                    &evaluated_in(5, 100, 60),
+                    &evaluated_in(5, 101, 60),
+                ])
+                .unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "UPDATE decision_instances SET event_position = 5 WHERE decision_evaluation_key = 100; \
+                 UPDATE decision_instances SET event_position = 20 WHERE decision_evaluation_key = 101;",
+            )
+            .unwrap();
+            // A position-0 legacy copy of activation 60 (keyed by its root).
+            conn.execute_batch(
+                "CREATE TEMP TABLE legacy AS SELECT * FROM decision_instances \
+                   WHERE decision_evaluation_key = 100; \
+                 UPDATE legacy SET eval_instance_key = 'legacy-60', \
+                   decision_evaluation_key = root_decision_key, event_position = 0; \
+                 INSERT INTO decision_instances SELECT * FROM legacy;",
+            )
+            .unwrap();
+            if later_legacy {
+                // Mixed-position aliases: the later copy of activation 60 is
+                // itself a positioned legacy alias, not a modern row.
+                let n = conn
+                    .execute(
+                        "UPDATE decision_instances SET decision_evaluation_key = root_decision_key \
+                         WHERE decision_evaluation_key = 101",
+                        [],
+                    )
+                    .unwrap();
+                assert_eq!(n, 1);
+            }
+            let later = super::LaterEvaluations::of(&[]);
+            let r = super::resolve_decision_deletion(&conn, false, 5, 100, &later, 0, Some(10))
+                .unwrap();
+            assert!(
+                !r.keys.contains(&60),
+                "queued a protected activation: {:?}",
+                r.keys
+            );
+        }
     }
 
     /// #3165: a v39 store's live decision rows carry no position; the v40
