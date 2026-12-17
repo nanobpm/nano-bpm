@@ -2102,20 +2102,28 @@ fn resolve_decision_deletion(
     // copy of an evaluation (live, archived, or legacy alias) is known to be
     // evaluated after the deletion, no copy of it may be queued — else a
     // migrated archive copy at position 0 would retract the protected live one.
-    let mut protected: std::collections::HashSet<Key> = std::collections::HashSet::new();
-    for &(k, e, _, row_position) in &rows {
+    // Protection is keyed by the identity a row's retraction actually hits:
+    // a modern/standalone row by its evaluation key (never its activation,
+    // which a sibling evaluation of the same activation shares), and a
+    // legacy row by its activation identity (never its root key, which every
+    // activation of the decision shares).
+    let mut protected_evals: std::collections::HashSet<Key> = std::collections::HashSet::new();
+    let mut protected_activations: std::collections::HashSet<Key> =
+        std::collections::HashSet::new();
+    for &(k, e, legacy, row_position) in &rows {
         if evaluated_after(row_position, deletion_position) {
-            protected.insert(k);
-            if instance_key != 0 && e != 0 {
-                protected.insert(e);
+            if legacy && instance_key != 0 && e != 0 {
+                protected_activations.insert(e);
+            } else {
+                protected_evals.insert(k);
             }
         }
     }
     for (k, e, legacy, row_position) in rows {
         let identity = instance_key != 0 && e != 0;
         if evaluated_after(row_position, deletion_position)
-            || protected.contains(&k)
-            || (identity && protected.contains(&e))
+            || (!(legacy && identity) && protected_evals.contains(&k))
+            || (legacy && identity && protected_activations.contains(&e))
             || later.key_after(instance_key, k, pos)
             || (identity && later.key_after(instance_key, e, pos))
             || (legacy && identity && later.activation_after(instance_key, e, pos))
@@ -20746,6 +20754,91 @@ mod decision_deletion_tests {
                 r.keys
             );
         }
+    }
+
+    /// #3165 review: positional protection is keyed per evaluation (modern
+    /// rows) or per activation (legacy rows), never by a shared activation
+    /// or root key, so a later sibling cannot shield an earlier evaluation.
+    #[test]
+    fn later_sibling_does_not_protect_earlier_evaluation_from_deletion() {
+        let store = ReadStore::open(None).unwrap();
+        let [created, _] = instance(5);
+        store
+            .export(&[
+                &created,
+                &evaluated_in(5, 100, 60),
+                &evaluated_in(5, 101, 60),
+            ])
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch(
+            "UPDATE decision_instances SET event_position = 5 WHERE decision_evaluation_key = 100; \
+             UPDATE decision_instances SET event_position = 20 WHERE decision_evaluation_key = 101;",
+        )
+        .unwrap();
+        // A root-key deletion matches both sibling evaluations of activation 60.
+        let root: i64 = conn
+            .query_row(
+                "SELECT root_decision_key FROM decision_instances WHERE decision_evaluation_key = 100",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let later = super::LaterEvaluations::of(&[]);
+        let r = super::resolve_decision_deletion(&conn, false, 5, root as u64, &later, 0, Some(10))
+            .unwrap();
+        assert!(
+            r.keys.contains(&100),
+            "earlier evaluation shielded: {:?}",
+            r.keys
+        );
+        assert!(
+            !r.keys.contains(&101),
+            "later evaluation queued: {:?}",
+            r.keys
+        );
+    }
+
+    #[test]
+    fn later_legacy_activation_does_not_protect_older_activation_via_root_key() {
+        let store = ReadStore::open(None).unwrap();
+        let [created, _] = instance(5);
+        store
+            .export(&[
+                &created,
+                &evaluated_in(5, 100, 60),
+                &evaluated_in(5, 101, 61),
+            ])
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        let root: i64 = conn
+            .query_row(
+                "SELECT root_decision_key FROM decision_instances WHERE decision_evaluation_key = 100",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute_batch(
+            "UPDATE decision_instances SET event_position = 5, eval_instance_key = 'legacy-60' \
+               WHERE decision_evaluation_key = 100; \
+             UPDATE decision_instances SET event_position = 20, eval_instance_key = 'legacy-61' \
+               WHERE decision_evaluation_key = 101; \
+             UPDATE decision_instances SET decision_evaluation_key = root_decision_key;",
+        )
+        .unwrap();
+        let later = super::LaterEvaluations::of(&[]);
+        let r = super::resolve_decision_deletion(&conn, false, 5, root as u64, &later, 0, Some(10))
+            .unwrap();
+        assert!(
+            r.keys.contains(&60),
+            "older activation shielded: {:?}",
+            r.keys
+        );
+        assert!(
+            !r.keys.contains(&61),
+            "later activation queued: {:?}",
+            r.keys
+        );
     }
 
     /// #3165: a v39 store's live decision rows carry no position; the v40
