@@ -804,6 +804,8 @@ impl ReadModel {
             if cancelled.load(Ordering::SeqCst) {
                 return Ok(None);
             }
+            #[cfg(test)]
+            tests::signal_past_first_cancel_check();
             self.with_agent_search_snapshot(|snapshot| {
                 // Re-checked once every shard's search connection is held:
                 // the wait for them is where a queued search spends its time.
@@ -1395,6 +1397,22 @@ fn globalise(
 mod tests {
     use super::*;
 
+    /// Test-only readiness hook (#3398): the next blocking search worker to
+    /// pass its first cancellation check signals here, so a test can cancel
+    /// it at the post-lock check deterministically.
+    static PAST_FIRST_CHECK: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) fn signal_past_first_cancel_check() {
+        let tx = PAST_FIRST_CHECK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+    }
+
     fn shard() -> Arc<ReadStore> {
         Arc::new(ReadStore::open(None).expect("open in-memory read store"))
     }
@@ -1410,6 +1428,8 @@ mod tests {
         let model = Arc::new(ReadModel::single_in_memory());
         let ran = Arc::new(AtomicBool::new(false));
         let busy = model.shards[0].agent_search_guard().unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        *PAST_FIRST_CHECK.lock().unwrap() = Some(ready_tx);
         let search = tokio::spawn(Arc::clone(&model).agent_search_cancellable(permits, {
             let ran = Arc::clone(&ran);
             move |_| {
@@ -1417,16 +1437,15 @@ mod tests {
                 Ok(())
             }
         }));
-        // Wait until the search holds its permit (it is now queued on the
-        // shard's search connection), then drop it as a disconnect would.
-        for _ in 0..500 {
-            if permits.available_permits() == 0 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
-        assert_eq!(permits.available_permits(), 0, "the search never started");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Wait until the blocking worker has passed its first cancellation
+        // check (it is now queued on the shard's search connection), so the
+        // abort below can only be observed by the post-lock check.
+        tokio::task::spawn_blocking(move || {
+            ready_rx.recv_timeout(std::time::Duration::from_secs(10))
+        })
+        .await
+        .unwrap()
+        .expect("the search worker never passed its first cancellation check");
         search.abort();
         let _ = search.await;
         drop(busy);

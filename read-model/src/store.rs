@@ -4951,6 +4951,11 @@ pub struct ReadStore {
     /// it read concurrently with the exporter). `None` until first use; an
     /// in-memory store has no path and reads through `conn`.
     search_conn: Mutex<Option<Connection>>,
+    /// The database file SQLite resolved for `conn` at open (#3398), or
+    /// `None` for an in-memory database (`:memory:`, `file::memory:` URIs, or
+    /// no path), which SQLite reports with an empty file name. Captured once
+    /// so opening the search connection never takes the shared `conn` mutex.
+    search_file: Option<String>,
 }
 
 /// Result of projecting a batch of events into the read model.
@@ -4998,6 +5003,10 @@ impl ReadStore {
     /// migrations and is never destructively wiped) and its path is retained.
     fn open_inner(path: Option<&Path>, with_archive: bool) -> rusqlite::Result<Self> {
         let conn = backend::open_connection(path)?;
+        let search_file = conn
+            .path()
+            .filter(|file| !file.is_empty())
+            .map(str::to_owned);
         let archive_path = match (with_archive, path) {
             (true, Some(p)) => {
                 let ap = Self::terminal_archive_path(p);
@@ -5015,6 +5024,7 @@ impl ReadStore {
             path: path.map(|p| p.to_path_buf()),
             archive_path,
             search_conn: Mutex::new(None),
+            search_file,
         };
         store.ensure_schema()?;
         // A persistent store whose schema already matched is opened without any
@@ -15398,7 +15408,7 @@ impl ReadStore {
     /// both search phases see one snapshot.
     ///
     /// Whether the store is in-memory is asked of the shared connection
-    /// itself, not inferred from the configured `path`: a configured
+    /// itself (once, at open — see `search_file`), not inferred from the configured `path`: a configured
     /// `:memory:` (or `file::memory:` URI) path is an in-memory database
     /// SQLite reports with no file name, and opening that path again would
     /// open a second, empty database. The dedicated connection opens the
@@ -15406,17 +15416,14 @@ impl ReadStore {
     pub fn agent_search_guard(&self) -> rusqlite::Result<AgentSearchGuard<'_>> {
         let mut slot = self.search_conn.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
-            let shared = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            let file = match shared.path() {
-                Some(file) if !file.is_empty() => file.to_owned(),
-                _ => {
-                    drop(slot);
-                    return Ok(AgentSearchGuard::Shared(shared));
-                }
+            let Some(file) = self.search_file.as_deref() else {
+                drop(slot);
+                return Ok(AgentSearchGuard::Shared(
+                    self.conn.lock().unwrap_or_else(|e| e.into_inner()),
+                ));
             };
-            drop(shared);
             let conn = Connection::open_with_flags(
-                &file,
+                file,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
