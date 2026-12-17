@@ -15,6 +15,7 @@ mod console_api;
 mod identity_api;
 mod identity_forward;
 mod identity_init;
+mod keep_alive;
 mod route_metrics;
 // Always built (not console-gated): the REST poll registry feeds the published
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
@@ -2606,6 +2607,19 @@ pub struct ServerImpl {
     /// Test-only: rejects every deployment install into partition N (`0`
     /// disables), so a reconcile pass can get past its barrier and still
     /// defer one partition's install (#2252 review).
+    /// In-flight sliced deployment installs received from peers (#3166),
+    /// reassembled and installed atomically on their last slice.
+    install_transfers: Arc<std::sync::Mutex<nano_falcon_protocol::install_transfer::Reassembly>>,
+    /// Test-only override of this node's cluster WebSocket message cap
+    /// (`0` = the configured [`max_cluster_ws_message_bytes`]
+    /// (nano_server_raft::raft_net::max_cluster_ws_message_bytes)), applied
+    /// by the `/cluster` acceptor and by the install sender (#3166).
+    #[cfg(test)]
+    cluster_ws_cap_for_test: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test-only delay (ms) before each received install slice is handled,
+    /// standing in for a slow peer (#3166 review).
+    #[cfg(test)]
+    install_slice_delay_ms_for_test: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
     fail_partition_install_for_test: Arc<std::sync::atomic::AtomicU64>,
     /// Test-only pause point inside [`ServerImpl::replica_engine_for`] (#2275):
@@ -2896,6 +2910,7 @@ impl ServerImpl {
         // set (hot ∪ cold across every replayed partition) and mark every Active
         // read row absent from it as Completed, then seed the gauge from the
         // reconciled (true) count.
+        let reconcile_candidates = store.active_instance_candidates();
         let mut live_keys: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
         for journal in journals.iter() {
             journal.collect_live_instance_keys(&mut live_keys);
@@ -2913,7 +2928,7 @@ impl ServerImpl {
         let recovered_pending_opens =
             boot_pending_subscription_opens(&journals, topology.num_partitions, raft_enabled());
         let recovered_gate_guard = publication_gate.register(&recovered_pending_opens);
-        let reconciled = store.reconcile_orphaned_active(&live_keys);
+        let reconciled = store.reconcile_orphaned_active(&reconcile_candidates, &live_keys);
         if reconciled > 0 {
             tracing::info!(
                 reconciled,
@@ -3332,6 +3347,16 @@ impl ServerImpl {
             crash_before_fanout_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             fail_reconcile_barrier_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            install_transfers: Arc::new(std::sync::Mutex::new(
+                nano_falcon_protocol::install_transfer::Reassembly::new(
+                    usize::try_from(nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES)
+                        .unwrap_or(usize::MAX),
+                ),
+            )),
+            #[cfg(test)]
+            cluster_ws_cap_for_test: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            install_slice_delay_ms_for_test: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
             fail_partition_install_for_test: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(test)]
@@ -3891,6 +3916,61 @@ fn identity_sync_events(state: &nanobpmn_engine_core::State) -> Vec<Event> {
         .collect()
 }
 
+/// Largest serialized whole-state identity sync event admission lets
+/// partition 0 accumulate (#3169): one seed batch
+/// ([`MAX_REPLICATED_EVENT_BYTES`]), and no more than one replicated command
+/// under `command_limit` (derived from `NANOBPMN_RAFT_MAX_RPC_BYTES`) minus
+/// [`INSTALL_RECORD_HEADROOM_BYTES`] for the envelope. The sync is ONE event,
+/// which `chunk_seed_events` cannot split, so a larger state would make every
+/// seed or repair attempt resend the same oversized frame forever.
+fn identity_sync_limit_bytes(command_limit: u64) -> usize {
+    let frame = command_limit.saturating_sub(INSTALL_RECORD_HEADROOM_BYTES);
+    usize::try_from(frame).map_or(MAX_REPLICATED_EVENT_BYTES, |f| {
+        f.min(MAX_REPLICATED_EVENT_BYTES)
+    })
+}
+
+/// Serialized size of the largest event among `state`'s sync records, as
+/// [`identity_sync_events`] ships them (#3169).
+fn identity_sync_event_bytes(state: &nanobpmn_engine_core::identity::IdentityState) -> usize {
+    state
+        .sync_records()
+        .into_iter()
+        .map(|record| {
+            serde_json::to_vec(&Event::IdentityChanged {
+                record,
+                revision: u64::MAX,
+            })
+            .map_or(usize::MAX, |v| v.len())
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The #3169 admission decision: `Err` with an actionable message when
+/// applying `command` to `state` would grow its whole-state sync past
+/// `limit` bytes. A command the engine rejects passes here: the apply
+/// rejects it with its own class and message.
+fn check_identity_sync_size(
+    state: &nanobpmn_engine_core::identity::IdentityState,
+    command: &nanobpmn_engine_core::identity::IdentityCommand,
+    limit: usize,
+) -> Result<(), String> {
+    let Ok(projected) = state.project(command, false) else {
+        return Ok(());
+    };
+    let size = identity_sync_event_bytes(&projected);
+    if size > limit {
+        return Err(format!(
+            "Identity state is too large: after this {} its replicated form would be \
+             {size} bytes, over the {limit}-byte limit for one replicated event. \
+             Delete or shorten existing identity entities first.",
+            command.name()
+        ));
+    }
+    Ok(())
+}
+
 /// State of the non-Raft identity delivery pump (#2805).
 #[derive(Debug)]
 struct IdentitySyncPump {
@@ -3969,6 +4049,12 @@ fn identity_sync_reply_outcome(status: u16) -> Result<(), String> {
     }
 }
 
+/// Classifies a startup-seed batch reply (#3166 review): the same rule as
+/// the identity sync, so a transient sliced-install refusal is retried.
+fn seed_batch_reply_outcome(status: u16) -> Result<(), String> {
+    identity_sync_reply_outcome(status)
+}
+
 #[cfg(test)]
 mod identity_sync_reply_tests {
     use super::*;
@@ -3978,6 +4064,14 @@ mod identity_sync_reply_tests {
         assert!(identity_sync_reply_outcome(200).is_ok());
         for status in [400, 409, 500, 503] {
             assert!(identity_sync_reply_outcome(status).is_err(), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_seed_batch_is_acknowledged_only_by_200() {
+        assert!(seed_batch_reply_outcome(200).is_ok());
+        for status in [400, 409, 413, 500, 503] {
+            assert!(seed_batch_reply_outcome(status).is_err(), "{status}");
         }
     }
 
@@ -7050,6 +7144,33 @@ where
 /// term (#2284).
 const DEPLOYMENT_LOG_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How long one deployment-log reconcile pass may run before it is logged
+/// as stalled (#3284). The pass is not cancelled (a large set legitimately
+/// takes long, and a cancelled pass would only restart); it runs on its own
+/// loop, so a stall delays no resource-deletion finalize.
+const DEPLOYMENT_LOG_RECONCILE_STALL_WARN: Duration = Duration::from_secs(30);
+
+/// Awaits `fut`, logging a warning once if it is still running after
+/// `bound` (#3284), and returns its output. Returns whether it stalled
+/// alongside, so callers and tests can observe the bound.
+async fn warn_if_stalled<T>(
+    bound: Duration,
+    what: &str,
+    fut: impl std::future::Future<Output = T>,
+) -> (T, bool) {
+    let mut fut = std::pin::pin!(fut);
+    match tokio::time::timeout(bound, &mut fut).await {
+        Ok(out) => (out, false),
+        Err(_) => {
+            tracing::warn!(
+                bound_secs = bound.as_secs_f64(),
+                "{what} still running after its bound; still waiting"
+            );
+            (fut.await, true)
+        }
+    }
+}
+
 /// Bound on partition 0's read barrier before a reconcile pass (#2284): a
 /// barrier that cannot complete (leadership lost mid-pass, a stalled quorum)
 /// leaves the pass for the next tick instead of parking the reconciler.
@@ -7823,7 +7944,7 @@ mod history_budget_tests {
     const GIB: u64 = 1024 * 1024 * 1024;
 
     #[test]
-    fn merlin_budget_fits_in_free_space() {
+    fn engine_host_budget_fits_in_free_space() {
         // #1781 observed: 25 GB root, 10 GB free, 1.5 GB read model. The old
         // formula gave ~15 GB (> free). Now: 1.5 + (10 - 2.5) = 9 GB.
         let cap = 25 * GB;
@@ -22178,11 +22299,14 @@ impl ServerImpl {
         holders: &std::collections::BTreeSet<Option<u32>>,
         operation_reference: Option<i64>,
     ) -> Result<(), (u16, String)> {
-        if holders.is_empty() {
-            return self
-                .delete_decision_instance_core(key, operation_reference)
-                .await;
-        }
+        // No recorded holder: the key was still enumerated, so delete it
+        // here and treat 404 (already deleted) as success like any holder.
+        let local_only: std::collections::BTreeSet<Option<u32>> = [None].into_iter().collect();
+        let holders = if holders.is_empty() {
+            &local_only
+        } else {
+            holders
+        };
         for holder in holders {
             let res = match holder {
                 None => {
@@ -22204,7 +22328,10 @@ impl ServerImpl {
 
     /// The per-item step of every `DELETE_PROCESS_INSTANCE` batch (#1948,
     /// #1954): delete one ended instance's history through
-    /// [`Self::delete_process_instance_history_core`].
+    /// [`Self::delete_process_instance_history_core`]. The instance was
+    /// enumerated, so a 404 means its history is already gone (a sibling item
+    /// or a concurrent deletion removed it, #3127): that is success for the
+    /// batch item, as in Zeebe's batch delete.
     async fn delete_history_batch_item(
         &self,
         instance: u64,
@@ -22214,9 +22341,8 @@ impl ServerImpl {
             .delete_process_instance_history_core(instance, operation_reference)
             .await
         {
-            TransitionInstanceOutcome::Ok => Ok(()),
+            TransitionInstanceOutcome::Ok | TransitionInstanceOutcome::NotFound(_) => Ok(()),
             TransitionInstanceOutcome::Conflict(d)
-            | TransitionInstanceOutcome::NotFound(d)
             | TransitionInstanceOutcome::Unavailable(d)
             | TransitionInstanceOutcome::Internal(d) => Err(d),
         }
@@ -22492,15 +22618,23 @@ impl ServerImpl {
                     .await;
             }
             // #3209 / spec/deployments.yaml: a public repeat of a deletion
-            // already draining succeeds without effect (no history batch).
-            // A repeat asking for history deletion still conflicts, via the
-            // begin below; internal copies never take this path.
-            if !delete_history
-                && let Some(kind) = owner
-                    .draining_deletion_kind_on_deploy_partition(resource_key)
-                    .await?
+            // still draining anywhere in the cluster succeeds without effect
+            // (no history batch); a repeat asking for history deletion
+            // conflicts (409, as Zeebe). #3284: decided here for every drain,
+            // including one only another partition still holds (partition 0
+            // already tombstoned), where the begin below would instead open
+            // no attempt and the deciding command 404. Internal copies never
+            // take this path.
+            if let Some(kind) = owner
+                .draining_deletion_kind_on_deploy_partition(resource_key)
+                .await?
             {
-                return Ok(kind);
+                if !delete_history {
+                    return Ok(kind);
+                }
+                let error =
+                    nanobpmn_engine_core::EngineError::ResourceDeletionDraining { resource_key };
+                return Err((error.problem_kind().status(), error.to_string()));
             }
             // Open the attempt on the deployment partition first (#2447): it
             // mints the attempt number every fence carries and fences
@@ -22756,6 +22890,12 @@ impl ServerImpl {
                 .identity_stamp_decision(identity_command_removes(&command))
                 .await
                 .map_err(|(status, message)| (status, message, None))?;
+            // #3169: refuse growth whose whole-state sync could never reach
+            // another partition. Removals stay admitted, so an operator can
+            // always shrink an oversized state back under the bound.
+            if owner.engine.partition_count() > 1 && !identity_command_removes(&command) {
+                owner.identity_sync_admission(&command).await?;
+            }
             let applied = nano_server_storage::caller_scope::scope(
                 caller,
                 owner.apply_on_deploy_partition_kinded(
@@ -22885,6 +23025,54 @@ impl ServerImpl {
                 ))
             }
         }
+    }
+
+    /// The #3169 admission bound on accumulated identity state: projects
+    /// `command` onto partition 0's identity state and refuses it when the
+    /// resulting whole-state sync ([`check_identity_sync_size`]) would not
+    /// fit one replicated frame. An engine rejection is left to the apply
+    /// (which reports it with its own class); an unreachable or wedged
+    /// partition 0, or a failed Raft read barrier, fails closed with a
+    /// retryable 503. Call under
+    /// `deploy_pipeline`, so no other identity change lands in between.
+    async fn identity_sync_admission(
+        &self,
+        command: &nanobpmn_engine_core::identity::IdentityCommand,
+    ) -> Result<(), Refusal> {
+        let unavailable = || {
+            (
+                503,
+                "partition 0 did not answer the identity size check; retry".to_string(),
+                None,
+            )
+        };
+        // A newly elected partition-0 leader may not yet have applied its
+        // predecessor's committed identity changes: sizing that stale state
+        // would admit growth past the bound. Prove every prior entry applied
+        // first (bounded), and fail closed when it cannot be proven.
+        if self.deploys_through_raft() && !self.partition0_read_barrier().await {
+            return Err(unavailable());
+        }
+        let handle = self.engine_handle_for(0).ok_or_else(unavailable)?;
+        let command = command.clone();
+        let limit = identity_sync_limit_bytes(crate::raft::replicated_command_limit_bytes());
+        let checked = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(move |journal| {
+                check_identity_sync_size(&journal.engine().state().identity, &command, limit)
+            }),
+        )
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(unavailable)?;
+        checked.map_err(|message| {
+            (
+                400,
+                message,
+                Some(nanobpmn_engine_core::ProblemKind::InvalidArgument),
+            )
+        })
     }
 
     /// Comma-separated ids of the peers whose cached link does not advertise
@@ -25053,6 +25241,69 @@ impl ServerImpl {
     /// `operation_reference` is the deploying request's `operationReference`
     /// (#1556 step 4, #1600), stamped on the durable copies of the deployment
     /// records this node journals.
+    /// This node's cluster WebSocket message cap (#2302): the largest
+    /// frame its `/cluster` acceptor takes, and so the largest install frame
+    /// it sends a peer (every node runs the same configuration).
+    pub(crate) fn cluster_ws_cap(&self) -> usize {
+        #[cfg(test)]
+        {
+            let cap = self
+                .cluster_ws_cap_for_test
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if cap != 0 {
+                return cap;
+            }
+        }
+        nano_server_raft::raft_net::max_cluster_ws_message_bytes()
+    }
+
+    /// Accepts one slice of a sliced peer install (#3166): nothing is
+    /// installed until the transfer's last slice, whose reassembled event
+    /// vector installs exactly like an `InstallDeployment` frame. A refused
+    /// slice drops its transfer (the sender retries afresh).
+    pub(crate) async fn install_replicated_deployment_slice(
+        &self,
+        transfer: u64,
+        seq: u64,
+        bytes: &str,
+        last: bool,
+        operation_reference: Option<i64>,
+    ) -> Result<(), (u16, String)> {
+        #[cfg(test)]
+        {
+            let ms = self
+                .install_slice_delay_ms_for_test
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if ms != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            }
+        }
+        let done = self
+            .install_transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .accept(transfer, seq, bytes, last, std::time::Instant::now())
+            .map_err(|e| match e {
+                nano_falcon_protocol::install_transfer::SliceError::TooLarge { .. } => {
+                    (413, e.to_string())
+                }
+                nano_falcon_protocol::install_transfer::SliceError::OutOfOrder { .. } => {
+                    (409, e.to_string())
+                }
+            })?;
+        let Some(json) = done else {
+            return Ok(());
+        };
+        let events: Vec<Event> = serde_json::from_str(&json).map_err(|e| {
+            (
+                400,
+                format!("install transfer {transfer}: reassembled events do not decode: {e}"),
+            )
+        })?;
+        self.install_replicated_deployment(events, operation_reference)
+            .await
+    }
+
     pub async fn install_replicated_deployment(
         &self,
         events: Vec<Event>,
@@ -25316,11 +25567,22 @@ impl ServerImpl {
             }
             match self.peers.link(node).await {
                 Ok(link) => {
-                    if let Err(e) = link
-                        .install_deployment(deployed.clone(), operation_reference)
+                    match link
+                        .install_deployment_sized(
+                            deployed.clone(),
+                            operation_reference,
+                            self.cluster_ws_cap(),
+                            None,
+                        )
                         .await
                     {
-                        tracing::warn!("deploy broadcast to node {node} failed: {e}");
+                        Ok(reply) if !(200..300).contains(&reply.status) => tracing::warn!(
+                            "deploy broadcast to node {node} refused ({}): {:?}",
+                            reply.status,
+                            reply.body
+                        ),
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("deploy broadcast to node {node} failed: {e}"),
                     }
                 }
                 Err(e) => tracing::warn!("deploy broadcast: node {node} unreachable: {e}"),
@@ -25492,25 +25754,38 @@ impl ServerImpl {
                      peer lacks identity-revision-v1; upgrade every peer to sync identity state"
                 ));
             }
-            let reply = match link.install_deployment(events, None).await {
-                Ok(reply) => reply,
-                Err(e) => {
-                    if identity_sync_retires_link(&e) {
-                        self.peers.drop_link_if_same(node, &link).await;
-                    }
-                    return Err(e.to_string());
-                }
-            };
-            identity_sync_reply_outcome(reply.status)
+            Ok(link)
         };
-        let outcome = tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, attempt).await;
-        match outcome {
-            Ok(outcome) => outcome,
+        let link = match tokio::time::timeout(IDENTITY_SYNC_ATTEMPT_LIMIT, attempt).await {
+            Ok(Ok(link)) => link,
+            Ok(Err(e)) => return Err(e),
             Err(_) => {
                 if let Some(link) = used.as_ref() {
                     self.peers.drop_link_if_same(node, link).await;
                 }
-                Err(format!("timed out after {IDENTITY_SYNC_ATTEMPT_LIMIT:?}"))
+                return Err(format!("timed out after {IDENTITY_SYNC_ATTEMPT_LIMIT:?}"));
+            }
+        };
+        // #3166: the whole state is ONE `IdentityChanged` record, so it is
+        // sliced when it outgrows the cluster frame cap. The deadline is
+        // progress-aware (review): EACH frame's reply is bounded by
+        // `IDENTITY_SYNC_ATTEMPT_LIMIT`, not the whole transfer, so a large
+        // healthy transfer completes while a stalled peer still fails fast.
+        match link
+            .install_deployment_sized(
+                events,
+                None,
+                self.cluster_ws_cap(),
+                Some(IDENTITY_SYNC_ATTEMPT_LIMIT),
+            )
+            .await
+        {
+            Ok(reply) => identity_sync_reply_outcome(reply.status),
+            Err(e) => {
+                if identity_sync_retires_link(&e) {
+                    self.peers.drop_link_if_same(node, &link).await;
+                }
+                Err(e.to_string())
             }
         }
     }
@@ -25582,10 +25857,28 @@ impl ServerImpl {
                     // caller's deploy: there is no originating request whose
                     // `operationReference` could stamp them (#1600) — `None`.
                     match server.peers.link(node).await {
+                        // #3166: a batch holding one record larger than the
+                        // frame cap (the identity whole-state sync) is sliced.
                         Ok(link) => match link
-                            .install_deployment(batches[batch_idx].clone(), None)
+                            .install_deployment_sized(
+                                batches[batch_idx].clone(),
+                                None,
+                                server.cluster_ws_cap(),
+                                None,
+                            )
                             .await
                         {
+                            // Only a 200 acknowledges a batch: a 413 (a peer
+                            // that cannot reassemble), a 409 (its reassembly
+                            // evicted or lost this transfer) or any other
+                            // refusal is retried, never counted as delivered.
+                            Ok(reply) if seed_batch_reply_outcome(reply.status).is_err() => {
+                                tracing::warn!(
+                                    "seed broadcast to node {node} refused ({}): {:?}; retrying",
+                                    reply.status,
+                                    reply.body
+                                )
+                            }
                             Ok(_) => {
                                 batch_idx += 1;
                                 if batch_idx == batches.len() {
@@ -28971,6 +29264,10 @@ impl ServerImpl {
         // Resident keys only matter to a remote index: skip collecting them
         // (a full B-tree per sweep, on each engine actor) in sqlite/tee mode.
         let want_resident = !remote_indexes.is_empty();
+        // #3106: likewise capture the SQLite Active candidates BEFORE the live
+        // set, so a row a concurrent snapshot-adoption reconcile inserts after
+        // this point (a new running instance) is never retired as an orphan.
+        let sqlite_candidates = self.store.active_instance_candidates();
         let num = self.engine.topology().num_partitions;
         let mut live: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
         // Every instance the engine still holds in any state (live plus
@@ -29016,7 +29313,9 @@ impl ServerImpl {
                  (terminal never exported, e.g. dropped by an adopted snapshot)"
             );
         }
-        let reconciled = self.store.reconcile_orphaned_active(&live);
+        let reconciled = self
+            .store
+            .reconcile_orphaned_active(&sqlite_candidates, &live);
         if reconciled > 0 {
             let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
             inflight_saturating_add_signed(
@@ -29844,7 +30143,10 @@ impl ServerImpl {
                 .await
                 .map_err(|e| format!("node {node} unreachable for the identity repair: {e}"))?;
             for batch in &batches {
-                match link.install_deployment(batch.clone(), None).await {
+                match link
+                    .install_deployment_sized(batch.clone(), None, self.cluster_ws_cap(), None)
+                    .await
+                {
                     Ok(reply) if reply.status == 200 => {}
                     Ok(reply) => {
                         return Err(format!(
@@ -30042,23 +30344,58 @@ impl ServerImpl {
         self.spawn_background_reconcilers(DEPLOYMENT_LOG_RECONCILE_INTERVAL, reconcile_logs);
     }
 
-    /// Spawns the reconcile tick loop and, independently, the committed
-    /// fence-release retry loop (#2486 review), so a reconcile pass waiting
-    /// on the deploy pipeline can never hold back a retry after a target
-    /// recovers. The single production registration; tests drive it directly.
+    /// Spawns the deployment-log reconcile loop, the resource-deletion
+    /// reconcile loop and the committed fence-release retry loop, each
+    /// independent (#2486 review, #3284): a reconcile pass waiting on the
+    /// deploy pipeline, a lost quorum or a stalled journal can never hold
+    /// back a release retry, an attempt abort or a drained deletion's
+    /// finalize. The single production registration; tests drive it directly.
     fn spawn_background_reconcilers(
         &self,
         interval: std::time::Duration,
         reconcile_logs: bool,
-    ) -> [tokio::task::JoinHandle<()>; 2] {
+    ) -> [tokio::task::JoinHandle<()>; 3] {
+        let logs = reconcile_logs.then_some(|server: ServerImpl| async move {
+            warn_if_stalled(
+                DEPLOYMENT_LOG_RECONCILE_STALL_WARN,
+                "deployment-log reconcile pass",
+                server.reconcile_deployment_logs(),
+            )
+            .await;
+        });
+        self.spawn_background_reconcilers_with(interval, logs)
+    }
+
+    /// [`Self::spawn_background_reconcilers`] with the deployment-log pass
+    /// injected (#3284), so a test can park it and prove the deletion loops
+    /// never wait behind it.
+    fn spawn_background_reconcilers_with<F, Fut>(
+        &self,
+        interval: std::time::Duration,
+        deploy_logs: Option<F>,
+    ) -> [tokio::task::JoinHandle<()>; 3]
+    where
+        F: Fn(ServerImpl) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + Send,
+    {
         let server = self.clone();
-        let tick = tokio::spawn(async move {
+        let logs = tokio::spawn(async move {
+            let Some(pass) = deploy_logs else {
+                return;
+            };
             loop {
                 tokio::time::sleep(interval).await;
-                server.reconciler_tick(reconcile_logs).await;
+                pass(server.clone()).await;
             }
         });
-        [tick, self.spawn_release_retry_loop(interval)]
+        let server = self.clone();
+        let deletions = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                server.resource_deletion_reconcile_tick().await;
+            }
+        });
+        [logs, deletions, self.spawn_release_retry_loop(interval)]
     }
 
     /// The independent committed-fence-release retry loop (#2486): drains the
@@ -30077,17 +30414,14 @@ impl ServerImpl {
         })
     }
 
-    /// One pass of the background reconciler: the deployment-log reconcile
-    /// (which may await the deploy pipeline) and deletion-attempt recovery.
-    /// Committed fence releases are NOT delivered here (#2486): they run on
-    /// an independent loop gated on partition 0's durability barrier alone,
-    /// so neither a saturated pipeline nor a reconcile blocked on it can keep
-    /// creation fenced after quorum returns. That drain also clears the
-    /// leader-local owed-age gauge and clocks on a non-leader.
-    async fn reconciler_tick(&self, reconcile_logs: bool) {
-        if reconcile_logs {
-            self.reconcile_deployment_logs().await;
-        }
+    /// One pass of the resource-deletion reconciler: deletion-attempt
+    /// recovery and drained-deletion finalization. Committed fence releases
+    /// are NOT delivered here (#2486): they run on an independent loop gated
+    /// on partition 0's durability barrier alone. Neither step awaits the
+    /// deployment-log reconcile (#3284): it runs on its own loop, so a
+    /// stalled reconcile cannot delay a finalize. Each step is bounded
+    /// itself (`try_lock` on the pipeline, bounded probes and proposals).
+    async fn resource_deletion_reconcile_tick(&self) {
         // #2447: abort deletion attempts an owner left open.
         self.reconcile_resource_deletion_attempts().await;
         // #3209: finalize drained deletions (also the bootstrap/restore
@@ -33756,10 +34090,10 @@ impl ServerImpl {
         // Same contract validation as the other process-instance batches
         // (spec/process-instances.yaml): both deprecated `batchOperationId`
         // and `batchOperationKey` together is a 400, before any batch exists.
-        if body.filter.batch_operation_id.is_some() && body.filter.batch_operation_key.is_some() {
-            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(rejection(ProblemKind::InvalidArgument,
-                "Provide only one of batchOperationId and batchOperationKey; batchOperationId is deprecated.".to_string(),
-            )));
+        if let Some(detail) = conflicting_batch_operation_filter(&body.filter) {
+            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
+                rejection(ProblemKind::InvalidArgument, detail),
+            ));
         }
         // Deletion's candidate set spans the live store AND the terminal
         // archive (#1948): retention prunes ended instances into the archive,
@@ -34106,19 +34440,40 @@ impl ServerImpl {
     /// The `(error message, process instance)` pairs of every active incident
     /// of an active process instance: the rows both incident statistics
     /// endpoints (#3206) aggregate.
-    fn active_incident_errors(&self) -> Vec<(String, readstore::ProcessInstanceRow)> {
-        let mut out = Vec::new();
-        for inc in self.store.incidents() {
-            if inc.state != IncidentState::Active {
-                continue;
-            }
-            if let Some(inst) = self.store.process_instance(inc.instance_key)
-                && inst.state == ProcessInstanceState::Active
-            {
-                out.push((inc.reason, inst));
-            }
+    fn active_incident_errors(&self) -> Vec<(String, std::rc::Rc<readstore::ProcessInstanceRow>)> {
+        // One batched read for the owning instances (#3286), never a
+        // per-incident point lookup: collect the distinct instance keys of
+        // the active incidents and fetch them in a single keyed pushdown.
+        let incidents: Vec<(String, u64)> = self
+            .store
+            .incidents()
+            .into_iter()
+            .filter(|inc| inc.state == IncidentState::Active)
+            .map(|inc| (inc.reason, inc.instance_key))
+            .collect();
+        if incidents.is_empty() {
+            return Vec::new();
         }
-        out
+        let keys: Vec<u64> = incidents
+            .iter()
+            .map(|(_, k)| *k)
+            .collect::<std::collections::BTreeSet<u64>>()
+            .into_iter()
+            .collect();
+        // Chunk at the canonical pushdown limit: a larger key list would drop
+        // the `IN` predicate and scan every instance row on every shard.
+        let mut instances = Vec::new();
+        for chunk in pushdown_key_chunks(&keys) {
+            instances.extend(self.store.process_instances_matching(
+                &nanobpmn_read_model::RowPushdown {
+                    keys: Some(chunk.to_vec()),
+                    instance_keys: None,
+                    definition_keys: None,
+                    states: None,
+                },
+            ));
+        }
+        join_active_incident_errors(incidents, instances)
     }
 
     /// `POST /v2/incidents/statistics/process-instances-by-error` (#3206): the
@@ -34564,10 +34919,10 @@ impl ServerImpl {
         // 400 when BOTH are supplied. Enforce that here, before any batch is
         // minted — the matcher's fail-closed absent-value matching of the two
         // unprojected fields is not a substitute for the contract validation.
-        if body.filter.batch_operation_id.is_some() && body.filter.batch_operation_key.is_some() {
-            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(rejection(ProblemKind::InvalidArgument,
-                "Provide only one of batchOperationId and batchOperationKey; batchOperationId is deprecated.".to_string(),
-            )));
+        if let Some(detail) = conflicting_batch_operation_filter(&body.filter) {
+            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
+                rejection(ProblemKind::InvalidArgument, detail),
+            ));
         }
         let target = match crate::falcon::parse_migration_target_key(
             &body.migration_plan.target_process_definition_key.0,
@@ -34650,10 +35005,8 @@ impl ServerImpl {
         // `batchOperationId` in favour of `batchOperationKey` and requires a
         // 400 when BOTH are supplied — the same contract the migration
         // endpoint enforces.
-        if body.filter.batch_operation_id.is_some() && body.filter.batch_operation_key.is_some() {
-            return bad_request(
-                "Provide only one of batchOperationId and batchOperationKey; batchOperationId is deprecated.".to_string(),
-            );
+        if let Some(detail) = conflicting_batch_operation_filter(&body.filter) {
+            return bad_request(detail);
         }
         // Zeebe `ERROR_MESSAGE_EMPTY_ATTRIBUTE.formatted("moveInstructions")`.
         if body.move_instructions.is_empty() {
@@ -39724,7 +40077,7 @@ fn gateway_usage() -> String {
          Advanced Research Prototype.\n\n\
          USAGE:\n  \
          {name} [OPTIONS]\n  \
-         {name} cluster-tls <init|issue> ...  Private cluster CA tooling (P-384)\n\n\
+         {name} cluster-tls <init|issue|issue-client> ...  Private cluster CA tooling\n\n\
          Starts the gateway server. Configuration is via environment variables.\n\n\
          OPTIONS:\n  \
          -h, --help       Print this help\n  \
@@ -41295,6 +41648,11 @@ async fn main() {
     // auth/CORS response is recorded; labelled by route template.
     app = app.layer(axum::middleware::from_fn(route_metrics::layer));
 
+    // Advertise the HTTP/1.1 keep-alive window (#3170) so pooled clients
+    // (undici: 4 s default) reuse idle sockets instead of closing and
+    // re-dialling them, which exhausted the host's ephemeral ports.
+    app = app.layer(axum::middleware::from_fn(keep_alive::layer));
+
     // Background "tick": drives the host clock into the engine so timers fire and
     // activation locks expire without an inbound request. Timer firing is durable
     // (journaled); lock expiry is volatile (not journaled). Wakes any long-polling
@@ -42266,13 +42624,17 @@ async fn main() {
         // Marker so served documents advertise https to remote clients.
         // Added after the companion cloned `app`: it stays plaintext-only.
         let app = app.layer(axum::Extension(nano_server_net::NativeTlsListener));
+        // Outermost: exposes the connection's verified client certificate
+        // (#2630) to the gate's `client-cert` provider, and its peer address
+        // as the `ConnectInfo<PeerAddr>` every handler reads.
+        let app = nano_server_net::with_tls_peer(app);
         #[allow(
             clippy::expect_used,
             reason = "startup-only: the main gateway server runs for the process lifetime; a serve error is an unrecoverable top-level failure"
         )]
         axum::serve(
             tls_listener,
-            app.into_make_service_with_connect_info::<PeerAddr>(),
+            app.into_make_service_with_connect_info::<nano_server_net::TlsPeer>(),
         )
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
@@ -44288,7 +44650,25 @@ fn statistics_instance_filter(
             serde_json::Value::String(process_definition_key.to_string()),
         );
     }
-    serde_json::from_value(json).map_err(|e| format!("Invalid statistics filter: {e}"))
+    let filter: models::ProcessInstanceFilter =
+        serde_json::from_value(json).map_err(|e| format!("Invalid statistics filter: {e}"))?;
+    // The shared filter contract (spec/process-instances.yaml,
+    // `BaseProcessInstanceFilterFields`) rejects both batch-operation ids
+    // with a 400 (#3286).
+    match conflicting_batch_operation_filter(&filter) {
+        Some(detail) => Err(detail),
+        None => Ok(filter),
+    }
+}
+
+/// The 400 detail when a process-instance filter carries both the deprecated
+/// `batchOperationId` and `batchOperationKey` (spec/process-instances.yaml:
+/// "the request will be rejected with a 400 error"). The one check every
+/// filter-taking endpoint shares (#3286).
+fn conflicting_batch_operation_filter(filter: &models::ProcessInstanceFilter) -> Option<String> {
+    (filter.batch_operation_id.is_some() && filter.batch_operation_key.is_some()).then(|| {
+        "Provide only one of batchOperationId and batchOperationKey; batchOperationId is deprecated.".to_string()
+    })
 }
 
 /// One offset page of an already-sorted statistics list (#3206): the shared
@@ -44337,9 +44717,108 @@ fn group_incident_errors_by_hash(errors: Vec<(String, u64)>) -> Vec<(i32, String
         .collect()
 }
 
+/// Split `keys` into slices no longer than the read model's keyed-pushdown
+/// limit, so every batched read keeps its exact `IN` predicate (#3286).
+fn pushdown_key_chunks(keys: &[u64]) -> std::slice::Chunks<'_, u64> {
+    keys.chunks(nanobpmn_read_model::PUSHDOWN_MAX_IN)
+}
+
+/// Join active incidents `(errorMessage, processInstanceKey)` to their owning
+/// process instances (#3286), keeping only incidents whose instance is
+/// `Active`. The caller fetches the instances in batches of at most
+/// `PUSHDOWN_MAX_IN` keys; this is the in-memory join, so no per-incident
+/// query is issued.
+fn join_active_incident_errors(
+    incidents: Vec<(String, u64)>,
+    instances: Vec<readstore::ProcessInstanceRow>,
+) -> Vec<(String, std::rc::Rc<readstore::ProcessInstanceRow>)> {
+    let by_key: std::collections::HashMap<u64, std::rc::Rc<readstore::ProcessInstanceRow>> =
+        instances
+            .into_iter()
+            .filter(|inst| inst.state == ProcessInstanceState::Active)
+            .map(|inst| (inst.key, std::rc::Rc::new(inst)))
+            .collect();
+    incidents
+        .into_iter()
+        .filter_map(|(message, key)| {
+            by_key
+                .get(&key)
+                .map(|inst| (message, std::rc::Rc::clone(inst)))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod incident_error_hash_grouping_tests {
     use super::*;
+
+    #[test]
+    fn pushdown_key_chunks_respect_the_in_limit_at_the_boundary() {
+        let max = nanobpmn_read_model::PUSHDOWN_MAX_IN;
+        for n in [0, 1, max, max + 1, 2 * max + 1] {
+            let keys: Vec<u64> = (0..n as u64).collect();
+            let chunks: Vec<&[u64]> = pushdown_key_chunks(&keys).collect();
+            assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= max));
+            assert_eq!(chunks.concat(), keys);
+            assert_eq!(chunks.len(), n.div_ceil(max));
+        }
+    }
+
+    fn instance(key: u64, state: ProcessInstanceState) -> readstore::ProcessInstanceRow {
+        readstore::ProcessInstanceRow {
+            key,
+            process_id: "p".to_string(),
+            process_definition_id: "p".to_string(),
+            process_definition_key: "1".to_string(),
+            version: 1,
+            state,
+            start_date_ms: 0,
+            has_incident: true,
+            tags: Vec::new(),
+            business_id: None,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+            suspended_date_ms: None,
+        }
+    }
+
+    /// #3286: incidents join to one batched instance read in memory; only
+    /// incidents of `Active` instances survive, each keeping its message.
+    #[test]
+    fn active_incident_join_keeps_only_active_owners() {
+        let joined = join_active_incident_errors(
+            vec![
+                ("a".to_string(), 1),
+                ("b".to_string(), 1),
+                ("c".to_string(), 2),
+                ("d".to_string(), 3),
+            ],
+            vec![
+                instance(1, ProcessInstanceState::Active),
+                instance(2, ProcessInstanceState::Completed),
+            ],
+        );
+        let got: Vec<(String, u64)> = joined.into_iter().map(|(m, i)| (m, i.key)).collect();
+        assert_eq!(got, vec![("a".to_string(), 1), ("b".to_string(), 1)]);
+    }
+
+    /// #3286: the definition-statistics filter rejects both batch-operation
+    /// ids (400 per spec/process-instances.yaml) and accepts either alone.
+    #[test]
+    fn statistics_filter_rejects_conflicting_batch_operation_ids() {
+        let parse = |v: serde_json::Value| -> models::ProcessDefinitionStatisticsFilter {
+            serde_json::from_value(v).expect("filter")
+        };
+        let both = parse(serde_json::json!({"batchOperationId": "1", "batchOperationKey": "2"}));
+        let err = statistics_instance_filter(Some(&both), "7").expect_err("conflict is a 400");
+        assert!(err.contains("Provide only one of batchOperationId and batchOperationKey"));
+        for one in [
+            serde_json::json!({"batchOperationId": "1"}),
+            serde_json::json!({"batchOperationKey": "2"}),
+        ] {
+            assert!(statistics_instance_filter(Some(&parse(one)), "7").is_ok());
+        }
+    }
 
     #[test]
     fn colliding_messages_group_into_one_row() {
@@ -44388,10 +44867,8 @@ fn batch_state_filter_rejection(
     filter: &models::ProcessInstanceFilter,
     required: models::ProcessInstanceStateEnum,
 ) -> Option<String> {
-    if filter.batch_operation_id.is_some() && filter.batch_operation_key.is_some() {
-        return Some(
-            "Provide only one of batchOperationId and batchOperationKey; batchOperationId is deprecated.".to_string(),
-        );
+    if let Some(detail) = conflicting_batch_operation_filter(filter) {
+        return Some(detail);
     }
     let requested: Vec<models::ProcessInstanceStateEnum> = match filter.state.as_ref()? {
         models::ProcessInstanceStateFilterProperty::ProcessInstanceStateEnum(s) => vec![*s],

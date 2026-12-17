@@ -1153,11 +1153,31 @@ impl ReadModel {
     /// never reconciled. Returns the total rows reconciled — the amount by which
     /// the in-flight gauge was over-counting. See
     /// [`ReadStore::reconcile_orphaned_active`].
-    pub fn reconcile_orphaned_active(&self, live: &std::collections::BTreeSet<Key>) -> usize {
+    pub fn reconcile_orphaned_active(
+        &self,
+        candidates: &OrphanCandidates,
+        live: &std::collections::BTreeSet<Key>,
+    ) -> usize {
+        // Each shard reconciles only the candidates it captured itself, so a
+        // shard never runs UPDATEs for keys another shard owns (2·O, not 2·S·O).
         self.shards
             .iter()
-            .map(|s| s.reconcile_orphaned_active(live))
+            .zip(candidates.per_shard.iter())
+            .map(|(s, keys)| s.reconcile_orphaned_active(keys, live))
             .sum()
+    }
+
+    /// Every shard's `Active` row keys, grouped by owning shard — the retire
+    /// candidates for [`Self::reconcile_orphaned_active`]; capture BEFORE the
+    /// live set (#3106).
+    pub fn active_instance_candidates(&self) -> OrphanCandidates {
+        OrphanCandidates {
+            per_shard: self
+                .shards
+                .iter()
+                .map(|s| s.active_instance_candidates())
+                .collect(),
+        }
     }
 
     /// Sum of every shard's `exported_position`. Monotonic across all shards, so
@@ -1180,6 +1200,26 @@ impl ReadModel {
             }
         }
         v
+    }
+}
+
+/// Orphan-retire candidates captured by [`ReadModel::active_instance_candidates`],
+/// kept grouped by the shard that owns them (index-aligned with the shards) so
+/// reconciliation dispatches each key only to its own shard.
+#[derive(Debug, Clone, Default)]
+pub struct OrphanCandidates {
+    per_shard: Vec<Vec<Key>>,
+}
+
+impl OrphanCandidates {
+    /// Total captured candidates across all shards.
+    pub fn len(&self) -> usize {
+        self.per_shard.iter().map(Vec::len).sum()
+    }
+
+    /// Whether no candidate was captured.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -1285,6 +1325,34 @@ mod tests {
         assert!(model.take_boot_redelivery(0).is_empty());
         assert_eq!(model.take_boot_redelivery(1), vec![ev(1), ev(2)]);
         assert!(model.take_boot_redelivery(1).is_empty());
+    }
+
+    /// #3364 review: orphan candidates stay grouped by owning shard, so each
+    /// shard reconciles only its own keys (2·O UPDATEs, not 2·S·O).
+    #[test]
+    fn orphan_candidates_are_dispatched_only_to_their_owning_shard() {
+        let created = |k| Event::ProcessInstanceCreated {
+            instance_key: k,
+            process_id: "p".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let (s0, s1) = (shard(), shard());
+        s0.export(&[&created(10), &created(11)]).unwrap();
+        s1.export(&[&created(20)]).unwrap();
+        let model = ReadModel::from_shards(vec![(0, s0), (1, s1)]);
+        let candidates = model.active_instance_candidates();
+        assert_eq!(candidates.per_shard, vec![vec![10, 11], vec![20]]);
+        assert_eq!(candidates.len(), 3);
+        let live = std::collections::BTreeSet::from([11]);
+        assert_eq!(model.reconcile_orphaned_active(&candidates, &live), 2);
+        assert_eq!(model.active_instance_count(), 1);
     }
 
     #[test]

@@ -19,8 +19,9 @@
 //!
 //! The rustls `ServerConfig` comes from the same builder as the cluster
 //! listener ([`crate::cluster_tls`]), so both listeners negotiate exactly the
-//! same key-exchange groups. Mapping a verified client certificate to a
-//! principal is a separate, later step; this module only verifies it.
+//! same key-exchange groups. This module only verifies client certificates;
+//! the `client-cert` provider ([`crate::security::client_cert`]) maps the
+//! verified leaf to a principal.
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};

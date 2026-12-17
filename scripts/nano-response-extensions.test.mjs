@@ -23,7 +23,6 @@ test('the allowance is exactly the deliberate nano response extensions', () => {
   // Adding a response extension is a deliberate act: update this list, the
   // docs, and (for a new field) say why it is not a Camunda parity break.
   assert.deepEqual(loadResponseExtensions(), {
-    ActivatedJobResult: ['leaseToken'],
     AgentInstanceHistoryItemResult: ['jobLease'],
     CreateProcessInstanceResult: ['processCompleted'],
     JobSearchResult: ['fetchedVariables'],

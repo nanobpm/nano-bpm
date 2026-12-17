@@ -231,7 +231,7 @@ Cross-origin browser access stays off unless you set `NANOBPM_CORS_ORIGINS`.
 **Console.** The console API (`/console/api/**`) and the app-view proxy
 (`/console/app-view/**`) serve the local operator only; remote callers get
 `403`. `NANOBPM_CONSOLE_REMOTE=on` opens them to remote peers. A same-host
-reverse proxy (`tailscale serve`, nginx) must be listed in
+reverse proxy (nginx, Caddy) must be listed in
 `NANOBPM_TRUSTED_PROXIES` and must send the bearer token. The full
 reverse-proxy setup is in
 [`docs/getting-started.md`](docs/getting-started.md#2-start-nano).
@@ -722,7 +722,7 @@ recorded traffic against "harvest now, decrypt later".
   the public listener is plaintext and worker traffic is **not** encrypted (nor
   post-quantum protected) unless you turn native TLS on, or terminate TLS in a
   reverse proxy that does the hybrid (nginx on OpenSSL 3.5+, Caddy,
-  `tailscale serve`). Native TLS uses the same builder as the cluster listener,
+  a same-host reverse proxy). Native TLS uses the same builder as the cluster listener,
   so `NANOBPMN_TLS_PQ` applies to worker traffic too:
 
   | Variable / `[server.tls]` key | Description |

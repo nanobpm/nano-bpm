@@ -7560,6 +7560,9 @@ pub fn spawn_compaction_governor(registry: Arc<RaftRegistry>) {
 mod tests {
     use std::collections::BTreeSet;
 
+    /// #3133: identity replication across failover and snapshot recovery.
+    mod identity_replication;
+
     use nanobpmn_engine_core::ProcessBuilder;
 
     use super::*;

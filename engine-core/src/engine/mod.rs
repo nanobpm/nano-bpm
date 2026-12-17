@@ -34,6 +34,7 @@ pub(crate) mod completion_step;
 mod debug;
 pub(crate) mod definition_suspension;
 mod deploy;
+pub(crate) mod drain_watch;
 pub(crate) mod equal_write;
 mod event_gateway_trigger;
 mod event_subprocess;
@@ -335,7 +336,9 @@ pub struct Engine {
     /// byte-bounded signal chunk drains (r4908279999), so each recipient's
     /// conditional re-evaluation visits only its own instance's subscriptions
     /// plus any minted after the index (keys are monotonic), never all of them.
-    /// Per-command scratch: cleared by every `plan_command_at`.
+    /// Lives for one broadcast's continuation chain: kept across its
+    /// `ContinueFanout` commands, dropped by any other command's plan and by
+    /// every rejected command (`discard_rejected_command_state`).
     conditional_index: Option<Box<timers_catch::ConditionalIndex>>,
     /// Instances whose due timers the NEXT `TriggerTimers` skips (they stay
     /// armed for a later tick). Set by a host that cannot safely fire them
@@ -497,6 +500,11 @@ pub struct Engine {
     /// its key into the new window. Keeps an N-timer batch linear instead of
     /// rescanning the growing prefix after every fire. Per-command scratch.
     sweep_from: usize,
+    /// Drain candidates of the current sweep window and the child counts of
+    /// the instance last swept (#3075), so a per-recipient sweep of a large
+    /// instance visits what the recipient changed, not the whole instance.
+    /// Per-command scratch.
+    drain_watch: drain_watch::DrainWatch,
 }
 
 /// A unit of internal work in the processing loop — one transition of the BPMN

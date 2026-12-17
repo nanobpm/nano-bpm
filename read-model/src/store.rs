@@ -41,7 +41,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 39;
+const SCHEMA_VERSION: i64 = 40;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -120,6 +120,12 @@ const ADHOC_CONTAINER_TYPE_SCHEMA_VERSION: i64 = 37;
 /// ID, captured on in-flight paced reservations; a migration backfills the
 /// reservations a pre-v38 store holds from their open waits.
 const SUBSCRIPTION_BUSINESS_ID_SCHEMA_VERSION: i64 = 38;
+/// v40: `decision_instances.event_position`, the durable journal position of
+/// each evaluation (#3165). A migrated live row is stamped with the warm
+/// cursor: it already reflects every event below it, and every deletion below
+/// the cursor was already applied, so a surviving row followed each of them.
+/// Archived rows keep `0` (unknown) and fall back to the in-batch look-ahead.
+const DECISION_EVENT_POSITION_SCHEMA_VERSION: i64 = 40;
 /// `meta` key flagging that this store's DRG/decision version tables await an
 /// additive backfill from the boot engine snapshot before it resumes
 /// projecting (an upgrade boundary, #1954: see
@@ -166,7 +172,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -3141912574679218170;
+const SCHEMA_FINGERPRINT: i64 = -4682011203079682085;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -509,7 +515,13 @@ CREATE TABLE decision_instances (
     result_json               TEXT NOT NULL,
     inputs_json               TEXT NOT NULL,
     rules_json                TEXT NOT NULL,
-    tenant_id                 TEXT NOT NULL
+    tenant_id                 TEXT NOT NULL,
+    -- Durable replay identity (#1347, #3165): the absolute, 1-based journal
+    -- position of the `DecisionEvaluated` that projected this row (0 =
+    -- unknown: an archived row migrated from before v40). A deletion retracts
+    -- only rows whose position is below its own, so an overlapping re-export
+    -- split at the deletion cannot retract an evaluation that followed it.
+    event_position            INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE definition_elements (
     process_definition_key INTEGER NOT NULL,
@@ -1678,6 +1690,9 @@ thread_local! {
     /// Test-only fault injection: fail a schema rebuild after the drop and
     /// re-create but before the outbox is re-enqueued (a crash mid-reset).
     static FAIL_SCHEMA_REBUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test-only fault injection (#3116): fail the "after" Active-count read
+    /// of [`ReadStore::reconcile_from_engine_state`].
+    static FAIL_RECONCILE_AFTER_COUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The outbox's queued archive-retraction keys (see [`ARCHIVE_RETRACTION_PREFIX`]).
@@ -1733,17 +1748,32 @@ fn retract_decision_evaluation(
     schema: &str,
     instance_key: Key,
     decision_evaluation_key: Key,
+    deletion_position: u64,
 ) -> rusqlite::Result<()> {
+    // #3165: a row projected at a LATER journal position (an overlapping
+    // re-export split at the deletion) is never retracted by it — the same
+    // positional protection [`resolve_decision_deletion`] applies.
+    let position = deletion_position.min(i64::MAX as u64) as i64;
     conn.prepare_cached(&format!(
         "DELETE FROM {schema}.decision_instances \
-         WHERE decision_evaluation_key = ?1 AND instance_key = ?2"
+         WHERE decision_evaluation_key = ?1 AND instance_key = ?2 \
+           AND (event_position = 0 OR event_position <= ?3)"
     ))?
-    .execute(params![decision_evaluation_key as i64, instance_key as i64])?;
+    .execute(params![
+        decision_evaluation_key as i64,
+        instance_key as i64,
+        position
+    ])?;
     conn.prepare_cached(&format!(
         "DELETE FROM {schema}.decision_instances \
-         WHERE instance_key = ?2 AND root_decision_key = ?1"
+         WHERE instance_key = ?2 AND root_decision_key = ?1 \
+           AND (event_position = 0 OR event_position <= ?3)"
     ))?
-    .execute(params![decision_evaluation_key as i64, instance_key as i64])?;
+    .execute(params![
+        decision_evaluation_key as i64,
+        instance_key as i64,
+        position
+    ])?;
     Ok(())
 }
 
@@ -1946,6 +1976,7 @@ fn chronological_decision_deletions(
                 *decision_evaluation_key,
                 &later,
                 pos,
+                None,
             )?;
             let mut here: Vec<(Key, Key)> = resolution
                 .keys
@@ -1986,15 +2017,15 @@ fn chronological_decision_deletions(
 /// matched evaluation's `(decision_evaluation_key, element_instance_key)`.
 fn concrete_decision_keys_sql(schema: &str) -> String {
     format!(
-        "SELECT decision_evaluation_key, element_instance_key, root_decision_key \
+        "SELECT decision_evaluation_key, element_instance_key, root_decision_key, event_position \
          FROM {schema}.decision_instances \
          WHERE decision_evaluation_key = ?2 AND +instance_key = ?1 \
          UNION \
-         SELECT decision_evaluation_key, element_instance_key, root_decision_key \
+         SELECT decision_evaluation_key, element_instance_key, root_decision_key, event_position \
          FROM {schema}.decision_instances \
          WHERE instance_key = ?1 AND root_decision_key = ?2 \
          UNION \
-         SELECT decision_evaluation_key, element_instance_key, root_decision_key \
+         SELECT decision_evaluation_key, element_instance_key, root_decision_key, event_position \
          FROM {schema}.decision_instances \
          WHERE instance_key = ?1 AND element_instance_key = ?2 AND ?1 <> 0 \
            AND decision_evaluation_key = root_decision_key"
@@ -2010,7 +2041,7 @@ fn concrete_decision_keys(
     schema: &str,
     instance_key: Key,
     decision_evaluation_key: Key,
-) -> rusqlite::Result<Vec<(Key, Key, bool)>> {
+) -> rusqlite::Result<Vec<(Key, Key, bool, u64)>> {
     let mut stmt = conn.prepare_cached(&concrete_decision_keys_sql(schema))?;
     let keys = stmt
         .query_map(
@@ -2020,13 +2051,14 @@ fn concrete_decision_keys(
                     r.get::<_, i64>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
                 ))
             },
         )?
-        .collect::<rusqlite::Result<Vec<(i64, i64, i64)>>>()?;
+        .collect::<rusqlite::Result<Vec<(i64, i64, i64, i64)>>>()?;
     Ok(keys
         .into_iter()
-        .map(|(k, e, root)| (k as Key, e as Key, k == root))
+        .map(|(k, e, root, p)| (k as Key, e as Key, k == root, p.max(0) as u64))
         .collect())
 }
 
@@ -2052,6 +2084,7 @@ fn resolve_decision_deletion(
     decision_evaluation_key: Key,
     later: &LaterEvaluations,
     pos: usize,
+    deletion_position: Option<u64>,
 ) -> rusqlite::Result<DeletionResolution> {
     let mut rows = concrete_decision_keys(conn, "main", instance_key, decision_evaluation_key)?;
     if archived {
@@ -2067,9 +2100,34 @@ fn resolve_decision_deletion(
     let mut keys = Vec::new();
     let mut seen: std::collections::HashSet<Key> = std::collections::HashSet::new();
     let matched = !rows.is_empty();
-    for (k, e, legacy) in rows {
+    // Reconcile positional evidence across copies first (#3165 review): the
+    // retraction is positionless and removes EVERY copy of a key, so if any
+    // copy of an evaluation (live, archived, or legacy alias) is known to be
+    // evaluated after the deletion, no copy of it may be queued — else a
+    // migrated archive copy at position 0 would retract the protected live one.
+    // Protection is keyed by the identity a row's retraction actually hits:
+    // a modern/standalone row by its evaluation key (never its activation,
+    // which a sibling evaluation of the same activation shares), and a
+    // legacy row by its activation identity (never its root key, which every
+    // activation of the decision shares).
+    let mut protected_evals: std::collections::HashSet<Key> = std::collections::HashSet::new();
+    let mut protected_activations: std::collections::HashSet<Key> =
+        std::collections::HashSet::new();
+    for &(k, e, legacy, row_position) in &rows {
+        if evaluated_after(row_position, deletion_position) {
+            if legacy && instance_key != 0 && e != 0 {
+                protected_activations.insert(e);
+            } else {
+                protected_evals.insert(k);
+            }
+        }
+    }
+    for (k, e, legacy, row_position) in rows {
         let identity = instance_key != 0 && e != 0;
-        if later.key_after(instance_key, k, pos)
+        if evaluated_after(row_position, deletion_position)
+            || (!(legacy && identity) && protected_evals.contains(&k))
+            || (legacy && identity && protected_activations.contains(&e))
+            || later.key_after(instance_key, k, pos)
             || (identity && later.key_after(instance_key, e, pos))
             || (legacy && identity && later.activation_after(instance_key, e, pos))
         {
@@ -2080,9 +2138,28 @@ fn resolve_decision_deletion(
         // re-evaluated later (#2478 review). Queue its activation identity
         // instead, which retracts exactly this activation's copies.
         if legacy && identity {
+            if activation_evaluated_after(conn, archived, instance_key, e, deletion_position)? {
+                continue;
+            }
             if seen.insert(e) {
                 keys.push(e);
             }
+            continue;
+        }
+        // Retracting `k` also retracts every legacy alias whose activation
+        // is `k` (a legacy replay derives `k == e`), so a derived key must
+        // not be queued while such an alias is protected (#3165 review).
+        if instance_key != 0
+            && (protected_activations.contains(&k)
+                || later.activation_after(instance_key, k, pos)
+                || legacy_alias_evaluated_after(
+                    conn,
+                    archived,
+                    instance_key,
+                    k,
+                    deletion_position,
+                )?)
+        {
             continue;
         }
         if seen.insert(k) {
@@ -2094,13 +2171,22 @@ fn resolve_decision_deletion(
         if identity
             && !seen.contains(&e)
             && !later.activation_after(instance_key, e, pos)
-            && legacy_copy_exists(conn, archived, instance_key, e)?
+            && legacy_copy_exists(conn, archived, instance_key, e, deletion_position)?
+            && !activation_evaluated_after(conn, archived, instance_key, e, deletion_position)?
         {
             seen.insert(e);
             keys.push(e);
         }
     }
     Ok(DeletionResolution { keys, matched })
+}
+
+/// Whether a row projected at journal `row_position` (0 = unknown) was
+/// evaluated AFTER a deletion at `deletion_position` (#3165): the durable,
+/// batch-independent form of the [`LaterEvaluations`] look-ahead, so an
+/// overlapping re-export split at the deletion still protects it.
+fn evaluated_after(row_position: u64, deletion_position: Option<u64>) -> bool {
+    deletion_position.is_some_and(|d| row_position != 0 && row_position > d)
 }
 
 /// A resolved decision deletion (#2478 review): the concrete keys to
@@ -2121,7 +2207,10 @@ fn legacy_copy_exists(
     archived: bool,
     instance_key: Key,
     element_instance_key: Key,
+    deletion_position: Option<u64>,
 ) -> rusqlite::Result<bool> {
+    // A copy evaluated after the deletion (#3165) is protected, never aliased.
+    let before = deletion_position.unwrap_or(0) as i64;
     let schemas: &[&str] = if archived {
         &["main", "terminal_archive"]
     } else {
@@ -2132,9 +2221,92 @@ fn legacy_copy_exists(
             .prepare_cached(&format!(
                 "SELECT 1 FROM {schema}.decision_instances \
                  WHERE instance_key = ?1 AND element_instance_key = ?2 \
-                   AND decision_evaluation_key = root_decision_key"
+                   AND decision_evaluation_key = root_decision_key \
+                   AND (?3 = 0 OR event_position = 0 OR event_position < ?3)"
             ))?
-            .exists(params![instance_key as i64, element_instance_key as i64])?;
+            .exists(params![
+                instance_key as i64,
+                element_instance_key as i64,
+                before
+            ])?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a legacy-keyed alias (keyed by its root definition key) of
+/// activation `element_instance_key` was evaluated after the deletion
+/// (#3165 review): retracting a key equal to that activation id would
+/// retract the alias too.
+fn legacy_alias_evaluated_after(
+    conn: &Connection,
+    archived: bool,
+    instance_key: Key,
+    element_instance_key: Key,
+    deletion_position: Option<u64>,
+) -> rusqlite::Result<bool> {
+    let Some(d) = deletion_position else {
+        return Ok(false);
+    };
+    let schemas: &[&str] = if archived {
+        &["main", "terminal_archive"]
+    } else {
+        &["main"]
+    };
+    for schema in schemas {
+        let found = conn
+            .prepare_cached(&format!(
+                "SELECT 1 FROM {schema}.decision_instances \
+                 WHERE instance_key = ?1 AND element_instance_key = ?2 \
+                   AND decision_evaluation_key = root_decision_key \
+                   AND event_position <> 0 AND event_position > ?3"
+            ))?
+            .exists(params![
+                instance_key as i64,
+                element_instance_key as i64,
+                d as i64
+            ])?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether ANY copy (modern or legacy, live or, with `archived`, archived)
+/// of activation `element_instance_key` was evaluated after the deletion
+/// (#3165 review). Queuing the activation identity retracts every legacy
+/// copy of it, so positional evidence must be checked across all of the
+/// activation's rows, not only those the deleted key happened to match.
+fn activation_evaluated_after(
+    conn: &Connection,
+    archived: bool,
+    instance_key: Key,
+    element_instance_key: Key,
+    deletion_position: Option<u64>,
+) -> rusqlite::Result<bool> {
+    let Some(d) = deletion_position else {
+        return Ok(false);
+    };
+    let schemas: &[&str] = if archived {
+        &["main", "terminal_archive"]
+    } else {
+        &["main"]
+    };
+    for schema in schemas {
+        let found = conn
+            .prepare_cached(&format!(
+                "SELECT 1 FROM {schema}.decision_instances \
+                 WHERE instance_key = ?1 AND element_instance_key = ?2 \
+                   AND event_position <> 0 AND event_position > ?3"
+            ))?
+            .exists(params![
+                instance_key as i64,
+                element_instance_key as i64,
+                d as i64
+            ])?;
         if found {
             return Ok(true);
         }
@@ -2282,22 +2454,41 @@ enum RebuildKeep {
     ReseedState,
 }
 
-/// Creates (if absent) the connection-local stash of opening-time business
-/// IDs a below-floor reseed carries across its destructive rebuild. Keyed by
+/// Creates (if absent) the persistent stash of opening-time business IDs a
+/// below-floor reseed carries across its destructive rebuild. Keyed by
 /// `(subscription_key, message_key)`; `message_key = -1` is an open wait's
 /// row, any other key a paced reservation's capture.
-const OPENING_BUSINESS_ID_STASH: &str = "CREATE TEMP TABLE IF NOT EXISTS _reseed_business_ids (\
+///
+/// #3234: it lives in `main` (not `temp`), written in the SAME transaction
+/// as the reset, so a crash between the reset and the seed keeps it; the
+/// retried reseed on the next start finishes from it, and the seed drops it
+/// in the transaction that consumes it. It is deliberately not part of
+/// [`SCHEMA`]: it exists only while a reseed is in flight.
+const OPENING_BUSINESS_ID_STASH: &str = "CREATE TABLE IF NOT EXISTS main.reseed_business_ids (\
      subscription_key INTEGER NOT NULL, message_key INTEGER NOT NULL, business_id TEXT, \
      PRIMARY KEY (subscription_key, message_key))";
 
 /// #3229 review: the engine snapshot a reseed rebuilds from carries no
 /// opening-time business ID, so the seed would take the instance's CURRENT
 /// value for a reconstructed wait or reservation. Stash the captured ones
-/// before the wipe; [`project_engine_state`] prefers them and clears the
-/// stash. Lives in `temp`, so the main-schema drop does not touch it.
+/// before the wipe into `temp` (which the main-schema drop does not touch);
+/// [`persist_opening_business_ids`] moves them into the rebuilt schema.
+/// #3234: a stash left by an interrupted reseed is carried over too (the
+/// wiped tables no longer hold those values); a row the current tables
+/// still hold wins over it.
 fn stash_opening_business_ids(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(OPENING_BUSINESS_ID_STASH)?;
-    conn.execute_batch("DELETE FROM temp._reseed_business_ids")?;
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS temp._reseed_business_ids; \
+         CREATE TEMP TABLE _reseed_business_ids (\
+         subscription_key INTEGER NOT NULL, message_key INTEGER NOT NULL, business_id TEXT, \
+         PRIMARY KEY (subscription_key, message_key))",
+    )?;
+    if table_exists(conn, "reseed_business_ids")? {
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO temp._reseed_business_ids \
+             SELECT subscription_key, message_key, business_id FROM main.reseed_business_ids",
+        )?;
+    }
     if table_exists(conn, "message_subscriptions")? {
         conn.execute_batch(
             "INSERT OR REPLACE INTO temp._reseed_business_ids \
@@ -2312,6 +2503,17 @@ fn stash_opening_business_ids(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Moves what [`stash_opening_business_ids`] kept into the persistent
+/// stash of the rebuilt schema (same transaction as the reset, #3234).
+fn persist_opening_business_ids(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(OPENING_BUSINESS_ID_STASH)?;
+    conn.execute_batch(
+        "INSERT OR REPLACE INTO main.reseed_business_ids \
+         SELECT subscription_key, message_key, business_id FROM temp._reseed_business_ids; \
+         DROP TABLE temp._reseed_business_ids",
+    )
 }
 
 /// Destructively rebuilds the schema on `conn` while carrying the
@@ -2421,6 +2623,9 @@ fn rebuild_schema_preserving_retractions(
         }
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
+        if keep == RebuildKeep::ReseedState {
+            persist_opening_business_ids(conn)?;
+        }
         restore_correlation_definition_snapshots(conn, &snapshots)?;
         for (key, at) in &instance_tombstones {
             conn.execute(
@@ -5023,6 +5228,14 @@ impl ReadStore {
                 [],
             )?;
         }
+        if stored_version.is_none_or(|v| v < DECISION_EVENT_POSITION_SCHEMA_VERSION) {
+            conn.execute(
+                "UPDATE decision_instances SET event_position = \
+                 COALESCE((SELECT v FROM meta WHERE k = 'exported_position'), 0) \
+                 WHERE event_position = 0",
+                [],
+            )?;
+        }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
         conn.execute(
             "INSERT INTO meta (k, v) VALUES ('schema_version', ?1) \
@@ -5105,11 +5318,31 @@ impl ReadStore {
         // `database is locked`.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // #3165 (done BEFORE the rebuild commits cursor 0, so a crash or an
+        // archive-write failure can never pair the new cursor with stale
+        // positions): the cursor restarts at 0 (a rebuild from a possibly rewritten
+        // journal), so archived evaluation positions no longer order against
+        // the positions replayed next: mark them unknown, which falls back to
+        // the in-batch look-ahead instead of protecting a row from a deletion
+        // that really followed it.
+        if let Some(archive) = self.archive_path.as_deref()
+            && archive_present(archive)?
+        {
+            attach_archive(&conn, archive)?;
+            let cleared = conn.execute(
+                "UPDATE terminal_archive.decision_instances SET event_position = 0 \
+                 WHERE event_position <> 0",
+                [],
+            );
+            let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+            cleared?;
+        }
         // #1948: a queued archive retraction survives the reset, so the archive
         // replay that typically follows still honours the deletion.
         // #2045: a replay-from-journal rebuild re-derives every correlation
         // snapshot, so stale ones must not survive to shadow the replayed rows.
-        rebuild_schema_preserving_retractions(&conn, RebuildKeep::RetractionsOnly)
+        rebuild_schema_preserving_retractions(&conn, RebuildKeep::RetractionsOnly)?;
+        Ok(())
     }
 
     /// Like [`ReadStore::reset`], but keeps the consumption-time correlation
@@ -5303,6 +5536,7 @@ impl ReadStore {
                     *decision_evaluation_key,
                     &later,
                     i,
+                    Some(position),
                 )?;
                 let mut keys = resolution.keys;
                 if !resolution.matched && !live_process_instance(&tx, *instance_key)? {
@@ -5339,7 +5573,7 @@ impl ReadStore {
     /// Copies every terminal instance currently in the read model into the
     /// durable archive **once** (issue #831), gated by a `meta` flag so it runs a
     /// single time per (re)built read model. This captures history that completed
-    /// *before* the archive existed — the exact merlin.local data that was
+    /// *before* the archive existed — the exact production data that was
     /// unrecoverable — so it becomes durable on the first boot of a binary carrying
     /// this fix, not only for instances that complete afterwards. Best-effort: a
     /// failure is logged and swallowed so it never blocks startup.
@@ -5808,6 +6042,11 @@ impl ReadStore {
         // snapshot settled must not survive (#2589 review).
         clear_snapshot_owned_rows(&tx, state)?;
         refresh_instance_business_ids(&tx, state)?;
+        // #3104: rehome a snapshot-only migration's instance identity and its
+        // live dependent rows BEFORE the seed: the seed settles live rows the
+        // snapshot holds terminal (the re-home then skips them as settled) and
+        // inserts snapshot-only rows under the instance row's identity.
+        rehome_retained_instances(&tx, state)?;
         project_engine_state(&tx, state, now)?;
         reconcile_retained_instances(&tx, state, now)?;
         // Deletions the adopted state applied, unconditionally: the
@@ -5821,8 +6060,18 @@ impl ReadStore {
             project_resource_deleted(&tx, *key, *kind)?;
         }
         insert_deletion_tombstones(&tx, state)?;
+        // #3116: read the "after" count INSIDE the transaction. Read after the
+        // commit, a failure there returned an error for a change that had
+        // already landed, and the retry (whose "before" then already saw the
+        // new rows) reported a zero delta, losing the in-flight gauge delta.
+        // In the transaction, a failed read rolls the whole change back, so
+        // the delta is reported exactly once, by the attempt that commits.
+        #[cfg(test)]
+        if FAIL_RECONCILE_AFTER_COUNT.with(|f| f.get()) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let after = count_active(&tx)?;
         tx.commit()?;
-        let after = count_active(&conn)?;
         // #2836: republish the scrape snapshot after the Active rows moved.
         self.count_active_on(&conn);
         Ok(after.saturating_sub(before))
@@ -6199,6 +6448,22 @@ impl ReadStore {
         (counted, scanned.max(0) as usize)
     }
 
+    /// Keys of every `Active` (`state = 0`) row — the only rows a following
+    /// [`Self::reconcile_orphaned_active`] may retire. Capture this BEFORE the
+    /// engine live set (#3106). Empty on a read error (retires nothing).
+    pub fn active_instance_candidates(&self) -> Vec<Key> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = match conn.prepare("SELECT key FROM process_instances WHERE state = 0") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([], |r| r.get::<_, i64>(0)) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.filter_map(|r| r.ok()).map(|k| k as Key).collect()
+    }
+
     /// Reconciles orphaned `Active` rows against authoritative engine state.
     ///
     /// A read row can be stranded in `Active` (`state = 0`) when its CREATE was
@@ -6220,29 +6485,28 @@ impl ReadStore {
     /// transitions the row, the other is a no-op, so the instance is counted
     /// exactly once. Returns the number of rows reconciled — the amount by which
     /// the in-flight gauge was over-counting.
-    pub fn reconcile_orphaned_active(&self, live: &std::collections::BTreeSet<Key>) -> usize {
-        // Lock order write lock → `conn` (#2921 review): never write on the
-        // main connection outside the shared write gate.
-        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let active: Vec<i64> = {
-            let mut stmt = match conn.prepare("SELECT key FROM process_instances WHERE state = 0") {
-                Ok(s) => s,
-                Err(_) => return 0,
-            };
-            let rows = match stmt.query_map([], |r| r.get::<_, i64>(0)) {
-                Ok(r) => r,
-                Err(_) => return 0,
-            };
-            rows.filter_map(|r| r.ok()).collect()
-        };
-        let orphans: Vec<i64> = active
-            .into_iter()
-            .filter(|k| !live.contains(&(*k as Key)))
+    /// `candidates` must come from [`Self::active_instance_candidates`],
+    /// captured **before** `live` was collected (#3106): only those keys may
+    /// be retired, so a row inserted after the capture (e.g. by a concurrent
+    /// snapshot-adoption reconcile that projects a new running instance) is
+    /// never mistaken for an orphan merely because it postdates `live`.
+    pub fn reconcile_orphaned_active(
+        &self,
+        candidates: &[Key],
+        live: &std::collections::BTreeSet<Key>,
+    ) -> usize {
+        let orphans: Vec<i64> = candidates
+            .iter()
+            .filter(|k| !live.contains(k))
+            .map(|k| *k as i64)
             .collect();
         if orphans.is_empty() {
             return 0;
         }
+        // Lock order write lock → `conn` (#2921 review): never write on the
+        // main connection outside the shared write gate.
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = match conn.transaction() {
             Ok(t) => t,
             Err(_) => return 0,
@@ -7805,7 +8069,7 @@ impl ReadStore {
 /// Above this many `$in` values a pushdown predicate is skipped (left to the
 /// in-memory matcher) so the statement stays well inside SQLite's bound-
 /// parameter limit. Skipping only widens the candidate set, never narrows it.
-const PUSHDOWN_MAX_IN: usize = 500;
+pub const PUSHDOWN_MAX_IN: usize = 500;
 
 /// Indexed equality / `$in` predicates pushed down into a variables search
 /// (#1886). Each field is `None` when unconstrained, or the set of values the
@@ -8631,14 +8895,16 @@ fn definition_element_rows(
 /// whose definition was deleted before the upgrade (its `definition_elements`
 /// rows are gone, its history is kept) is identified instead by a retained
 /// `<container>#innerInstance` child row scoped to it — matched by ONE
-/// uncorrelated subquery (a single scan of the `#innerInstance` rows plus a
-/// primary-key lookup of each parent), so the migration stays linear in the
+/// uncorrelated subquery ([`LEGACY_ADHOC_PARENT_KEYS_SQL`]: a single scan of
+/// `element_instances` plus a primary-key lookup of each parent), so the migration stays linear in the
 /// history size rather than rescanning it per `SERVICE_TASK` row. Only the
 /// `element_type` column moves: keys, states, dates and `exported_position`
 /// are untouched, so no reprojection is needed.
 fn retype_legacy_adhoc_containers(conn: &Connection) -> rusqlite::Result<()> {
+    let started = std::time::Instant::now();
+    tracing::info!("read-model migration: retyping legacy ad-hoc containers (schema v37)");
     let postfix = nanobpmn_engine_core::ADHOC_INNER_INSTANCE_ID_POSTFIX;
-    conn.execute(
+    let definitions = conn.execute(
         "UPDATE definition_elements SET element_type = 'AD_HOC_SUB_PROCESS' \
          WHERE element_type = 'SERVICE_TASK' AND EXISTS ( \
            SELECT 1 FROM definition_elements inner_row \
@@ -8646,24 +8912,41 @@ fn retype_legacy_adhoc_containers(conn: &Connection) -> rusqlite::Result<()> {
              AND inner_row.element_id = definition_elements.element_id || ?1)",
         params![postfix],
     )?;
-    conn.execute(
-        "UPDATE element_instances SET element_type = 'AD_HOC_SUB_PROCESS' \
-         WHERE element_type = 'SERVICE_TASK' AND (EXISTS ( \
-           SELECT 1 FROM definition_elements d \
-           WHERE d.process_definition_key = CAST(element_instances.process_definition_key AS INTEGER) \
-             AND d.element_id = element_instances.element_id \
-             AND d.element_type = 'AD_HOC_SUB_PROCESS') \
-         OR element_instance_key IN ( \
-           SELECT p.element_instance_key FROM element_instances inner_ei \
-           JOIN element_instances p ON p.element_instance_key = inner_ei.scope_key \
-           WHERE inner_ei.element_id LIKE '%' || ?1 \
-             AND p.element_type = 'SERVICE_TASK' \
-             AND inner_ei.instance_key = p.instance_key \
-             AND inner_ei.element_id = p.element_id || ?1))",
+    let instances = conn.execute(
+        &format!(
+            "UPDATE element_instances SET element_type = 'AD_HOC_SUB_PROCESS' \
+             WHERE element_type = 'SERVICE_TASK' AND (EXISTS ( \
+               SELECT 1 FROM definition_elements d \
+               WHERE d.process_definition_key = CAST(element_instances.process_definition_key AS INTEGER) \
+                 AND d.element_id = element_instances.element_id \
+                 AND d.element_type = 'AD_HOC_SUB_PROCESS') \
+             OR element_instance_key IN ({LEGACY_ADHOC_PARENT_KEYS_SQL}))"
+        ),
         params![postfix],
     )?;
+    tracing::info!(
+        definition_rows = definitions,
+        element_instance_rows = instances,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "read-model migration: retyped legacy ad-hoc containers (schema v37)"
+    );
     Ok(())
 }
+
+/// The `element_instance_key`s of `SERVICE_TASK` rows that own a retained
+/// `<container>#innerInstance` child (`?1` = the postfix). #3396: the
+/// `CROSS JOIN` pins the join order so SQLite drives from the rare inner rows
+/// (one scan of `element_instances`) and looks each parent up by primary key.
+/// A plain `JOIN` let the planner (no `sqlite_stat1`) scan every parent and
+/// fetch every element row of its instance — quadratic per instance, hours on
+/// a large store. The plan is pinned by a test.
+const LEGACY_ADHOC_PARENT_KEYS_SQL: &str = "SELECT p.element_instance_key \
+     FROM element_instances inner_ei \
+     CROSS JOIN element_instances p ON p.element_instance_key = inner_ei.scope_key \
+     WHERE inner_ei.element_id LIKE '%' || ?1 \
+       AND p.element_type = 'SERVICE_TASK' \
+       AND inner_ei.instance_key = p.instance_key \
+       AND inner_ei.element_id = p.element_id || ?1";
 
 fn element_type_name(element: &nanobpmn_engine_core::Element) -> &'static str {
     match element.kind {
@@ -8906,7 +9189,11 @@ fn instance_identity(
                         .get(&inst.process_definition_key)
                 })
         })
-        .flatten();
+        .flatten()
+        // #3104 review: an unpinned (legacy) instance resolves against the
+        // snapshot's own latest definition first, so a pass that runs before
+        // the seed projects `process_definitions` already sees the target.
+        .or_else(|| state.processes.get(&inst.process_id));
     if let Some(deployed) = pinned {
         return Ok((deployed.key.to_string(), deployed.version));
     }
@@ -9315,6 +9602,30 @@ fn refresh_instance_business_ids(
     Ok(())
 }
 
+/// Runs [`reconcile_instance_fields`] for every instance `state` retains,
+/// ahead of the seed (#3104), so rows the seed settles or first inserts take
+/// the migrated identity. [`reconcile_retained_instances`] runs it again after
+/// the seed (a no-op unless the identity only resolves once the seed has
+/// projected the definitions).
+///
+/// [`instance_identity`] resolves pinned AND legacy unpinned instances from
+/// `state` itself, so both are re-homed here. An instance whose identity
+/// would fall back to `-1` (no definition in `state` or the read model) is
+/// skipped: stamping the fallback onto rows the seed then settles could not
+/// be repaired later.
+fn rehome_retained_instances(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<()> {
+    for inst in state.instances.values() {
+        if instance_identity(tx, state, inst)?.0 == "-1" {
+            continue;
+        }
+        reconcile_instance_fields(tx, state, inst)?;
+    }
+    Ok(())
+}
+
 /// Aligns the snapshot-owned identity of a retained instance (#2589 review):
 /// a snapshot-only migration moves it (and its live rows) to the new
 /// definition, and a snapshot-only suspend/resume moves `suspended_date_ms`.
@@ -9472,6 +9783,19 @@ fn reconcile_incidents_and_message_waits(
             }
         }
     }
+    // #3105: a subscription can live on a different partition from its
+    // instance (the message partition), so the instance loop above never
+    // visits it there. Reconcile every snapshot-held subscription by KEY: one
+    // the adopted state settled (and not still awaiting its ack) is no longer
+    // a live wait, wherever its instance lives.
+    for sub in state.message_subscriptions.values() {
+        if !is_live_message_wait(sub) {
+            tx.cexecute(
+                "DELETE FROM message_subscriptions WHERE subscription_key = ?1",
+                params![sub.key as i64],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -9555,7 +9879,7 @@ fn project_engine_state(
     // [`stash_opening_business_ids`]); empty outside a reseed.
     tx.execute_batch(OPENING_BUSINESS_ID_STASH)?;
     project_engine_state_rows(tx, state, now_ms)?;
-    tx.execute_batch("DELETE FROM temp._reseed_business_ids")
+    tx.execute_batch("DROP TABLE main.reseed_business_ids")
 }
 
 fn project_engine_state_rows(
@@ -10010,9 +10334,9 @@ fn project_engine_state_rows(
                  element_instance_key, element_id, message_name, correlation_key, created_at_ms, \
                  non_interrupting, business_id) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, \
-                 CASE WHEN EXISTS (SELECT 1 FROM temp._reseed_business_ids \
+                 CASE WHEN EXISTS (SELECT 1 FROM main.reseed_business_ids \
                      WHERE subscription_key = ?1 AND message_key = -1) \
-                 THEN (SELECT business_id FROM temp._reseed_business_ids \
+                 THEN (SELECT business_id FROM main.reseed_business_ids \
                      WHERE subscription_key = ?1 AND message_key = -1) \
                  ELSE (SELECT business_id FROM process_instances WHERE key = ?2) END) \
                  ON CONFLICT(subscription_key) DO UPDATE SET \
@@ -10043,12 +10367,12 @@ fn project_engine_state_rows(
                      message_key, instance_key, element_instance_key, element_id, \
                      message_name, correlation_key, business_id, business_id_captured) \
                      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, \
-                     CASE WHEN EXISTS (SELECT 1 FROM temp._reseed_business_ids \
+                     CASE WHEN EXISTS (SELECT 1 FROM main.reseed_business_ids \
                          WHERE subscription_key = ?1 AND message_key = ?2) \
-                     THEN (SELECT business_id FROM temp._reseed_business_ids \
+                     THEN (SELECT business_id FROM main.reseed_business_ids \
                          WHERE subscription_key = ?1 AND message_key = ?2) \
                      ELSE (SELECT business_id FROM message_subscriptions WHERE subscription_key = ?1) END, \
-                     EXISTS (SELECT 1 FROM temp._reseed_business_ids \
+                     EXISTS (SELECT 1 FROM main.reseed_business_ids \
                          WHERE subscription_key = ?1 AND message_key = ?2) \
                      OR EXISTS (SELECT 1 FROM message_subscriptions WHERE subscription_key = ?1) \
                      ON CONFLICT(subscription_key, message_key) DO UPDATE SET \
@@ -12995,9 +13319,11 @@ fn project_event(
                       decision_name, decision_type, version, decision_requirements_id, \
                       decision_requirements_key, root_decision_key, instance_key, \
                       element_instance_key, process_definition_key, state, evaluation_failure, \
-                      evaluation_date_ms, result_json, inputs_json, rules_json, tenant_id, business_id) \
+                      evaluation_date_ms, result_json, inputs_json, rules_json, tenant_id, business_id, \
+                      event_position) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
-                      ?16, ?17, ?18, ?19, ?20, ?21, (SELECT business_id FROM process_instances WHERE key = ?12)) \
+                      ?16, ?17, ?18, ?19, ?20, ?21, (SELECT business_id FROM process_instances WHERE key = ?12), \
+                      ?22) \
                      ON CONFLICT(eval_instance_key) DO NOTHING",
                     params![
                         eval_instance_key,
@@ -13021,6 +13347,7 @@ fn project_event(
                         inputs_json,
                         rules_json,
                         "<default>",
+                        position as i64,
                     ],
                 )?;
             }
@@ -13048,6 +13375,7 @@ fn project_event(
                 "main",
                 *instance_key,
                 *decision_evaluation_key,
+                position,
             )?;
         }
 
@@ -14469,6 +14797,115 @@ mod writability_tests {
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
     }
 
+    /// #3396: the deleted-definition arm of the v37 retype must drive from the
+    /// `#innerInstance` rows and look parents up by primary key. A plain join
+    /// let SQLite scan every `SERVICE_TASK` and fetch every row of its
+    /// instance (quadratic per instance: ~7 h on a 1.4 M-row store).
+    #[test]
+    fn adhoc_retype_parent_lookup_plan_is_linear() {
+        let store = ReadStore::open(None).expect("open");
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                super::LEGACY_ADHOC_PARENT_KEYS_SQL
+            ))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(
+                rusqlite::params![nanobpmn_engine_core::ADHOC_INNER_INSTANCE_ID_POSTFIX],
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(plan.len(), 2, "plan: {plan:?}");
+        assert!(plan[0].starts_with("SCAN inner_ei"), "plan: {plan:?}");
+        assert!(
+            plan[1].starts_with("SEARCH p USING INTEGER PRIMARY KEY"),
+            "plan: {plan:?}"
+        );
+    }
+
+    /// #3396: a store at schema < 37 with one large instance (10 k elements,
+    /// a third of them service tasks, a few real ad-hoc containers) migrates
+    /// in well under a second and retypes exactly the container rows.
+    #[test]
+    fn adhoc_retype_migration_is_fast_on_a_large_instance() {
+        let path = scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).expect("fresh open");
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut ins = tx
+                    .prepare(
+                        "INSERT INTO element_instances (element_instance_key, instance_key, \
+                         process_definition_id, process_definition_key, element_id, element_name, \
+                         element_type, state, start_date_ms, end_date_ms, scope_key) \
+                         VALUES (?1, 1, 'big', '9', ?2, NULL, ?3, 1, 10, 20, ?4)",
+                    )
+                    .unwrap();
+                for k in 0..10_000i64 {
+                    let key = 1_000 + k;
+                    if k % 3 == 0 {
+                        ins.execute(rusqlite::params![key, format!("T{k}"), "SERVICE_TASK", 1])
+                            .unwrap();
+                    } else if k % 300 == 1 {
+                        // The `#innerInstance` child of the service task `key - 1`.
+                        ins.execute(rusqlite::params![
+                            key,
+                            format!("T{}#innerInstance", k - 1),
+                            "AD_HOC_SUB_PROCESS_INNER_INSTANCE",
+                            key - 1
+                        ])
+                        .unwrap();
+                    } else {
+                        ins.execute(rusqlite::params![key, format!("E{k}"), "USER_TASK", 1])
+                            .unwrap();
+                    }
+                }
+                tx.execute("UPDATE meta SET v = 36 WHERE k = 'schema_version'", [])
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let started = std::time::Instant::now();
+        let store = ReadStore::open(Some(&path)).expect("migration on open");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "took {elapsed:?}"
+        );
+        let count = |ty: &str| -> i64 {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM element_instances WHERE element_type = ?1",
+                    rusqlite::params![ty],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        // k in 0..10000 step 300 → 34 containers; 3334 service tasks in all.
+        assert_eq!(count("AD_HOC_SUB_PROCESS"), 34);
+        assert_eq!(count("SERVICE_TASK"), 3_334 - 34);
+        assert_eq!(
+            store.element_instance(1_000).unwrap().element_type,
+            "AD_HOC_SUB_PROCESS"
+        );
+        assert_eq!(
+            store.element_instance(1_003).unwrap().element_type,
+            "SERVICE_TASK"
+        );
+        drop(store);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+        std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
     /// #1494 review: a terminal row projected BEFORE the single backward-clock
     /// policy can carry `created_at_ms > end_ms` (creation 900, end 600), and a
     /// normal restart never reseeds — so without a versioned normalization the
@@ -15806,6 +16243,294 @@ mod definition_xml_tests {
         );
     }
 
+    /// #3116: a reconciliation whose "after" Active-count read fails must not
+    /// lose the in-flight gauge delta on retry: the failed attempt leaves the
+    /// shard untouched, and the retry reports the full delta.
+    #[test]
+    fn reconcile_retry_after_failed_active_count_keeps_the_gauge_delta() {
+        use nanobpmn_engine_core::{Command, Engine};
+
+        let mut engine = Engine::new();
+        let def: ProcessDefinition = ProcessBuilder::new("p")
+            .start_event("s")
+            .user_task("u")
+            .end_event("e")
+            .connect("s", "u")
+            .connect("u", "e")
+            .build()
+            .unwrap();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        engine.apply_command(Command::create_instance("p")).unwrap();
+        engine.apply_command(Command::create_instance("p")).unwrap();
+
+        let store = ReadStore::open(None).unwrap();
+        super::FAIL_RECONCILE_AFTER_COUNT.with(|f| f.set(true));
+        let failed = store.reconcile_from_engine_state(engine.state());
+        super::FAIL_RECONCILE_AFTER_COUNT.with(|f| f.set(false));
+        assert!(failed.is_err(), "the injected fault surfaces");
+        let delta = store.reconcile_from_engine_state(engine.state()).unwrap();
+        assert_eq!(delta, 2, "the retry reports the full in-flight delta");
+        assert_eq!(
+            store.reconcile_from_engine_state(engine.state()).unwrap(),
+            0,
+            "an already-reconciled shard reports no further delta"
+        );
+    }
+
+    /// Two definitions with the same element ids (`t` then `u`), so a
+    /// migration with an identity mapping leaves every element id unchanged
+    /// (#3104).
+    fn same_ids_definition(process_id: &str) -> ProcessDefinition {
+        ProcessBuilder::new(process_id)
+            .start_event("s")
+            .service_task("t", "worker")
+            .service_task("u", "worker")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "u")
+            .connect("u", "e")
+            .build()
+            .unwrap()
+    }
+
+    /// #3104: a migration seen only in an adopted snapshot must rehome the
+    /// instance and its live dependent rows BEFORE the seed settles them.
+    /// Here the follower holds the instance on A with job `t` live; the leader
+    /// migrated it to B (identity mapping, unchanged ids), completed `t`, and
+    /// created `u`'s job, which the follower first sees in the snapshot. No
+    /// job row may keep A's definition identity.
+    #[test]
+    fn snapshot_only_unchanged_id_migration_rehomes_settled_and_new_rows() {
+        use nanobpmn_engine_core::{Command, Engine, Event};
+
+        let mut engine = Engine::new();
+        let mut events: Vec<Event> = Vec::new();
+        events.extend(
+            engine
+                .apply_command(Command::DeployProcess(same_ids_definition("pa")))
+                .unwrap(),
+        );
+        events.extend(
+            engine
+                .apply_command(Command::DeployProcess(same_ids_definition("pb")))
+                .unwrap(),
+        );
+        events.extend(
+            engine
+                .apply_command(Command::create_instance("pa"))
+                .unwrap(),
+        );
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let target = engine.state().processes.get("pb").unwrap().key;
+        let source = engine.state().processes.get("pa").unwrap().key;
+        let job_t = *engine.state().jobs.keys().next().unwrap();
+
+        // The follower's shard: the instance on A with `t`'s job live.
+        let store = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+        assert_eq!(
+            store.jobs()[0].process_definition_key,
+            source.to_string(),
+            "precondition: the follower's job is on A"
+        );
+
+        // Leader only: migrate (identity mapping), then complete `t`.
+        engine
+            .apply_command(Command::migrate_instance(
+                inst,
+                target,
+                vec![
+                    ("t".to_string(), "t".to_string()),
+                    ("u".to_string(), "u".to_string()),
+                ],
+            ))
+            .unwrap();
+        engine
+            .apply_command(Command::activate_jobs("worker", "w", 1, 60_000, 1))
+            .unwrap();
+        engine.apply_command(Command::complete_job(job_t)).unwrap();
+
+        store.reconcile_from_engine_state(engine.state()).unwrap();
+
+        let jobs = store.jobs();
+        assert!(jobs.len() >= 2, "both jobs are projected: {}", jobs.len());
+        for job in &jobs {
+            assert_eq!(
+                (
+                    job.process_definition_id.as_str(),
+                    job.process_definition_key.as_str()
+                ),
+                ("pb", target.to_string().as_str()),
+                "job {} (state {:?}) left on the source definition",
+                job.key,
+                job.state
+            );
+        }
+        let pi = store
+            .process_instances()
+            .into_iter()
+            .find(|p| p.key == inst)
+            .unwrap();
+        assert_eq!(pi.process_definition_key, target.to_string());
+    }
+
+    /// #3104 review: a legacy UNPINNED instance migrated (snapshot only) to a
+    /// definition the read model has not projected yet must not have its rows
+    /// stamped with the `-1` fallback identity by the pre-seed re-home.
+    #[test]
+    fn snapshot_only_unpinned_migration_to_unprojected_definition_never_writes_fallback() {
+        use nanobpmn_engine_core::{Command, Engine, Event};
+
+        let mut engine = Engine::new();
+        let mut events: Vec<Event> = Vec::new();
+        events.extend(
+            engine
+                .apply_command(Command::DeployProcess(same_ids_definition("pa")))
+                .unwrap(),
+        );
+        events.extend(
+            engine
+                .apply_command(Command::create_instance("pa"))
+                .unwrap(),
+        );
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let job_t = *engine.state().jobs.keys().next().unwrap();
+
+        let store = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+
+        // Leader only: deploy B, migrate to it, complete `t`.
+        engine
+            .apply_command(Command::DeployProcess(same_ids_definition("pb")))
+            .unwrap();
+        let target = engine.state().processes.get("pb").unwrap().key;
+        engine
+            .apply_command(Command::migrate_instance(
+                inst,
+                target,
+                vec![
+                    ("t".to_string(), "t".to_string()),
+                    ("u".to_string(), "u".to_string()),
+                ],
+            ))
+            .unwrap();
+        engine
+            .apply_command(Command::activate_jobs("worker", "w", 1, 60_000, 1))
+            .unwrap();
+        engine.apply_command(Command::complete_job(job_t)).unwrap();
+
+        // A legacy snapshot: the instance pinned to no definition.
+        let mut state = engine.state().clone();
+        state
+            .instances
+            .get_mut(&inst)
+            .unwrap()
+            .process_definition_key = 0;
+        store.reconcile_from_engine_state(&state).unwrap();
+
+        for job in store.jobs() {
+            assert_eq!(
+                (
+                    job.process_definition_id.as_str(),
+                    job.process_definition_key.as_str()
+                ),
+                ("pb", target.to_string().as_str()),
+                "job {} (state {:?}) not on the target definition",
+                job.key,
+                job.state
+            );
+        }
+        let pi = store
+            .process_instances()
+            .into_iter()
+            .find(|p| p.key == inst)
+            .unwrap();
+        assert_eq!(pi.process_definition_key, target.to_string());
+    }
+
+    /// #3104: an incident the follower holds Active, which the leader resolved
+    /// after a snapshot-only, unchanged-id migration, must not stay on the
+    /// source definition once the reconcile settles it.
+    #[test]
+    fn snapshot_only_unchanged_id_migration_rehomes_a_resolved_incident() {
+        use nanobpmn_engine_core::{Command, Engine, Event};
+
+        let mut engine = Engine::new();
+        let mut events: Vec<Event> = Vec::new();
+        for id in ["pa", "pb"] {
+            events.extend(
+                engine
+                    .apply_command(Command::DeployProcess(same_ids_definition(id)))
+                    .unwrap(),
+            );
+        }
+        events.extend(
+            engine
+                .apply_command(Command::create_instance("pa"))
+                .unwrap(),
+        );
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let target = engine.state().processes.get("pb").unwrap().key;
+        let job_t = *engine.state().jobs.keys().next().unwrap();
+        events.extend(
+            engine
+                .apply_command(Command::activate_jobs("worker", "w", 1, 60_000, 1))
+                .unwrap(),
+        );
+        events.extend(
+            engine
+                .apply_command(Command::fail_job(job_t, 0, "boom"))
+                .unwrap(),
+        );
+        let incident = *engine.state().incidents.keys().next().unwrap();
+
+        let store = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+        assert_eq!(
+            store.incidents().len(),
+            1,
+            "precondition: incident projected"
+        );
+
+        // Leader only: migrate (identity mapping), then resolve the incident.
+        engine
+            .apply_command(Command::migrate_instance(
+                inst,
+                target,
+                vec![
+                    ("t".to_string(), "t".to_string()),
+                    ("u".to_string(), "u".to_string()),
+                ],
+            ))
+            .unwrap();
+        engine
+            .apply_command(Command::update_job_retries(job_t, 1))
+            .unwrap();
+        engine
+            .apply_command(Command::resolve_incident(incident))
+            .unwrap();
+
+        store.reconcile_from_engine_state(engine.state()).unwrap();
+
+        for row in store.incidents() {
+            assert_eq!(
+                (
+                    row.process_definition_id.as_str(),
+                    row.process_definition_key.as_str()
+                ),
+                ("pb", target.to_string().as_str()),
+                "incident {} left on the source definition",
+                row.key
+            );
+        }
+        for job in store.jobs() {
+            assert_eq!(job.process_definition_key, target.to_string());
+        }
+    }
+
     /// #1954 review: deleting the only definition with `deleteHistory: false`
     /// keeps its ended instances' history. A below-compaction-floor reseed
     /// from engine state must project their pinned definition identity (from
@@ -17121,6 +17846,31 @@ mod definition_xml_tests {
     }
 
     #[test]
+    fn reconcile_orphaned_active_never_retires_rows_inserted_after_candidate_capture() {
+        // #3106: the sweep captures candidates, then the engine live set; an
+        // adoption reconcile inserting a running instance in between must not
+        // see it retired just because it is absent from the older live set.
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(10)]).unwrap();
+        let candidates = store.active_instance_candidates();
+        // Live set collected (10 is an orphan) ...
+        let live = std::collections::BTreeSet::new();
+        // ... then a concurrent adoption projects a new running instance 20.
+        store.export(&[&created_event(20)]).unwrap();
+        assert_eq!(store.reconcile_orphaned_active(&candidates, &live), 1);
+        assert_eq!(
+            store.process_instance(20).map(|r| r.state),
+            Some(ProcessInstanceState::Active)
+        );
+        assert_eq!(
+            store.process_instance(10).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(store.active_instance_count(), 1);
+    }
+
+    #[test]
     fn reconcile_orphaned_active_retires_rows_absent_from_the_live_set() {
         use nanobpmn_engine_core::ProcessInstanceState;
         let store = ReadStore::open(None).unwrap();
@@ -17136,7 +17886,8 @@ mod definition_xml_tests {
         let mut live = std::collections::BTreeSet::new();
         live.insert(11u64);
 
-        let reconciled = store.reconcile_orphaned_active(&live);
+        let reconciled =
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
         assert_eq!(reconciled, 2, "10 and 12 are retired; 11 is live");
         assert_eq!(store.active_instance_count(), 1);
         // The live instance is untouched and still Active; the orphans are now
@@ -17151,7 +17902,10 @@ mod definition_xml_tests {
         );
 
         // Idempotent: a second sweep with the same live set retires nothing.
-        assert_eq!(store.reconcile_orphaned_active(&live), 0);
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+            0
+        );
 
         // A late genuine completion re-delivery for an already-reconciled orphan
         // is inert (the `WHERE state = 0` guard), so the gauge never double-counts.
@@ -17685,7 +18439,7 @@ mod definition_xml_tests {
 
     #[test]
     fn preexisting_terminal_history_is_backfilled_into_the_archive() {
-        // History that completed BEFORE the archive existed (the merlin.local data)
+        // History that completed BEFORE the archive existed (the production data)
         // is captured once on the first boot carrying this fix, so it too survives a
         // later reprojection — not only instances that complete afterwards.
         let n = std::time::SystemTime::now()
@@ -17757,7 +18511,7 @@ mod definition_xml_tests {
         // durable terminal-audit archive as it completes, so that after a below-floor
         // snapshot reprojection wipes the read model (which the engine snapshot can
         // only refill with *live* instances), the completed history is restored from
-        // the archive. Reproduces the merlin.local loss and asserts it no longer
+        // the archive. Reproduces the production loss and asserts it no longer
         // occurs.
         let n = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -20125,7 +20879,7 @@ mod decision_deletion_tests {
                  decision_requirements_id, decision_requirements_key, root_decision_key, \
                  instance_key, element_instance_key, process_definition_key, state, \
                  evaluation_failure, evaluation_date_ms, result_json, inputs_json, \
-                 rules_json, tenant_id FROM terminal_archive.decision_instances \
+                 rules_json, tenant_id, 0 FROM terminal_archive.decision_instances \
                  WHERE instance_key = 5",
             );
             assert_eq!(n, 1, "the evaluation must have been archived");
@@ -20215,7 +20969,7 @@ mod decision_deletion_tests {
                  decision_requirements_id, decision_requirements_key, root_decision_key, \
                  instance_key, element_instance_key, process_definition_key, state, \
                  evaluation_failure, evaluation_date_ms, result_json, inputs_json, \
-                 rules_json, tenant_id FROM terminal_archive.decision_instances \
+                 rules_json, tenant_id, 0 FROM terminal_archive.decision_instances \
                  WHERE instance_key = 5",
             );
             assert_eq!(n, 1, "the evaluation must have been archived");
@@ -20229,6 +20983,62 @@ mod decision_deletion_tests {
                 restored_rows(&store, 5, 60),
                 0,
                 "a coexisting archived copy of the deleted evaluation resurrected"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3127: the live copy, a modern archived copy and a legacy-keyed
+    /// archived copy of ONE evaluation coexist across the live and archive
+    /// databases. Deleting it retracts all three; deleting it AGAIN (an
+    /// already-deleted item of a batch) is an idempotent success; and the
+    /// deletion survives a reopen plus archive-replay recovery.
+    #[test]
+    fn coexisting_live_and_archive_copies_stay_deleted_across_recovery() {
+        let dir = temp_dir("legacy-coexist-recovery");
+        let path = dir.join("read-model.sqlite");
+        let deleted = Event::DecisionInstanceDeleted {
+            instance_key: 7,
+            decision_evaluation_key: 120,
+        };
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(7);
+            store
+                .export(&[&created, &evaluated_in(7, 120, 70), &completed])
+                .unwrap();
+            let n = mutate_archive(
+                &store,
+                "INSERT INTO terminal_archive.decision_instances \
+                 SELECT business_id, 'legacy-' || eval_instance_key, ?1, idx, decision_id, \
+                 decision_key, decision_name, decision_type, version, \
+                 decision_requirements_id, decision_requirements_key, root_decision_key, \
+                 instance_key, element_instance_key, process_definition_key, state, \
+                 evaluation_failure, evaluation_date_ms, result_json, inputs_json, \
+                 rules_json, tenant_id FROM terminal_archive.decision_instances \
+                 WHERE instance_key = 7",
+            );
+            assert_eq!(n, 1, "the evaluation must have been archived");
+            // Bring the live copy back beside both archived copies.
+            store.replay_terminal_archive().unwrap();
+            store.export(&[&deleted]).unwrap();
+            store
+                .export(&[&deleted])
+                .expect("re-deleting already-deleted history is a success");
+            assert!(
+                store
+                    .decision_instances()
+                    .iter()
+                    .all(|r| r.instance_key != 7),
+                "a live copy of the deleted evaluation stayed"
+            );
+        }
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert_eq!(
+                restored_rows(&store, 7, 70),
+                0,
+                "deleted history resurrected by recovery after reopen"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -20453,6 +21263,335 @@ mod decision_deletion_tests {
                 .collect();
             assert_eq!(keys, vec![101], "re-export lost the later evaluation");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3165: the split-batch variant of
+    /// [`re_export_keeps_an_archived_evaluation_created_after_a_deletion`]. An
+    /// overlapping re-export (the cursor regressed below the batch) split AT
+    /// the deletion cannot see the later evaluation 101 in the deletion's own
+    /// batch, so only its durable journal position — recorded on the live and
+    /// archived row — tells the deletion that 101 followed it. The repeated
+    /// completion is no terminal transition, so a wrongly retracted 101 would
+    /// never be re-archived.
+    #[test]
+    fn split_re_export_keeps_an_archived_evaluation_created_after_a_deletion() {
+        let dir = temp_dir("re-export-chronological-split");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            let deleted = Event::DecisionInstanceDeleted {
+                instance_key: 5,
+                decision_evaluation_key: ROOT_DECISION_KEY,
+            };
+            let e100 = evaluated_in(5, 100, 60);
+            let e101 = evaluated_in(5, 101, 80);
+            store
+                .export(&[&created, &e100, &deleted, &e101, &completed])
+                .unwrap();
+            // Overlapping re-export: the cursor regresses to the batch start,
+            // so every event is re-projected at its ORIGINAL position.
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE meta SET v = 0 WHERE k = 'exported_position'", [])
+                .unwrap();
+            store.export(&[&created, &e100, &deleted]).unwrap();
+            assert!(
+                store
+                    .decision_instances()
+                    .iter()
+                    .any(|r| r.instance_key == 5 && r.decision_evaluation_key == 101),
+                "the live deletion retracted the later evaluation between split batches"
+            );
+            store.export(&[&e101, &completed]).unwrap();
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            let keys: Vec<u64> = store
+                .decision_instances()
+                .iter()
+                .filter(|r| r.instance_key == 5)
+                .map(|r| r.decision_evaluation_key)
+                .collect();
+            assert_eq!(keys, vec![101], "split re-export lost the later evaluation");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3165 review: after a v39→v40 migration the archived copy of 101 is
+    /// positionless (0) while the live copy carries its real position. A
+    /// split replay of the deletion must reconcile positional evidence
+    /// across copies: the archive copy may not queue a positionless
+    /// retraction that also removes the protected live copy.
+    #[test]
+    fn split_replay_after_migration_keeps_protected_live_copy() {
+        let dir = temp_dir("re-export-split-migrated-archive");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            let deleted = Event::DecisionInstanceDeleted {
+                instance_key: 5,
+                decision_evaluation_key: ROOT_DECISION_KEY,
+            };
+            let e100 = evaluated_in(5, 100, 60);
+            let e101 = evaluated_in(5, 101, 80);
+            store
+                .export(&[&created, &e100, &deleted, &e101, &completed])
+                .unwrap();
+            let n = mutate_archive(
+                &store,
+                "UPDATE terminal_archive.decision_instances SET event_position = 0 \
+                 WHERE instance_key = 5 AND ?1 IS NOT NULL",
+            );
+            assert!(n >= 1, "the evaluation must have been archived");
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE meta SET v = 0 WHERE k = 'exported_position'", [])
+                .unwrap();
+            store.export(&[&created, &e100, &deleted]).unwrap();
+            assert!(
+                store
+                    .decision_instances()
+                    .iter()
+                    .any(|r| r.instance_key == 5 && r.decision_evaluation_key == 101),
+                "a positionless archive copy retracted the protected live evaluation"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3165 review: a concrete-key deletion's matched rows omit sibling
+    /// rows of the same activation, so a position-0 legacy alias may not be
+    /// queued when ANY copy of that activation (a mixed-position legacy alias
+    /// or a later modern evaluation) is positioned after the deletion.
+    #[test]
+    fn legacy_alias_not_queued_when_activation_evaluated_after_deletion() {
+        for later_legacy in [false, true] {
+            let store = ReadStore::open(None).unwrap();
+            let [created, _] = instance(5);
+            store
+                .export(&[
+                    &created,
+                    &evaluated_in(5, 100, 60),
+                    &evaluated_in(5, 101, 60),
+                ])
+                .unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "UPDATE decision_instances SET event_position = 5 WHERE decision_evaluation_key = 100; \
+                 UPDATE decision_instances SET event_position = 20 WHERE decision_evaluation_key = 101;",
+            )
+            .unwrap();
+            // A position-0 legacy copy of activation 60 (keyed by its root).
+            conn.execute_batch(
+                "CREATE TEMP TABLE legacy AS SELECT * FROM decision_instances \
+                   WHERE decision_evaluation_key = 100; \
+                 UPDATE legacy SET eval_instance_key = 'legacy-60', \
+                   decision_evaluation_key = root_decision_key, event_position = 0; \
+                 INSERT INTO decision_instances SELECT * FROM legacy;",
+            )
+            .unwrap();
+            if later_legacy {
+                // Mixed-position aliases: the later copy of activation 60 is
+                // itself a positioned legacy alias, not a modern row.
+                let n = conn
+                    .execute(
+                        "UPDATE decision_instances SET decision_evaluation_key = root_decision_key \
+                         WHERE decision_evaluation_key = 101",
+                        [],
+                    )
+                    .unwrap();
+                assert_eq!(n, 1);
+            }
+            let later = super::LaterEvaluations::of(&[]);
+            let r = super::resolve_decision_deletion(&conn, false, 5, 100, &later, 0, Some(10))
+                .unwrap();
+            assert!(
+                !r.keys.contains(&60),
+                "queued a protected activation: {:?}",
+                r.keys
+            );
+        }
+    }
+
+    /// #3165 review: a legacy replay derives an evaluation key equal to its
+    /// activation (`k == e`); retracting that key also retracts the legacy
+    /// alias of the activation, so a derived copy before the deletion must
+    /// not queue its key while a root-keyed alias is positioned after it —
+    /// whether the deletion names the concrete key or the root key.
+    #[test]
+    fn derived_key_not_queued_when_legacy_alias_evaluated_after_deletion() {
+        for by_root in [false, true] {
+            let store = ReadStore::open(None).unwrap();
+            let [created, _] = instance(5);
+            store.export(&[&created, &evaluated_in(5, 60, 60)]).unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "UPDATE decision_instances SET event_position = 0; \
+                 CREATE TEMP TABLE legacy AS SELECT * FROM decision_instances \
+                   WHERE decision_evaluation_key = 60; \
+                 UPDATE legacy SET eval_instance_key = 'legacy-60', \
+                   decision_evaluation_key = root_decision_key, event_position = 20; \
+                 INSERT INTO decision_instances SELECT * FROM legacy;",
+            )
+            .unwrap();
+            let target: i64 = if by_root {
+                conn.query_row(
+                    "SELECT root_decision_key FROM decision_instances WHERE decision_evaluation_key = 60",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            } else {
+                60
+            };
+            let later = super::LaterEvaluations::of(&[]);
+            let r = super::resolve_decision_deletion(
+                &conn,
+                false,
+                5,
+                target as u64,
+                &later,
+                0,
+                Some(10),
+            )
+            .unwrap();
+            assert!(
+                !r.keys.contains(&60),
+                "queued a key retracting a protected alias (by_root={by_root}): {:?}",
+                r.keys
+            );
+        }
+    }
+
+    /// #3165 review: positional protection is keyed per evaluation (modern
+    /// rows) or per activation (legacy rows), never by a shared activation
+    /// or root key, so a later sibling cannot shield an earlier evaluation.
+    #[test]
+    fn later_sibling_does_not_protect_earlier_evaluation_from_deletion() {
+        let store = ReadStore::open(None).unwrap();
+        let [created, _] = instance(5);
+        store
+            .export(&[
+                &created,
+                &evaluated_in(5, 100, 60),
+                &evaluated_in(5, 101, 60),
+            ])
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch(
+            "UPDATE decision_instances SET event_position = 5 WHERE decision_evaluation_key = 100; \
+             UPDATE decision_instances SET event_position = 20 WHERE decision_evaluation_key = 101;",
+        )
+        .unwrap();
+        // A root-key deletion matches both sibling evaluations of activation 60.
+        let root: i64 = conn
+            .query_row(
+                "SELECT root_decision_key FROM decision_instances WHERE decision_evaluation_key = 100",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let later = super::LaterEvaluations::of(&[]);
+        let r = super::resolve_decision_deletion(&conn, false, 5, root as u64, &later, 0, Some(10))
+            .unwrap();
+        assert!(
+            r.keys.contains(&100),
+            "earlier evaluation shielded: {:?}",
+            r.keys
+        );
+        assert!(
+            !r.keys.contains(&101),
+            "later evaluation queued: {:?}",
+            r.keys
+        );
+    }
+
+    #[test]
+    fn later_legacy_activation_does_not_protect_older_activation_via_root_key() {
+        let store = ReadStore::open(None).unwrap();
+        let [created, _] = instance(5);
+        store
+            .export(&[
+                &created,
+                &evaluated_in(5, 100, 60),
+                &evaluated_in(5, 101, 61),
+            ])
+            .unwrap();
+        let conn = store.conn.lock().unwrap();
+        let root: i64 = conn
+            .query_row(
+                "SELECT root_decision_key FROM decision_instances WHERE decision_evaluation_key = 100",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute_batch(
+            "UPDATE decision_instances SET event_position = 5, eval_instance_key = 'legacy-60' \
+               WHERE decision_evaluation_key = 100; \
+             UPDATE decision_instances SET event_position = 20, eval_instance_key = 'legacy-61' \
+               WHERE decision_evaluation_key = 101; \
+             UPDATE decision_instances SET decision_evaluation_key = root_decision_key;",
+        )
+        .unwrap();
+        let later = super::LaterEvaluations::of(&[]);
+        let r = super::resolve_decision_deletion(&conn, false, 5, root as u64, &later, 0, Some(10))
+            .unwrap();
+        assert!(
+            r.keys.contains(&60),
+            "older activation shielded: {:?}",
+            r.keys
+        );
+        assert!(
+            !r.keys.contains(&61),
+            "later activation queued: {:?}",
+            r.keys
+        );
+    }
+
+    /// #3165: a v39 store's live decision rows carry no position; the v40
+    /// migration stamps them with the warm cursor (every deletion below it was
+    /// already applied, so a surviving row followed each of them).
+    #[test]
+    fn v40_migration_stamps_live_decision_positions_to_the_cursor() {
+        let dir = temp_dir("decision-position-migration");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, _] = instance(5);
+            store
+                .export(&[&created, &evaluated_in(5, 100, 60)])
+                .unwrap();
+            store.advance_exported(7).unwrap();
+
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "UPDATE decision_instances SET event_position = 0; \
+                     UPDATE meta SET v = 39 WHERE k = 'schema_version';",
+                )
+                .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let p: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT event_position FROM decision_instances WHERE instance_key = 5",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(p, 9, "migrated row must be stamped with the warm cursor");
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -22043,6 +23182,50 @@ mod element_instance_tests {
             .unwrap();
     }
 
+    /// #3105: an adopted snapshot on the MESSAGE partition holds a
+    /// subscription whose instance lives on another partition. A wait the
+    /// snapshot settled must disappear on reconcile; one still awaiting its
+    /// ack must stay.
+    #[test]
+    fn adoption_reconcile_settles_cross_partition_message_waits() {
+        use nanobpmn_engine_core::{AwaitingAck, MessageSubscriptionState};
+        let mut state = canceled_awaiting_state(3401, 46);
+        let open = state.message_subscriptions.get_mut(&3401).unwrap();
+        open.state = MessageSubscriptionState::Open;
+        open.awaiting_ack = None;
+        let mut paced = open.clone();
+        paced.key = 3402;
+        state.message_subscriptions.insert(3402, paced);
+        assert!(state.instances.is_empty(), "instance is not resident");
+        let store = ReadStore::open(None).unwrap();
+        store.seed_from_engine_state(&state).unwrap();
+        assert_eq!(store.message_subscriptions().len(), 2);
+
+        let settled = state.message_subscriptions.get_mut(&3401).unwrap();
+        settled.state = MessageSubscriptionState::Correlated;
+        let acking = state.message_subscriptions.get_mut(&3402).unwrap();
+        acking.state = MessageSubscriptionState::Correlated;
+        acking.awaiting_ack = Some(AwaitingAck {
+            message_key: 47,
+            delivery_key: 947,
+        });
+        store.reconcile_from_engine_state(&state).unwrap();
+        let keys: Vec<Key> = store
+            .message_subscriptions()
+            .iter()
+            .map(|w| w.subscription_key)
+            .collect();
+        assert_eq!(keys, vec![3402], "settled wait gone, ack-pending kept");
+
+        state.message_subscriptions.get_mut(&3402).unwrap().state =
+            MessageSubscriptionState::Canceled;
+        store.reconcile_from_engine_state(&state).unwrap();
+        assert!(
+            store.message_subscriptions().is_empty(),
+            "canceled wait gone"
+        );
+    }
+
     fn canceled_awaiting_state(sub: Key, msg: Key) -> nanobpmn_engine_core::State {
         use nanobpmn_engine_core::{
             AwaitingAck, MessageSubscription, MessageSubscriptionKind, MessageSubscriptionState,
@@ -22132,6 +23315,52 @@ mod element_instance_tests {
         let corr = store.correlated_message_subscriptions();
         assert_eq!(corr.len(), 1);
         assert_eq!(corr[0].subscription_business_id, Some(None));
+    }
+
+    /// #3234: a crash between `reset_for_reseed` and the seed must not lose
+    /// the stashed opening-time business IDs: the stash is persistent, and
+    /// the retried reseed on the next start finishes from it.
+    #[test]
+    fn reseed_interrupted_between_reset_and_seed_keeps_the_opening_business_id() {
+        let path = crate::store::writability_tests::scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store
+                .export(&[&deploy(), &created(), &paced_sub_created(3306)])
+                .unwrap();
+            store
+                .export(&[
+                    &Event::ProcessInstanceBusinessIdAssigned {
+                        instance_key: INST,
+                        business_id: "order-1".into(),
+                    },
+                    &paced_delivery(3306, 46),
+                ])
+                .unwrap();
+            store.reset_for_reseed().unwrap();
+            // Process killed here: the store (and its connection) is gone.
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store.reset_for_reseed().unwrap();
+        store
+            .seed_from_engine_state(&canceled_awaiting_state(3306, 46))
+            .unwrap();
+        store.export(&[&paced_ack(3306, 46, true, true)]).unwrap();
+        let corr = store.correlated_message_subscriptions();
+        assert_eq!(corr.len(), 1);
+        assert_eq!(corr[0].subscription_business_id, Some(None));
+        // The completed seed consumed the stash.
+        let left: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'reseed_business_ids'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     /// #3229: a reservation rebuilt from the snapshot after its open wait is
@@ -29022,7 +30251,7 @@ mod variable_pushdown_tests {
         let store = fixture();
         assert!(plan(&store, &VariablePushdown::default()).contains("SCAN variables"));
         for p in [
-            // processInstanceKey + name: the merlin query shape from #1886.
+            // processInstanceKey + name: the production query shape from #1886.
             VariablePushdown {
                 instance_keys: Some(vec![1_234]),
                 names: Some(vec!["v3".to_string()]),
@@ -29051,7 +30280,7 @@ mod variable_pushdown_tests {
                 "{p:?} must not full-scan variables; plan: {plan}"
             );
         }
-        // And the selective merlin shape returns exactly its one row.
+        // And the selective production shape returns exactly its one row.
         let rows = store.variables_matching(&VariablePushdown {
             instance_keys: Some(vec![1_234]),
             names: Some(vec!["v3".to_string()]),
@@ -31054,7 +32283,7 @@ mod active_counter_tests {
             .unwrap();
         assert_eq!(store.active_count_pair(), (17, 17));
         let live: std::collections::BTreeSet<u64> = (4..=10).collect();
-        store.reconcile_orphaned_active(&live);
+        store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
         assert_eq!(store.active_count_pair(), (7, 7));
         assert_eq!(store.total_count_pair(), (20, 20));
     }
@@ -31143,7 +32372,10 @@ mod active_counter_tests {
             assert_eq!(store.active_instance_count_nonblocking(), 5);
         }
         let live: std::collections::BTreeSet<u64> = [1, 2].into_iter().collect();
-        assert_eq!(store.reconcile_orphaned_active(&live), 3);
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+            3
+        );
         let _held = store.conn.lock().unwrap();
         assert_eq!(store.active_instance_count_nonblocking(), 2);
         drop(_held);

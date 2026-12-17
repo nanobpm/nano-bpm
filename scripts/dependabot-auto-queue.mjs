@@ -299,8 +299,18 @@ export function decide(pr, requiredChecks, queueBot, { gate } = {}) {
       );
     // One job per run per sweep: a second `gh run rerun --job` on a run whose
     // new attempt is already queued is refused by GitHub.
+    // The allowance is per (head SHA, check name) (#3195): when an older run is
+    // re-run after a newer one, neither dominates and the same name is
+    // cancelled in several runs. Re-run only its newest execution (latest
+    // startedAt, then highest run id), whatever the rollup order.
+    const newest = new Map();
+    for (const c of cancelled) {
+      const n = newest.get(c.name);
+      if (!n || c.startedAt > n.startedAt || (c.startedAt === n.startedAt && c.run > n.run)) newest.set(c.name, c);
+    }
     const perRun = new Map();
-    for (const c of cancelled) if (!perRun.has(c.run)) perRun.set(c.run, { job: c.job, name: c.name });
+    for (const c of cancelled)
+      if (newest.get(c.name) === c && !perRun.has(c.run)) perRun.set(c.run, { job: c.job, name: c.name });
     const rerunChecks = [...perRun.values()];
     const jobs = rerunChecks.map((c) => c.job);
     return { queue: false, rerun: jobs, rerunChecks, reason: `cancelled: ${names}; re-running job(s) ${jobs.join(", ")} once` };

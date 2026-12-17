@@ -398,7 +398,10 @@ impl Sealer {
         )
     }
 
-    fn spawn_with(seal: fn(&Path, Option<u64>), cap: usize) -> Self {
+    fn spawn_with<F>(seal: F, cap: usize) -> Self
+    where
+        F: Fn(&Path, Option<u64>) + Send + 'static,
+    {
         let shared = std::sync::Arc::new(SealShared {
             queue: std::sync::Mutex::new(SealQueue::default()),
             changed: std::sync::Condvar::new(),
@@ -2067,43 +2070,138 @@ mod tests {
         assert!(req.ends_with("{\"instanceKey\":1}\n"), "{req}");
     }
 
-    static SLOW_SEALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    /// How long a sealer test waits for any handshake or teardown before it
+    /// fails loudly instead of hanging the test binary.
+    const SEAL_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-    fn slow_seal(_: &Path, _: Option<u64>) {
-        SLOW_SEALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    /// A seal stub that announces each call on `entered` and then blocks
+    /// until its [`SealGate`] opens, recording what it sealed. State is per
+    /// test (no statics), so tests cannot leak a closed gate into each other.
+    type SealLog = Vec<(PathBuf, Option<u64>)>;
+
+    #[derive(Clone)]
+    struct SealGate {
+        open: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        sealed: std::sync::Arc<std::sync::Mutex<SealLog>>,
+    }
+
+    impl SealGate {
+        fn new() -> Self {
+            Self {
+                open: std::sync::Arc::new((
+                    std::sync::Mutex::new(false),
+                    std::sync::Condvar::new(),
+                )),
+                sealed: std::sync::Arc::default(),
+            }
+        }
+
+        /// The seal function plus the receiver of its "entered" handshake.
+        fn seal_fn(
+            &self,
+        ) -> (
+            impl Fn(&Path, Option<u64>) + Send + 'static,
+            std::sync::mpsc::Receiver<PathBuf>,
+        ) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let gate = self.clone();
+            let tx = std::sync::Mutex::new(tx);
+            let f = move |seg: &Path, expected: Option<u64>| {
+                let _ = tx
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .send(seg.to_path_buf());
+                let (m, cv) = &*gate.open;
+                let mut open = m.lock().unwrap_or_else(|e| e.into_inner());
+                while !*open {
+                    open = cv.wait(open).unwrap_or_else(|e| e.into_inner());
+                }
+                drop(open);
+                gate.sealed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((seg.to_path_buf(), expected));
+            };
+            (f, rx)
+        }
+
+        fn release(&self) {
+            let (m, cv) = &*self.open;
+            *m.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+
+        fn sealed(&self) -> Vec<(PathBuf, Option<u64>)> {
+            self.sealed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+    }
+
+    /// Opens the gate when the test unwinds, so a failed assertion cannot
+    /// leave the sealer thread blocked and hang `Sealer::drop`'s join.
+    struct ReleaseOnDrop(SealGate);
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    /// Drops `sealer` on a helper thread and fails loudly if teardown does
+    /// not finish within [`SEAL_TEST_TIMEOUT`].
+    fn drop_within(sealer: Sealer, what: &str) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(sealer);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(SEAL_TEST_TIMEOUT)
+            .unwrap_or_else(|_| panic!("{what}: sealer teardown hung"));
     }
 
     #[test]
     fn dropping_sealer_abandons_queued_backlog() {
-        let sealer = Sealer::spawn_with(slow_seal, SEAL_BACKLOG_MAX_BYTES);
+        let gate = SealGate::new();
+        let (seal, entered) = gate.seal_fn();
+        let sealer = Sealer::spawn_with(seal, SEAL_BACKLOG_MAX_BYTES);
+        // Declared after `sealer` so it drops first on unwind: the gate opens
+        // before `Sealer::drop` joins the worker.
+        let _release = ReleaseOnDrop(gate.clone());
+        let shared = std::sync::Arc::clone(&sealer.shared);
+        assert!(sealer.queue(PathBuf::from("seg-head"), None));
+        // Barrier: the worker is inside the first seal.
+        entered
+            .recv_timeout(SEAL_TEST_TIMEOUT)
+            .expect("worker never entered the first seal");
         for i in 0..200 {
-            sealer.queue(PathBuf::from(format!("seg-{i}")), None);
+            assert!(sealer.queue(PathBuf::from(format!("seg-{i}")), None));
         }
-        let start = std::time::Instant::now();
-        drop(sealer);
-        // Draining would take 200 * 50ms = 10s; abandoning takes at most
-        // the one seal in progress.
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
-        assert!(SLOW_SEALS.load(std::sync::atomic::Ordering::SeqCst) < 200);
-    }
-
-    static GATE: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
-    static GATE_CV: std::sync::Condvar = std::sync::Condvar::new();
-    static STALLED_SEALS: std::sync::Mutex<Vec<(PathBuf, Option<u64>)>> =
-        std::sync::Mutex::new(Vec::new());
-
-    /// A seal that stalls until `GATE` opens, recording what it sealed.
-    fn stalled_seal(seg: &Path, expected: Option<u64>) {
-        let mut open = GATE.lock().unwrap();
-        while !*open {
-            open = GATE_CV.wait(open).unwrap();
+        let (tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(sealer);
+            let _ = tx.send(());
+        });
+        // Barrier: drop has requested the stop (it notifies after setting it).
+        let mut q = shared.lock();
+        let deadline = std::time::Instant::now() + SEAL_TEST_TIMEOUT;
+        while !q.stop {
+            let left = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .expect("drop never requested a stop");
+            q = shared
+                .changed
+                .wait_timeout(q, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
-        drop(open);
-        STALLED_SEALS
-            .lock()
-            .unwrap()
-            .push((seg.to_path_buf(), expected));
+        drop(q);
+        gate.release();
+        done.recv_timeout(SEAL_TEST_TIMEOUT)
+            .expect("drop did not join after the seal in progress");
+        // Only the seal in progress ran; the queued backlog was abandoned.
+        assert_eq!(gate.sealed(), vec![(PathBuf::from("seg-head"), None)]);
     }
 
     /// Sealing stalls while rotations continue: queueing never blocks the
@@ -2112,43 +2210,81 @@ mod tests {
     /// coalesce, and everything admitted seals once the stall clears.
     #[test]
     fn seal_backlog_stays_bounded_while_sealing_is_stalled() {
+        let gate = SealGate::new();
+        let (seal, entered) = gate.seal_fn();
         let cost = seal_request_cost(Path::new("seg-0000"));
         let cap = cost * 4;
-        let sealer = Sealer::spawn_with(stalled_seal, cap);
+        let sealer = Sealer::spawn_with(seal, cap);
+        // Declared after `sealer` so it drops first on unwind (see above).
+        let _release = ReleaseOnDrop(gate.clone());
         assert!(sealer.queue(PathBuf::from("seg-head"), None));
-        // Wait until the worker took seg-head and is stalled in the seal.
-        while sealer.backlog().0 != 0 {
-            std::thread::yield_now();
-        }
+        // Barrier: the worker took seg-head and is stalled in the seal.
+        assert_eq!(
+            entered
+                .recv_timeout(SEAL_TEST_TIMEOUT)
+                .expect("worker never entered the seal"),
+            PathBuf::from("seg-head")
+        );
+        assert_eq!(sealer.backlog(), (0, 0));
         for n in 0..50 {
             assert!(sealer.queue(PathBuf::from("seg-dupe"), Some(n)));
         }
         assert_eq!(sealer.backlog().0, 1, "same-segment requests coalesce");
         // The writer stays responsive: 1000 rotations complete while the
-        // sealer is stalled (this would hang if queue() blocked).
-        let started = std::time::Instant::now();
+        // sealer is stalled (queue() never waits on the worker, so this
+        // loop holds no lock the stalled seal needs).
         let mut admitted = 0;
         for i in 0..1000 {
             if sealer.queue(PathBuf::from(format!("seg-{i:04}")), Some(1)) {
                 admitted += 1;
             }
         }
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
         let (len, bytes) = sealer.backlog();
         assert!(bytes <= cap, "backlog {bytes} B over cap {cap} B");
         assert!(len <= 4, "backlog of {len} requests");
         assert_eq!(admitted, len - 1, "only what fit was admitted");
-        *GATE.lock().unwrap() = true;
-        GATE_CV.notify_all();
-        sealer.flush();
+        gate.release();
+        let (tx, flushed) = std::sync::mpsc::channel();
+        // Exercise the production `Sealer::flush` on a helper thread, bounded
+        // by a timeout, and hand the sealer back.
+        std::thread::spawn(move || {
+            sealer.flush();
+            let _ = tx.send(sealer);
+        });
+        let sealer = flushed
+            .recv_timeout(SEAL_TEST_TIMEOUT)
+            .expect("backlog never drained after the stall cleared");
         assert_eq!(sealer.backlog(), (0, 0));
-        let sealed = STALLED_SEALS.lock().unwrap();
+        let sealed = gate.sealed();
         assert_eq!(
             sealed.len(),
             2 + admitted,
             "head + coalesced dupe + admitted"
         );
         assert!(sealed.contains(&(PathBuf::from("seg-dupe"), Some(49))));
+        drop_within(sealer, "stalled backlog");
+    }
+
+    /// The shard lock fd must be close-on-exec, so a spawned child (a hook,
+    /// a test probe) never inherits the writer lock past its exec and keeps
+    /// the shard locked after the writer is gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shard_lock_fd_is_close_on_exec() {
+        use std::os::fd::AsRawFd;
+        let dir = tmp("cloexec");
+        let a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        let fd = a._lock.as_raw_fd();
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+        let flags = info
+            .lines()
+            .find_map(|l| l.strip_prefix("flags:"))
+            .map(|v| u64::from_str_radix(v.trim(), 8).unwrap())
+            .expect("fdinfo has flags");
+        const O_CLOEXEC: u64 = 0o2_000_000;
+        assert_ne!(flags & O_CLOEXEC, 0, "lock fd lacks O_CLOEXEC: {info}");
+        drop(a);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

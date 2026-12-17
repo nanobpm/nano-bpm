@@ -252,8 +252,9 @@ keeps working against Nano. A settlement bearing a stale or superseded fence
 > at the API boundary to `jobLeaseToken` everywhere (previously `leaseToken` on
 > job activation/commands and `jobLease` on agent-instance requests/history).
 > Nano now implements the `jobLeaseToken` name. During a transition window, the
-> pre-8.10 names are still accepted on requests and emitted alongside the new
-> name on responses, so workers that have not yet migrated keep working. If a
+> pre-8.10 names are still accepted on requests, and `jobLease` is still emitted
+> alongside the new name on agent-instance history. The `activateJobs`
+> `jobs[].leaseToken` response alias was removed (#3230): read `jobLeaseToken`. If a
 > request supplies both the new and the legacy name with different values it is
 > rejected with HTTP 400. Migrate to `jobLeaseToken`; the legacy aliases will be
 > removed once every deployed worker has moved.
@@ -355,8 +356,7 @@ the overlay in sync.
 | Schema | Field | Operation(s) | Why |
 |---|---|---|---|
 | `CreateProcessInstanceResult` | `processCompleted` | `createProcessInstance` | Tells the caller whether the instance completed (an `awaitCompletion` timeout returns `200` + `false`, not `504`). |
-| `ActivatedJobResult` | `leaseToken` | `activateJobs` | Deprecated alias of `jobLeaseToken`, kept for workers on live fleets that still read it. Retirement: https://github.com/nanobpm/nano-bpm/issues/3230. |
-| `AgentInstanceHistoryItemResult` | `jobLease` | `searchAgentInstanceHistory` | Deprecated alias of `jobLeaseToken`, removed with `leaseToken`. |
+| `AgentInstanceHistoryItemResult` | `jobLease` | `searchAgentInstanceHistory` | Deprecated alias of `jobLeaseToken`, kept for workers that still read it. (The `activateJobs` `leaseToken` alias was retired in https://github.com/nanobpm/nano-bpm/issues/3230.) |
 | `TopologyResponse` | `nano` | `getTopology` | Optional; its presence tells an SDK it talks to a nanobpmn gateway (Falcon upgrade). |
 | `JobSearchResult` | `fetchedVariables` | `searchJobs` | The worker's declared read-set (#986), engine-native read provenance. |
 
