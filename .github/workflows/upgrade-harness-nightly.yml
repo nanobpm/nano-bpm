@@ -72,6 +72,9 @@ jobs:
             allow-unreleased: ''
           - feature: start-dispatch-ack-v1
             allow-unreleased: '1'
+          # #3177: ad-hoc script tools (#2906) across the upgrade.
+          - feature: adhoc-script-tools-v1
+            allow-unreleased: '1'
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
