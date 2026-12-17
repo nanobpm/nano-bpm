@@ -296,19 +296,30 @@ impl Engine {
     /// classifying many children of one parent scans its jobs and incidents
     /// once per refresh rather than once per child.
     fn memo_parent_work(&mut self, key: Key) {
-        let Some(parent) = self
+        let Some((parent, call_eik)) = self
             .state
             .instances
             .get(&key)
             .filter(|i| i.state == ProcessInstanceState::Completed)
-            .and_then(|i| i.parent_process_instance_key)
+            .and_then(|i| {
+                i.parent_process_instance_key
+                    .zip(i.parent_element_instance_key)
+            })
         else {
             return;
         };
         if self.stranded_watch.busy_elements.contains_key(&parent) {
             return;
         }
-        if !self.state.instances.contains_key(&parent) {
+        // Only a parent still parked on this child's call token is checked
+        // for pending work by `shape`; any other parent needs no scan.
+        let parked = self.state.instances.get(&parent).is_some_and(|p| {
+            matches!(
+                p.state,
+                ProcessInstanceState::Active | ProcessInstanceState::Suspended
+            ) && p.active.contains_key(&call_eik)
+        });
+        if !parked {
             return;
         }
         let busy = self.pending_work_elements(parent);
@@ -711,5 +722,18 @@ mod tests {
             let whole = engine.instance_owns_pending_work(&engine.state.instances[&parent]);
             assert_eq!(whole, pending, "{state:?}");
         }
+        // A parent that no longer holds the child's call token is not
+        // scanned at all (#3352 review).
+        engine.stranded_watch.busy_elements.clear();
+        engine.stranded_watch.last_work_scans = 0;
+        engine
+            .state
+            .instances
+            .get_mut(&child)
+            .unwrap()
+            .parent_element_instance_key = Some(eik + 424_242);
+        engine.memo_parent_work(child);
+        assert!(!engine.stranded_watch.busy_elements.contains_key(&parent));
+        assert_eq!(engine.stranded_watch.last_work_scans, 0);
     }
 }

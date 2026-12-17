@@ -229,34 +229,37 @@ impl Engine {
     /// repair path and the stranded watch's per-refresh memo both derive
     /// from it, so they cannot disagree (#3244).
     pub(super) fn pending_work_elements(&self, instance_key: Key) -> BTreeSet<Key> {
-        let mut busy = BTreeSet::new();
-        for job in self
+        self.pending_work_iter(instance_key).collect()
+    }
+
+    /// Lazily yields the element instances of `instance_key` owning pending
+    /// work (possibly with repeats). The Boolean predicates below
+    /// short-circuit over it; only the memo collects it.
+    fn pending_work_iter(&self, instance_key: Key) -> impl Iterator<Item = Key> + '_ {
+        let jobs = self
             .state
             .jobs_by_instance
             .get(&instance_key)
             .into_iter()
             .flatten()
             .filter_map(|k| self.state.jobs.get(k))
-        {
-            if matches!(
-                job.state,
-                state::JobState::Created | state::JobState::Activated | state::JobState::Failed
-            ) {
-                busy.insert(job.element_instance_key);
-            }
-        }
-        if let Some(instance) = self.state.instances.get(&instance_key) {
-            for incident in instance
-                .incidents
-                .iter()
-                .filter_map(|k| self.state.incidents.get(k))
-            {
-                if incident.state == state::IncidentState::Active {
-                    busy.insert(incident.element_instance_key);
-                }
-            }
-        }
-        busy
+            .filter(|job| {
+                matches!(
+                    job.state,
+                    state::JobState::Created | state::JobState::Activated | state::JobState::Failed
+                )
+            })
+            .map(|job| job.element_instance_key);
+        let incidents = self
+            .state
+            .instances
+            .get(&instance_key)
+            .into_iter()
+            .flat_map(|instance| instance.incidents.iter())
+            .filter_map(|k| self.state.incidents.get(k))
+            .filter(|incident| incident.state == state::IncidentState::Active)
+            .map(|incident| incident.element_instance_key);
+        jobs.chain(incidents)
     }
 
     /// Whether `instance` owns a job that is still pending (created, locked or
@@ -264,7 +267,7 @@ impl Engine {
     /// rest ACTIVATED (an end-event execution listener, a failed output
     /// mapping).
     pub(super) fn instance_owns_pending_work(&self, instance: &state::ProcessInstance) -> bool {
-        !self.pending_work_elements(instance.key).is_empty()
+        self.pending_work_iter(instance.key).next().is_some()
     }
 
     /// Whether the element instance `eik` of `instance_key` owns a pending job
@@ -272,7 +275,7 @@ impl Engine {
     /// mapping or an end execution listener after its child completed. Such a
     /// token is parked legitimately and must not be released by the net.
     pub(super) fn element_owns_pending_work(&self, instance_key: Key, eik: Key) -> bool {
-        self.pending_work_elements(instance_key).contains(&eik)
+        self.pending_work_iter(instance_key).any(|k| k == eik)
     }
 
     /// Live children of `parent` parked on its call-activity token `call_eik`.
