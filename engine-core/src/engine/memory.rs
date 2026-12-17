@@ -1378,6 +1378,12 @@ impl Engine {
         for sub in &snapshot.conditional_subscriptions {
             self.spill_index.touch_token(sub.key);
         }
+        // Rehydration re-inserts conditional subscriptions with their ORIGINAL
+        // (old) keys, below a retained conditional index's watermark, where
+        // `absorb_fresh` would never see them (#3340 review r4955217494). Any
+        // path that adds subscriptions outside key-minting order must drop the
+        // index so the next evaluation rebuilds it from the full state.
+        self.conditional_index = None;
         let key = snapshot.instance.key;
         state::restore_instance_snapshot(&mut self.state, snapshot);
         // #3237: rehydration records tokens without an event; bound them.
