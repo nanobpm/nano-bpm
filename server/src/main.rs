@@ -33829,10 +33829,10 @@ impl ServerImpl {
         // Same contract validation as the other process-instance batches
         // (spec/process-instances.yaml): both deprecated `batchOperationId`
         // and `batchOperationKey` together is a 400, before any batch exists.
-        if body.filter.batch_operation_id.is_some() && body.filter.batch_operation_key.is_some() {
-            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(rejection(ProblemKind::InvalidArgument,
-                "Provide only one of batchOperationId and batchOperationKey; batchOperationId is deprecated.".to_string(),
-            )));
+        if let Some(detail) = conflicting_batch_operation_filter(&body.filter) {
+            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
+                rejection(ProblemKind::InvalidArgument, detail),
+            ));
         }
         // Deletion's candidate set spans the live store AND the terminal
         // archive (#1948): retention prunes ended instances into the archive,
@@ -34179,19 +34179,40 @@ impl ServerImpl {
     /// The `(error message, process instance)` pairs of every active incident
     /// of an active process instance: the rows both incident statistics
     /// endpoints (#3206) aggregate.
-    fn active_incident_errors(&self) -> Vec<(String, readstore::ProcessInstanceRow)> {
-        let mut out = Vec::new();
-        for inc in self.store.incidents() {
-            if inc.state != IncidentState::Active {
-                continue;
-            }
-            if let Some(inst) = self.store.process_instance(inc.instance_key)
-                && inst.state == ProcessInstanceState::Active
-            {
-                out.push((inc.reason, inst));
-            }
+    fn active_incident_errors(&self) -> Vec<(String, std::rc::Rc<readstore::ProcessInstanceRow>)> {
+        // One batched read for the owning instances (#3286), never a
+        // per-incident point lookup: collect the distinct instance keys of
+        // the active incidents and fetch them in a single keyed pushdown.
+        let incidents: Vec<(String, u64)> = self
+            .store
+            .incidents()
+            .into_iter()
+            .filter(|inc| inc.state == IncidentState::Active)
+            .map(|inc| (inc.reason, inc.instance_key))
+            .collect();
+        if incidents.is_empty() {
+            return Vec::new();
         }
-        out
+        let keys: Vec<u64> = incidents
+            .iter()
+            .map(|(_, k)| *k)
+            .collect::<std::collections::BTreeSet<u64>>()
+            .into_iter()
+            .collect();
+        // Chunk at the canonical pushdown limit: a larger key list would drop
+        // the `IN` predicate and scan every instance row on every shard.
+        let mut instances = Vec::new();
+        for chunk in pushdown_key_chunks(&keys) {
+            instances.extend(self.store.process_instances_matching(
+                &nanobpmn_read_model::RowPushdown {
+                    keys: Some(chunk.to_vec()),
+                    instance_keys: None,
+                    definition_keys: None,
+                    states: None,
+                },
+            ));
+        }
+        join_active_incident_errors(incidents, instances)
     }
 
     /// `POST /v2/incidents/statistics/process-instances-by-error` (#3206): the
@@ -34637,10 +34658,10 @@ impl ServerImpl {
         // 400 when BOTH are supplied. Enforce that here, before any batch is
         // minted — the matcher's fail-closed absent-value matching of the two
         // unprojected fields is not a substitute for the contract validation.
-        if body.filter.batch_operation_id.is_some() && body.filter.batch_operation_key.is_some() {
-            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(rejection(ProblemKind::InvalidArgument,
-                "Provide only one of batchOperationId and batchOperationKey; batchOperationId is deprecated.".to_string(),
-            )));
+        if let Some(detail) = conflicting_batch_operation_filter(&body.filter) {
+            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
+                rejection(ProblemKind::InvalidArgument, detail),
+            ));
         }
         let target = match crate::falcon::parse_migration_target_key(
             &body.migration_plan.target_process_definition_key.0,
@@ -34723,10 +34744,8 @@ impl ServerImpl {
         // `batchOperationId` in favour of `batchOperationKey` and requires a
         // 400 when BOTH are supplied — the same contract the migration
         // endpoint enforces.
-        if body.filter.batch_operation_id.is_some() && body.filter.batch_operation_key.is_some() {
-            return bad_request(
-                "Provide only one of batchOperationId and batchOperationKey; batchOperationId is deprecated.".to_string(),
-            );
+        if let Some(detail) = conflicting_batch_operation_filter(&body.filter) {
+            return bad_request(detail);
         }
         // Zeebe `ERROR_MESSAGE_EMPTY_ATTRIBUTE.formatted("moveInstructions")`.
         if body.move_instructions.is_empty() {
@@ -44366,7 +44385,25 @@ fn statistics_instance_filter(
             serde_json::Value::String(process_definition_key.to_string()),
         );
     }
-    serde_json::from_value(json).map_err(|e| format!("Invalid statistics filter: {e}"))
+    let filter: models::ProcessInstanceFilter =
+        serde_json::from_value(json).map_err(|e| format!("Invalid statistics filter: {e}"))?;
+    // The shared filter contract (spec/process-instances.yaml,
+    // `BaseProcessInstanceFilterFields`) rejects both batch-operation ids
+    // with a 400 (#3286).
+    match conflicting_batch_operation_filter(&filter) {
+        Some(detail) => Err(detail),
+        None => Ok(filter),
+    }
+}
+
+/// The 400 detail when a process-instance filter carries both the deprecated
+/// `batchOperationId` and `batchOperationKey` (spec/process-instances.yaml:
+/// "the request will be rejected with a 400 error"). The one check every
+/// filter-taking endpoint shares (#3286).
+fn conflicting_batch_operation_filter(filter: &models::ProcessInstanceFilter) -> Option<String> {
+    (filter.batch_operation_id.is_some() && filter.batch_operation_key.is_some()).then(|| {
+        "Provide only one of batchOperationId and batchOperationKey; batchOperationId is deprecated.".to_string()
+    })
 }
 
 /// One offset page of an already-sorted statistics list (#3206): the shared
@@ -44415,9 +44452,108 @@ fn group_incident_errors_by_hash(errors: Vec<(String, u64)>) -> Vec<(i32, String
         .collect()
 }
 
+/// Split `keys` into slices no longer than the read model's keyed-pushdown
+/// limit, so every batched read keeps its exact `IN` predicate (#3286).
+fn pushdown_key_chunks(keys: &[u64]) -> std::slice::Chunks<'_, u64> {
+    keys.chunks(nanobpmn_read_model::PUSHDOWN_MAX_IN)
+}
+
+/// Join active incidents `(errorMessage, processInstanceKey)` to their owning
+/// process instances (#3286), keeping only incidents whose instance is
+/// `Active`. The caller fetches the instances in batches of at most
+/// `PUSHDOWN_MAX_IN` keys; this is the in-memory join, so no per-incident
+/// query is issued.
+fn join_active_incident_errors(
+    incidents: Vec<(String, u64)>,
+    instances: Vec<readstore::ProcessInstanceRow>,
+) -> Vec<(String, std::rc::Rc<readstore::ProcessInstanceRow>)> {
+    let by_key: std::collections::HashMap<u64, std::rc::Rc<readstore::ProcessInstanceRow>> =
+        instances
+            .into_iter()
+            .filter(|inst| inst.state == ProcessInstanceState::Active)
+            .map(|inst| (inst.key, std::rc::Rc::new(inst)))
+            .collect();
+    incidents
+        .into_iter()
+        .filter_map(|(message, key)| {
+            by_key
+                .get(&key)
+                .map(|inst| (message, std::rc::Rc::clone(inst)))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod incident_error_hash_grouping_tests {
     use super::*;
+
+    #[test]
+    fn pushdown_key_chunks_respect_the_in_limit_at_the_boundary() {
+        let max = nanobpmn_read_model::PUSHDOWN_MAX_IN;
+        for n in [0, 1, max, max + 1, 2 * max + 1] {
+            let keys: Vec<u64> = (0..n as u64).collect();
+            let chunks: Vec<&[u64]> = pushdown_key_chunks(&keys).collect();
+            assert!(chunks.iter().all(|c| !c.is_empty() && c.len() <= max));
+            assert_eq!(chunks.concat(), keys);
+            assert_eq!(chunks.len(), n.div_ceil(max));
+        }
+    }
+
+    fn instance(key: u64, state: ProcessInstanceState) -> readstore::ProcessInstanceRow {
+        readstore::ProcessInstanceRow {
+            key,
+            process_id: "p".to_string(),
+            process_definition_id: "p".to_string(),
+            process_definition_key: "1".to_string(),
+            version: 1,
+            state,
+            start_date_ms: 0,
+            has_incident: true,
+            tags: Vec::new(),
+            business_id: None,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+            suspended_date_ms: None,
+        }
+    }
+
+    /// #3286: incidents join to one batched instance read in memory; only
+    /// incidents of `Active` instances survive, each keeping its message.
+    #[test]
+    fn active_incident_join_keeps_only_active_owners() {
+        let joined = join_active_incident_errors(
+            vec![
+                ("a".to_string(), 1),
+                ("b".to_string(), 1),
+                ("c".to_string(), 2),
+                ("d".to_string(), 3),
+            ],
+            vec![
+                instance(1, ProcessInstanceState::Active),
+                instance(2, ProcessInstanceState::Completed),
+            ],
+        );
+        let got: Vec<(String, u64)> = joined.into_iter().map(|(m, i)| (m, i.key)).collect();
+        assert_eq!(got, vec![("a".to_string(), 1), ("b".to_string(), 1)]);
+    }
+
+    /// #3286: the definition-statistics filter rejects both batch-operation
+    /// ids (400 per spec/process-instances.yaml) and accepts either alone.
+    #[test]
+    fn statistics_filter_rejects_conflicting_batch_operation_ids() {
+        let parse = |v: serde_json::Value| -> models::ProcessDefinitionStatisticsFilter {
+            serde_json::from_value(v).expect("filter")
+        };
+        let both = parse(serde_json::json!({"batchOperationId": "1", "batchOperationKey": "2"}));
+        let err = statistics_instance_filter(Some(&both), "7").expect_err("conflict is a 400");
+        assert!(err.contains("Provide only one of batchOperationId and batchOperationKey"));
+        for one in [
+            serde_json::json!({"batchOperationId": "1"}),
+            serde_json::json!({"batchOperationKey": "2"}),
+        ] {
+            assert!(statistics_instance_filter(Some(&parse(one)), "7").is_ok());
+        }
+    }
 
     #[test]
     fn colliding_messages_group_into_one_row() {
@@ -44466,10 +44602,8 @@ fn batch_state_filter_rejection(
     filter: &models::ProcessInstanceFilter,
     required: models::ProcessInstanceStateEnum,
 ) -> Option<String> {
-    if filter.batch_operation_id.is_some() && filter.batch_operation_key.is_some() {
-        return Some(
-            "Provide only one of batchOperationId and batchOperationKey; batchOperationId is deprecated.".to_string(),
-        );
+    if let Some(detail) = conflicting_batch_operation_filter(filter) {
+        return Some(detail);
     }
     let requested: Vec<models::ProcessInstanceStateEnum> = match filter.state.as_ref()? {
         models::ProcessInstanceStateFilterProperty::ProcessInstanceStateEnum(s) => vec![*s],
