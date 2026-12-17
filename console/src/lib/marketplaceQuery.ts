@@ -141,8 +141,23 @@ export function publishMarketplace(
  * `serialisedFetch`'s wire gate, so the HTTP requests never overlap.
  */
 export async function invalidateMarketplace(qc: QueryClient): Promise<void> {
+  invalidationGen += 1;
   await qc.cancelQueries({ queryKey: MARKETPLACE_QUERY_KEY });
   await qc.invalidateQueries({ queryKey: MARKETPLACE_QUERY_KEY });
+}
+
+/**
+ * Shared invalidation generation (#3261). Bumped synchronously by every
+ * `invalidateMarketplace`. A view listing whose request started under an
+ * older generation may predate the action that invalidated, so it must not be
+ * published: publishing would cancel the final post-action refetch and write
+ * the pre-action listing over it.
+ */
+let invalidationGen = 0;
+
+/** Capture when a view's listing request starts; pass to `settleMarketListing`. */
+export function marketplaceGeneration(): number {
+  return invalidationGen;
 }
 
 /**
@@ -181,7 +196,13 @@ export function settleMarketListing(
   guard: MountGuard,
   listing: GetMarketplaceResponse,
   mutation: boolean,
-): "published" | "invalidated" | "ignored" {
+  startGen: number = invalidationGen,
+): "published" | "superseded" | "invalidated" | "ignored" {
+  if (guard.live && startGen !== invalidationGen) {
+    // Superseded by an invalidation issued after this request started: leave
+    // the shared query (and its pending final refetch) alone.
+    return "superseded";
+  }
   if (guard.live) {
     publishMarketplace(qc, listing);
     return "published";

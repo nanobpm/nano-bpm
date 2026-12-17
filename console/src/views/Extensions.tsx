@@ -33,6 +33,7 @@ import { MARKETPLACE_POLL_MS } from "../lib/marketplace";
 import {
   createMountGuard,
   invalidateMarketplace,
+  marketplaceGeneration,
   serialisedFetch,
   settleMarketListing,
 } from "../lib/marketplaceQuery";
@@ -243,6 +244,10 @@ export default function Extensions() {
       return;
     }
     setMarketErr(null);
+    // Captured before the request is queued, so a listing that predates a
+    // later invalidation (e.g. a template update) never overwrites the
+    // badge's post-action refetch (#3261).
+    const startGen = marketplaceGeneration();
     try {
       // `force` is the explicit "check now": it bypasses the server's cache TTL
       // (still single-flight) so a freshly-published version surfaces at once.
@@ -267,8 +272,10 @@ export default function Extensions() {
         mounted.current,
         listing,
         opts?.mutation ?? false,
+        startGen,
       );
-      if (settled === "published") setMarket(listing.entries);
+      if (settled === "published" || settled === "superseded")
+        setMarket(listing.entries);
     } catch (e) {
       // A failed post-mutation reload after unmount must still refresh the
       // badge: the mutation itself succeeded (#3261).

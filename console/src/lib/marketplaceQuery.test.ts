@@ -5,6 +5,7 @@ import {
   createMountGuard,
   settleMarketListing,
   invalidateMarketplace,
+  marketplaceGeneration,
   marketplaceBadgeEnabled,
   MARKETPLACE_QUERY_KEY,
   marketplaceBadgeQueryOptions,
@@ -291,6 +292,43 @@ test("a post-unmount invalidation never overlaps the view's queued reload GET (#
   }
   await viewGet;
   assert.equal(maxInFlight, 1);
+  unsub();
+  qc.clear();
+});
+
+test("a view listing started before an invalidation never cancels the badge's post-action refetch (#3261)", async () => {
+  let serverUpdates = 1;
+  const releases: Array<() => void> = [];
+  let gated = false;
+  const get = (): Promise<never> => {
+    const snapshot = serverUpdates;
+    if (!gated) return Promise.resolve(listing(snapshot));
+    return new Promise<never>((r) => releases.push(() => r(listing(snapshot))));
+  };
+  const { qc, obs, unsub } = await badge(get);
+  assert.equal(obs.getCurrentResult().data, 1);
+  gated = true;
+  const guard = createMountGuard();
+  // The mounted view starts a listing (pre-update state) ...
+  const startGen = marketplaceGeneration();
+  const viewGet = serialisedFetch(get);
+  // ... then a template update lands and invalidates the badge.
+  serverUpdates = 0;
+  const inv = invalidateMarketplace(qc);
+  await new Promise((r) => setTimeout(r, 0));
+  releases.splice(0).forEach((r) => r());
+  const stale = await viewGet;
+  assert.equal(
+    settleMarketListing(qc, guard, stale, false, startGen),
+    "superseded",
+  );
+  for (let i = 0; i < 4; i++) {
+    await new Promise((r) => setTimeout(r, 0));
+    releases.splice(0).forEach((r) => r());
+  }
+  await inv;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(obs.getCurrentResult().data, 0);
   unsub();
   qc.clear();
 });
