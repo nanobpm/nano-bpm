@@ -557,7 +557,12 @@ struct SealDiscovery {
     manifest: PathBuf,
     /// 0: unsealed segments; 1: segments with a sidecar; 2: done.
     pass: u8,
-    reader: Option<std::io::BufReader<File>>,
+    reader: Option<std::io::BufReader<std::io::Take<File>>>,
+    /// The manifest's length when discovery was created (in `open`, before
+    /// any append). Every pass reads only this prefix: lines appended later
+    /// belong to this run's open segment, which discovery must never seal
+    /// while it is still being appended to.
+    limit: u64,
     /// The segment group being accumulated.
     group: Option<(PathBuf, Option<u64>)>,
     /// The current pass has read the manifest to its end.
@@ -570,6 +575,7 @@ impl SealDiscovery {
         Self {
             dir: dir.to_path_buf(),
             manifest: manifest.to_path_buf(),
+            limit: std::fs::metadata(manifest).map_or(0, |m| m.len()),
             pass: 0,
             reader: None,
             group: None,
@@ -605,7 +611,10 @@ impl SealDiscovery {
         }
         if self.reader.is_none() {
             match File::open(&self.manifest) {
-                Ok(f) => self.reader = Some(std::io::BufReader::new(f)),
+                Ok(f) => {
+                    use std::io::Read as _;
+                    self.reader = Some(std::io::BufReader::new(f.take(self.limit)));
+                }
                 Err(_) => {
                     self.eof = true;
                     return None;
@@ -2807,6 +2816,29 @@ mod tests {
             ]
         );
         assert_eq!(d.next_segment(), None, "discovery stays done");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Discovery reads only the manifest as it was when created: lines
+    /// appended afterwards (this run's open segment) are never offered, in
+    /// either pass, so a still-growing segment is never sealed.
+    #[test]
+    fn discovery_ignores_lines_appended_after_creation() {
+        let tmp = tmp("discovery-bounded");
+        let dir = tmp.as_path();
+        let manifest = write_manifest(dir, &[("old", Some(1))]);
+        let mut d = SealDiscovery::new(dir, &manifest);
+        std::fs::write(dir.join("cur"), b"x").unwrap();
+        let mut extra = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&manifest)
+            .unwrap();
+        extra
+            .write_all(b"{\"file\":\"cur\",\"instances\":1}\n")
+            .unwrap();
+        drop(extra);
+        let got: Vec<_> = std::iter::from_fn(|| d.next_segment()).collect();
+        assert_eq!(got, [(dir.join("old"), Some(1))]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
