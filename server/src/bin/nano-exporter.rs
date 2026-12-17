@@ -675,6 +675,10 @@ struct Remembered {
     /// Whether the stored copy carries the node's archive time (not this
     /// host's clock). A node-stamped batch reuses only a node-stamped copy.
     node_stamped: bool,
+    /// The archive time the stored copy carries. A retry reuses it only at
+    /// the same or a later stored time, so the copy is never stamped before
+    /// a deletion-coverage floor the retry's own time already meets.
+    at: u64,
 }
 
 impl Remembered {
@@ -888,7 +892,7 @@ impl ArchiveDir {
         let reusable = slot
             .remembered
             .iter()
-            .any(|r| r.digest == digest && r.node_stamped == node_stamped);
+            .any(|r| r.digest == digest && r.node_stamped == node_stamped && r.at >= at);
         if reusable {
             persist_newest(&self.dir, partition, generation)?;
             slot.newest = Some(generation);
@@ -917,6 +921,7 @@ impl ArchiveDir {
                 digest,
                 keys: keys.map(|k| k.into_iter().collect()),
                 node_stamped,
+                at,
             },
         );
         Ok(())
@@ -2639,6 +2644,22 @@ mod tests {
         ad.append(3, &rec(1, "a"), None, g(1, 1)).unwrap();
         ad.append(3, &rec(1, "a"), Some(NODE_MS), g(1, 2)).unwrap();
         ad.append(3, &rec(1, "a"), Some(NODE_MS), g(1, 3)).unwrap();
+        assert_eq!(manifest_times(dir.path()).len(), 2);
+    }
+
+    /// #3507: within one owner's epoch, a retry stamped after the stored
+    /// copy (a clock correction) is written again, so the acknowledged copy
+    /// is never older than a deletion-coverage floor the retry's time meets.
+    /// A retry stamped at or before the stored copy still reuses it.
+    #[test]
+    fn reuse_requires_a_copy_no_older_than_the_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        ad.append(3, &rec(1, "a"), Some(99), g(1, 1)).unwrap();
+        ad.append(3, &rec(1, "a"), Some(101), g(1, 2)).unwrap();
+        assert_eq!(manifest_times(dir.path()), vec![99, 101]);
+        ad.append(3, &rec(1, "a"), Some(100), g(1, 3)).unwrap();
+        ad.append(3, &rec(1, "a"), Some(101), g(1, 4)).unwrap();
         assert_eq!(manifest_times(dir.path()).len(), 2);
     }
 
