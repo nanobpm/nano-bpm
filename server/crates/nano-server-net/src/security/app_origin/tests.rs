@@ -927,3 +927,52 @@ async fn gateway_rejects_console_session_requests_with_embedded_app_provenance()
         }
     }
 }
+
+/// #2854: the gate-exempt `/console/auth/session` and `/console/auth/logout`
+/// handlers apply the session provider's isolation-mode provenance rule, so a
+/// sibling app host (cross-origin `Referer`, or no provenance at all) can
+/// neither read nor end the console session; isolation off is unchanged.
+#[tokio::test]
+async fn session_and_logout_handlers_apply_isolation_provenance() {
+    for (isolated, origin) in [(true, Some("https://apps.example.com")), (false, None)] {
+        let login = login(origin);
+        let app = console_login::router(login.clone());
+        let id = login.sessions().create(alice(), None).unwrap().id;
+        let cookie = format!("{}={id}", session::SESSION_COOKIE);
+        let req = |method: &str, path: &str, referer: Option<&str>| {
+            let mut b = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::HOST, CONSOLE_HOST)
+                .header(header::COOKIE, &cookie)
+                .header(header::ACCEPT, "application/json");
+            if let Some(r) = referer {
+                b = b.header(header::REFERER, r);
+            }
+            b.body(Body::empty()).unwrap()
+        };
+        let foreign = Some("https://apps.example.com/console/app-view/acme/");
+        for referer in [foreign, None] {
+            let r = send(&app, req("GET", console_login::SESSION_PATH, referer)).await;
+            let want = if isolated {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::OK
+            };
+            assert_eq!(r.status(), want, "session isolated={isolated} {referer:?}");
+            let r = send(&app, req("POST", "/console/auth/logout", referer)).await;
+            if isolated {
+                assert_eq!(r.status(), StatusCode::FORBIDDEN, "logout {referer:?}");
+                assert!(login.sessions().lookup(&id).is_some(), "session kept");
+            } else {
+                assert_eq!(r.status(), StatusCode::NO_CONTENT);
+                break;
+            }
+        }
+        if isolated {
+            let own = Some("https://console.example.com/console/");
+            let r = send(&app, req("GET", console_login::SESSION_PATH, own)).await;
+            assert_eq!(r.status(), StatusCode::OK, "console-origin referer");
+        }
+    }
+}

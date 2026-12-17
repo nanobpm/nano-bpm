@@ -42222,7 +42222,14 @@ async fn main() {
         ));
         app = nano_server_net::security::gate::apply_gate(app, gate);
         if let Some(login) = console_login {
-            app = nano_server_net::security::console_login::apply_login_redirect(app, login, true);
+            app = nano_server_net::security::console_login::apply_login_redirect(
+                app,
+                login,
+                // The app-view proxy exists only where the console router is
+                // mounted (#2854): otherwise refuse handoffs instead of minting
+                // ones that land on a missing route.
+                cfg!(feature = "console") && obs_config.console_enabled(),
+            );
         }
     }
 

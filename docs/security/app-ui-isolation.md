@@ -103,6 +103,11 @@ gateway does:
    testing.
 3. **Reverse proxy.** Route the app name to the same gateway and **preserve the
    `Host` header**: the gateway tells the two origins apart by `Host`.
+   A non-loopback `Host` trips the default local-operator console policy, so
+   the app-view proxy answers `403` even with the proxy on the same machine:
+   set `NANOBPM_CONSOLE_REMOTE=on` for this setup. Note that this also opens
+   the console API (`/console/api/**`) to remote peers, so keep the gateway's
+   authentication on and expose it only through the reverse proxy.
 4. **Config.**
 
    ```toml
@@ -123,3 +128,10 @@ gateway does:
 5. Restart the gateway, then open an app in the console. The frame's URL is on
    the app origin, and `GET https://apps.nano.example.com/v2/topology` returns
    `404`.
+
+   Restarting does not unload app frames already open in browsers, nor
+   unregister service workers an app registered while it was served from the
+   console origin: those can keep running app code on the console origin.
+   After enabling isolation, have users close old console tabs and clear the
+   console origin's site data (cookies and storage, including service workers)
+   before signing back in.

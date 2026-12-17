@@ -546,6 +546,18 @@ fn provenance_ok(login: &ConsoleLogin, headers: &HeaderMap, path: &str) -> bool 
     super::basic::browser_origin_permitted(&parts, &login.allowed_origins)
 }
 
+/// Provenance for the gate-exempt handlers that act on the session cookie
+/// (`/console/auth/session`, `/console/auth/logout`): the same rule as
+/// [`super::session::SessionProvider`], so app UI isolation applies (#2854).
+fn session_provenance_ok(login: &ConsoleLogin, headers: &HeaderMap, path: &str) -> bool {
+    let parts = RequestParts::new(headers, None, path, None);
+    super::session::session_provenance_permitted(
+        &parts,
+        &login.allowed_origins,
+        login.apps.is_some(),
+    )
+}
+
 async fn login_page(
     State(login): State<Arc<ConsoleLogin>>,
     headers: HeaderMap,
@@ -671,7 +683,7 @@ fn start_session(
 }
 
 async fn logout(State(login): State<Arc<ConsoleLogin>>, headers: HeaderMap) -> Response {
-    if !provenance_ok(&login, &headers, "/console/auth/logout") {
+    if !session_provenance_ok(&login, &headers, "/console/auth/logout") {
         return StatusCode::FORBIDDEN.into_response();
     }
     if let Some(id) = cookie_value(&headers, SESSION_COOKIE)
@@ -697,7 +709,7 @@ async fn logout(State(login): State<Arc<ConsoleLogin>>, headers: HeaderMap) -> R
 async fn current_session(State(login): State<Arc<ConsoleLogin>>, headers: HeaderMap) -> Response {
     // Gate-exempt, so it applies the session provider's provenance rule
     // itself: a cross-site request never learns who is signed in.
-    if !provenance_ok(&login, &headers, "/console/auth/session") {
+    if !session_provenance_ok(&login, &headers, "/console/auth/session") {
         let mut resp = StatusCode::FORBIDDEN.into_response();
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

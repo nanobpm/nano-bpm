@@ -390,6 +390,20 @@ fn referer_permitted(req: &RequestParts<'_>) -> bool {
     host.is_some_and(|h| h.trim().eq_ignore_ascii_case(authority))
 }
 
+/// The one provenance rule for a request riding the console session cookie,
+/// shared by [`SessionProvider`] and the gate-exempt session/logout handlers
+/// (#2854): the Basic origin check always; with app UI isolation on, also a
+/// same-origin `Referer` (when it is the only signal) and some provenance
+/// header at all. Isolation off keeps the pre-#2854 behaviour.
+pub fn session_provenance_permitted(
+    req: &RequestParts<'_>,
+    allowed_origins: &[String],
+    require_provenance: bool,
+) -> bool {
+    super::basic::browser_origin_permitted(req, allowed_origins)
+        && (!require_provenance || (referer_permitted(req) && has_provenance(req)))
+}
+
 impl AuthProvider for SessionProvider {
     fn name(&self) -> &str {
         NAME
@@ -398,10 +412,7 @@ impl AuthProvider for SessionProvider {
     fn authenticate(&self, req: &RequestParts<'_>) -> Option<Result<Principal, AuthError>> {
         let id = cookie_value(req.headers, SESSION_COOKIE)?;
         let principal = self.store.lookup(id)?;
-        if !super::basic::browser_origin_permitted(req, &self.allowed_origins)
-            || !referer_permitted(req)
-            || (self.require_provenance && !has_provenance(req))
-        {
+        if !session_provenance_permitted(req, &self.allowed_origins, self.require_provenance) {
             return Some(Err(AuthError::new(
                 NAME,
                 AuthFailureReason::InvalidCredential,
@@ -600,8 +611,18 @@ mod tests {
         );
         h.remove("origin");
         // With neither `Origin` nor `Sec-Fetch-Site`, a `Referer` from the
-        // app origin (or any other origin, or an unreadable one) is refused;
-        // a console-origin `Referer` is not.
+        // app origin (or any other origin, or an unreadable one) is refused
+        // with isolation on; a console-origin `Referer` is not. Isolation
+        // off keeps the pre-#2854 behaviour: the Referer is not consulted.
+        let iso = SessionProvider {
+            store: store.clone(),
+            allowed_origins: vec![],
+            require_provenance: true,
+        };
+        let iso_auth = |h: &axum::http::HeaderMap| {
+            iso.authenticate(&RequestParts::new(h, None, "/v2/topology", None))
+        };
+
         for bad in [
             "https://apps.nano.example.com/console/app-view/acme/",
             "https://nano.example.com.evil.test/",
@@ -610,14 +631,19 @@ mod tests {
             "ftp://nano.example.com/",
         ] {
             h.insert("referer", bad.parse().unwrap());
-            assert!(auth(&h).unwrap().is_err(), "referer {bad} is refused");
+            assert!(iso_auth(&h).unwrap().is_err(), "referer {bad} is refused");
+            assert_eq!(
+                auth(&h).unwrap().unwrap(),
+                alice(),
+                "referer {bad}, isolation off"
+            );
         }
         for good in [
             "https://nano.example.com/console/",
             "https://NANO.example.com?x",
         ] {
             h.insert("referer", good.parse().unwrap());
-            assert_eq!(auth(&h).unwrap().unwrap(), alice(), "referer {good}");
+            assert_eq!(iso_auth(&h).unwrap().unwrap(), alice(), "referer {good}");
         }
         h.remove("referer");
         h.remove("host");
@@ -630,14 +656,6 @@ mod tests {
         // Isolation on: a live console cookie with Origin, Referer and
         // Sec-Fetch-Site all absent is refused (#2854); any one signal
         // that passes its own check is admitted.
-        let iso = SessionProvider {
-            store: store.clone(),
-            allowed_origins: vec![],
-            require_provenance: true,
-        };
-        let iso_auth = |h: &axum::http::HeaderMap| {
-            iso.authenticate(&RequestParts::new(h, None, "/v2/topology", None))
-        };
         assert!(
             iso_auth(&h).unwrap().is_err(),
             "no provenance, isolation on"
