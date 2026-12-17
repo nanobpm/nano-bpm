@@ -1937,6 +1937,7 @@ mod decompose_scaling {
                 compensation_waits: BTreeMap::new(),
                 agent_instances: BTreeMap::new(),
                 agent_history: BTreeMap::new(),
+                migrations: Vec::new(),
             });
             state.timers.insert(
                 2_000_000 + i,
