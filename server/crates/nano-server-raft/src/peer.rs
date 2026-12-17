@@ -186,17 +186,23 @@ pub struct PeerResult {
     pub body: Option<Value>,
 }
 
-/// A fresh id for one sliced install transfer (#3166): unique per process
-/// (a counter) and, with the wall clock and pid mixed in, across restarts,
-/// so a receiver never appends a new attempt to a stale one.
+/// A fresh id for one sliced install transfer (#3166). The high 32 bits
+/// are a per-process session nonce (wall clock and pid, fixed once at first
+/// use), the low 32 bits a monotonic counter, so two ids minted by one
+/// process never collide (until 2^32 transfers) and a restarted sender's ids
+/// do not continue a stale reassembly on the receiver.
 fn next_install_transfer_id() -> u64 {
+    static SESSION: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let count = NEXT.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or_default();
-    nanos ^ (u64::from(std::process::id()) << 40) ^ count.rotate_left(17)
+    let session = *SESSION.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or_default();
+        (nanos ^ (u64::from(std::process::id()) << 20)) & 0xFFFF_FFFF
+    });
+    let count = NEXT.fetch_add(1, Ordering::Relaxed) & 0xFFFF_FFFF;
+    (session << 32) | count
 }
 
 /// Outstanding forwarded requests awaiting a `CommandResult`, keyed by `corr`.
@@ -1176,21 +1182,10 @@ impl PeerLink {
     /// peer so it durably installs the definition(s) on its owned partitions.
     /// `operation_reference` is the deploying request's `operationReference`
     /// (#1600), stamped on the peer's durable copies of the records.
-    pub async fn install_deployment(
-        &self,
-        events: Vec<nanobpmn_engine_core::Event>,
-        operation_reference: Option<i64>,
-    ) -> Result<PeerResult, PeerError> {
-        self.request(|corr| ClientFrame::InstallDeployment {
-            corr,
-            events,
-            operation_reference,
-        })
-        .await
-    }
-
-    /// [`install_deployment`](Self::install_deployment) for an install of
-    /// any size (#3166): one `InstallDeployment` frame when it fits `cap`
+    ///
+    /// This is the ONLY install sender (#3166): there is deliberately no
+    /// unsliced variant, so no caller can send an oversized frame the peer
+    /// would reject. Any size is accepted: one `InstallDeployment` frame when it fits `cap`
     /// (the receiver's cluster WebSocket message cap), else the event
     /// vector's JSON in ordered `InstallDeploymentSlice` frames that the peer
     /// reassembles and installs atomically on the last one. A peer that does
@@ -2611,6 +2606,17 @@ mod write_status_tests {
 
 #[cfg(test)]
 mod tests {
+    /// #3166 review: install transfer ids minted by one process never
+    /// collide (a wall-clock term mixed into every id used to let two ids
+    /// coincide, so overlapping reassemblies could mix payloads).
+    #[test]
+    fn install_transfer_ids_are_unique_within_a_process() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200_000 {
+            assert!(seen.insert(super::next_install_transfer_id()));
+        }
+    }
+
     use super::*;
 
     /// #1931: every `PeerError` variant is classified as a class — transport

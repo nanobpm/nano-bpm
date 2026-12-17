@@ -29986,7 +29986,10 @@ impl ServerImpl {
                 .await
                 .map_err(|e| format!("node {node} unreachable for the identity repair: {e}"))?;
             for batch in &batches {
-                match link.install_deployment(batch.clone(), None).await {
+                match link
+                    .install_deployment_sized(batch.clone(), None, self.cluster_ws_cap(), None)
+                    .await
+                {
                     Ok(reply) if reply.status == 200 => {}
                     Ok(reply) => {
                         return Err(format!(

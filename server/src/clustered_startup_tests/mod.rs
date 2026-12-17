@@ -1763,6 +1763,42 @@ async fn non_raft_identity_sync_above_the_frame_cap_converges() {
     identity_sync_above_the_frame_cap_converges(64 * 1024, 0, 200).await;
 }
 
+/// #3166 review: the identity bootstrap repair (`broadcast_seed_acknowledged`)
+/// sent its batches unsliced, so an identity state above the frame cap was
+/// refused on every bootstrap retry. It now slices like every other install.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bootstrap_repair_above_the_frame_cap_is_acknowledged() {
+    let (n0, n1) = crate::subscription_placement_tests::two_node_cluster().await;
+    assert!(!n0.deploys_through_raft(), "precondition: no Raft");
+    let cap = 64 * 1024;
+    for node in [&n0, &n1] {
+        node.cluster_ws_cap_for_test
+            .store(cap, std::sync::atomic::Ordering::SeqCst);
+    }
+    let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
+    n0.apply_identity_command(init).await.expect("commits");
+    for i in 0..40 {
+        let command = nanobpmn_engine_core::identity::IdentityCommand::CreateUser {
+            username: format!("user-{i}"),
+            name: "n".repeat(4 * 1024),
+            email: format!("user-{i}@example.com"),
+            password_hash: "h".repeat(64),
+        };
+        n0.apply_identity_command(command).await.expect("commits");
+    }
+    let events = n0
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| Ok::<_, ()>(identity_sync_events(j.engine().state())))
+        .await
+        .expect("reads");
+    let bytes = serde_json::to_vec(&events).map(|v| v.len()).unwrap_or(0);
+    assert!(bytes > cap, "precondition: {bytes} B exceeds the frame cap");
+    n0.broadcast_seed_acknowledged(&std::sync::Arc::new(events))
+        .await
+        .expect("the oversized repair is sliced and acknowledged");
+}
+
 /// #3166 review: a healthy but slow multi-slice transfer whose TOTAL time
 /// exceeds `IDENTITY_SYNC_ATTEMPT_LIMIT` (each slice well inside it) must
 /// still converge. A whole-transfer deadline timed it out and restarted it
@@ -3623,7 +3659,12 @@ async fn falcon_install_deployment_into_fenced_peer_is_503() {
     let before = engine_fingerprint(&node1).await;
     let link = node0.peers.link(1).await.expect("link to the peer");
     let reply = link
-        .install_deployment(demo_deployment_events().await, None)
+        .install_deployment_sized(
+            demo_deployment_events().await,
+            None,
+            node0.cluster_ws_cap(),
+            None,
+        )
         .await
         .expect("the peer answers");
     assert_eq!(reply.status, 503, "{reply:?}");
