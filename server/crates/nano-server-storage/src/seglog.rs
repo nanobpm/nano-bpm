@@ -8858,10 +8858,19 @@ mod tests {
             .unwrap();
         let instance = started.iter().find_map(|e| e.instance_key()).unwrap();
         journal.extend(started);
-        // A newer completed instance, so a keep-one prune evicts `instance`.
+        // A newer completed instance of a *different* definition, so a
+        // keep-one prune evicts `instance` and leaves no projected instance
+        // referencing `def_key`: its XML is needed only by the archive.
+        let other = ProcessBuilder::new("other")
+            .start_event("start")
+            .end_event("end")
+            .connect("start", "end")
+            .build()
+            .unwrap();
+        journal.extend(engine.apply_command(Command::DeployProcess(other)).unwrap());
         journal.extend(
             engine
-                .apply_command(Command::create_instance("demo"))
+                .apply_command(Command::create_instance("other"))
                 .unwrap(),
         );
         store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
@@ -8887,6 +8896,13 @@ mod tests {
             .unwrap();
         assert!(!deleted.is_empty(), "deletion committed");
         assert!(store.process_definition_xml(def_key).is_some());
+        // The host evicts the projected completed instance from hot state, so
+        // the reseed can only recover it from the terminal archive.
+        assert!(
+            engine.evict_instance(instance),
+            "completed instance evicted"
+        );
+        assert!(engine.state().instances.get(&instance).is_none());
 
         reseed_from_engine_state(&store, 100, engine.state(), &[]).unwrap();
         assert_eq!(
