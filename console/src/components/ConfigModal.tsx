@@ -70,6 +70,13 @@ const nameLooksSecret = (name: string): boolean => {
   return CREDENTIAL_WORDS.some((w) => upper.includes(w));
 };
 
+/** Leading-whitespace trim with Rust's `trim_start` semantics (Unicode
+ * `White_Space`): unlike JS `trimStart`, it includes U+0085 and excludes
+ * U+FEFF. */
+const RUST_LEADING_WS =
+  /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/;
+const rustTrimStart = (s: string): string => s.replace(RUST_LEADING_WS, "");
+
 /** Splits at each comma followed (after optional whitespace) by `scheme://`,
  * like the server's `list_items`. */
 const listItems = (value: string): string[] => {
@@ -79,7 +86,7 @@ const listItems = (value: string): string[] => {
     if (
       value[i] === "," &&
       i > start &&
-      SCHEME_RE.test(value.slice(i + 1).trimStart())
+      SCHEME_RE.test(rustTrimStart(value.slice(i + 1)))
     ) {
       items.push(value.slice(start, i));
       start = i + 1;

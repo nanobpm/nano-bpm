@@ -191,6 +191,8 @@ test("isRedactedEnvValue matches placeholders, not substrings", () => {
     "https://h/?%74oken%FF=***",
     "https://h/?%74oken%zz=***",
     "a://h, https://gw.test/?api_key=***",
+    // Rust `trim_start` treats U+0085 as whitespace (JS `trimStart` does not).
+    "https://a/,\u0085https://***@b/",
   ])
     assert.ok(isRedactedEnvValue(v), v);
   for (const v of [
@@ -202,6 +204,8 @@ test("isRedactedEnvValue matches placeholders, not substrings", () => {
     "foo?token=***",
     "https://***x@gw.test",
     "https://gw.test/?paſſ=***",
+    // ...and does not treat U+FEFF as whitespace (JS `trimStart` does).
+    "https://a/,\uFEFFhttps://***@b/",
   ])
     assert.ok(!isRedactedEnvValue(v), v);
 });
