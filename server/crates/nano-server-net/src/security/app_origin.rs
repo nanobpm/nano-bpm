@@ -814,7 +814,25 @@ pub async fn origin_guard(
         if let Some(v) = kept.and_then(|k| HeaderValue::from_str(&k).ok()) {
             headers.insert(header::COOKIE, v);
         }
-        return next.run(req).await;
+        // Responses here are gated on the per-user `nano_app` session, so a
+        // shared cache must never store them (an app's own `public` policy
+        // would let a cache serve them past logout or to another user).
+        // `private` keeps the browser's own cache for the app's assets.
+        // A stricter `no-store` (the handoff pages) is kept.
+        let mut resp = next.run(req).await;
+        let strict = resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("no-store"));
+        if strict {
+            return resp;
+        }
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-cache"),
+        );
+        return resp;
     }
     // Only browsers are moved: app JavaScript runs in a browser, and only a
     // browser holds the console session. A non-browser API client (no
@@ -846,8 +864,25 @@ pub async fn origin_guard(
     // A pass-through app-view response on the console origin must never be
     // stored by a shared cache: a cached copy could later be served to a
     // browser on the console origin without this redirect running.
+    // It is also never active content on the console origin: the browser
+    // heuristic above cannot prove the caller is not a browser (one without
+    // Fetch Metadata, admitted by e.g. the loopback provider without a
+    // cookie), so a CSP sandbox (opaque origin, no scripts) and `nosniff`
+    // keep app HTML/JS from ever running as the console. A CLI reading the
+    // bytes is unaffected.
     if path.starts_with(APP_VIEW_PREFIX) && guard.serves_app_view {
-        return no_store(next.run(req).await);
+        let mut resp = no_store(next.run(req).await);
+        let h = resp.headers_mut();
+        h.remove(header::CONTENT_SECURITY_POLICY_REPORT_ONLY);
+        h.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("sandbox; default-src 'none'; frame-ancestors 'none'"),
+        );
+        h.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        return resp;
     }
     next.run(req).await
 }

@@ -378,16 +378,32 @@ fn referer_permitted(req: &RequestParts<'_>) -> bool {
     let Some((scheme, rest)) = referer.trim().split_once("://") else {
         return false;
     };
-    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // The full origin, scheme included: without a proxy-supplied
+    // `X-Forwarded-Proto`, the console cookie is `Secure`, so it only
+    // arrives over HTTPS (or on a loopback host, which browsers treat as
+    // secure): an `http://` Referer elsewhere is another origin.
+    if !req.headers.contains_key("x-forwarded-proto")
+        && !scheme.eq_ignore_ascii_case("https")
+        && !is_loopback_authority(authority)
+    {
         return false;
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = req
-        .headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .or(req.uri_authority);
-    host.is_some_and(|h| h.trim().eq_ignore_ascii_case(authority))
+    super::basic::same_origin_as_request(req, &format!("{scheme}://{authority}"))
+}
+
+/// Whether `authority` names a loopback host (`localhost`, `127.0.0.1`,
+/// `[::1]`, with or without a port).
+fn is_loopback_authority(authority: &str) -> bool {
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// The one provenance rule for a request riding the console session cookie,
@@ -629,6 +645,8 @@ mod tests {
             "https://nano.example.com:8443/",
             "null",
             "ftp://nano.example.com/",
+            // Right host, wrong scheme: the HTTPS console's origin differs.
+            "http://nano.example.com/console/",
         ] {
             h.insert("referer", bad.parse().unwrap());
             assert!(iso_auth(&h).unwrap().is_err(), "referer {bad} is refused");
@@ -645,6 +663,32 @@ mod tests {
             h.insert("referer", good.parse().unwrap());
             assert_eq!(iso_auth(&h).unwrap().unwrap(), alice(), "referer {good}");
         }
+        // A proxy-supplied scheme is authoritative: an `https` Referer to a
+        // console the proxy reports as `http` is refused, a matching one is not.
+        h.insert("x-forwarded-proto", "http".parse().unwrap());
+        h.insert(
+            "referer",
+            "https://nano.example.com/console/".parse().unwrap(),
+        );
+        assert!(
+            iso_auth(&h).unwrap().is_err(),
+            "scheme disagrees with proxy"
+        );
+        h.insert(
+            "referer",
+            "http://nano.example.com/console/".parse().unwrap(),
+        );
+        assert_eq!(
+            iso_auth(&h).unwrap().unwrap(),
+            alice(),
+            "scheme matches proxy"
+        );
+        h.remove("x-forwarded-proto");
+        // A loopback console over plain HTTP keeps working.
+        h.insert("host", "localhost:8080".parse().unwrap());
+        h.insert("referer", "http://localhost:8080/console/".parse().unwrap());
+        assert_eq!(iso_auth(&h).unwrap().unwrap(), alice(), "loopback http");
+        h.insert("host", "nano.example.com".parse().unwrap());
         h.remove("referer");
         h.remove("host");
         // Isolation off: no provenance header at all is still admitted.

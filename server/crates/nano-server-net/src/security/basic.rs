@@ -395,6 +395,16 @@ pub(crate) fn browser_origin_permitted(req: &RequestParts<'_>, allowed_origins: 
     let Ok(origin) = origin.to_str() else {
         return false;
     };
+    same_origin_as_request(req, origin)
+}
+
+/// Whether the serialized `origin` (`scheme://authority`) is the request's
+/// own origin: an `http`/`https` scheme agreeing with `X-Forwarded-Proto`
+/// when a proxy set it, and an authority equal to `Host` (or the URI
+/// authority). The one comparison shared by the `Origin` check above and the
+/// session provider's `Referer` fallback (#2854).
+pub(crate) fn same_origin_as_request(req: &RequestParts<'_>, origin: &str) -> bool {
+    use axum::http::header;
     let origin = origin.trim().trim_end_matches('/');
     let Some((scheme, origin_authority)) = origin.split_once("://") else {
         return false; // `null` or any non-URL origin: never same-origin.

@@ -834,7 +834,10 @@ async fn console_origin_app_view_pass_through_is_never_cacheable() {
             "/console/app-view/{name}/{*rest}",
             any(|| async {
                 (
-                    [(header::CACHE_CONTROL, "public, max-age=3600")],
+                    [
+                        (header::CACHE_CONTROL, "public, max-age=3600"),
+                        (header::CONTENT_SECURITY_POLICY, "script-src *"),
+                    ],
                     "app code",
                 )
             }),
@@ -855,6 +858,32 @@ async fn console_origin_app_view_pass_through_is_never_cacheable() {
     let r = send(&app, cli).await;
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
+    // A browser without Fetch Metadata and without a cookie (admitted by a
+    // loopback-style gate) is indistinguishable from a CLI: the response is
+    // inert on the console origin (sandboxed, no sniffing), even when the
+    // app sends its own permissive CSP.
+    let doc = Request::get("/console/app-view/acme/index.html")
+        .header(header::HOST, CONSOLE_HOST)
+        .header(header::ACCEPT, "text/html")
+        .body(Body::empty())
+        .unwrap();
+    let r = send(&app, doc).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let csp = r.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    assert!(csp.starts_with("sandbox;"), "{csp}");
+    assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+
+    // On the app origin, the app's public cache policy is overridden too:
+    // the response is gated on the per-user app session.
+    let on_app = Request::get("/console/app-view/acme/app.js")
+        .header(header::HOST, "apps.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let r = send(&app, on_app).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()[header::CACHE_CONTROL], "private, no-cache");
 }
 
 /// #2854, at the gateway itself (no browser, no CORS): a credentialed console
