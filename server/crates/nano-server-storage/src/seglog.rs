@@ -5996,6 +5996,97 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// #3270: the sustained-backlog stall. While a compaction cycle holds the
+    /// checkpoint permit and is stuck archiving a (multi-GB, in production)
+    /// sealed segment, the writer must keep appending, acking durable writes and
+    /// sealing (snapshot + rotate) under load. On `main` the archive ran under
+    /// the sealed-registry lock, so the writer's next seal blocked on it and every
+    /// later append's durable ack stalled until the archive finished.
+    #[test]
+    fn appends_acks_and_seals_progress_while_compaction_archives() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = temp_dir("compact-concurrent");
+        let (mut journal, recovery) =
+            crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+        let shared = Arc::clone(&recovery.shared);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        // A backlog of sealed segments, all covered by the latest snapshot.
+        let mut covered = 0;
+        for _ in 0..3 {
+            for _ in 0..20 {
+                let _ = journal
+                    .apply_synced(Command::create_instance("demo"))
+                    .unwrap();
+            }
+            covered = journal.snapshot_and_rotate().expect("snapshot+rotate").1;
+        }
+        assert_eq!(shared.sealed.lock().unwrap().len(), 3);
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let compactor = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                let _permit = shared.try_checkpoint_permit().expect("gate free");
+                let release = std::sync::Mutex::new(Some(release_rx));
+                compact_prefix_with(
+                    &shared,
+                    |seg| seg.end <= covered,
+                    |seg| {
+                        // The first archive stands in for a minutes-long
+                        // multi-GB deflate: hold it until the load has run.
+                        if let Some(rx) = release.lock().unwrap().take() {
+                            let _ = entered_tx.send(());
+                            let _ = rx.recv_timeout(Duration::from_secs(60));
+                        }
+                        archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end)
+                    },
+                    |_| {},
+                )
+            })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("compaction reached the archive");
+        assert!(
+            shared.try_checkpoint_permit().is_none(),
+            "compaction holds the checkpoint gate"
+        );
+
+        // Sustained load on another thread: durable appends plus snapshot +
+        // rotate (each rotate seals a segment: the writer's registry write).
+        let (done_tx, done_rx) = mpsc::channel();
+        let load = std::thread::spawn(move || {
+            for _ in 0..3 {
+                for _ in 0..20 {
+                    let _ = journal
+                        .apply_synced(Command::create_instance("demo"))
+                        .unwrap();
+                }
+                let _ = journal.snapshot_and_rotate().expect("snapshot+rotate");
+            }
+            let _ = done_tx.send(());
+            journal
+        });
+        let progressed = done_rx.recv_timeout(Duration::from_secs(30));
+        let _ = release_tx.send(());
+        let removed = compactor.join().unwrap();
+        let journal = load.join().unwrap();
+        assert!(
+            progressed.is_ok(),
+            "appends/acks/seals stalled while compaction archived"
+        );
+        assert_eq!(removed, 3);
+        // The three segments sealed under load survive compaction's drop.
+        assert_eq!(shared.sealed.lock().unwrap().len(), 3);
+        drop(journal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn compaction_respects_the_watermark() {
         let dir = temp_dir("watermark");
