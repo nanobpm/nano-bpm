@@ -5844,6 +5844,11 @@ impl ReadStore {
         // snapshot settled must not survive (#2589 review).
         clear_snapshot_owned_rows(&tx, state)?;
         refresh_instance_business_ids(&tx, state)?;
+        // #3104: rehome a snapshot-only migration's instance identity and its
+        // live dependent rows BEFORE the seed: the seed settles live rows the
+        // snapshot holds terminal (the re-home then skips them as settled) and
+        // inserts snapshot-only rows under the instance row's identity.
+        rehome_retained_instances(&tx, state)?;
         project_engine_state(&tx, state, now)?;
         reconcile_retained_instances(&tx, state, now)?;
         // Deletions the adopted state applied, unconditionally: the
@@ -8967,7 +8972,11 @@ fn instance_identity(
                         .get(&inst.process_definition_key)
                 })
         })
-        .flatten();
+        .flatten()
+        // #3104 review: an unpinned (legacy) instance resolves against the
+        // snapshot's own latest definition first, so a pass that runs before
+        // the seed projects `process_definitions` already sees the target.
+        .or_else(|| state.processes.get(&inst.process_id));
     if let Some(deployed) = pinned {
         return Ok((deployed.key.to_string(), deployed.version));
     }
@@ -9372,6 +9381,30 @@ fn refresh_instance_business_ids(
                 params![inst.key as i64, id],
             )?;
         }
+    }
+    Ok(())
+}
+
+/// Runs [`reconcile_instance_fields`] for every instance `state` retains,
+/// ahead of the seed (#3104), so rows the seed settles or first inserts take
+/// the migrated identity. [`reconcile_retained_instances`] runs it again after
+/// the seed (a no-op unless the identity only resolves once the seed has
+/// projected the definitions).
+///
+/// [`instance_identity`] resolves pinned AND legacy unpinned instances from
+/// `state` itself, so both are re-homed here. An instance whose identity
+/// would fall back to `-1` (no definition in `state` or the read model) is
+/// skipped: stamping the fallback onto rows the seed then settles could not
+/// be repaired later.
+fn rehome_retained_instances(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<()> {
+    for inst in state.instances.values() {
+        if instance_identity(tx, state, inst)?.0 == "-1" {
+            continue;
+        }
+        reconcile_instance_fields(tx, state, inst)?;
     }
     Ok(())
 }
@@ -15912,6 +15945,260 @@ mod definition_xml_tests {
             0,
             "an already-reconciled shard reports no further delta"
         );
+    }
+
+    /// Two definitions with the same element ids (`t` then `u`), so a
+    /// migration with an identity mapping leaves every element id unchanged
+    /// (#3104).
+    fn same_ids_definition(process_id: &str) -> ProcessDefinition {
+        ProcessBuilder::new(process_id)
+            .start_event("s")
+            .service_task("t", "worker")
+            .service_task("u", "worker")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "u")
+            .connect("u", "e")
+            .build()
+            .unwrap()
+    }
+
+    /// #3104: a migration seen only in an adopted snapshot must rehome the
+    /// instance and its live dependent rows BEFORE the seed settles them.
+    /// Here the follower holds the instance on A with job `t` live; the leader
+    /// migrated it to B (identity mapping, unchanged ids), completed `t`, and
+    /// created `u`'s job, which the follower first sees in the snapshot. No
+    /// job row may keep A's definition identity.
+    #[test]
+    fn snapshot_only_unchanged_id_migration_rehomes_settled_and_new_rows() {
+        use nanobpmn_engine_core::{Command, Engine, Event};
+
+        let mut engine = Engine::new();
+        let mut events: Vec<Event> = Vec::new();
+        events.extend(
+            engine
+                .apply_command(Command::DeployProcess(same_ids_definition("pa")))
+                .unwrap(),
+        );
+        events.extend(
+            engine
+                .apply_command(Command::DeployProcess(same_ids_definition("pb")))
+                .unwrap(),
+        );
+        events.extend(
+            engine
+                .apply_command(Command::create_instance("pa"))
+                .unwrap(),
+        );
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let target = engine.state().processes.get("pb").unwrap().key;
+        let source = engine.state().processes.get("pa").unwrap().key;
+        let job_t = *engine.state().jobs.keys().next().unwrap();
+
+        // The follower's shard: the instance on A with `t`'s job live.
+        let store = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+        assert_eq!(
+            store.jobs()[0].process_definition_key,
+            source.to_string(),
+            "precondition: the follower's job is on A"
+        );
+
+        // Leader only: migrate (identity mapping), then complete `t`.
+        engine
+            .apply_command(Command::migrate_instance(
+                inst,
+                target,
+                vec![
+                    ("t".to_string(), "t".to_string()),
+                    ("u".to_string(), "u".to_string()),
+                ],
+            ))
+            .unwrap();
+        engine
+            .apply_command(Command::activate_jobs("worker", "w", 1, 60_000, 1))
+            .unwrap();
+        engine.apply_command(Command::complete_job(job_t)).unwrap();
+
+        store.reconcile_from_engine_state(engine.state()).unwrap();
+
+        let jobs = store.jobs();
+        assert!(jobs.len() >= 2, "both jobs are projected: {}", jobs.len());
+        for job in &jobs {
+            assert_eq!(
+                (
+                    job.process_definition_id.as_str(),
+                    job.process_definition_key.as_str()
+                ),
+                ("pb", target.to_string().as_str()),
+                "job {} (state {:?}) left on the source definition",
+                job.key,
+                job.state
+            );
+        }
+        let pi = store
+            .process_instances()
+            .into_iter()
+            .find(|p| p.key == inst)
+            .unwrap();
+        assert_eq!(pi.process_definition_key, target.to_string());
+    }
+
+    /// #3104 review: a legacy UNPINNED instance migrated (snapshot only) to a
+    /// definition the read model has not projected yet must not have its rows
+    /// stamped with the `-1` fallback identity by the pre-seed re-home.
+    #[test]
+    fn snapshot_only_unpinned_migration_to_unprojected_definition_never_writes_fallback() {
+        use nanobpmn_engine_core::{Command, Engine, Event};
+
+        let mut engine = Engine::new();
+        let mut events: Vec<Event> = Vec::new();
+        events.extend(
+            engine
+                .apply_command(Command::DeployProcess(same_ids_definition("pa")))
+                .unwrap(),
+        );
+        events.extend(
+            engine
+                .apply_command(Command::create_instance("pa"))
+                .unwrap(),
+        );
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let job_t = *engine.state().jobs.keys().next().unwrap();
+
+        let store = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+
+        // Leader only: deploy B, migrate to it, complete `t`.
+        engine
+            .apply_command(Command::DeployProcess(same_ids_definition("pb")))
+            .unwrap();
+        let target = engine.state().processes.get("pb").unwrap().key;
+        engine
+            .apply_command(Command::migrate_instance(
+                inst,
+                target,
+                vec![
+                    ("t".to_string(), "t".to_string()),
+                    ("u".to_string(), "u".to_string()),
+                ],
+            ))
+            .unwrap();
+        engine
+            .apply_command(Command::activate_jobs("worker", "w", 1, 60_000, 1))
+            .unwrap();
+        engine.apply_command(Command::complete_job(job_t)).unwrap();
+
+        // A legacy snapshot: the instance pinned to no definition.
+        let mut state = engine.state().clone();
+        state
+            .instances
+            .get_mut(&inst)
+            .unwrap()
+            .process_definition_key = 0;
+        store.reconcile_from_engine_state(&state).unwrap();
+
+        for job in store.jobs() {
+            assert_eq!(
+                (
+                    job.process_definition_id.as_str(),
+                    job.process_definition_key.as_str()
+                ),
+                ("pb", target.to_string().as_str()),
+                "job {} (state {:?}) not on the target definition",
+                job.key,
+                job.state
+            );
+        }
+        let pi = store
+            .process_instances()
+            .into_iter()
+            .find(|p| p.key == inst)
+            .unwrap();
+        assert_eq!(pi.process_definition_key, target.to_string());
+    }
+
+    /// #3104: an incident the follower holds Active, which the leader resolved
+    /// after a snapshot-only, unchanged-id migration, must not stay on the
+    /// source definition once the reconcile settles it.
+    #[test]
+    fn snapshot_only_unchanged_id_migration_rehomes_a_resolved_incident() {
+        use nanobpmn_engine_core::{Command, Engine, Event};
+
+        let mut engine = Engine::new();
+        let mut events: Vec<Event> = Vec::new();
+        for id in ["pa", "pb"] {
+            events.extend(
+                engine
+                    .apply_command(Command::DeployProcess(same_ids_definition(id)))
+                    .unwrap(),
+            );
+        }
+        events.extend(
+            engine
+                .apply_command(Command::create_instance("pa"))
+                .unwrap(),
+        );
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let target = engine.state().processes.get("pb").unwrap().key;
+        let job_t = *engine.state().jobs.keys().next().unwrap();
+        events.extend(
+            engine
+                .apply_command(Command::activate_jobs("worker", "w", 1, 60_000, 1))
+                .unwrap(),
+        );
+        events.extend(
+            engine
+                .apply_command(Command::fail_job(job_t, 0, "boom"))
+                .unwrap(),
+        );
+        let incident = *engine.state().incidents.keys().next().unwrap();
+
+        let store = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+        assert_eq!(
+            store.incidents().len(),
+            1,
+            "precondition: incident projected"
+        );
+
+        // Leader only: migrate (identity mapping), then resolve the incident.
+        engine
+            .apply_command(Command::migrate_instance(
+                inst,
+                target,
+                vec![
+                    ("t".to_string(), "t".to_string()),
+                    ("u".to_string(), "u".to_string()),
+                ],
+            ))
+            .unwrap();
+        engine
+            .apply_command(Command::update_job_retries(job_t, 1))
+            .unwrap();
+        engine
+            .apply_command(Command::resolve_incident(incident))
+            .unwrap();
+
+        store.reconcile_from_engine_state(engine.state()).unwrap();
+
+        for row in store.incidents() {
+            assert_eq!(
+                (
+                    row.process_definition_id.as_str(),
+                    row.process_definition_key.as_str()
+                ),
+                ("pb", target.to_string().as_str()),
+                "incident {} left on the source definition",
+                row.key
+            );
+        }
+        for job in store.jobs() {
+            assert_eq!(job.process_definition_key, target.to_string());
+        }
     }
 
     /// #1954 review: deleting the only definition with `deleteHistory: false`
