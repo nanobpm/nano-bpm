@@ -119,6 +119,7 @@ impl Engine {
             start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
+            drain_watch: Default::default(),
             raft_applied: None,
         }
     }
@@ -241,6 +242,7 @@ impl Engine {
     pub(crate) fn state_mut(&mut self) -> &mut State {
         // Arbitrary direct mutation: the spill index cannot attribute it.
         self.spill_index.invalidate();
+        self.drain_watch.forget_counts();
         &mut self.state
     }
 
@@ -877,6 +879,7 @@ impl Engine {
             start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
+            drain_watch: Default::default(),
             raft_applied,
         }
     }

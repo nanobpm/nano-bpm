@@ -351,6 +351,7 @@ impl Engine {
         self.pending_correlation_ack = None;
         self.buffer_candidates.clear();
         self.sweep_from = 0;
+        self.drain_watch.reset();
         // A staged install `Commit` re-emits its whole unit into ONE atomic
         // journal frame sized against `MAX_STAGED_INSTALL_BYTES` (#2387), so
         // no install command may append unbudgeted follow-on events: the
@@ -6053,6 +6054,7 @@ impl Engine {
                 // need only consider what this recipient touches, as for a
                 // timer fire, so a large broadcast never rescans the log.
                 self.sweep_from = delivered_from;
+                self.drain_watch.new_window();
                 self.deliver_next_signal_recipient(log, &mut queue);
                 if log.len() > delivered_from {
                     if let Drive::Pause = driver.after_step(&log[delivered_from..]) {
@@ -6066,6 +6068,7 @@ impl Engine {
                 // Everything before this point is at a fixpoint: later sweeps
                 // need only consider instances this fire touches.
                 self.sweep_from = fired_from;
+                self.drain_watch.new_window();
                 match fire {
                     PendingTimerFire::Timer(key) => self.fire_due_timer(log, &mut queue, key),
                     PendingTimerFire::Start(key) => self.fire_start_timer(log, &mut queue, key),
@@ -6150,7 +6153,33 @@ impl Engine {
             let Some(process) = self.state.definition_for(instance) else {
                 continue;
             };
-            for (eik, element_id) in &instance.active {
+            // #3075: past a fixpoint boundary (a broadcast recipient, a timer
+            // fire) only the element instances this window drained or
+            // re-armed can newly be drained; visit those, with the live child
+            // counts, instead of every active sub-process times every scope.
+            let targeted = self.drain_watch.bounded() && self.drain_watch.tracks(*instance_key);
+            let candidates: Vec<Key> = if targeted {
+                self.drain_watch.candidates_of(*instance_key)
+            } else {
+                instance.active.keys().copied().collect()
+            };
+            let has_children: Vec<bool> = {
+                let children = self
+                    .drain_watch
+                    .children_of(*instance_key, &instance.scopes);
+                candidates
+                    .iter()
+                    .map(|eik| children.has_child(*eik))
+                    .collect()
+            };
+            #[cfg(debug_assertions)]
+            let first_drained = drained.len();
+            for (eik, has_child) in candidates.iter().zip(has_children) {
+                #[cfg(test)]
+                super::drain_watch::note_drain_sweep_visit();
+                let Some(element_id) = instance.active.get(eik) else {
+                    continue;
+                };
                 let is_subprocess = process
                     .definition
                     .element(element_id)
@@ -6158,7 +6187,6 @@ impl Engine {
                 if !is_subprocess {
                     continue;
                 }
-                let has_child = instance.scopes.values().any(|parent| parent == eik);
                 // A sub-process parked on an open incident (an input-mapping failure
                 // raised during activation, before its start event ran) has no inner
                 // token either, but it is NOT drained: it never entered its body.
@@ -6182,6 +6210,32 @@ impl Engine {
                     // the deferred `ElementCompleted` when the chain drains.
                     drained.push((instance.key, *eik, element_id.clone()));
                 }
+            }
+            // The watch is an accelerator, never a second source of truth:
+            // every debug build (the whole engine suite) pins the targeted
+            // sweep to the full scan.
+            #[cfg(debug_assertions)]
+            if targeted {
+                let mut full: Vec<Key> = Vec::new();
+                for (eik, element_id) in &instance.active {
+                    let drained_here = process
+                        .definition
+                        .element(element_id)
+                        .is_some_and(|e| e.kind.owns_token_scope())
+                        && !instance.scopes.values().any(|parent| parent == eik)
+                        && !instance.incidents.iter().any(|k| {
+                            self.state
+                                .incidents
+                                .get(k)
+                                .is_some_and(|i| i.element_instance_key == *eik)
+                        })
+                        && self.active_job_on(*eik).is_none();
+                    if drained_here {
+                        full.push(*eik);
+                    }
+                }
+                let got: Vec<Key> = drained[first_drained..].iter().map(|d| d.1).collect();
+                debug_assert_eq!(got, full, "#3075: targeted drain sweep diverged");
             }
         }
         drained.sort();
@@ -7503,7 +7557,11 @@ impl Engine {
         }
         let ended = event.terminal_instance_key();
         let verify_spill_index = self.spill_index_test_baseline();
+        let scope_watch = self.scope_watch_before(&event);
         state::apply(&mut self.state, &event);
+        if let Some(before) = scope_watch {
+            self.scope_watch_after(before);
+        }
         self.spill_index
             .note_event(&event, self.state.instances.len());
         if verify_spill_index {

@@ -179,6 +179,7 @@ impl Engine {
             start_admission_shed: false,
             buffer_candidates: std::collections::BTreeMap::new(),
             sweep_from: 0,
+            drain_watch: Default::default(),
             raft_applied: snapshot.raft_applied,
         }
     }
@@ -314,6 +315,7 @@ impl Engine {
             }
             event.advance_allocator(self.partition_id, &mut self.next_local);
             state::apply(&mut self.state, &event);
+            self.drain_watch.forget_counts();
             self.spill_index
                 .note_event(&event, self.state.instances.len());
             if let Some(instance_key) = event.instance_key() {

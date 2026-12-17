@@ -112,3 +112,8 @@ required-features = ["serde"]
 [[example]]
 name = "determinism_replay"
 required-features = ["serde"]
+
+# #3075: large same-instance signal broadcast (10k subscribers) timing.
+[[example]]
+name = "signal_fanout_bench"
+required-features = ["serde"]
