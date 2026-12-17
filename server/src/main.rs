@@ -20771,9 +20771,11 @@ impl ServerImpl {
     ) -> Result<apis::agent_instance::SearchAgentInstancesResponse, ()> {
         use apis::agent_instance::SearchAgentInstancesResponse as Resp;
 
-        let result = nanobpmn_search::agent::search_agent_instances(body.as_ref(), || {
-            self.store.try_agent_instances()
-        })
+        let result = nanobpmn_search::agent::search_agent_instances(
+            body.as_ref(),
+            |pushdown| self.store.try_agent_instance_summaries(pushdown),
+            |keys| self.store.try_agent_instances_by_keys(keys),
+        )
         .map_err(|_| ())?;
         Ok(Resp::Status200_TheAgentInstanceSearchResult(result))
     }

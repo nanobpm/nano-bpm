@@ -41,7 +41,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 41;
+const SCHEMA_VERSION: i64 = 42;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -183,7 +183,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -3077797926269864192;
+const SCHEMA_FINGERPRINT: i64 = 3102251243885059462;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -731,6 +731,17 @@ CREATE TABLE agent_instances (
     job_lease                 TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX idx_agent_instances_process_instance ON agent_instances(process_instance_key);
+-- Agent-instance search (#3398): `agent_instances` rows carry large prompt
+-- columns (overflow pages), so the search reads its filter/sort columns from
+-- this COVERING index (it holds every column of `AGENT_INSTANCE_SUMMARY_COLS`)
+-- and never touches a table row it does not return. Leading `status` makes a
+-- status filter an index search. Pinned by `agent_instance_search_tests`.
+CREATE INDEX idx_agent_instances_search ON agent_instances(status, agent_definition_key,
+    process_definition_key, process_definition_id, tenant_id, root_process_instance_key,
+    process_instance_key, element_instance_key, element_id, creation_date_ms,
+    last_updated_date_ms, completion_date_ms, process_definition_version,
+    process_definition_version_tag, element_instance_keys_json);
+CREATE INDEX idx_agent_instances_root_process_instance ON agent_instances(root_process_instance_key);
 CREATE TABLE agent_history (
     agent_history_key          INTEGER PRIMARY KEY,
     agent_instance_key         INTEGER NOT NULL,
@@ -14526,6 +14537,115 @@ const AGENT_INSTANCE_COLS: &str = "agent_instance_key, agent_definition_key, ele
      model_calls, tool_calls, job_key, tools_json, creation_date_ms, last_updated_date_ms, \
      completion_date_ms, process_definition_version_tag, element_instance_keys_json, CAST(job_lease AS TEXT), system_prompt_json";
 
+/// The search-summary `SELECT` for [`AgentInstanceRow`] (#3398), in the column
+/// order [`map_agent_instance`] reads. Every column a search filters or sorts
+/// on is real (and held by the covering `idx_agent_instances_search`); the
+/// large or unfiltered columns (prompts, tools, limits, metrics, lease) are
+/// constant placeholders so a search never reads a table row's overflow
+/// pages. A summary row is only ever matched and sorted, then the returned
+/// page is re-read in full with [`ReadStore::try_agent_instances_by_keys`].
+/// `summary_row_is_the_full_row_minus_payload` pins the column alignment.
+const AGENT_INSTANCE_SUMMARY_COLS: &str = "agent_instance_key, agent_definition_key, \
+     element_instance_key, element_id, process_instance_key, root_process_instance_key, \
+     process_definition_key, process_definition_id, process_definition_version, tenant_id, \
+     status, '', NULL, NULL, NULL, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, '[]', creation_date_ms, \
+     last_updated_date_ms, completion_date_ms, process_definition_version_tag, \
+     element_instance_keys_json, '', NULL";
+
+/// Indexed equality / `$in` predicates pushed down into an agent-instance
+/// search (#3398), mirroring [`RowPushdown`]. Each field is `None` when
+/// unconstrained, or the set of values the column must take (`Some(vec![])`
+/// matches nothing). It only ever narrows the candidates to a superset of the
+/// true result; the caller still applies the full spec matcher.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentInstancePushdown {
+    pub keys: Option<Vec<Key>>,
+    pub agent_definition_keys: Option<Vec<Key>>,
+    pub process_instance_keys: Option<Vec<Key>>,
+    pub root_process_instance_keys: Option<Vec<Key>>,
+    pub process_definition_keys: Option<Vec<Key>>,
+    /// Stored status labels ([`AgentInstanceStatus::as_str`]).
+    pub statuses: Option<Vec<String>>,
+    pub process_definition_ids: Option<Vec<String>>,
+    pub tenant_ids: Option<Vec<String>>,
+}
+
+impl AgentInstancePushdown {
+    /// Whether some constrained column admits no value, so no row can match.
+    pub fn is_empty_result(&self) -> bool {
+        self.keys.as_ref().is_some_and(Vec::is_empty)
+            || self
+                .agent_definition_keys
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self
+                .process_instance_keys
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self
+                .root_process_instance_keys
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self
+                .process_definition_keys
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self.statuses.as_ref().is_some_and(Vec::is_empty)
+            || self
+                .process_definition_ids
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self.tenant_ids.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    /// The single canonical summary SELECT (and bound arguments). Deliberately
+    /// unordered: the search sorts in memory, and an `ORDER BY` on the row key
+    /// would steer the planner off the covering index onto the table.
+    fn select_sql(&self) -> (String, Vec<rusqlite::types::Value>) {
+        let mut sql = format!("SELECT {AGENT_INSTANCE_SUMMARY_COLS} FROM agent_instances");
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        let mut clauses: Vec<String> = Vec::new();
+        push_key_predicate(&mut clauses, &mut args, "agent_instance_key", &self.keys);
+        push_key_predicate(
+            &mut clauses,
+            &mut args,
+            "agent_definition_key",
+            &self.agent_definition_keys,
+        );
+        push_key_predicate(
+            &mut clauses,
+            &mut args,
+            "process_instance_key",
+            &self.process_instance_keys,
+        );
+        push_key_predicate(
+            &mut clauses,
+            &mut args,
+            "root_process_instance_key",
+            &self.root_process_instance_keys,
+        );
+        push_key_predicate(
+            &mut clauses,
+            &mut args,
+            "process_definition_key",
+            &self.process_definition_keys,
+        );
+        push_text_predicate(&mut clauses, &mut args, "status", &self.statuses);
+        push_text_predicate(
+            &mut clauses,
+            &mut args,
+            "process_definition_id",
+            &self.process_definition_ids,
+        );
+        push_text_predicate(&mut clauses, &mut args, "tenant_id", &self.tenant_ids);
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        (sql, args)
+    }
+}
+
 /// The `SELECT` column list for [`AgentHistoryRow`], single-sourced.
 const AGENT_HISTORY_COLS: &str = "agent_history_key, agent_instance_key, element_instance_key, \
      process_instance_key, root_process_instance_key, process_definition_key, \
@@ -14962,6 +15082,51 @@ impl ReadStore {
         ))?;
         let rows = stmt.query_map([], map_agent_instance)?;
         rows.collect()
+    }
+
+    /// The search candidates for `pushdown` as SUMMARY rows (#3398): every
+    /// filter/sort column is real, the large payload columns are placeholders
+    /// (see [`AGENT_INSTANCE_SUMMARY_COLS`]). Read from the covering
+    /// `idx_agent_instances_search`, so the scan never touches the prompt
+    /// overflow pages and holds the connection only briefly. Unordered.
+    pub fn try_agent_instance_summaries(
+        &self,
+        pushdown: &AgentInstancePushdown,
+    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        if pushdown.is_empty_result() {
+            return Ok(Vec::new());
+        }
+        let (sql, args) = pushdown.select_sql();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), map_agent_instance)?;
+        rows.collect()
+    }
+
+    /// The full rows of the given agent instances (the returned page of a
+    /// search, #3398), in `agent_instance_key` order. Unknown keys are absent.
+    pub fn try_agent_instances_by_keys(
+        &self,
+        keys: &[Key],
+    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let mut out = Vec::with_capacity(keys.len());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        for chunk in keys.chunks(PUSHDOWN_MAX_IN) {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {AGENT_INSTANCE_COLS} FROM agent_instances \
+                 WHERE agent_instance_key IN ({}) ORDER BY agent_instance_key",
+                vec!["?"; chunk.len()].join(",")
+            ))?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
+                map_agent_instance,
+            )?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        out.sort_by_key(|r| r.agent_instance_key);
+        Ok(out)
     }
 
     /// A single AgentInstance by its dedicated key.
@@ -34416,5 +34581,269 @@ mod instance_state_pushdown_tests {
                 assert_eq!(desc(o, l), want, "desc offset {o} limit {l}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod agent_instance_search_tests {
+    //! #3398: an agent-instance search reads its candidates from the covering
+    //! `idx_agent_instances_search` (never the prompt-laden table rows), a
+    //! selective filter is an index SEARCH, and only the returned page is
+    //! re-read in full.
+
+    use nanobpmn_engine_core::{
+        AgentDefinition, AgentHistoryContent, AgentHistoryContentType, AgentInstance,
+        AgentInstanceLimits, AgentInstanceMetrics, AgentInstanceStatus, AgentType, Event, Key,
+    };
+
+    use super::{AgentInstancePushdown, AgentInstanceRow, ReadStore};
+
+    const STATUSES: [AgentInstanceStatus; 3] = [
+        AgentInstanceStatus::Idle,
+        AgentInstanceStatus::Thinking,
+        AgentInstanceStatus::Completed,
+    ];
+
+    fn agent(key: Key, prompt_bytes: usize) -> AgentInstance {
+        let status = STATUSES[(key % 3) as usize];
+        AgentInstance {
+            agent_instance_key: key,
+            agent_definition_key: 7 + key % 2,
+            element_instance_key: key + 100_000,
+            element_instance_keys: vec![key + 100_000, key + 200_000],
+            element_id: format!("agent{}", key % 4),
+            process_instance_key: 1_000 + key % 50,
+            root_process_instance_key: 2_000 + key % 25,
+            bpmn_process_id: format!("proc{}", key % 2),
+            process_definition_key: 99 + key % 3,
+            process_definition_version: 1,
+            process_definition_version_tag: key.is_multiple_of(5).then(|| "v1".to_string()),
+            tenant_id: if key.is_multiple_of(7) { "t7" } else { "<default>" }.to_string(),
+            agent_type: AgentType::AiAgentTask,
+            status,
+            definition: AgentDefinition {
+                model: Some("gpt".to_string()),
+                provider: Some("openai".to_string()),
+                system_prompt: Some(vec![AgentHistoryContent {
+                    content_type: AgentHistoryContentType::Text,
+                    text: Some("x".repeat(prompt_bytes)),
+                    document_reference: None,
+                    object: None,
+                }]),
+            },
+            limits: AgentInstanceLimits::default(),
+            metrics: AgentInstanceMetrics::default(),
+            tools: Vec::new(),
+            job_key: key + 300_000,
+            job_lease: String::new(),
+            created_at: 1_000 + key,
+            last_updated_at: 2_000 + key,
+            completed_at: if status == AgentInstanceStatus::Completed {
+                3_000 + key
+            } else {
+                0
+            },
+        }
+    }
+
+    fn store(n: Key, prompt_bytes: usize) -> ReadStore {
+        let store = ReadStore::open(None).unwrap();
+        let events: Vec<Event> = (1..=n)
+            .map(|k| Event::AgentInstanceCreated {
+                instance_key: 1_000 + k % 50,
+                agent_instance: agent(k, prompt_bytes),
+            })
+            .collect();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+        store
+    }
+
+    fn plan(store: &ReadStore, p: &AgentInstancePushdown) -> String {
+        let (sql, args) = p.select_sql();
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+    }
+
+    /// The payload columns a summary row leaves as placeholders.
+    fn strip_payload(mut r: AgentInstanceRow) -> AgentInstanceRow {
+        r.agent_type = String::new();
+        r.model = None;
+        r.provider = None;
+        r.system_prompt = None;
+        r.max_tokens = -1;
+        r.max_model_calls = -1;
+        r.max_tool_calls = -1;
+        r.input_tokens = 0;
+        r.output_tokens = 0;
+        r.reasoning_token_count = 0;
+        r.cache_creation_token_count = 0;
+        r.cache_read_token_count = 0;
+        r.model_calls = 0;
+        r.tool_calls = 0;
+        r.job_key = 0;
+        r.tools_json = "[]".to_string();
+        r.job_lease = String::new();
+        r
+    }
+
+    #[test]
+    fn summary_row_is_the_full_row_minus_payload() {
+        let store = store(40, 16);
+        let mut summaries = store
+            .try_agent_instance_summaries(&AgentInstancePushdown::default())
+            .unwrap();
+        summaries.sort_by_key(|r| r.agent_instance_key);
+        let full = store.try_agent_instances().unwrap();
+        assert_eq!(summaries.len(), 40);
+        let stripped: Vec<_> = full.into_iter().map(strip_payload).collect();
+        assert_eq!(summaries, stripped);
+    }
+
+    #[test]
+    fn every_search_reads_only_the_covering_index_or_a_key_index() {
+        let store = store(200, 16);
+        // Unfiltered: a scan of the covering index, never of the table.
+        let p = plan(&store, &AgentInstancePushdown::default());
+        assert!(
+            p.contains("USING COVERING INDEX idx_agent_instances_search"),
+            "unfiltered search must scan the covering index; plan: {p}"
+        );
+        let status = AgentInstancePushdown {
+            statuses: Some(vec!["IDLE".to_string()]),
+            ..Default::default()
+        };
+        let p = plan(&store, &status);
+        assert!(
+            p.contains("SEARCH agent_instances USING COVERING INDEX idx_agent_instances_search"),
+            "status filter must be a covering-index search; plan: {p}"
+        );
+        for (shape, index) in [
+            (
+                AgentInstancePushdown {
+                    keys: Some(vec![3, 4]),
+                    ..Default::default()
+                },
+                "PRIMARY KEY",
+            ),
+            (
+                AgentInstancePushdown {
+                    process_instance_keys: Some(vec![1_003]),
+                    statuses: Some(vec!["IDLE".to_string()]),
+                    ..Default::default()
+                },
+                "idx_agent_instances_",
+            ),
+            (
+                AgentInstancePushdown {
+                    root_process_instance_keys: Some(vec![2_003]),
+                    ..Default::default()
+                },
+                "idx_agent_instances_root_process_instance",
+            ),
+        ] {
+            let p = plan(&store, &shape);
+            assert!(
+                p.contains("SEARCH agent_instances") && p.contains(index) && !p.contains("SCAN"),
+                "{shape:?} must search through {index}; plan: {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn pushdown_returns_exactly_the_admitted_rows() {
+        let store = store(300, 16);
+        let all = store.try_agent_instances().unwrap();
+        let keys = |p: &AgentInstancePushdown| {
+            let mut k: Vec<Key> = store
+                .try_agent_instance_summaries(p)
+                .unwrap()
+                .iter()
+                .map(|r| r.agent_instance_key)
+                .collect();
+            k.sort_unstable();
+            k
+        };
+        let expect = |f: &dyn Fn(&AgentInstanceRow) -> bool| {
+            all.iter()
+                .filter(|r| f(r))
+                .map(|r| r.agent_instance_key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(&AgentInstancePushdown {
+                statuses: Some(vec!["IDLE".into(), "COMPLETED".into()]),
+                process_instance_keys: Some(vec![1_003, 1_004]),
+                ..Default::default()
+            }),
+            expect(&|r| matches!(
+                r.status,
+                AgentInstanceStatus::Idle | AgentInstanceStatus::Completed
+            ) && [1_003, 1_004].contains(&r.process_instance_key))
+        );
+        assert_eq!(
+            keys(&AgentInstancePushdown {
+                tenant_ids: Some(vec!["t7".into()]),
+                process_definition_ids: Some(vec!["proc1".into()]),
+                agent_definition_keys: Some(vec![8]),
+                process_definition_keys: Some(vec![100]),
+                root_process_instance_keys: Some(vec![2_007, 2_021]),
+                ..Default::default()
+            }),
+            expect(&|r| r.tenant_id == "t7"
+                && r.process_definition_id == "proc1"
+                && r.agent_definition_key == 8
+                && r.process_definition_key == 100
+                && [2_007, 2_021].contains(&r.root_process_instance_key))
+        );
+        assert!(
+            keys(&AgentInstancePushdown {
+                keys: Some(vec![]),
+                ..Default::default()
+            })
+            .is_empty()
+        );
+        let page = store.try_agent_instances_by_keys(&[9, 3, 12_345]).unwrap();
+        assert_eq!(
+            page,
+            all.iter()
+                .filter(|r| [3, 9].contains(&r.agent_instance_key))
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The issue's shape: agent instances with ~25 KB prompts. A filtered
+    /// search reads summaries only (no prompt is decoded, and the plan test
+    /// above proves no table row is read); only the returned page carries its
+    /// prompts. No wall-clock assertion: the plan is the deterministic guard.
+    #[test]
+    fn large_prompts_stay_off_the_search_path() {
+        let store = store(2_000, 25_000);
+        let summaries = store
+            .try_agent_instance_summaries(&AgentInstancePushdown {
+                statuses: Some(vec!["IDLE".to_string()]),
+                process_instance_keys: Some(vec![1_003]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!summaries.is_empty());
+        assert!(summaries.iter().all(|r| r.system_prompt.is_none()));
+        let unfiltered = store
+            .try_agent_instance_summaries(&AgentInstancePushdown::default())
+            .unwrap();
+        assert_eq!(unfiltered.len(), 2_000);
+        let page: Vec<Key> = unfiltered
+            .iter()
+            .take(50)
+            .map(|r| r.agent_instance_key)
+            .collect();
+        let full = store.try_agent_instances_by_keys(&page).unwrap();
+        assert_eq!(full.len(), 50);
+        assert!(full.iter().all(|r| r.system_prompt.is_some()));
     }
 }

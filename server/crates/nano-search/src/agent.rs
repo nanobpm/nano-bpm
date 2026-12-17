@@ -12,14 +12,52 @@ use crate::{
 };
 
 /// `POST /v2/agent-instances/search`: filter (every spec operator), sort and
-/// paginate agent instances. `fetch` yields the candidate rows (all agent
-/// instances in the read model).
+/// paginate agent instances.
+///
+/// Two phases, so a search never reads the prompt payload of a row it does not
+/// return (#3398): `fetch` yields the candidate SUMMARY rows admitted by the
+/// filter's indexed [`readstore::AgentInstancePushdown`] (a superset of the
+/// result; every filter/sort column is real), the full spec matcher, sort and
+/// page run over those, and `load` re-reads only the returned page's full rows.
 pub fn search_agent_instances<E>(
     body: Option<&models::AgentInstanceSearchQuery>,
-    fetch: impl FnOnce() -> Result<Vec<readstore::AgentInstanceRow>, E>,
+    fetch: impl FnOnce(&readstore::AgentInstancePushdown) -> Result<Vec<readstore::AgentInstanceRow>, E>,
+    load: impl FnOnce(&[Key]) -> Result<Vec<readstore::AgentInstanceRow>, E>,
 ) -> Result<models::AgentInstanceSearchQueryResult, SearchError<E>> {
     let filter = body.and_then(|q| q.filter.as_ref());
-    let rows = fetch().map_err(SearchError::Store)?;
+    let pushdown = filter
+        .map(crate::pushdown::agent_instance_pushdown)
+        .unwrap_or_default();
+    let summaries = fetch(&pushdown).map_err(SearchError::Store)?;
+    let (response, page_keys) = agent_instance_page(body, &summaries);
+    let full: std::collections::HashMap<Key, readstore::AgentInstanceRow> = if page_keys.is_empty()
+    {
+        std::collections::HashMap::new()
+    } else {
+        load(&page_keys)
+            .map_err(SearchError::Store)?
+            .into_iter()
+            .map(|row| (row.agent_instance_key, row))
+            .collect()
+    };
+    // A row deleted between the two phases is dropped from the page rather
+    // than served from its payload-less summary.
+    let items: Vec<models::AgentInstanceResult> = page_keys
+        .iter()
+        .filter_map(|key| full.get(key))
+        .map(agent_instance_result)
+        .collect::<Result<_, _>>()
+        .map_err(SearchError::Projection)?;
+    Ok(models::AgentInstanceSearchQueryResult::new(response, items))
+}
+
+/// The single filter → sort → page pipeline of an agent-instance search over
+/// candidate rows: the page envelope and the returned rows' keys, in order.
+pub fn agent_instance_page(
+    body: Option<&models::AgentInstanceSearchQuery>,
+    rows: &[readstore::AgentInstanceRow],
+) -> (models::SearchQueryPageResponse, Vec<Key>) {
+    let filter = body.and_then(|q| q.filter.as_ref());
     let mut matched: Vec<&readstore::AgentInstanceRow> = rows
         .iter()
         .filter(|row| filter.is_none_or(|f| match_agent_instance_filter(row, f)))
@@ -36,21 +74,12 @@ pub fn search_agent_instances<E>(
         |row| row.agent_instance_key,
     );
 
-    let sorted: Vec<(u64, &readstore::AgentInstanceRow)> = matched
+    let sorted: Vec<(u64, Key)> = matched
         .into_iter()
-        .map(|row| (row.agent_instance_key, row))
+        .map(|row| (row.agent_instance_key, row.agent_instance_key))
         .collect();
     let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()));
-    let items: Vec<models::AgentInstanceResult> = page
-        .items
-        .into_iter()
-        .map(agent_instance_result)
-        .collect::<Result<_, _>>()
-        .map_err(SearchError::Projection)?;
-    Ok(models::AgentInstanceSearchQueryResult::new(
-        page.response,
-        items,
-    ))
+    (page.response, page.items)
 }
 
 /// The commit statuses an agent's history search selects: the request's
@@ -544,5 +573,177 @@ pub fn match_agent_history_role(
                     .as_ref()
                     .is_none_or(|list| list.contains(&actual))
         }
+    }
+}
+
+#[cfg(test)]
+mod search_pushdown_tests {
+    //! #3398: the pushed-down, two-phase agent-instance search returns exactly
+    //! what the original whole-table in-memory search returned, for every
+    //! filter operator, sort and paging mode.
+
+    use agent_model::{
+        AgentDefinition, AgentHistoryContent, AgentHistoryContentType, AgentInstance,
+        AgentInstanceLimits, AgentInstanceMetrics, AgentInstanceStatus, AgentType, Event,
+    };
+
+    use super::*;
+
+    const STATUSES: [AgentInstanceStatus; 4] = [
+        AgentInstanceStatus::Initializing,
+        AgentInstanceStatus::Idle,
+        AgentInstanceStatus::Thinking,
+        AgentInstanceStatus::Completed,
+    ];
+
+    fn agent(key: Key) -> AgentInstance {
+        let status = STATUSES[(key % 4) as usize];
+        AgentInstance {
+            agent_instance_key: key,
+            agent_definition_key: 7 + key % 2,
+            element_instance_key: key + 100_000,
+            element_instance_keys: vec![key + 100_000, 500 + key % 3],
+            element_id: format!("agent{}", key % 3),
+            process_instance_key: 1_000 + key % 10,
+            root_process_instance_key: 2_000 + key % 5,
+            bpmn_process_id: format!("proc{}", key % 2),
+            process_definition_key: 99 + key % 3,
+            process_definition_version: (1 + key % 2) as i32,
+            process_definition_version_tag: key.is_multiple_of(5).then(|| "v1".to_string()),
+            tenant_id: if key.is_multiple_of(7) { "t7" } else { "<default>" }.to_string(),
+            agent_type: AgentType::AiAgentTask,
+            status,
+            definition: AgentDefinition {
+                model: Some("gpt".to_string()),
+                provider: Some("openai".to_string()),
+                system_prompt: Some(vec![AgentHistoryContent {
+                    content_type: AgentHistoryContentType::Text,
+                    text: Some(format!("prompt {key}")),
+                    document_reference: None,
+                    object: None,
+                }]),
+            },
+            limits: AgentInstanceLimits::default(),
+            metrics: AgentInstanceMetrics::default(),
+            tools: Vec::new(),
+            job_key: 0,
+            job_lease: String::new(),
+            created_at: 1_000 + (key * 37) % 101,
+            last_updated_at: 2_000 + key,
+            completed_at: if status == AgentInstanceStatus::Completed {
+                3_000 + key
+            } else {
+                0
+            },
+        }
+    }
+
+    fn store() -> readstore::ReadStore {
+        let store = readstore::ReadStore::open(None).unwrap();
+        let events: Vec<Event> = (1..=120)
+            .map(|k| Event::AgentInstanceCreated {
+                instance_key: 1_000 + k % 10,
+                agent_instance: agent(k),
+            })
+            .collect();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+        store
+    }
+
+    /// The pre-#3398 search: every full row, filtered/sorted/paged in memory.
+    fn reference(
+        store: &readstore::ReadStore,
+        body: Option<&models::AgentInstanceSearchQuery>,
+    ) -> models::AgentInstanceSearchQueryResult {
+        let rows = store.try_agent_instances().unwrap();
+        let (response, keys) = agent_instance_page(body, &rows);
+        let items = keys
+            .iter()
+            .map(|k| {
+                let row = rows.iter().find(|r| r.agent_instance_key == *k).unwrap();
+                agent_instance_result(row).unwrap()
+            })
+            .collect();
+        models::AgentInstanceSearchQueryResult::new(response, items)
+    }
+
+    fn pushed(
+        store: &readstore::ReadStore,
+        body: Option<&models::AgentInstanceSearchQuery>,
+    ) -> models::AgentInstanceSearchQueryResult {
+        search_agent_instances(
+            body,
+            |p| store.try_agent_instance_summaries(p),
+            |k| store.try_agent_instances_by_keys(k),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn pushed_search_matches_the_in_memory_search() {
+        let store = store();
+        let filters = [
+            serde_json::json!({}),
+            serde_json::json!({"status": "IDLE"}),
+            serde_json::json!({"status": "INITIALIZING"}),
+            serde_json::json!({"status": {"$in": ["IDLE", "COMPLETED"]}, "processInstanceKey": "1003"}),
+            serde_json::json!({"status": {"$neq": "IDLE"}}),
+            serde_json::json!({"status": {"$like": "*ING"}}),
+            serde_json::json!({"status": {"$exists": true}}),
+            serde_json::json!({"agentInstanceKey": "17"}),
+            serde_json::json!({"agentInstanceKey": {"$in": ["17", "18", "nope"]}}),
+            serde_json::json!({"agentInstanceKey": {"$notIn": ["17"]}}),
+            serde_json::json!({"agentInstanceKey": {"$eq": "nope"}}),
+            serde_json::json!({"agentDefinitionKey": "8"}),
+            serde_json::json!({"processInstanceKey": {"$in": ["1001", "1002"]}}),
+            serde_json::json!({"rootProcessInstanceKey": "2003", "status": "THINKING"}),
+            serde_json::json!({"processDefinitionKey": {"$eq": "100"}}),
+            serde_json::json!({"processDefinitionId": "proc1", "tenantId": "t7"}),
+            serde_json::json!({"processDefinitionId": {"$like": "proc*"}}),
+            serde_json::json!({"tenantId": {"$in": ["<default>"]}}),
+            serde_json::json!({"elementId": "agent1"}),
+            serde_json::json!({"elementInstanceKeys": ["501"]}),
+            serde_json::json!({"processDefinitionVersion": 2}),
+            serde_json::json!({"processDefinitionVersionTag": "v1"}),
+            serde_json::json!({"completionDate": {"$exists": true}}),
+            serde_json::json!({"creationDate": {"$gt": "1970-01-01T00:00:01.050Z"}}),
+        ];
+        let shapes = [
+            serde_json::json!({}),
+            serde_json::json!({"page": {"limit": 5}}),
+            serde_json::json!({"page": {"from": 3, "limit": 4}}),
+            serde_json::json!({"sort": [{"field": "creationDate", "order": "DESC"}], "page": {"limit": 7}}),
+            serde_json::json!({"sort": [{"field": "status"}, {"field": "elementId", "order": "DESC"}]}),
+            serde_json::json!({"sort": [{"field": "completionDate"}], "page": {"from": 10, "limit": 10}}),
+        ];
+        let mut compared = 0;
+        for filter in &filters {
+            for shape in &shapes {
+                let mut q = shape.clone();
+                q["filter"] = filter.clone();
+                let body: models::AgentInstanceSearchQuery =
+                    serde_json::from_value(q.clone()).unwrap();
+                let want = reference(&store, Some(&body));
+                assert_eq!(pushed(&store, Some(&body)), want, "query {q}");
+                // Follow the forward cursor too, so `after` paging is covered.
+                if let types::Nullable::Present(end) = want.page.end_cursor.clone()
+                    && shape.get("sort").is_some()
+                {
+                    let mut next = q.clone();
+                    next["page"] = serde_json::json!({"after": end, "limit": 3});
+                    let body: models::AgentInstanceSearchQuery =
+                        serde_json::from_value(next.clone()).unwrap();
+                    assert_eq!(
+                        pushed(&store, Some(&body)),
+                        reference(&store, Some(&body)),
+                        "query {next}"
+                    );
+                }
+                compared += 1;
+            }
+        }
+        assert_eq!(pushed(&store, None), reference(&store, None));
+        assert!(compared > 100);
     }
 }

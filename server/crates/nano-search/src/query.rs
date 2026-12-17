@@ -1184,6 +1184,48 @@ pub fn process_instance_key_candidates(
     }
 }
 
+/// Equality candidates for an `AgentInstanceKeyFilterProperty` (#3398).
+pub fn agent_instance_key_candidates(
+    filter: &Option<models::AgentInstanceKeyFilterProperty>,
+) -> Option<Vec<String>> {
+    match filter.as_ref()? {
+        models::AgentInstanceKeyFilterProperty::AgentInstanceKey(k) => Some(vec![k.0.clone()]),
+        models::AgentInstanceKeyFilterProperty::AdvancedAgentInstanceKeyFilter(a) => {
+            ops!(a, |k: &models::AgentInstanceKey| k.0.clone()).equality_candidates()
+        }
+    }
+}
+
+/// Equality candidates for an `AgentDefinitionKeyFilterProperty` (#3398).
+pub fn agent_definition_key_candidates(
+    filter: &Option<models::AgentDefinitionKeyFilterProperty>,
+) -> Option<Vec<String>> {
+    match filter.as_ref()? {
+        models::AgentDefinitionKeyFilterProperty::AgentDefinitionKey(k) => Some(vec![k.0.clone()]),
+        models::AgentDefinitionKeyFilterProperty::AdvancedAgentDefinitionKeyFilter(a) => {
+            ops!(a, |k: &models::AgentDefinitionKey| k.0.clone()).equality_candidates()
+        }
+    }
+}
+
+/// Equality candidates (wire spellings) for an
+/// `AgentInstanceStatusFilterProperty` (#3398).
+pub fn agent_instance_status_candidates(
+    filter: &Option<models::AgentInstanceStatusFilterProperty>,
+) -> Option<Vec<String>> {
+    match filter.as_ref()? {
+        models::AgentInstanceStatusFilterProperty::AgentInstanceStatusEnum(e) => {
+            Some(vec![e.to_string()])
+        }
+        models::AgentInstanceStatusFilterProperty::AdvancedAgentInstanceStatusFilter(a) => ops!(
+            a,
+            |e: &models::AgentInstanceStatusEnum| e.to_string(),
+            like_no_notin
+        )
+        .equality_candidates(),
+    }
+}
+
 /// Equality candidates (wire spellings) for a
 /// `ProcessInstanceStateFilterProperty` (#3103).
 pub fn process_instance_state_candidates(

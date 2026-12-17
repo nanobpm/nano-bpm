@@ -741,6 +741,38 @@ impl ReadModel {
         Ok(rows)
     }
 
+    /// Routes [`ReadStore::try_agent_instance_summaries`] (#3398) over every
+    /// shard: the search candidates as summary rows (unordered).
+    pub fn try_agent_instance_summaries(
+        &self,
+        pushdown: &AgentInstancePushdown,
+    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let mut rows = Vec::new();
+        if pushdown.is_empty_result() {
+            return Ok(rows);
+        }
+        for shard in &self.shards {
+            rows.extend(shard.try_agent_instance_summaries(pushdown)?);
+        }
+        Ok(rows)
+    }
+
+    /// Routes [`ReadStore::try_agent_instances_by_keys`] (#3398) over every
+    /// shard: the full rows of a search's returned page.
+    pub fn try_agent_instances_by_keys(
+        &self,
+        keys: &[Key],
+    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let mut rows = Vec::new();
+        if keys.is_empty() {
+            return Ok(rows);
+        }
+        for shard in &self.shards {
+            rows.extend(shard.try_agent_instances_by_keys(keys)?);
+        }
+        Ok(rows)
+    }
+
     /// A single agent instance by its dedicated key, returning the first shard's
     /// match (keys are unique across shards, so at most one shard answers).
     /// Panics on query failure; request handlers use [`Self::try_agent_instance`].
