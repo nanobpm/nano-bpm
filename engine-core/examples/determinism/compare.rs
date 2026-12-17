@@ -321,6 +321,8 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("deletion_fence_released", FieldRule::EntityMap),
     ("deletion_release_outbox", FieldRule::EntityMap),
     ("resource_deletion_fence_used", FieldRule::Exact),
+    ("draining_resource_deletions", FieldRule::EntityMap),
+    ("resource_deletion_drain_used", FieldRule::Exact),
     ("deleted_resource_archive", FieldRule::Exact),
     ("jobs_by_instance", FieldRule::KeyIndex),
     ("inflight_by_process", FieldRule::InflightCount),
@@ -1463,6 +1465,9 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     // `SpillIndex::tokens` (#3214); not serialized, listed so the map-field
     // coverage guard stays a superset.
     include_str!("../../src/engine/spill_index.rs"),
+    // `ScopeChildren::counts` (#3075), per-command scratch; not serialized,
+    // listed so the map-field coverage guard stays a superset.
+    include_str!("../../src/engine/drain_watch.rs"),
 ];
 
 /// The map field names (`name: BTreeMap<K, _>`, also `HashMap`/`IndexMap`,

@@ -22,7 +22,7 @@
 use duckdb::types::{TimeUnit, Value};
 use duckdb::{params, Connection};
 
-use crate::contracts::InstanceTrace;
+use crate::contracts::{ArchiveCompleteness, ArchivedHistory, InstanceTrace};
 use crate::dataset::TraceSource;
 
 /// Hard cap on rows returned to the model (keeps the tool channel bounded — the droid
@@ -38,6 +38,8 @@ pub struct Analysis {
     instance_count: usize,
     job_count: usize,
     incident_count: usize,
+    archived_count: usize,
+    archive: ArchiveCompleteness,
 }
 
 /// A capped query result, JSON-friendly for the LLM tool channel.
@@ -54,7 +56,30 @@ pub struct QueryResult {
 
 impl Analysis {
     /// Build the analytic view from already-materialised traces.
+    /// The archive tables are present but empty, with an `archive_coverage` row
+    /// saying the archive was not requested.
+    #[cfg(test)]
     pub fn build(traces: &[InstanceTrace]) -> Result<Self, String> {
+        Self::build_with_archive(
+            traces,
+            &ArchivedHistory {
+                instances: Vec::new(),
+                completeness: ArchiveCompleteness::not_available("archive not requested"),
+            },
+        )
+    }
+
+    /// Build the analytic view from hot traces plus archived (evicted) history
+    /// (#2676). Archived instances land in `archived_instances` (the server already
+    /// de-duplicates hot over cold, so no key is in both `instances` and
+    /// `archived_instances`), and the archive completeness notice in
+    /// `archive_coverage` / `archive_partitions` / `archive_unavailable`, so a
+    /// query can (and the schema doc tells the model to) check whether the
+    /// archived part is complete before drawing conclusions from it.
+    pub fn build_with_archive(
+        traces: &[InstanceTrace],
+        archive: &ArchivedHistory,
+    ) -> Result<Self, String> {
         let conn = open_sandboxed()?;
         conn.execute_batch(SCHEMA)
             .map_err(|e| format!("duckdb schema: {e}"))?;
@@ -141,6 +166,23 @@ impl Analysis {
             inc.flush().map_err(|e| format!("flush incidents: {e}"))?;
         }
 
+        // The server de-duplicates against its hot read model, not against the
+        // trace ring that fills `instances`: drop any archived row whose key is
+        // already a trace so `UNION ALL` never counts an instance twice.
+        let trace_keys: std::collections::HashSet<&str> =
+            traces.iter().map(|t| t.instance_key.as_str()).collect();
+        let archive = ArchivedHistory {
+            instances: archive
+                .instances
+                .iter()
+                .filter(|a| !trace_keys.contains(a.key.as_str()))
+                .cloned()
+                .collect(),
+            completeness: archive.completeness.clone(),
+        };
+        let archive = &archive;
+        load_archive(&conn, archive)?;
+
         // Add a real TIMESTAMP column derived from the epoch-ms so the droid can use
         // DuckDB's date functions (date_trunc, dayname, …) directly.
         conn.execute_batch(
@@ -149,7 +191,9 @@ impl Analysis {
              ALTER TABLE jobs ADD COLUMN started_ts TIMESTAMP;\n\
              UPDATE jobs SET started_ts = make_timestamp(started_at * 1000);\n\
              ALTER TABLE incidents ADD COLUMN started_ts TIMESTAMP;\n\
-             UPDATE incidents SET started_ts = make_timestamp(started_at * 1000);",
+             UPDATE incidents SET started_ts = make_timestamp(started_at * 1000);\n\
+             ALTER TABLE archived_instances ADD COLUMN started_ts TIMESTAMP;\n\
+             UPDATE archived_instances SET started_ts = make_timestamp(started_at * 1000);",
         )
         .map_err(|e| format!("derive timestamps: {e}"))?;
 
@@ -158,11 +202,16 @@ impl Analysis {
             instance_count: traces.len(),
             job_count,
             incident_count,
+            archived_count: archive.instances.len(),
+            archive: archive.completeness.clone(),
         })
     }
 
     /// Gather every trace from a source (bounded by `limit`) and build the view.
+    /// Archived history (up to `limit` instances) is included when the source can
+    /// read it; otherwise `archive_coverage` records why not.
     pub async fn from_source(src: &TraceSource, limit: usize) -> Result<Self, String> {
+        let archive = src.archived_history(limit).await;
         let summaries = src.list_traces(limit).await?;
         let mut traces = Vec::with_capacity(summaries.len());
         for s in &summaries {
@@ -170,10 +219,10 @@ impl Analysis {
                 traces.push(t);
             }
         }
-        if traces.is_empty() {
+        if traces.is_empty() && archive.instances.is_empty() {
             return Err("no traces available to analyse".into());
         }
-        Self::build(&traces)
+        Self::build_with_archive(&traces, &archive)
     }
 
     pub fn instance_count(&self) -> usize {
@@ -184,6 +233,14 @@ impl Analysis {
     }
     pub fn incident_count(&self) -> usize {
         self.incident_count
+    }
+    /// Archived instances loaded into `archived_instances`.
+    pub fn archived_count(&self) -> usize {
+        self.archived_count
+    }
+    /// The archive completeness notice the view was built with.
+    pub fn archive_completeness(&self) -> &ArchiveCompleteness {
+        &self.archive
     }
 
     /// The schema description handed to the model so it can author queries.
@@ -373,11 +430,105 @@ CREATE TABLE incidents (\
   hour         INTEGER,\
   dow          INTEGER,\
   is_weekend   BOOLEAN\
+);\
+CREATE TABLE archived_instances (\
+  instance_key VARCHAR,\
+  process_id   VARCHAR,\
+  version      INTEGER,\
+  outcome      VARCHAR,\
+  started_at   BIGINT,\
+  hour         INTEGER,\
+  dow          INTEGER,\
+  is_weekend   BOOLEAN,\
+  has_incident BOOLEAN,\
+  segment      VARCHAR,\
+  archived_at  VARCHAR\
+);\
+CREATE TABLE archive_coverage (\
+  complete        BOOLEAN,\
+  available       BOOLEAN,\
+  reason          VARCHAR,\
+  truncated       BOOLEAN,\
+  truncated_by    VARCHAR,\
+  corrupt_records BIGINT\
+);\
+CREATE TABLE archive_partitions (\
+  partition        BIGINT,\
+  segments_total   BIGINT,\
+  segments_scanned BIGINT,\
+  from_at          VARCHAR,\
+  to_at            VARCHAR\
+);\
+CREATE TABLE archive_unavailable (\
+  file   VARCHAR,\
+  reason VARCHAR\
 );";
+
+/// Load archived instances and the archive completeness notice (#2676).
+fn load_archive(conn: &Connection, archive: &ArchivedHistory) -> Result<(), String> {
+    let mut app = conn
+        .appender("archived_instances")
+        .map_err(|e| format!("appender archived_instances: {e}"))?;
+    for a in &archive.instances {
+        let started = a.start_date_ms;
+        app.append_row(params![
+            a.key,
+            a.process_id,
+            a.version,
+            a.state.to_ascii_lowercase(),
+            i64::try_from(started).unwrap_or(i64::MAX),
+            hour_of(started) as i32,
+            dow_of(started) as i32,
+            is_weekend(started),
+            a.has_incident,
+            a.archived.segment,
+            a.archived.archived_at,
+        ])
+        .map_err(|e| format!("append archived instance: {e}"))?;
+    }
+    app.flush()
+        .map_err(|e| format!("flush archived_instances: {e}"))?;
+    drop(app);
+
+    let c = &archive.completeness;
+    conn.execute(
+        "INSERT INTO archive_coverage VALUES (?, ?, ?, ?, ?, ?)",
+        params![
+            c.complete,
+            c.available,
+            c.reason,
+            c.truncated,
+            c.truncated_by,
+            i64::try_from(c.corrupt_records).unwrap_or(i64::MAX),
+        ],
+    )
+    .map_err(|e| format!("insert archive_coverage: {e}"))?;
+    for p in &c.partitions {
+        conn.execute(
+            "INSERT INTO archive_partitions VALUES (?, ?, ?, ?, ?)",
+            params![
+                i64::try_from(p.partition).unwrap_or(i64::MAX),
+                i64::try_from(p.segments_total).unwrap_or(i64::MAX),
+                i64::try_from(p.segments_scanned).unwrap_or(i64::MAX),
+                p.from,
+                p.to,
+            ],
+        )
+        .map_err(|e| format!("insert archive_partitions: {e}"))?;
+    }
+    for u in &c.unavailable {
+        conn.execute(
+            "INSERT INTO archive_unavailable VALUES (?, ?)",
+            params![u.file, u.reason],
+        )
+        .map_err(|e| format!("insert archive_unavailable: {e}"))?;
+    }
+    Ok(())
+}
 
 /// Documentation injected into the system prompt so the model knows the tables.
 const SCHEMA_DOC: &str = "\
-You can query an in-memory DuckDB over a captured trace dataset. Three tables:\n\
+You can query an in-memory DuckDB over a captured trace dataset. Tables:\n\
 \n\
 instances(instance_key, process_id, version, outcome, started_at /*epoch ms*/,\n\
           hour /*0-23 UTC*/, dow /*0=Mon..6=Sun*/, is_weekend, duration_ms,\n\
@@ -387,6 +538,16 @@ jobs(instance_key, process_id, element_id, job_type, queue_ms /*wait before serv
      instance_outcome, started_ts, seq /*0-based execution order within the instance*/)\n\
 incidents(instance_key, element_id, kind, reason, started_at, hour, dow,\n\
           is_weekend, started_ts)\n\
+\n\
+Archived (evicted) history, read from the engine's history archive:\n\
+archived_instances(instance_key, process_id, version, outcome, started_at, hour, dow,\n\
+          is_weekend, has_incident, segment, archived_at /*RFC 3339*/, started_ts)\n\
+archive_coverage(complete, available, reason, truncated, truncated_by, corrupt_records)\n\
+archive_partitions(partition, segments_total, segments_scanned, from_at, to_at)\n\
+archive_unavailable(file, reason)\n\
+archived_instances never repeats a key of instances (no jobs/incidents rows survive\n\
+eviction). archive_coverage has one row: unless complete is true the archived rows are\n\
+partial (say so; never present them as the full history).\n\
 \n\
 One jobs row per executed service/user task; queue_ms is the wait in the worker pool\n\
 (the tail signal for under-provisioning). Use DuckDB SQL: quantile_cont(x, 0.99),\n\
@@ -546,6 +707,97 @@ mod tests {
 
     // 2024-01-01 00:00:00 UTC is a Monday.
     const MON_2024: u64 = 1_704_067_200_000;
+
+    fn archived(key: &str, started_at: u64) -> crate::contracts::ArchivedInstance {
+        crate::contracts::ArchivedInstance {
+            key: key.into(),
+            process_id: "loan-approval".into(),
+            version: Some(1),
+            state: "Completed".into(),
+            start_date_ms: started_at,
+            has_incident: false,
+            archived: crate::contracts::ArchiveLocation {
+                segment: "history-p1-20240101-0000.ndjson.gz".into(),
+                archived_at: "2024-01-02T00:00:00+00:00".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn an_archived_row_already_in_the_trace_ring_is_not_counted_twice() {
+        let archive = ArchivedHistory {
+            instances: vec![archived("1", MON_2024), archived("8", MON_2024)],
+            completeness: ArchiveCompleteness::default(),
+        };
+        let a = Analysis::build_with_archive(&[trace("1", MON_2024, 10)], &archive).expect("build");
+        assert_eq!(a.archived_count(), 1);
+        let r = a
+            .query("SELECT instance_key FROM archived_instances")
+            .unwrap();
+        assert_eq!(r.rows, [["8"]]);
+    }
+
+    #[test]
+    fn archived_history_and_its_completeness_are_queryable() {
+        let archive = ArchivedHistory {
+            instances: vec![archived("7", MON_2024), archived("8", MON_2024 + 3_600_000)],
+            completeness: ArchiveCompleteness {
+                complete: false,
+                available: true,
+                truncated: true,
+                truncated_by: Some("segments".into()),
+                partitions: vec![crate::contracts::ArchivePartition {
+                    partition: 1,
+                    segments_total: 4,
+                    segments_scanned: 2,
+                    from: Some("2024-01-01T00:00:00+00:00".into()),
+                    to: Some("2024-01-02T00:00:00+00:00".into()),
+                }],
+                ..ArchiveCompleteness::default()
+            },
+        };
+        let a = Analysis::build_with_archive(&[trace("1", MON_2024, 10)], &archive).expect("build");
+        assert_eq!(a.archived_count(), 2);
+        assert!(!a.archive_completeness().complete);
+        let r = a
+            .query(
+                "SELECT count(*), min(outcome), max(hour), max(dayname(started_ts)) \
+                 FROM archived_instances",
+            )
+            .unwrap();
+        assert_eq!(r.rows[0], ["2", "completed", "1", "Monday"]);
+        let r = a
+            .query("SELECT complete, truncated_by FROM archive_coverage")
+            .unwrap();
+        assert_eq!(r.rows, [["false", "segments"]]);
+        let r = a
+            .query("SELECT segments_total, segments_scanned FROM archive_partitions")
+            .unwrap();
+        assert_eq!(r.rows, [["4", "2"]]);
+        // Hot and archived history fuse in one query.
+        let r = a
+            .query(
+                "SELECT count(*) FROM (SELECT instance_key FROM instances \
+                 UNION ALL SELECT instance_key FROM archived_instances)",
+            )
+            .unwrap();
+        assert_eq!(r.rows[0][0], "3");
+    }
+
+    #[test]
+    fn a_hot_only_build_reports_the_archive_as_not_requested() {
+        let a = Analysis::build(&[trace("1", MON_2024, 10)]).expect("build");
+        let r = a
+            .query("SELECT complete, available, reason FROM archive_coverage")
+            .unwrap();
+        assert_eq!(r.rows, [["false", "false", "archive not requested"]]);
+        assert_eq!(
+            a.query("SELECT count(*) FROM archived_instances")
+                .unwrap()
+                .rows[0][0],
+            "0"
+        );
+    }
 
     #[test]
     fn dow_and_hour_derivation_is_correct() {

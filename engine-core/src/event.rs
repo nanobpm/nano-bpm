@@ -552,6 +552,18 @@ pub enum Event {
         target: u64,
         through: u64,
         tombstone: bool,
+        /// #3209: the deciding deletion was drain-stamped. Applying a
+        /// stamped entry latches `resource_deletion_drain_used`, so the
+        /// `resource-deletion-drain-v1` peer requirement is re-derived after
+        /// a restart even when partition 0 itself deleted immediately (no
+        /// `ResourceDeletionDraining` here) and the owed copy must still
+        /// drain the target's live instances. Additive: `serde(default)`,
+        /// omitted when `false` so older records keep their bytes.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        drain: bool,
     },
 
     /// #2447: `target` acknowledged the release (or deletion copy) the
@@ -565,6 +577,25 @@ pub enum Event {
         target: u64,
         through: u64,
         tombstone: bool,
+    },
+
+    /// #3209 (Camunda 8.10 parity, Zeebe `DRAINING`): the deletion of the
+    /// process definition `resource_key` was accepted on `partition` while
+    /// instances of it are still live there. The definition refuses new
+    /// instances on that partition from this log position, its live instances
+    /// run to their end, and `Command::FinalizeResourceDeletion` emits the
+    /// partition's `ResourceDeleted` (with this `kind` and `delete_history`)
+    /// once the last of them has ended. Per-partition, routed by the explicit
+    /// `partition`. Additive, replay-safe new variant.
+    ResourceDeletionDraining {
+        partition: u64,
+        resource_key: Key,
+        kind: crate::engine::resource_deletion::DeletedResourceKind,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        delete_history: bool,
     },
 
     /// An identity state change (ADR 0071, #2701), written on partition 0
@@ -3376,6 +3407,7 @@ impl Event {
             | Event::ResourceDeletionFenceReleasedThrough { .. }
             | Event::ResourceDeletionReleaseQueued { .. }
             | Event::ResourceDeletionReleaseAcked { .. }
+            | Event::ResourceDeletionDraining { .. }
             | Event::MessageStartLockAcquired { .. }
             | Event::MessageStartDeferred { .. }
             | Event::MessageStartDeferredRemoved { .. }
@@ -3603,7 +3635,8 @@ impl Event {
             | Event::ResourceDeletionFenceChanged { partition, .. }
             | Event::ResourceDeletionFenceReleasedThrough { partition, .. }
             | Event::ResourceDeletionReleaseQueued { partition, .. }
-            | Event::ResourceDeletionReleaseAcked { partition, .. } => *partition,
+            | Event::ResourceDeletionReleaseAcked { partition, .. }
+            | Event::ResourceDeletionDraining { partition, .. } => *partition,
             // The acknowledgement is recorded on the SENDER, which minted the
             // delivery key; `partition` names the target (r4786571419).
             Event::StartInstanceDispatchAcknowledged { delivery_key, .. } => {

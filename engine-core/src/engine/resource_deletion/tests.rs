@@ -13,20 +13,84 @@ const KINDS: [Option<DeletedResourceKind>; 5] = [
 fn deletion_step_is_exact_over_every_kind_and_small_count() {
     for kind in KINDS {
         for live in 0..4usize {
-            let expected = match kind {
-                None => DeletionStep::NotFound,
-                Some(DeletedResourceKind::Process) if live > 0 => DeletionStep::RejectLiveInstances,
-                Some(_) => DeletionStep::Delete,
-            };
-            assert_eq!(deletion_step(kind, live), expected, "{kind:?} {live}");
+            for drain in [false, true] {
+                // #3209: only a stamped command drains; an unstamped
+                // (pre-#3209) one rejects, as the version that wrote it did.
+                let expected = match kind {
+                    None => DeletionStep::NotFound,
+                    Some(DeletedResourceKind::Process) if live > 0 && drain => DeletionStep::Drain,
+                    Some(DeletedResourceKind::Process) if live > 0 => {
+                        DeletionStep::RejectLiveInstances
+                    }
+                    Some(_) => DeletionStep::Delete,
+                };
+                assert_eq!(
+                    deletion_step(kind, live, drain),
+                    expected,
+                    "{kind:?} {live} {drain}"
+                );
+            }
         }
     }
 }
 
+/// #3209: a copy is a no-op once tombstoned, refuses retryably while the
+/// partition drains, and otherwise follows `deletion_step` over the local
+/// live count (it drains a process definition with live instances).
 #[test]
-fn distributed_step_never_rejects_and_is_idempotent() {
-    assert_eq!(distributed_step(false), DeletionStep::Delete);
-    assert_eq!(distributed_step(true), DeletionStep::AlreadyDeleted);
+fn distributed_step_is_exact_over_every_input() {
+    for tombstoned in [false, true] {
+        for draining in [false, true] {
+            for kind in KINDS.into_iter().flatten() {
+                for live in 0..3usize {
+                    for drain in [false, true] {
+                        // #3209: an unstamped (pre-#3209) copy deletes
+                        // whatever is live, as the version that wrote it did.
+                        let expected = if tombstoned {
+                            DeletionStep::AlreadyDeleted
+                        } else if !drain {
+                            DeletionStep::Delete
+                        } else if draining {
+                            DeletionStep::StillDraining
+                        } else if kind == DeletedResourceKind::Process && live > 0 {
+                            DeletionStep::Drain
+                        } else {
+                            DeletionStep::Delete
+                        };
+                        assert_eq!(
+                            distributed_step(tombstoned, draining, kind, live, drain),
+                            expected,
+                            "{tombstoned} {draining} {kind:?} {live} {drain}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// #3209: a draining deletion finalizes exactly when its last local instance
+/// has ended, never twice, and the live count is read only while draining.
+#[test]
+fn finalize_step_is_exact_over_every_input() {
+    for tombstoned in [false, true] {
+        for draining in [false, true] {
+            for live in 0..3usize {
+                let expected = if tombstoned || !draining {
+                    FinalizeStep::NotDraining
+                } else if live > 0 {
+                    FinalizeStep::Wait
+                } else {
+                    FinalizeStep::Finalize
+                };
+                assert_eq!(finalize_step(tombstoned, draining, live), expected);
+            }
+            assert_eq!(
+                finalize_consults_live(tombstoned, draining),
+                !tombstoned && draining
+            );
+        }
+    }
 }
 
 /// Reference: the max over the remaining versions, computed the obvious way.
@@ -126,7 +190,8 @@ fn dispatched_start_step_matches_legacy_over_all_inputs() {
 
 /// #2279, #2447: the fence decision over every input up to a small bound. A
 /// tombstone wins; a copy of a released or superseded attempt is stale; live
-/// instances reject; a fence held for the same attempt is idempotent; and
+/// instances reject only an unstamped (pre-#3209) fence (a stamped one drains
+/// them); a fence held for the same attempt is idempotent; and
 /// otherwise the fence is installed. A fence never lapses: no input lifts it.
 #[test]
 fn fence_step_is_exact_over_every_input() {
@@ -135,14 +200,14 @@ fn fence_step_is_exact_over_every_input() {
         for held in helds {
             for released in 0u64..4 {
                 for attempt in 0u64..4 {
-                    for live in 0usize..3 {
-                        let step = fence_step(tombstoned, held, released, attempt, live);
+                    for (live, drain) in [(0usize, false), (1, false), (0, true), (2, true)] {
+                        let step = fence_step(tombstoned, held, released, attempt, live, drain);
                         let superseded = held.is_some_and(|h| attempt < h);
                         let expected = if tombstoned {
                             FenceStep::AlreadyDeleted
                         } else if attempt != 0 && (attempt <= released || superseded) {
                             FenceStep::Stale
-                        } else if live > 0 {
+                        } else if !drain && live > 0 {
                             FenceStep::RejectLiveInstances
                         } else if held == Some(attempt) || (attempt == 0 && held.is_some()) {
                             FenceStep::AlreadyFenced
@@ -151,12 +216,21 @@ fn fence_step_is_exact_over_every_input() {
                         };
                         assert_eq!(
                             step, expected,
-                            "{tombstoned} {held:?} {released} {attempt} {live}"
+                            "{tombstoned} {held:?} {released} {attempt} {live} {drain}"
                         );
-                        // Never installs over a live instance or a newer
-                        // attempt, and never re-installs a released one.
+                        assert_eq!(
+                            fence_consults_live(tombstoned, held, released, attempt, drain),
+                            fence_step(tombstoned, held, released, attempt, 1, drain)
+                                == FenceStep::RejectLiveInstances
+                        );
+                        if drain {
+                            assert!(!fence_consults_live(
+                                tombstoned, held, released, attempt, drain
+                            ));
+                        }
+                        // Never installs over a newer attempt, and never
+                        // re-installs a released one.
                         if step == FenceStep::Fence {
-                            assert_eq!(live, 0);
                             assert!(attempt == 0 || attempt > released);
                             assert!(held.is_none_or(|h| attempt >= h));
                         }
@@ -165,8 +239,9 @@ fn fence_step_is_exact_over_every_input() {
             }
         }
     }
-    assert!(creation_fenced(true));
-    assert!(!creation_fenced(false));
+    assert!(creation_fenced(true, false));
+    assert!(creation_fenced(false, true));
+    assert!(!creation_fenced(false, false));
 }
 
 /// #2447: releases are attempt-scoped. A legacy release lifts any held fence;
@@ -200,20 +275,23 @@ fn cleanup_intent_is_exact_for_every_kind() {
     for kind in KINDS {
         for live in 0..4usize {
             for delete_history in [false, true] {
-                let expected = delete_history
-                    && match kind {
-                        None => false,
-                        Some(DeletedResourceKind::Process) => live == 0,
-                        Some(DeletedResourceKind::DecisionRequirements) => true,
-                        Some(DeletedResourceKind::Form) | Some(DeletedResourceKind::Resource) => {
-                            false
-                        }
-                    };
-                assert_eq!(
-                    deletion_records_cleanup_intent(kind, live, delete_history),
-                    expected,
-                    "{kind:?} {live} {delete_history}"
-                );
+                for drain in [false, true] {
+                    let rejected = !drain && live > 0;
+                    let expected = delete_history
+                        && !(rejected && kind == Some(DeletedResourceKind::Process))
+                        && match kind {
+                            None => false,
+                            Some(DeletedResourceKind::Process) => true,
+                            Some(DeletedResourceKind::DecisionRequirements) => true,
+                            Some(DeletedResourceKind::Form)
+                            | Some(DeletedResourceKind::Resource) => false,
+                        };
+                    assert_eq!(
+                        deletion_records_cleanup_intent(kind, live, delete_history, drain),
+                        expected,
+                        "{kind:?} {live} {delete_history} {drain}"
+                    );
+                }
             }
         }
     }
@@ -229,7 +307,7 @@ fn attempts_increase_and_an_aborted_attempt_refuses_the_decision() {
             assert!(next > released, "{held:?} {released}");
             assert!(held.is_none_or(|h| next > h), "{held:?} {released}");
             assert_eq!(
-                fence_step(false, held, released, next, 0),
+                fence_step(false, held, released, next, 0, true),
                 FenceStep::Fence,
                 "a fresh attempt is never stale"
             );
@@ -320,30 +398,6 @@ fn release_outbox_kernels_over_every_input() {
         !queues_releases(1, 1),
         "only the deployment partition queues"
     );
-}
-
-/// #2447 review: the live-count consult predicate agrees with the kernel —
-/// it is true exactly when some live count can make `fence_step` reject.
-#[test]
-fn fence_consults_live_matches_fence_step_exhaustively() {
-    for tombstoned in [false, true] {
-        for held in [None, Some(0), Some(1), Some(2), Some(3)] {
-            for released in 0..4u64 {
-                for attempt in 0..4u64 {
-                    let rejects = fence_step(tombstoned, held, released, attempt, 1)
-                        == FenceStep::RejectLiveInstances;
-                    let idle = fence_step(tombstoned, held, released, attempt, 0);
-                    assert_eq!(
-                        fence_consults_live(tombstoned, held, released, attempt),
-                        rejects
-                    );
-                    if !rejects {
-                        assert_eq!(fence_step(tombstoned, held, released, attempt, 7), idle);
-                    }
-                }
-            }
-        }
-    }
 }
 
 #[test]

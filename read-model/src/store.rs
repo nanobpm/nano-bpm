@@ -1678,6 +1678,9 @@ thread_local! {
     /// Test-only fault injection: fail a schema rebuild after the drop and
     /// re-create but before the outbox is re-enqueued (a crash mid-reset).
     static FAIL_SCHEMA_REBUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test-only fault injection (#3116): fail the "after" Active-count read
+    /// of [`ReadStore::reconcile_from_engine_state`].
+    static FAIL_RECONCILE_AFTER_COUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The outbox's queued archive-retraction keys (see [`ARCHIVE_RETRACTION_PREFIX`]).
@@ -2282,22 +2285,41 @@ enum RebuildKeep {
     ReseedState,
 }
 
-/// Creates (if absent) the connection-local stash of opening-time business
-/// IDs a below-floor reseed carries across its destructive rebuild. Keyed by
+/// Creates (if absent) the persistent stash of opening-time business IDs a
+/// below-floor reseed carries across its destructive rebuild. Keyed by
 /// `(subscription_key, message_key)`; `message_key = -1` is an open wait's
 /// row, any other key a paced reservation's capture.
-const OPENING_BUSINESS_ID_STASH: &str = "CREATE TEMP TABLE IF NOT EXISTS _reseed_business_ids (\
+///
+/// #3234: it lives in `main` (not `temp`), written in the SAME transaction
+/// as the reset, so a crash between the reset and the seed keeps it; the
+/// retried reseed on the next start finishes from it, and the seed drops it
+/// in the transaction that consumes it. It is deliberately not part of
+/// [`SCHEMA`]: it exists only while a reseed is in flight.
+const OPENING_BUSINESS_ID_STASH: &str = "CREATE TABLE IF NOT EXISTS main.reseed_business_ids (\
      subscription_key INTEGER NOT NULL, message_key INTEGER NOT NULL, business_id TEXT, \
      PRIMARY KEY (subscription_key, message_key))";
 
 /// #3229 review: the engine snapshot a reseed rebuilds from carries no
 /// opening-time business ID, so the seed would take the instance's CURRENT
 /// value for a reconstructed wait or reservation. Stash the captured ones
-/// before the wipe; [`project_engine_state`] prefers them and clears the
-/// stash. Lives in `temp`, so the main-schema drop does not touch it.
+/// before the wipe into `temp` (which the main-schema drop does not touch);
+/// [`persist_opening_business_ids`] moves them into the rebuilt schema.
+/// #3234: a stash left by an interrupted reseed is carried over too (the
+/// wiped tables no longer hold those values); a row the current tables
+/// still hold wins over it.
 fn stash_opening_business_ids(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(OPENING_BUSINESS_ID_STASH)?;
-    conn.execute_batch("DELETE FROM temp._reseed_business_ids")?;
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS temp._reseed_business_ids; \
+         CREATE TEMP TABLE _reseed_business_ids (\
+         subscription_key INTEGER NOT NULL, message_key INTEGER NOT NULL, business_id TEXT, \
+         PRIMARY KEY (subscription_key, message_key))",
+    )?;
+    if table_exists(conn, "reseed_business_ids")? {
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO temp._reseed_business_ids \
+             SELECT subscription_key, message_key, business_id FROM main.reseed_business_ids",
+        )?;
+    }
     if table_exists(conn, "message_subscriptions")? {
         conn.execute_batch(
             "INSERT OR REPLACE INTO temp._reseed_business_ids \
@@ -2312,6 +2334,17 @@ fn stash_opening_business_ids(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Moves what [`stash_opening_business_ids`] kept into the persistent
+/// stash of the rebuilt schema (same transaction as the reset, #3234).
+fn persist_opening_business_ids(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(OPENING_BUSINESS_ID_STASH)?;
+    conn.execute_batch(
+        "INSERT OR REPLACE INTO main.reseed_business_ids \
+         SELECT subscription_key, message_key, business_id FROM temp._reseed_business_ids; \
+         DROP TABLE temp._reseed_business_ids",
+    )
 }
 
 /// Destructively rebuilds the schema on `conn` while carrying the
@@ -2421,6 +2454,9 @@ fn rebuild_schema_preserving_retractions(
         }
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
+        if keep == RebuildKeep::ReseedState {
+            persist_opening_business_ids(conn)?;
+        }
         restore_correlation_definition_snapshots(conn, &snapshots)?;
         for (key, at) in &instance_tombstones {
             conn.execute(
@@ -5339,7 +5375,7 @@ impl ReadStore {
     /// Copies every terminal instance currently in the read model into the
     /// durable archive **once** (issue #831), gated by a `meta` flag so it runs a
     /// single time per (re)built read model. This captures history that completed
-    /// *before* the archive existed — the exact merlin.local data that was
+    /// *before* the archive existed — the exact production data that was
     /// unrecoverable — so it becomes durable on the first boot of a binary carrying
     /// this fix, not only for instances that complete afterwards. Best-effort: a
     /// failure is logged and swallowed so it never blocks startup.
@@ -5808,6 +5844,11 @@ impl ReadStore {
         // snapshot settled must not survive (#2589 review).
         clear_snapshot_owned_rows(&tx, state)?;
         refresh_instance_business_ids(&tx, state)?;
+        // #3104: rehome a snapshot-only migration's instance identity and its
+        // live dependent rows BEFORE the seed: the seed settles live rows the
+        // snapshot holds terminal (the re-home then skips them as settled) and
+        // inserts snapshot-only rows under the instance row's identity.
+        rehome_retained_instances(&tx, state)?;
         project_engine_state(&tx, state, now)?;
         reconcile_retained_instances(&tx, state, now)?;
         // Deletions the adopted state applied, unconditionally: the
@@ -5821,8 +5862,18 @@ impl ReadStore {
             project_resource_deleted(&tx, *key, *kind)?;
         }
         insert_deletion_tombstones(&tx, state)?;
+        // #3116: read the "after" count INSIDE the transaction. Read after the
+        // commit, a failure there returned an error for a change that had
+        // already landed, and the retry (whose "before" then already saw the
+        // new rows) reported a zero delta, losing the in-flight gauge delta.
+        // In the transaction, a failed read rolls the whole change back, so
+        // the delta is reported exactly once, by the attempt that commits.
+        #[cfg(test)]
+        if FAIL_RECONCILE_AFTER_COUNT.with(|f| f.get()) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let after = count_active(&tx)?;
         tx.commit()?;
-        let after = count_active(&conn)?;
         // #2836: republish the scrape snapshot after the Active rows moved.
         self.count_active_on(&conn);
         Ok(after.saturating_sub(before))
@@ -6199,6 +6250,22 @@ impl ReadStore {
         (counted, scanned.max(0) as usize)
     }
 
+    /// Keys of every `Active` (`state = 0`) row — the only rows a following
+    /// [`Self::reconcile_orphaned_active`] may retire. Capture this BEFORE the
+    /// engine live set (#3106). Empty on a read error (retires nothing).
+    pub fn active_instance_candidates(&self) -> Vec<Key> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = match conn.prepare("SELECT key FROM process_instances WHERE state = 0") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([], |r| r.get::<_, i64>(0)) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.filter_map(|r| r.ok()).map(|k| k as Key).collect()
+    }
+
     /// Reconciles orphaned `Active` rows against authoritative engine state.
     ///
     /// A read row can be stranded in `Active` (`state = 0`) when its CREATE was
@@ -6220,29 +6287,28 @@ impl ReadStore {
     /// transitions the row, the other is a no-op, so the instance is counted
     /// exactly once. Returns the number of rows reconciled — the amount by which
     /// the in-flight gauge was over-counting.
-    pub fn reconcile_orphaned_active(&self, live: &std::collections::BTreeSet<Key>) -> usize {
-        // Lock order write lock → `conn` (#2921 review): never write on the
-        // main connection outside the shared write gate.
-        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let active: Vec<i64> = {
-            let mut stmt = match conn.prepare("SELECT key FROM process_instances WHERE state = 0") {
-                Ok(s) => s,
-                Err(_) => return 0,
-            };
-            let rows = match stmt.query_map([], |r| r.get::<_, i64>(0)) {
-                Ok(r) => r,
-                Err(_) => return 0,
-            };
-            rows.filter_map(|r| r.ok()).collect()
-        };
-        let orphans: Vec<i64> = active
-            .into_iter()
-            .filter(|k| !live.contains(&(*k as Key)))
+    /// `candidates` must come from [`Self::active_instance_candidates`],
+    /// captured **before** `live` was collected (#3106): only those keys may
+    /// be retired, so a row inserted after the capture (e.g. by a concurrent
+    /// snapshot-adoption reconcile that projects a new running instance) is
+    /// never mistaken for an orphan merely because it postdates `live`.
+    pub fn reconcile_orphaned_active(
+        &self,
+        candidates: &[Key],
+        live: &std::collections::BTreeSet<Key>,
+    ) -> usize {
+        let orphans: Vec<i64> = candidates
+            .iter()
+            .filter(|k| !live.contains(k))
+            .map(|k| *k as i64)
             .collect();
         if orphans.is_empty() {
             return 0;
         }
+        // Lock order write lock → `conn` (#2921 review): never write on the
+        // main connection outside the shared write gate.
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = match conn.transaction() {
             Ok(t) => t,
             Err(_) => return 0,
@@ -7148,6 +7214,40 @@ impl ReadStore {
         rows.filter_map(Result::ok).collect()
     }
 
+    /// Fallible [`Self::decision_instances`] (#3206 review): an unreadable
+    /// row is an error, never a silently partial list, so a filtered deletion
+    /// batch cannot complete while omitting an evaluation.
+    pub fn try_decision_instances(&self) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let sql = format!("SELECT {DECISION_INSTANCE_COLS} FROM decision_instances");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], map_decision_instance)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Fallible [`Self::decision_instances_by_evaluation_key`] (#3206 review):
+    /// an unreadable row is an error, never a silently partial owner list.
+    pub fn try_decision_instances_by_evaluation_key_live(
+        &self,
+        decision_evaluation_key: Key,
+    ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let sql = format!(
+            "SELECT {DECISION_INSTANCE_COLS} FROM decision_instances \
+             WHERE decision_evaluation_key = ?1 ORDER BY idx"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(
+                params![decision_evaluation_key as i64],
+                map_decision_instance,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     /// All decision-instance rows in this shard.
     pub fn decision_instances(&self) -> Vec<DecisionInstanceRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -7220,6 +7320,27 @@ impl ReadStore {
         keys
     }
 
+    /// Fallible [`Self::decision_evaluation_keys_by_requirements`] (#3206
+    /// review): an unreadable live row is an error, never a silently dropped
+    /// key, so a DRD deletion cannot complete while leaving an evaluation.
+    pub fn try_decision_evaluation_keys_by_requirements_live(
+        &self,
+        decision_requirements_key: Key,
+    ) -> rusqlite::Result<Vec<Key>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare_cached(
+            "SELECT DISTINCT decision_evaluation_key FROM decision_instances \
+             WHERE decision_requirements_key = ?1",
+        )?;
+        let mut keys = stmt
+            .query_map(params![decision_requirements_key as i64], |r| {
+                r.get::<_, i64>(0).map(|k| k as Key)
+            })?
+            .collect::<rusqlite::Result<Vec<Key>>>()?;
+        keys.sort_unstable();
+        Ok(keys)
+    }
+
     /// Archive-aware [`Self::decision_instances_by_evaluation_key`] (#2478
     /// review): the live rows, or — once retention pruned the owning
     /// instance — the rows retained in the terminal archive. An evaluation
@@ -7235,7 +7356,8 @@ impl ReadStore {
         // share a root-definition-keyed evaluation key, and each owning
         // instance must be deleted. Archived rows queued for retraction are
         // excluded per (instance, key), not per key alone.
-        let mut live = self.decision_instances_by_evaluation_key(decision_evaluation_key);
+        let mut live =
+            self.try_decision_instances_by_evaluation_key_live(decision_evaluation_key)?;
         let Some(archive) = self.archive_path.as_deref() else {
             return Ok(live);
         };
@@ -7274,6 +7396,51 @@ impl ReadStore {
         Ok(live)
     }
 
+    /// Archive-aware [`Self::decision_instances`] (#3206 review): every live
+    /// decision-instance row plus every row retained in the terminal archive
+    /// for an (instance, evaluation) the live store no longer holds, so a
+    /// filtered `DELETE_DECISION_INSTANCE` batch also covers evaluations whose
+    /// owning instance retention pruned. Archived rows already queued for
+    /// retraction are deleted history and excluded. An unreadable archive is
+    /// an error, never a partial answer.
+    pub fn try_decision_instances_with_archive(
+        &self,
+    ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
+        let mut live = self.try_decision_instances()?;
+        let Some(archive) = self.archive_path.as_deref() else {
+            return Ok(live);
+        };
+        if !archive_present(archive)? {
+            return Ok(live);
+        }
+        let pending = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            PendingRetractions::load(&conn)?
+        };
+        let live_pairs: std::collections::HashSet<(Key, Key)> = live
+            .iter()
+            .map(|r| (r.instance_key, r.decision_evaluation_key))
+            .collect();
+        let conn =
+            Connection::open_with_flags(archive, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let sql = format!("SELECT {DECISION_INSTANCE_COLS} FROM decision_instances");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], map_decision_instance)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        live.extend(rows.into_iter().filter(|r| {
+            !live_pairs.contains(&(r.instance_key, r.decision_evaluation_key))
+                && !archived_row_pending(
+                    &pending,
+                    r.instance_key,
+                    r.decision_evaluation_key,
+                    r.element_instance_key,
+                    r.root_decision_key,
+                )
+        }));
+        Ok(live)
+    }
+
     /// Archive-aware [`Self::decision_evaluation_keys_by_requirements`]
     /// (#2478 review): the union of the live store and the terminal archive,
     /// so a DRD `deleteHistory` also covers evaluations whose owning instance
@@ -7287,7 +7454,7 @@ impl ReadStore {
         decision_requirements_key: Key,
     ) -> rusqlite::Result<Vec<Key>> {
         let mut keys: std::collections::BTreeSet<Key> = self
-            .decision_evaluation_keys_by_requirements(decision_requirements_key)
+            .try_decision_evaluation_keys_by_requirements_live(decision_requirements_key)?
             .into_iter()
             .collect();
         let archive = match self.archive_path.as_deref() {
@@ -7704,7 +7871,7 @@ impl ReadStore {
 /// Above this many `$in` values a pushdown predicate is skipped (left to the
 /// in-memory matcher) so the statement stays well inside SQLite's bound-
 /// parameter limit. Skipping only widens the candidate set, never narrows it.
-const PUSHDOWN_MAX_IN: usize = 500;
+pub const PUSHDOWN_MAX_IN: usize = 500;
 
 /// Indexed equality / `$in` predicates pushed down into a variables search
 /// (#1886). Each field is `None` when unconstrained, or the set of values the
@@ -8805,7 +8972,11 @@ fn instance_identity(
                         .get(&inst.process_definition_key)
                 })
         })
-        .flatten();
+        .flatten()
+        // #3104 review: an unpinned (legacy) instance resolves against the
+        // snapshot's own latest definition first, so a pass that runs before
+        // the seed projects `process_definitions` already sees the target.
+        .or_else(|| state.processes.get(&inst.process_id));
     if let Some(deployed) = pinned {
         return Ok((deployed.key.to_string(), deployed.version));
     }
@@ -9214,6 +9385,30 @@ fn refresh_instance_business_ids(
     Ok(())
 }
 
+/// Runs [`reconcile_instance_fields`] for every instance `state` retains,
+/// ahead of the seed (#3104), so rows the seed settles or first inserts take
+/// the migrated identity. [`reconcile_retained_instances`] runs it again after
+/// the seed (a no-op unless the identity only resolves once the seed has
+/// projected the definitions).
+///
+/// [`instance_identity`] resolves pinned AND legacy unpinned instances from
+/// `state` itself, so both are re-homed here. An instance whose identity
+/// would fall back to `-1` (no definition in `state` or the read model) is
+/// skipped: stamping the fallback onto rows the seed then settles could not
+/// be repaired later.
+fn rehome_retained_instances(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<()> {
+    for inst in state.instances.values() {
+        if instance_identity(tx, state, inst)?.0 == "-1" {
+            continue;
+        }
+        reconcile_instance_fields(tx, state, inst)?;
+    }
+    Ok(())
+}
+
 /// Aligns the snapshot-owned identity of a retained instance (#2589 review):
 /// a snapshot-only migration moves it (and its live rows) to the new
 /// definition, and a snapshot-only suspend/resume moves `suspended_date_ms`.
@@ -9371,6 +9566,19 @@ fn reconcile_incidents_and_message_waits(
             }
         }
     }
+    // #3105: a subscription can live on a different partition from its
+    // instance (the message partition), so the instance loop above never
+    // visits it there. Reconcile every snapshot-held subscription by KEY: one
+    // the adopted state settled (and not still awaiting its ack) is no longer
+    // a live wait, wherever its instance lives.
+    for sub in state.message_subscriptions.values() {
+        if !is_live_message_wait(sub) {
+            tx.cexecute(
+                "DELETE FROM message_subscriptions WHERE subscription_key = ?1",
+                params![sub.key as i64],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -9454,7 +9662,7 @@ fn project_engine_state(
     // [`stash_opening_business_ids`]); empty outside a reseed.
     tx.execute_batch(OPENING_BUSINESS_ID_STASH)?;
     project_engine_state_rows(tx, state, now_ms)?;
-    tx.execute_batch("DELETE FROM temp._reseed_business_ids")
+    tx.execute_batch("DROP TABLE main.reseed_business_ids")
 }
 
 fn project_engine_state_rows(
@@ -9909,9 +10117,9 @@ fn project_engine_state_rows(
                  element_instance_key, element_id, message_name, correlation_key, created_at_ms, \
                  non_interrupting, business_id) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, \
-                 CASE WHEN EXISTS (SELECT 1 FROM temp._reseed_business_ids \
+                 CASE WHEN EXISTS (SELECT 1 FROM main.reseed_business_ids \
                      WHERE subscription_key = ?1 AND message_key = -1) \
-                 THEN (SELECT business_id FROM temp._reseed_business_ids \
+                 THEN (SELECT business_id FROM main.reseed_business_ids \
                      WHERE subscription_key = ?1 AND message_key = -1) \
                  ELSE (SELECT business_id FROM process_instances WHERE key = ?2) END) \
                  ON CONFLICT(subscription_key) DO UPDATE SET \
@@ -9942,12 +10150,12 @@ fn project_engine_state_rows(
                      message_key, instance_key, element_instance_key, element_id, \
                      message_name, correlation_key, business_id, business_id_captured) \
                      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, \
-                     CASE WHEN EXISTS (SELECT 1 FROM temp._reseed_business_ids \
+                     CASE WHEN EXISTS (SELECT 1 FROM main.reseed_business_ids \
                          WHERE subscription_key = ?1 AND message_key = ?2) \
-                     THEN (SELECT business_id FROM temp._reseed_business_ids \
+                     THEN (SELECT business_id FROM main.reseed_business_ids \
                          WHERE subscription_key = ?1 AND message_key = ?2) \
                      ELSE (SELECT business_id FROM message_subscriptions WHERE subscription_key = ?1) END, \
-                     EXISTS (SELECT 1 FROM temp._reseed_business_ids \
+                     EXISTS (SELECT 1 FROM main.reseed_business_ids \
                          WHERE subscription_key = ?1 AND message_key = ?2) \
                      OR EXISTS (SELECT 1 FROM message_subscriptions WHERE subscription_key = ?1) \
                      ON CONFLICT(subscription_key, message_key) DO UPDATE SET \
@@ -13356,7 +13564,10 @@ fn project_event(
         | Event::ResourceDeletionFenceChanged { .. }
         | Event::ResourceDeletionFenceReleasedThrough { .. }
         | Event::ResourceDeletionReleaseQueued { .. }
-        | Event::ResourceDeletionReleaseAcked { .. } => {}
+        | Event::ResourceDeletionReleaseAcked { .. }
+        // #3209: the drain is engine-internal; the deletion projects via the
+        // finalizing `ResourceDeleted`.
+        | Event::ResourceDeletionDraining { .. } => {}
     }
     Ok(delta)
 }
@@ -15702,6 +15913,294 @@ mod definition_xml_tests {
         );
     }
 
+    /// #3116: a reconciliation whose "after" Active-count read fails must not
+    /// lose the in-flight gauge delta on retry: the failed attempt leaves the
+    /// shard untouched, and the retry reports the full delta.
+    #[test]
+    fn reconcile_retry_after_failed_active_count_keeps_the_gauge_delta() {
+        use nanobpmn_engine_core::{Command, Engine};
+
+        let mut engine = Engine::new();
+        let def: ProcessDefinition = ProcessBuilder::new("p")
+            .start_event("s")
+            .user_task("u")
+            .end_event("e")
+            .connect("s", "u")
+            .connect("u", "e")
+            .build()
+            .unwrap();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        engine.apply_command(Command::create_instance("p")).unwrap();
+        engine.apply_command(Command::create_instance("p")).unwrap();
+
+        let store = ReadStore::open(None).unwrap();
+        super::FAIL_RECONCILE_AFTER_COUNT.with(|f| f.set(true));
+        let failed = store.reconcile_from_engine_state(engine.state());
+        super::FAIL_RECONCILE_AFTER_COUNT.with(|f| f.set(false));
+        assert!(failed.is_err(), "the injected fault surfaces");
+        let delta = store.reconcile_from_engine_state(engine.state()).unwrap();
+        assert_eq!(delta, 2, "the retry reports the full in-flight delta");
+        assert_eq!(
+            store.reconcile_from_engine_state(engine.state()).unwrap(),
+            0,
+            "an already-reconciled shard reports no further delta"
+        );
+    }
+
+    /// Two definitions with the same element ids (`t` then `u`), so a
+    /// migration with an identity mapping leaves every element id unchanged
+    /// (#3104).
+    fn same_ids_definition(process_id: &str) -> ProcessDefinition {
+        ProcessBuilder::new(process_id)
+            .start_event("s")
+            .service_task("t", "worker")
+            .service_task("u", "worker")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "u")
+            .connect("u", "e")
+            .build()
+            .unwrap()
+    }
+
+    /// #3104: a migration seen only in an adopted snapshot must rehome the
+    /// instance and its live dependent rows BEFORE the seed settles them.
+    /// Here the follower holds the instance on A with job `t` live; the leader
+    /// migrated it to B (identity mapping, unchanged ids), completed `t`, and
+    /// created `u`'s job, which the follower first sees in the snapshot. No
+    /// job row may keep A's definition identity.
+    #[test]
+    fn snapshot_only_unchanged_id_migration_rehomes_settled_and_new_rows() {
+        use nanobpmn_engine_core::{Command, Engine, Event};
+
+        let mut engine = Engine::new();
+        let mut events: Vec<Event> = Vec::new();
+        events.extend(
+            engine
+                .apply_command(Command::DeployProcess(same_ids_definition("pa")))
+                .unwrap(),
+        );
+        events.extend(
+            engine
+                .apply_command(Command::DeployProcess(same_ids_definition("pb")))
+                .unwrap(),
+        );
+        events.extend(
+            engine
+                .apply_command(Command::create_instance("pa"))
+                .unwrap(),
+        );
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let target = engine.state().processes.get("pb").unwrap().key;
+        let source = engine.state().processes.get("pa").unwrap().key;
+        let job_t = *engine.state().jobs.keys().next().unwrap();
+
+        // The follower's shard: the instance on A with `t`'s job live.
+        let store = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+        assert_eq!(
+            store.jobs()[0].process_definition_key,
+            source.to_string(),
+            "precondition: the follower's job is on A"
+        );
+
+        // Leader only: migrate (identity mapping), then complete `t`.
+        engine
+            .apply_command(Command::migrate_instance(
+                inst,
+                target,
+                vec![
+                    ("t".to_string(), "t".to_string()),
+                    ("u".to_string(), "u".to_string()),
+                ],
+            ))
+            .unwrap();
+        engine
+            .apply_command(Command::activate_jobs("worker", "w", 1, 60_000, 1))
+            .unwrap();
+        engine.apply_command(Command::complete_job(job_t)).unwrap();
+
+        store.reconcile_from_engine_state(engine.state()).unwrap();
+
+        let jobs = store.jobs();
+        assert!(jobs.len() >= 2, "both jobs are projected: {}", jobs.len());
+        for job in &jobs {
+            assert_eq!(
+                (
+                    job.process_definition_id.as_str(),
+                    job.process_definition_key.as_str()
+                ),
+                ("pb", target.to_string().as_str()),
+                "job {} (state {:?}) left on the source definition",
+                job.key,
+                job.state
+            );
+        }
+        let pi = store
+            .process_instances()
+            .into_iter()
+            .find(|p| p.key == inst)
+            .unwrap();
+        assert_eq!(pi.process_definition_key, target.to_string());
+    }
+
+    /// #3104 review: a legacy UNPINNED instance migrated (snapshot only) to a
+    /// definition the read model has not projected yet must not have its rows
+    /// stamped with the `-1` fallback identity by the pre-seed re-home.
+    #[test]
+    fn snapshot_only_unpinned_migration_to_unprojected_definition_never_writes_fallback() {
+        use nanobpmn_engine_core::{Command, Engine, Event};
+
+        let mut engine = Engine::new();
+        let mut events: Vec<Event> = Vec::new();
+        events.extend(
+            engine
+                .apply_command(Command::DeployProcess(same_ids_definition("pa")))
+                .unwrap(),
+        );
+        events.extend(
+            engine
+                .apply_command(Command::create_instance("pa"))
+                .unwrap(),
+        );
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let job_t = *engine.state().jobs.keys().next().unwrap();
+
+        let store = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+
+        // Leader only: deploy B, migrate to it, complete `t`.
+        engine
+            .apply_command(Command::DeployProcess(same_ids_definition("pb")))
+            .unwrap();
+        let target = engine.state().processes.get("pb").unwrap().key;
+        engine
+            .apply_command(Command::migrate_instance(
+                inst,
+                target,
+                vec![
+                    ("t".to_string(), "t".to_string()),
+                    ("u".to_string(), "u".to_string()),
+                ],
+            ))
+            .unwrap();
+        engine
+            .apply_command(Command::activate_jobs("worker", "w", 1, 60_000, 1))
+            .unwrap();
+        engine.apply_command(Command::complete_job(job_t)).unwrap();
+
+        // A legacy snapshot: the instance pinned to no definition.
+        let mut state = engine.state().clone();
+        state
+            .instances
+            .get_mut(&inst)
+            .unwrap()
+            .process_definition_key = 0;
+        store.reconcile_from_engine_state(&state).unwrap();
+
+        for job in store.jobs() {
+            assert_eq!(
+                (
+                    job.process_definition_id.as_str(),
+                    job.process_definition_key.as_str()
+                ),
+                ("pb", target.to_string().as_str()),
+                "job {} (state {:?}) not on the target definition",
+                job.key,
+                job.state
+            );
+        }
+        let pi = store
+            .process_instances()
+            .into_iter()
+            .find(|p| p.key == inst)
+            .unwrap();
+        assert_eq!(pi.process_definition_key, target.to_string());
+    }
+
+    /// #3104: an incident the follower holds Active, which the leader resolved
+    /// after a snapshot-only, unchanged-id migration, must not stay on the
+    /// source definition once the reconcile settles it.
+    #[test]
+    fn snapshot_only_unchanged_id_migration_rehomes_a_resolved_incident() {
+        use nanobpmn_engine_core::{Command, Engine, Event};
+
+        let mut engine = Engine::new();
+        let mut events: Vec<Event> = Vec::new();
+        for id in ["pa", "pb"] {
+            events.extend(
+                engine
+                    .apply_command(Command::DeployProcess(same_ids_definition(id)))
+                    .unwrap(),
+            );
+        }
+        events.extend(
+            engine
+                .apply_command(Command::create_instance("pa"))
+                .unwrap(),
+        );
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let target = engine.state().processes.get("pb").unwrap().key;
+        let job_t = *engine.state().jobs.keys().next().unwrap();
+        events.extend(
+            engine
+                .apply_command(Command::activate_jobs("worker", "w", 1, 60_000, 1))
+                .unwrap(),
+        );
+        events.extend(
+            engine
+                .apply_command(Command::fail_job(job_t, 0, "boom"))
+                .unwrap(),
+        );
+        let incident = *engine.state().incidents.keys().next().unwrap();
+
+        let store = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+        assert_eq!(
+            store.incidents().len(),
+            1,
+            "precondition: incident projected"
+        );
+
+        // Leader only: migrate (identity mapping), then resolve the incident.
+        engine
+            .apply_command(Command::migrate_instance(
+                inst,
+                target,
+                vec![
+                    ("t".to_string(), "t".to_string()),
+                    ("u".to_string(), "u".to_string()),
+                ],
+            ))
+            .unwrap();
+        engine
+            .apply_command(Command::update_job_retries(job_t, 1))
+            .unwrap();
+        engine
+            .apply_command(Command::resolve_incident(incident))
+            .unwrap();
+
+        store.reconcile_from_engine_state(engine.state()).unwrap();
+
+        for row in store.incidents() {
+            assert_eq!(
+                (
+                    row.process_definition_id.as_str(),
+                    row.process_definition_key.as_str()
+                ),
+                ("pb", target.to_string().as_str()),
+                "incident {} left on the source definition",
+                row.key
+            );
+        }
+        for job in store.jobs() {
+            assert_eq!(job.process_definition_key, target.to_string());
+        }
+    }
+
     /// #1954 review: deleting the only definition with `deleteHistory: false`
     /// keeps its ended instances' history. A below-compaction-floor reseed
     /// from engine state must project their pinned definition identity (from
@@ -15727,6 +16226,7 @@ mod definition_xml_tests {
                 distributed: None,
                 attempt: 0,
                 delete_history: false,
+                drain: true,
             })
             .unwrap();
         assert!(engine.state().processes.is_empty());
@@ -15783,6 +16283,7 @@ mod definition_xml_tests {
                     distributed: None,
                     attempt: 0,
                     delete_history: false,
+                    drain: true,
                 })
                 .unwrap();
             store.export(&evs.iter().collect::<Vec<_>>()).unwrap();
@@ -17015,6 +17516,31 @@ mod definition_xml_tests {
     }
 
     #[test]
+    fn reconcile_orphaned_active_never_retires_rows_inserted_after_candidate_capture() {
+        // #3106: the sweep captures candidates, then the engine live set; an
+        // adoption reconcile inserting a running instance in between must not
+        // see it retired just because it is absent from the older live set.
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(10)]).unwrap();
+        let candidates = store.active_instance_candidates();
+        // Live set collected (10 is an orphan) ...
+        let live = std::collections::BTreeSet::new();
+        // ... then a concurrent adoption projects a new running instance 20.
+        store.export(&[&created_event(20)]).unwrap();
+        assert_eq!(store.reconcile_orphaned_active(&candidates, &live), 1);
+        assert_eq!(
+            store.process_instance(20).map(|r| r.state),
+            Some(ProcessInstanceState::Active)
+        );
+        assert_eq!(
+            store.process_instance(10).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(store.active_instance_count(), 1);
+    }
+
+    #[test]
     fn reconcile_orphaned_active_retires_rows_absent_from_the_live_set() {
         use nanobpmn_engine_core::ProcessInstanceState;
         let store = ReadStore::open(None).unwrap();
@@ -17030,7 +17556,8 @@ mod definition_xml_tests {
         let mut live = std::collections::BTreeSet::new();
         live.insert(11u64);
 
-        let reconciled = store.reconcile_orphaned_active(&live);
+        let reconciled =
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
         assert_eq!(reconciled, 2, "10 and 12 are retired; 11 is live");
         assert_eq!(store.active_instance_count(), 1);
         // The live instance is untouched and still Active; the orphans are now
@@ -17045,7 +17572,10 @@ mod definition_xml_tests {
         );
 
         // Idempotent: a second sweep with the same live set retires nothing.
-        assert_eq!(store.reconcile_orphaned_active(&live), 0);
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+            0
+        );
 
         // A late genuine completion re-delivery for an already-reconciled orphan
         // is inert (the `WHERE state = 0` guard), so the gauge never double-counts.
@@ -17579,7 +18109,7 @@ mod definition_xml_tests {
 
     #[test]
     fn preexisting_terminal_history_is_backfilled_into_the_archive() {
-        // History that completed BEFORE the archive existed (the merlin.local data)
+        // History that completed BEFORE the archive existed (the production data)
         // is captured once on the first boot carrying this fix, so it too survives a
         // later reprojection — not only instances that complete afterwards.
         let n = std::time::SystemTime::now()
@@ -17651,7 +18181,7 @@ mod definition_xml_tests {
         // durable terminal-audit archive as it completes, so that after a below-floor
         // snapshot reprojection wipes the read model (which the engine snapshot can
         // only refill with *live* instances), the completed history is restored from
-        // the archive. Reproduces the merlin.local loss and asserts it no longer
+        // the archive. Reproduces the production loss and asserts it no longer
         // occurs.
         let n = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -20128,6 +20658,62 @@ mod decision_deletion_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #3127: the live copy, a modern archived copy and a legacy-keyed
+    /// archived copy of ONE evaluation coexist across the live and archive
+    /// databases. Deleting it retracts all three; deleting it AGAIN (an
+    /// already-deleted item of a batch) is an idempotent success; and the
+    /// deletion survives a reopen plus archive-replay recovery.
+    #[test]
+    fn coexisting_live_and_archive_copies_stay_deleted_across_recovery() {
+        let dir = temp_dir("legacy-coexist-recovery");
+        let path = dir.join("read-model.sqlite");
+        let deleted = Event::DecisionInstanceDeleted {
+            instance_key: 7,
+            decision_evaluation_key: 120,
+        };
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(7);
+            store
+                .export(&[&created, &evaluated_in(7, 120, 70), &completed])
+                .unwrap();
+            let n = mutate_archive(
+                &store,
+                "INSERT INTO terminal_archive.decision_instances \
+                 SELECT business_id, 'legacy-' || eval_instance_key, ?1, idx, decision_id, \
+                 decision_key, decision_name, decision_type, version, \
+                 decision_requirements_id, decision_requirements_key, root_decision_key, \
+                 instance_key, element_instance_key, process_definition_key, state, \
+                 evaluation_failure, evaluation_date_ms, result_json, inputs_json, \
+                 rules_json, tenant_id FROM terminal_archive.decision_instances \
+                 WHERE instance_key = 7",
+            );
+            assert_eq!(n, 1, "the evaluation must have been archived");
+            // Bring the live copy back beside both archived copies.
+            store.replay_terminal_archive().unwrap();
+            store.export(&[&deleted]).unwrap();
+            store
+                .export(&[&deleted])
+                .expect("re-deleting already-deleted history is a success");
+            assert!(
+                store
+                    .decision_instances()
+                    .iter()
+                    .all(|r| r.instance_key != 7),
+                "a live copy of the deleted evaluation stayed"
+            );
+        }
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            assert_eq!(
+                restored_rows(&store, 7, 70),
+                0,
+                "deleted history resurrected by recovery after reopen"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #2478 review: recovery of a tail holding a legacy definition-keyed
     /// deletion followed by a LEGACY re-evaluation (no evaluation key; its
     /// identity is its element instance key) whose archived copy is
@@ -20900,6 +21486,16 @@ mod decision_deletion_tests {
             let rows = store.try_decision_instances_by_evaluation_key(100).unwrap();
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].instance_key, 5);
+            // #3206 review: the filtered decision-deletion batch enumerates
+            // live AND archived rows, without duplicating a live one.
+            let mut all: Vec<(u64, u64)> = store
+                .try_decision_instances_with_archive()
+                .unwrap()
+                .iter()
+                .map(|r| (r.decision_evaluation_key, r.instance_key))
+                .collect();
+            all.sort_unstable();
+            assert_eq!(all, vec![(100, 5), (100, 5), (200, 6)]);
 
             store
                 .export(&[&Event::DecisionInstanceDeleted {
@@ -20918,6 +21514,14 @@ mod decision_deletion_tests {
                     .try_decision_evaluation_keys_by_requirements(77)
                     .unwrap(),
                 vec![200]
+            );
+            assert!(
+                store
+                    .try_decision_instances_with_archive()
+                    .unwrap()
+                    .iter()
+                    .all(|r| r.decision_evaluation_key != 100),
+                "a deleted archived evaluation must not be re-enumerated"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -20942,6 +21546,7 @@ mod decision_deletion_tests {
             let mut store = ReadStore::open(Some(&path)).unwrap();
             store.archive_path = Some(bad);
             assert!(store.try_decision_instances_by_evaluation_key(100).is_err());
+            assert!(store.try_decision_instances_with_archive().is_err());
             assert!(
                 store
                     .try_decision_evaluation_keys_by_requirements(77)
@@ -21053,6 +21658,39 @@ mod decision_deletion_tests {
             store
                 .decision_evaluation_keys_by_requirements(78)
                 .is_empty()
+        );
+    }
+
+    /// #3206 review: an unreadable live row fails the fallible DRD key
+    /// source instead of being silently dropped from the deletion batch.
+    #[test]
+    fn try_decision_evaluation_keys_by_requirements_fails_closed_on_unreadable_row() {
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&evaluated_event(0, 100, 1)]).unwrap();
+        assert_eq!(
+            store
+                .try_decision_evaluation_keys_by_requirements(77)
+                .unwrap(),
+            vec![100]
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE decision_instances SET decision_evaluation_key = 'garbage'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            store
+                .try_decision_evaluation_keys_by_requirements(77)
+                .is_err()
+        );
+        assert!(
+            store
+                .try_decision_evaluation_keys_by_requirements_live(77)
+                .is_err()
         );
     }
 }
@@ -21885,6 +22523,50 @@ mod element_instance_tests {
             .unwrap();
     }
 
+    /// #3105: an adopted snapshot on the MESSAGE partition holds a
+    /// subscription whose instance lives on another partition. A wait the
+    /// snapshot settled must disappear on reconcile; one still awaiting its
+    /// ack must stay.
+    #[test]
+    fn adoption_reconcile_settles_cross_partition_message_waits() {
+        use nanobpmn_engine_core::{AwaitingAck, MessageSubscriptionState};
+        let mut state = canceled_awaiting_state(3401, 46);
+        let open = state.message_subscriptions.get_mut(&3401).unwrap();
+        open.state = MessageSubscriptionState::Open;
+        open.awaiting_ack = None;
+        let mut paced = open.clone();
+        paced.key = 3402;
+        state.message_subscriptions.insert(3402, paced);
+        assert!(state.instances.is_empty(), "instance is not resident");
+        let store = ReadStore::open(None).unwrap();
+        store.seed_from_engine_state(&state).unwrap();
+        assert_eq!(store.message_subscriptions().len(), 2);
+
+        let settled = state.message_subscriptions.get_mut(&3401).unwrap();
+        settled.state = MessageSubscriptionState::Correlated;
+        let acking = state.message_subscriptions.get_mut(&3402).unwrap();
+        acking.state = MessageSubscriptionState::Correlated;
+        acking.awaiting_ack = Some(AwaitingAck {
+            message_key: 47,
+            delivery_key: 947,
+        });
+        store.reconcile_from_engine_state(&state).unwrap();
+        let keys: Vec<Key> = store
+            .message_subscriptions()
+            .iter()
+            .map(|w| w.subscription_key)
+            .collect();
+        assert_eq!(keys, vec![3402], "settled wait gone, ack-pending kept");
+
+        state.message_subscriptions.get_mut(&3402).unwrap().state =
+            MessageSubscriptionState::Canceled;
+        store.reconcile_from_engine_state(&state).unwrap();
+        assert!(
+            store.message_subscriptions().is_empty(),
+            "canceled wait gone"
+        );
+    }
+
     fn canceled_awaiting_state(sub: Key, msg: Key) -> nanobpmn_engine_core::State {
         use nanobpmn_engine_core::{
             AwaitingAck, MessageSubscription, MessageSubscriptionKind, MessageSubscriptionState,
@@ -21974,6 +22656,52 @@ mod element_instance_tests {
         let corr = store.correlated_message_subscriptions();
         assert_eq!(corr.len(), 1);
         assert_eq!(corr[0].subscription_business_id, Some(None));
+    }
+
+    /// #3234: a crash between `reset_for_reseed` and the seed must not lose
+    /// the stashed opening-time business IDs: the stash is persistent, and
+    /// the retried reseed on the next start finishes from it.
+    #[test]
+    fn reseed_interrupted_between_reset_and_seed_keeps_the_opening_business_id() {
+        let path = crate::store::writability_tests::scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store
+                .export(&[&deploy(), &created(), &paced_sub_created(3306)])
+                .unwrap();
+            store
+                .export(&[
+                    &Event::ProcessInstanceBusinessIdAssigned {
+                        instance_key: INST,
+                        business_id: "order-1".into(),
+                    },
+                    &paced_delivery(3306, 46),
+                ])
+                .unwrap();
+            store.reset_for_reseed().unwrap();
+            // Process killed here: the store (and its connection) is gone.
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store.reset_for_reseed().unwrap();
+        store
+            .seed_from_engine_state(&canceled_awaiting_state(3306, 46))
+            .unwrap();
+        store.export(&[&paced_ack(3306, 46, true, true)]).unwrap();
+        let corr = store.correlated_message_subscriptions();
+        assert_eq!(corr.len(), 1);
+        assert_eq!(corr[0].subscription_business_id, Some(None));
+        // The completed seed consumed the stash.
+        let left: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'reseed_business_ids'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     /// #3229: a reservation rebuilt from the snapshot after its open wait is
@@ -28864,7 +29592,7 @@ mod variable_pushdown_tests {
         let store = fixture();
         assert!(plan(&store, &VariablePushdown::default()).contains("SCAN variables"));
         for p in [
-            // processInstanceKey + name: the merlin query shape from #1886.
+            // processInstanceKey + name: the production query shape from #1886.
             VariablePushdown {
                 instance_keys: Some(vec![1_234]),
                 names: Some(vec!["v3".to_string()]),
@@ -28893,7 +29621,7 @@ mod variable_pushdown_tests {
                 "{p:?} must not full-scan variables; plan: {plan}"
             );
         }
-        // And the selective merlin shape returns exactly its one row.
+        // And the selective production shape returns exactly its one row.
         let rows = store.variables_matching(&VariablePushdown {
             instance_keys: Some(vec![1_234]),
             names: Some(vec!["v3".to_string()]),
@@ -30896,7 +31624,7 @@ mod active_counter_tests {
             .unwrap();
         assert_eq!(store.active_count_pair(), (17, 17));
         let live: std::collections::BTreeSet<u64> = (4..=10).collect();
-        store.reconcile_orphaned_active(&live);
+        store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
         assert_eq!(store.active_count_pair(), (7, 7));
         assert_eq!(store.total_count_pair(), (20, 20));
     }
@@ -30985,7 +31713,10 @@ mod active_counter_tests {
             assert_eq!(store.active_instance_count_nonblocking(), 5);
         }
         let live: std::collections::BTreeSet<u64> = [1, 2].into_iter().collect();
-        assert_eq!(store.reconcile_orphaned_active(&live), 3);
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+            3
+        );
         let _held = store.conn.lock().unwrap();
         assert_eq!(store.active_instance_count_nonblocking(), 2);
         drop(_held);

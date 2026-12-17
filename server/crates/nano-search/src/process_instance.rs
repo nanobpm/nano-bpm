@@ -547,11 +547,25 @@ pub enum ProcessInstanceStatePolicy {
     /// Process-instance cancellation batch: `state` is ignored and overridden to
     /// ACTIVE or SUSPENDED (`spec/process-instances.yaml:443-445`).
     LiveOnly,
+    /// Process-instance resumption batch (#3206): only SUSPENDED instances are
+    /// eligible, enforced on top of the caller's `state` predicate, which is
+    /// still honoured (top level and `$or` branches) so it can only narrow.
+    SuspendedOnly,
+    /// Process-instance suspension batch (#3206): only ACTIVE instances are
+    /// eligible, enforced on top of the caller's `state` predicate, which is
+    /// still honoured (top level and `$or` branches) so it can only narrow.
+    ActiveHonourFilter,
     /// Process-instance deletion batch (#1948): only ENDED (COMPLETED or
     /// TERMINATED) instances are deletable, so that is enforced on top of the
     /// caller's `state` predicate — which is still honoured, so a
     /// `state = COMPLETED` filter never broadens to TERMINATED instances.
     EndedOnly,
+    /// Process-definition element statistics (#3206): only instances still
+    /// running (not COMPLETED or TERMINATED) count, enforced on top of the
+    /// caller's `state` predicate, which is still honoured so it can only
+    /// narrow. A completed instance's historical elements never stay in the
+    /// totals.
+    RunningHonourFilter,
 }
 
 /// One AND-group of a process-instance filter (the top-level fields, or one
@@ -669,7 +683,17 @@ impl ProcessInstanceMatcher {
                 inst.state,
                 ProcessInstanceState::Active | ProcessInstanceState::Suspended
             ),
+            ProcessInstanceStatePolicy::SuspendedOnly => {
+                matches!(inst.state, ProcessInstanceState::Suspended)
+            }
+            ProcessInstanceStatePolicy::ActiveHonourFilter => {
+                matches!(inst.state, ProcessInstanceState::Active)
+            }
             ProcessInstanceStatePolicy::EndedOnly => matches!(
+                inst.state,
+                ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+            ),
+            ProcessInstanceStatePolicy::RunningHonourFilter => !matches!(
                 inst.state,
                 ProcessInstanceState::Completed | ProcessInstanceState::Terminated
             ),
@@ -795,12 +819,14 @@ pub fn match_process_instance_group(
 ) -> bool {
     let f = &g.filter;
     let state_ok = match state_policy {
-        ProcessInstanceStatePolicy::HonourFilter | ProcessInstanceStatePolicy::EndedOnly => {
-            query::match_process_instance_state(
-                &f.state,
-                &process_instance_state_enum(inst.state).to_string(),
-            )
-        }
+        ProcessInstanceStatePolicy::HonourFilter
+        | ProcessInstanceStatePolicy::EndedOnly
+        | ProcessInstanceStatePolicy::SuspendedOnly
+        | ProcessInstanceStatePolicy::RunningHonourFilter
+        | ProcessInstanceStatePolicy::ActiveHonourFilter => query::match_process_instance_state(
+            &f.state,
+            &process_instance_state_enum(inst.state).to_string(),
+        ),
         // Overridden to ACTIVE by the caller; the supplied `state` is ignored.
         ProcessInstanceStatePolicy::ActiveOnly | ProcessInstanceStatePolicy::LiveOnly => true,
     };
@@ -1126,6 +1152,113 @@ mod rows_page_tests {
             .unwrap();
         assert_eq!(at(S::Active), (vec![3, 2, 1], 3));
         assert_eq!(at(S::Suspended), (vec![], 0));
+    }
+
+    /// #3206: the suspension/resumption batch policies enforce eligibility
+    /// AND honour the caller's `state` predicate, so `$neq` (top level or in
+    /// an `$or` branch) narrows the batch instead of being discarded.
+    #[test]
+    fn batch_transition_policies_honour_the_state_predicate() {
+        use models::ProcessInstanceStateEnum as S;
+
+        use crate::process_instance::{
+            BatchHierarchyPolicy, ProcessInstanceMatcher, ProcessInstanceStatePolicy,
+        };
+        let store = store_with(1..=3);
+        store
+            .export(&[&Event::ProcessInstanceSuspended {
+                instance_key: 2,
+                at: 1_700_000_000_000,
+            }])
+            .unwrap();
+        let neq = |s: S| models::ProcessInstanceFilter {
+            state: Some(
+                models::ProcessInstanceStateFilterProperty::AdvancedProcessInstanceStateFilter(
+                    models::AdvancedProcessInstanceStateFilter {
+                        dollar_neq: Some(s),
+                        ..models::AdvancedProcessInstanceStateFilter::new()
+                    },
+                ),
+            ),
+            ..models::ProcessInstanceFilter::new()
+        };
+        let hits = |f: &models::ProcessInstanceFilter, p| {
+            let m = ProcessInstanceMatcher::new(f, &store);
+            let mut keys: Vec<Key> = store
+                .process_instances()
+                .into_iter()
+                .filter(|i| m.matches(i, p, BatchHierarchyPolicy::HonourFilters))
+                .map(|i| i.key)
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        let empty = models::ProcessInstanceFilter::new();
+        assert_eq!(
+            hits(&empty, ProcessInstanceStatePolicy::SuspendedOnly),
+            vec![2]
+        );
+        assert_eq!(
+            hits(
+                &neq(S::Suspended),
+                ProcessInstanceStatePolicy::SuspendedOnly
+            ),
+            Vec::<Key>::new()
+        );
+        assert_eq!(
+            hits(&empty, ProcessInstanceStatePolicy::ActiveHonourFilter),
+            vec![1, 3]
+        );
+        assert_eq!(
+            hits(
+                &neq(S::Active),
+                ProcessInstanceStatePolicy::ActiveHonourFilter
+            ),
+            Vec::<Key>::new()
+        );
+    }
+
+    /// #3206 review: definition statistics count only running instances —
+    /// a COMPLETED or TERMINATED instance never contributes, with or without
+    /// a `state` predicate — while the predicate still narrows.
+    #[test]
+    fn running_policy_excludes_ended_instances_and_honours_the_predicate() {
+        use models::ProcessInstanceStateEnum as S;
+
+        use crate::process_instance::{
+            BatchHierarchyPolicy, ProcessInstanceMatcher, ProcessInstanceStatePolicy,
+        };
+        let store = store_with(1..=4);
+        store
+            .export(&[
+                &Event::ProcessInstanceCompleted { instance_key: 2 },
+                &Event::ProcessInstanceTerminated { instance_key: 3 },
+                &Event::ProcessInstanceSuspended {
+                    instance_key: 4,
+                    at: 1_700_000_000_000,
+                },
+            ])
+            .unwrap();
+        let hits = |f: &models::ProcessInstanceFilter| {
+            let m = ProcessInstanceMatcher::new(f, &store);
+            let mut keys: Vec<Key> = store
+                .process_instances()
+                .into_iter()
+                .filter(|i| {
+                    m.matches(
+                        i,
+                        ProcessInstanceStatePolicy::RunningHonourFilter,
+                        BatchHierarchyPolicy::HonourFilters,
+                    )
+                })
+                .map(|i| i.key)
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        assert_eq!(hits(&models::ProcessInstanceFilter::new()), vec![1, 4]);
+        assert_eq!(hits(&filter(Some(S::Completed), None)), Vec::<Key>::new());
+        assert_eq!(hits(&filter(Some(S::Suspended), None)), vec![4]);
     }
 
     /// The definition dimensions (#2874): key, id and version, alone and

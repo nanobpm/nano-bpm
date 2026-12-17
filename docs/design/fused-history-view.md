@@ -101,6 +101,27 @@ for a columnar-scan win that whole-record, per-key history reads do not use.
   read is never presented as complete. Without `include=archive` the archive is
   never touched.
 
+## ProcessOS analytics over archived history (https://github.com/nanobpm/nano-bpm/issues/2676)
+
+ProcessOS builds its DuckDB analysis view (`processos/src/analysis.rs`) from the
+hot traces **and** archived history. It does not open the NDJSON.gz segments
+itself: it pages `GET /console/api/instances?include=archive` on the target Nano
+(`NanoClient::archived_history`), so the archive is still read by exactly one
+implementation — the bounded `history_cold` path, with its manifest key/time
+ranges, `ColdBudget`, deletion tombstones and the `NANOBPMN_HISTORY_COLD_READS`
+switch — and deleted history cannot resurface in analytics.
+
+- Archived rows land in `archived_instances` (no key repeats `instances`: the
+  server de-duplicates with the hot row winning). Only the read-model row
+  survives eviction, so there are no `jobs`/`incidents` rows for them.
+- The completeness notice is kept verbatim in `archive_coverage` (one row),
+  `archive_partitions` and `archive_unavailable`, and in the investigation's
+  `dataset.archive`. Pages are merged pessimistically (complete only if every
+  page was); stopping at the row limit before the end of the list is reported
+  as `truncatedBy: "limit"`. A failed request, an older Nano without the fused
+  view, or a captured dataset yields `available: false` with a reason — never
+  an empty, complete archive.
+
 ## Deleted history stays deleted
 
 The NDJSON archive is append-only, so explicitly deleted history (#1948) is
@@ -130,7 +151,7 @@ normally, and the pre-upgrade ones age out with archive retention.
 ## Follow-ups
 
 - Console badge and completeness notice: https://github.com/nanobpm/nano-bpm/issues/2675
-- ProcessOS over archived history: https://github.com/nanobpm/nano-bpm/issues/2676
+- ProcessOS over archived history: https://github.com/nanobpm/nano-bpm/issues/2676 (done, see above)
 - Sealed SQLite/Parquet segment format: https://github.com/nanobpm/nano-bpm/issues/2677 (done: SQLite sidecars, see above)
 - Cold reads for exporter-backed archives: https://github.com/nanobpm/nano-bpm/issues/2678 (done: nano-exporter keeps a readable directory archive, `NANO_EXPORTER_ARCHIVE_DIR`, and serves its manifests and segments; the node reads them with the same reader and `ColdBudget`, see `history_cold_remote.rs`)
 - Keep tombstones until in-flight archive appends finish: https://github.com/nanobpm/nano-bpm/issues/2716

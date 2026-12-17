@@ -170,16 +170,12 @@ async fn rest_job_lease_is_opt_in_and_fences_lifecycle() {
         assert_eq!(result.jobs.len(), 1);
         let job = serde_json::to_value(&result.jobs[0]).unwrap();
         assert!(
-            job.get("leaseToken").is_some(),
-            "leaseToken is required, nullable"
+            job.get("leaseToken").is_none(),
+            "the deprecated activateJobs leaseToken alias is retired (#3230)"
         );
         assert!(
             job.get("jobLeaseToken").is_some(),
             "the canonical Camunda 8.10 jobLeaseToken is required, nullable (#1283)"
-        );
-        assert_eq!(
-            job["jobLeaseToken"], job["leaseToken"],
-            "the deprecation-window dual-emit keeps both names in lockstep (#1283)"
         );
         assert!(
             job.get("jobLease").is_none(),
@@ -187,7 +183,7 @@ async fn rest_job_lease_is_opt_in_and_fences_lifecycle() {
         );
         if with_lease {
             assert!(
-                job["leaseToken"]
+                job["jobLeaseToken"]
                     .as_str()
                     .is_some_and(|token| !token.is_empty())
             );
@@ -212,7 +208,7 @@ async fn rest_job_lease_is_opt_in_and_fences_lifecycle() {
                 ));
             }
             let invalid_combination = serde_json::from_value(serde_json::json!({
-                "changeset":{"retries":0,"timeout":120000}, "leaseToken":job["leaseToken"],
+                "changeset":{"retries":0,"timeout":120000}, "leaseToken":job["jobLeaseToken"],
             }))
             .unwrap();
             assert!(matches!(
@@ -272,7 +268,7 @@ async fn rest_job_lease_is_opt_in_and_fences_lifecycle() {
             }
             let request = Some(
                 serde_json::from_value(serde_json::json!({
-                    "leaseToken": job["leaseToken"],
+                    "leaseToken": job["jobLeaseToken"],
                 }))
                 .unwrap(),
             );
@@ -281,7 +277,6 @@ async fn rest_job_lease_is_opt_in_and_fences_lifecycle() {
                 apis::job::CompleteJobResponse::Status204_TheJobWasCompletedSuccessfully
             ));
         } else {
-            assert!(job["leaseToken"].is_null());
             assert!(job["jobLeaseToken"].is_null());
         }
     }

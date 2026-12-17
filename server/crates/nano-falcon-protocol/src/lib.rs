@@ -18,6 +18,7 @@
 #[cfg(test)]
 mod boundary_ledger;
 pub mod cluster_join;
+pub mod install_transfer;
 
 use nanobpmn_engine_core::{Event, InstallStage};
 use serde::{Deserialize, Serialize};
@@ -305,9 +306,21 @@ mod lease_contract_tests {
                 resource_key: 42,
                 kind: nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements,
                 operation_reference: None,
+                drain: false,
             }
         ));
         assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        // #3209: a drain-stamped copy carries the stamp on the wire.
+        let wire = serde_json::json!({
+            "type": "applyResourceDeletion", "corr": 5, "partition": 2,
+            "resourceKey": 42, "kind": "Process", "drain": true
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ApplyResourceDeletion { drain: true, .. }
+        ));
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
@@ -329,6 +342,7 @@ mod lease_contract_tests {
                 release: true,
                 operation_reference: None,
                 attempt: 0,
+                drain: false,
             }
         ));
         assert!(!frame.is_public());
@@ -336,7 +350,7 @@ mod lease_contract_tests {
         // #2447: an attempt-scoped fence carries its attempt on the wire.
         let wire = serde_json::json!({
             "type": "applyResourceDeletionFence", "corr": 7, "partition": 2,
-            "resourceKey": 42, "release": false, "attempt": 3
+            "resourceKey": 42, "release": false, "attempt": 3, "drain": true
         });
         let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
         assert!(matches!(
@@ -344,6 +358,7 @@ mod lease_contract_tests {
             ClientFrame::ApplyResourceDeletionFence {
                 attempt: 3,
                 release: false,
+                drain: true,
                 ..
             }
         ));
@@ -472,6 +487,30 @@ mod lease_contract_tests {
         assert_eq!(frame.corr(), 4);
         assert!(!frame.is_public());
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
+    /// #3206 review: the filtered decision evaluation listing round-trips its
+    /// exact wire shape and stays intra-cluster; the statistics read kind
+    /// has a stable camelCase tag.
+    #[test]
+    fn list_decision_evaluations_wire_shape() {
+        let wire = serde_json::json!({
+            "type": "listDecisionEvaluations", "corr": 5,
+            "filter": {"decisionDefinitionId": "d"}
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            &frame,
+            ClientFrame::ListDecisionEvaluations { corr: 5, filter }
+                if filter["decisionDefinitionId"] == "d"
+        ));
+        assert_eq!(frame.corr(), 5);
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        assert_eq!(
+            serde_json::to_value(ReadKind::ProcessInstanceElementStatistics).unwrap(),
+            "processInstanceElementStatistics"
+        );
     }
 
     /// #1600 (#1556 step 4): `PublishMessage`, `RouteSubscription` and
@@ -1126,6 +1165,36 @@ pub enum ClientFrame {
         #[schemars(with = "Option<serde_json::Value>")]
         fragment: Option<nanobpmn_engine_core::InstallFragment>,
     },
+    /// **Intra-cluster only.** One slice of an [`ClientFrame::InstallDeployment`]
+    /// too large for one cluster WebSocket frame (#3166): the identity
+    /// whole-state sync travels as ONE `IdentityChanged` record, which no
+    /// event batching can split. The sender serializes the install's event
+    /// vector to JSON and cuts it into slices ([`install_transfer`]); the
+    /// receiver appends slice `seq` of `transfer` (strictly in order, from
+    /// `seq` 0) and, on the `last` one, decodes the whole vector and installs
+    /// it exactly like `InstallDeployment`, atomically. Nothing is installed
+    /// before the last slice, so an interrupted transfer leaves no partial
+    /// state; a retry starts a fresh `transfer`. A distinct frame type, sent
+    /// only to a peer advertising
+    /// [`cluster_join::FEATURE_INSTALL_DEPLOYMENT_TRANSFER`]: an older peer
+    /// cannot decode the tag and rejects it rather than acknowledging it.
+    #[serde(rename_all = "camelCase")]
+    InstallDeploymentSlice {
+        corr: u64,
+        /// The transfer's id, fresh per attempt.
+        transfer: u64,
+        /// The slice's position in its transfer, from 0.
+        seq: u64,
+        /// A slice of the event vector's serialized JSON, cut on a char
+        /// boundary.
+        bytes: String,
+        /// Whether this slice completes the transfer.
+        #[serde(default)]
+        last: bool,
+        /// As on [`ClientFrame::InstallDeployment`]; read from the last slice.
+        #[serde(default)]
+        operation_reference: Option<i64>,
+    },
     /// **Intra-cluster only.** A gateway fans a published message out to this peer
     /// so it correlates the message against the subscriptions on *its* owned
     /// partitions (open message subscriptions are spread across the cluster with
@@ -1342,6 +1411,21 @@ pub enum ClientFrame {
     ListDecisionRequirementsEvaluations {
         corr: u64,
         decision_requirements_key: u64,
+    },
+    /// **Intra-cluster only.** A gateway collecting a filtered
+    /// `DELETE_DECISION_INSTANCE` batch (#3206 review) asks each peer for the
+    /// decision evaluation keys whose decision instances match `filter` (a
+    /// REST `DecisionInstanceFilter` as JSON) in its read model — live store
+    /// AND terminal archive — after its owned-partition Raft fence and
+    /// projection barrier, answering a non-200 rather than a partial list.
+    /// Answered by a `CommandResult`: 200 with a JSON array of evaluation
+    /// keys. Only sent to a peer advertising `FEATURE_REST_PARITY_READS`
+    /// (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    ListDecisionEvaluations {
+        corr: u64,
+        #[schemars(with = "serde_json::Map<String, Value>")]
+        filter: Value,
     },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a resource deletion (#1954) to its owner, which
@@ -1899,6 +1983,13 @@ pub enum ClientFrame {
         kind: nanobpmn_engine_core::DeletedResourceKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_reference: Option<i64>,
+        /// #3209: the copy's drain stamp (`Command::DeleteResource::drain`):
+        /// a partition with live instances drains instead of deleting. Set
+        /// only while every peer advertises
+        /// [`cluster_join::FEATURE_RESOURCE_DELETION_DRAIN`]; absent (`false`)
+        /// is the legacy copy.
+        #[serde(default, skip_serializing_if = "is_false")]
+        drain: bool,
     },
     /// **Intra-cluster only.** Installs (`release: false`) or lifts
     /// (`release: true`) the cross-partition start fence of a resource
@@ -1920,6 +2011,12 @@ pub enum ClientFrame {
         operation_reference: Option<i64>,
         #[serde(default, skip_serializing_if = "is_zero_attempt")]
         attempt: u64,
+        /// #3209: the fence's drain stamp
+        /// (`Command::FenceResourceDeletion::drain`): it ignores live
+        /// instances (the deletion drains them). Absent (`false`) is the
+        /// legacy fence, answered 409 while instances are live.
+        #[serde(default, skip_serializing_if = "is_false")]
+        drain: bool,
     },
 }
 
@@ -1943,6 +2040,7 @@ impl ClientFrame {
             Self::Deploy { corr, .. } => *corr,
             Self::InstallDeployment { corr, .. } => *corr,
             Self::InstallDeploymentIntoPartition { corr, .. } => *corr,
+            Self::InstallDeploymentSlice { corr, .. } => *corr,
             Self::PublishMessage { corr, .. } => *corr,
             Self::BroadcastSignal { corr, .. } => *corr,
             Self::CancelInstance { corr, .. } => *corr,
@@ -1952,6 +2050,7 @@ impl ClientFrame {
             Self::SetProcessDefinitionSuspension { corr, .. } => *corr,
             Self::ListDefinitionInstances { corr, .. } => *corr,
             Self::ListDecisionRequirementsEvaluations { corr, .. } => *corr,
+            Self::ListDecisionEvaluations { corr, .. } => *corr,
             Self::DeleteResource { corr, .. } => *corr,
             Self::ResumeInstance { corr, .. } => *corr,
             Self::MigrateInstance { corr, .. } => *corr,
@@ -2109,6 +2208,13 @@ pub enum ReadKind {
     /// `FEATURE_PROCESS_INSTANCE_HISTORY_DELETION`, so an older peer never
     /// receives a variant it cannot decode.
     ProcessInstanceHistory,
+    /// Per-element statistics over one owned process instance's element
+    /// instances (#3206 review), answered as a
+    /// `ProcessInstanceElementStatisticsQueryResult`; 404 when the owner holds
+    /// no such instance. Only sent to a peer advertising
+    /// `FEATURE_REST_PARITY_READS`, so an older peer never receives a variant
+    /// it cannot decode.
+    ProcessInstanceElementStatistics,
 }
 
 /// The user-task mutation a [`ClientFrame::ForwardUserTask`] carries.

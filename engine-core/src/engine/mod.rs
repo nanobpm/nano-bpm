@@ -34,6 +34,7 @@ pub(crate) mod completion_step;
 mod debug;
 pub(crate) mod definition_suspension;
 mod deploy;
+pub(crate) mod drain_watch;
 pub(crate) mod equal_write;
 mod event_gateway_trigger;
 mod event_subprocess;
@@ -335,7 +336,9 @@ pub struct Engine {
     /// byte-bounded signal chunk drains (r4908279999), so each recipient's
     /// conditional re-evaluation visits only its own instance's subscriptions
     /// plus any minted after the index (keys are monotonic), never all of them.
-    /// Per-command scratch: cleared by every `plan_command_at`.
+    /// Lives for one broadcast's continuation chain: kept across its
+    /// `ContinueFanout` commands, dropped by any other command's plan and by
+    /// every rejected command (`discard_rejected_command_state`).
     conditional_index: Option<Box<timers_catch::ConditionalIndex>>,
     /// Instances whose due timers the NEXT `TriggerTimers` skips (they stay
     /// armed for a later tick). Set by a host that cannot safely fire them
@@ -387,6 +390,16 @@ pub struct Engine {
     /// backlog scan and its activation latch wait for the next command.
     /// Per-command scratch, cleared on every exit.
     defer_gate_follow_ons: bool,
+    /// #3209: whether a command that leaves a draining process definition
+    /// with no live instance finalizes its deletion inline (Zeebe
+    /// `finalizeDeletionIfDraining`). True for an in-memory engine, where
+    /// every instance is resident. A host that spills instances out of
+    /// memory (the storage journal) turns it off: resident state cannot
+    /// prove a definition has no cold instance, so the host proposes the
+    /// live-gated [`crate::Command::FinalizeResourceDeletion`] instead. A
+    /// host setting, never replicated state: every replica of a log runs
+    /// the same host.
+    inline_drain_finalize: bool,
     /// The CURRENT replicated envelope's remote-buffered-delivery bit (#1949),
     /// as last passed to [`Engine::set_remote_buffered_delivery`]. Drives the
     /// one-time [`Event::RemoteBufferedDeliveryActivated`] record.
@@ -487,6 +500,11 @@ pub struct Engine {
     /// its key into the new window. Keeps an N-timer batch linear instead of
     /// rescanning the growing prefix after every fire. Per-command scratch.
     sweep_from: usize,
+    /// Drain candidates of the current sweep window and the child counts of
+    /// the instance last swept (#3075), so a per-recipient sweep of a large
+    /// instance visits what the recipient changed, not the whole instance.
+    /// Per-command scratch.
+    drain_watch: drain_watch::DrainWatch,
 }
 
 /// A unit of internal work in the processing loop — one transition of the BPMN
@@ -898,6 +916,11 @@ pub enum EngineError {
     /// completes (the definition is then gone) or is rejected and lifts the
     /// fence.
     ResourceDeletionInProgress { resource_key: Key },
+    /// #3209: a per-partition copy of a deletion this partition is still
+    /// draining (instances of the definition are live here). Deterministic:
+    /// the deployment partition's release outbox keeps the copy owed, and
+    /// re-delivers it, until this partition has finalized the deletion.
+    ResourceDeletionDraining { resource_key: Key },
     /// `EvaluateDecision` referenced a decision (by id or key) that was never
     /// deployed. `reference` describes it (`id 'x'` / `key 123`).
     DecisionNotFound { reference: String },
@@ -1645,6 +1668,13 @@ impl std::fmt::Display for EngineError {
                     "process definition {resource_key} is being deleted; retry"
                 )
             }
+            EngineError::ResourceDeletionDraining { resource_key } => {
+                write!(
+                    f,
+                    "process definition {resource_key} is deleted once its running \
+                     instances on this partition end"
+                )
+            }
             EngineError::StartAdmissionShed { delivery_key } => {
                 write!(
                     f,
@@ -2021,6 +2051,7 @@ impl EngineError {
             EngineError::ProcessNotFound { .. }
             | EngineError::DefinitionNotYetInstalled { .. }
             | EngineError::ResourceDeletionInProgress { .. }
+            | EngineError::ResourceDeletionDraining { .. }
             | EngineError::StartDispatchAckPending { .. }
             | EngineError::StartAdmissionShed { .. }
             | EngineError::ProcessDefinitionSuspended { .. }

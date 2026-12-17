@@ -1,6 +1,4 @@
-//! REST parity 8.10 (#3206): `getProcessInstanceSequenceFlows`,
-//! `getProcessInstanceWaitStateStatistics` and `listSecrets` are served
-//! instead of returning 501.
+//! REST parity 8.10 (#3206): the operations that returned 501 are served.
 use nanobpmn_engine_core::Event;
 
 use super::*;
@@ -154,5 +152,302 @@ async fn list_secrets_returns_camunda_references() {
             ]
         ),
         other => panic!("expected 200, got {other:?}"),
+    }
+}
+
+/// #3206 review: an operation Nano cannot back with Zeebe's semantics stays
+/// an unimplemented 501 rather than reporting success. Exporting pause/resume
+/// (no cluster-wide exporter control), global task-listener CRUD (not wired
+/// into the engine's listener chain) and usage metrics (no persisted usage
+/// ledger) each have a follow-up issue.
+#[test]
+fn operations_without_real_semantics_stay_unimplemented() {
+    for op in [
+        "pauseExporting",
+        "resumeExporting",
+        "createGlobalTaskListener",
+        "updateGlobalTaskListener",
+        "getGlobalTaskListener",
+        "deleteGlobalTaskListener",
+        "getUsageMetrics",
+    ] {
+        assert!(
+            !response_contract::is_implemented(op),
+            "{op} must stay a 501 stub"
+        );
+    }
+}
+
+#[tokio::test]
+async fn exporting_status_and_clock_reset_are_served() {
+    let server = ServerImpl::default();
+    match server.get_exporting_status_impl().await {
+        Ok(apis::exporting::GetExportingStatusResponse::Status200_TheCurrentExportingStatusOfThePhysicalTenant(r)) => {
+            assert_eq!(r.status, models::ExportingStatusCode::Exporting);
+        }
+        other => panic!("expected 200, got {other:?}"),
+    }
+    assert!(matches!(
+        server.reset_clock_impl().await,
+        Ok(apis::clock::ResetClockResponse::Status204_TheClockWasSuccessfullyResetToTheSystemTime)
+    ));
+}
+
+#[tokio::test]
+async fn call_hierarchy_rejects_bad_and_unknown_keys() {
+    use apis::process_instance::GetProcessInstanceCallHierarchyResponse as Resp;
+    let server = ServerImpl::default();
+    let bad = models::GetProcessInstanceCallHierarchyPathParams {
+        process_instance_key: "x".to_string(),
+    };
+    assert!(matches!(
+        server.get_process_instance_call_hierarchy_impl(&bad).await,
+        Ok(Resp::Status400_TheProvidedDataIsNotValid(_))
+    ));
+    let unknown = models::GetProcessInstanceCallHierarchyPathParams {
+        process_instance_key: "7".to_string(),
+    };
+    assert!(matches!(
+        server
+            .get_process_instance_call_hierarchy_impl(&unknown)
+            .await,
+        Ok(Resp::Status404_TheProcessInstanceIsNotFound(_))
+    ));
+}
+
+/// Both suspend and resume batches share the validator, so the
+/// batchOperationId + batchOperationKey combination is a 400 for both,
+/// with or without a state predicate (#3206 review).
+#[test]
+fn batch_state_validator_rejects_both_batch_operation_identifiers() {
+    use models::ProcessInstanceStateEnum as S;
+    let f = models::ProcessInstanceFilter {
+        batch_operation_id: Some(models::StringFilterProperty::String("a".to_string())),
+        batch_operation_key: Some(models::StringFilterProperty::String("b".to_string())),
+        ..models::ProcessInstanceFilter::new()
+    };
+    for required in [S::Active, S::Suspended] {
+        assert!(
+            batch_state_filter_rejection(&f, required)
+                .is_some_and(|d| d.contains("batchOperationKey"))
+        );
+    }
+    assert!(
+        batch_state_filter_rejection(&models::ProcessInstanceFilter::new(), S::Active).is_none()
+    );
+}
+
+fn created(instance_key: u64) -> Event {
+    Event::ProcessInstanceCreated {
+        instance_key,
+        process_id: "p".to_string(),
+        variables: std::collections::BTreeMap::new(),
+        created_at: 1_700_000_000_000,
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: 10,
+        version: 1,
+        parent_process_instance_key: None,
+        parent_element_instance_key: None,
+    }
+}
+
+fn activated(instance_key: u64, element_instance_key: u64) -> Event {
+    Event::ElementActivated {
+        instance_key,
+        element_instance_key,
+        element_id: "t".to_string(),
+        scope: 0,
+    }
+}
+
+/// #3206 review: process-definition element statistics count only running
+/// instances — a completed instance's elements never stay in the totals.
+#[tokio::test]
+async fn definition_statistics_exclude_ended_instances() {
+    use apis::process_definition::GetProcessDefinitionStatisticsResponse as Resp;
+    let server = ServerImpl::default();
+    let shard = &server.store.shards()[0].1;
+    let process = parse_bpmn(XML).unwrap().remove(0);
+    shard
+        .export(&[
+            &Event::ProcessDeployed {
+                deployment_key: 1,
+                process_definition_key: 10,
+                version: 1,
+                process,
+            },
+            &created(20),
+            &activated(20, 201),
+            &created(21),
+            &activated(21, 211),
+            &Event::ElementCompleted {
+                instance_key: 21,
+                element_instance_key: 211,
+                element_id: "t".to_string(),
+            },
+            &Event::ProcessInstanceCompleted { instance_key: 21 },
+        ])
+        .unwrap();
+    let path = models::GetProcessDefinitionStatisticsPathParams {
+        process_definition_key: "10".to_string(),
+    };
+    let r = match server
+        .get_process_definition_statistics_impl(&path, &None)
+        .await
+    {
+        Ok(Resp::Status200_TheProcessDefinitionStatisticsResult(r)) => r,
+        other => panic!("expected 200, got {other:?}"),
+    };
+    let t: Vec<_> = r.items.iter().filter(|i| i.element_id == "t").collect();
+    assert_eq!(t.len(), 1, "{:?}", r.items);
+    assert_eq!((t[0].active, t[0].completed), (1, 0), "{:?}", r.items);
+}
+
+/// #3206 review: a migrated instance keeps its ended source-definition
+/// element rows under the source key, so the target definition's statistics
+/// must not count them (element ids can be reused across definitions).
+#[tokio::test]
+async fn definition_statistics_exclude_migrated_source_rows() {
+    use apis::process_definition::GetProcessDefinitionStatisticsResponse as Resp;
+    let server = ServerImpl::default();
+    let shard = &server.store.shards()[0].1;
+    let process = parse_bpmn(XML).unwrap().remove(0);
+    shard
+        .export(&[
+            &Event::ProcessDeployed {
+                deployment_key: 1,
+                process_definition_key: 10,
+                version: 1,
+                process: process.clone(),
+            },
+            &Event::ProcessDeployed {
+                deployment_key: 2,
+                process_definition_key: 11,
+                version: 2,
+                process,
+            },
+            &created(20),
+            &activated(20, 201),
+            &Event::ElementCompleted {
+                instance_key: 20,
+                element_instance_key: 201,
+                element_id: "t".to_string(),
+            },
+            &Event::ProcessInstanceMigrated {
+                instance_key: 20,
+                target_process_id: "p".to_string(),
+                target_process_definition_key: 11,
+                element_mappings: Vec::new(),
+                migrated_flow_scopes: Vec::new(),
+                subscriptions: Vec::new(),
+                child_instances: Vec::new(),
+                join_scoped: false,
+                compensation_subscriptions: Vec::new(),
+                compensation_migrated: false,
+            },
+            &activated(20, 202),
+        ])
+        .unwrap();
+    let path = models::GetProcessDefinitionStatisticsPathParams {
+        process_definition_key: "11".to_string(),
+    };
+    let r = match server
+        .get_process_definition_statistics_impl(&path, &None)
+        .await
+    {
+        Ok(Resp::Status200_TheProcessDefinitionStatisticsResult(r)) => r,
+        other => panic!("expected 200, got {other:?}"),
+    };
+    let t: Vec<_> = r.items.iter().filter(|i| i.element_id == "t").collect();
+    assert_eq!(t.len(), 1, "{:?}", r.items);
+    assert_eq!((t[0].active, t[0].completed), (1, 0), "{:?}", r.items);
+}
+
+/// #3206 review: the owner-side statistics read answers a known instance
+/// and 404s an unknown one, so the gateway can tell "no such instance on
+/// the owner" from a failed read.
+#[tokio::test]
+async fn owner_statistics_read_answers_known_and_404s_unknown() {
+    let server = ServerImpl::default();
+    let shard = &server.store.shards()[0].1;
+    shard.export(&[&created(20), &activated(20, 201)]).unwrap();
+    let kind = crate::falcon::ReadKind::ProcessInstanceElementStatistics;
+    let (status, body) = server.read_by_key_local(kind, 20);
+    assert_eq!(status, 200);
+    let r: models::ProcessInstanceElementStatisticsQueryResult =
+        serde_json::from_value(body.unwrap()).unwrap();
+    assert_eq!(r.items.len(), 1);
+    assert_eq!(
+        (r.items[0].element_id.as_str(), r.items[0].active),
+        ("t", 1)
+    );
+    assert_eq!(server.read_by_key_local(kind, 99).0, 404);
+}
+
+/// #3206 review: an owner's statistics answer maps to a result only on 200
+/// (404 = empty, as for an unknown local key); every failure or malformed
+/// body surfaces as an error, never as empty statistics.
+#[test]
+fn owner_statistics_answer_fails_closed() {
+    let ok = serde_json::json!({"items": [
+        {"elementId": "t", "active": 1, "canceled": 0, "incidents": 0, "completed": 2}
+    ]});
+    let r = instance_statistics_from_owner(2, 200, Some(ok)).unwrap();
+    assert_eq!((r.items[0].active, r.items[0].completed), (1, 2));
+    assert!(
+        instance_statistics_from_owner(2, 404, None)
+            .unwrap()
+            .items
+            .is_empty()
+    );
+    for (status, body) in [
+        (503, None),
+        (500, Some(serde_json::json!("boom"))),
+        (200, None),
+        (200, Some(serde_json::json!({"items": 3}))),
+    ] {
+        assert!(
+            instance_statistics_from_owner(2, status, body.clone()).is_err(),
+            "{status} {body:?}"
+        );
+    }
+}
+
+/// #3206 review: a call-hierarchy hop resolved on the owner keeps its
+/// parent link (so the walk continues across partitions); 404 is an unknown
+/// instance; any failure is an error, never a silently truncated chain.
+#[tokio::test]
+async fn call_hierarchy_owner_answer_keeps_the_parent_and_fails_closed() {
+    // The owner's real `GetByKey { ProcessInstance }` answer for a child.
+    let server = ServerImpl::default();
+    let shard = &server.store.shards()[0].1;
+    let mut child = created(30);
+    if let Event::ProcessInstanceCreated {
+        parent_process_instance_key,
+        ..
+    } = &mut child
+    {
+        *parent_process_instance_key = Some(7);
+    }
+    shard.export(&[&child]).unwrap();
+    let (status, body) = server.read_by_key_local(crate::falcon::ReadKind::ProcessInstance, 30);
+    assert_eq!(status, 200);
+    assert_eq!(
+        call_hierarchy_node_from_owner(2, status, body).unwrap(),
+        Some(CallHierarchyNode {
+            key: 30,
+            parent: Some(7),
+            process_definition_key: "10".to_string(),
+            process_definition_id: "p".to_string(),
+        })
+    );
+    assert_eq!(call_hierarchy_node_from_owner(2, 404, None).unwrap(), None);
+    for (status, body) in [
+        (503, None),
+        (200, None),
+        (200, Some(serde_json::json!({"processInstanceKey": "x"}))),
+    ] {
+        assert!(call_hierarchy_node_from_owner(2, status, body).is_err());
     }
 }

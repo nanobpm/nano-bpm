@@ -595,11 +595,10 @@ impl Engine {
         // recoverable incident: once the deletion is rejected (fence released)
         // resolving it re-drives the spawn; if the deletion completes, the
         // callee is gone and the re-drive reports it as unknown.
-        if super::resource_deletion::creation_fenced(
-            self.state
-                .deletion_fenced_resources
-                .contains(&process_definition_key),
-        ) {
+        if self
+            .state
+            .creation_blocked_by_deletion(&process_definition_key)
+        {
             let incident_key = self.mint_key();
             return (
                 vec![Event::IncidentRaised {

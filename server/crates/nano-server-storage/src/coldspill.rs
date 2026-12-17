@@ -444,8 +444,9 @@ impl ColdIndex {
         // or unreadable the deletion fails closed (retryable) and the
         // next attempt picks the next witness.
         // Every live-instance-gated command (`Command::live_instance_gate`:
-        // the deciding deletion, its begin and an installing fence, #2447)
-        // routes here, so no gated command is judged against spill residency.
+        // the deciding deletion, a process copy and the finalize, #2447,
+        // #3209) routes here, so no gated command is judged against spill
+        // residency.
         if let Some(resource_key) = command.live_instance_gate() {
             targets.extend(
                 self.by_definition
@@ -1253,31 +1254,55 @@ mod tests {
             distributed: None,
             attempt: 0,
             delete_history: false,
+            drain: true,
         };
         // One witness suffices to reject: never page the whole set in.
         assert_eq!(idx.command_targets(&delete(50)), vec![800]);
         assert_eq!(idx.command_targets(&delete(60)), vec![820]);
         assert!(idx.command_targets(&delete(70)).is_empty());
-        // #2447 review: the begin and an installing fence are gated on the
-        // same live instances, so they route to the same witness; a release
-        // and a distributed copy are never gated.
+        // #3209: a process copy and the finalize are gated on the same live
+        // instances, so they route to the same witness; the begin, a fence
+        // (live instances drain, never reject) and a non-process copy are
+        // never gated.
         assert_eq!(
-            idx.command_targets(&Command::BeginResourceDeletion { resource_key: 50 }),
+            idx.command_targets(&Command::FinalizeResourceDeletion { resource_key: 50 }),
             vec![800]
         );
-        let fence = |release| Command::FenceResourceDeletion {
-            resource_key: 50,
-            release,
-            attempt: 3,
-        };
-        assert_eq!(idx.command_targets(&fence(false)), vec![800]);
-        assert!(idx.command_targets(&fence(true)).is_empty());
-        assert!(
+        assert_eq!(
             idx.command_targets(&Command::DeleteResource {
                 resource_key: 50,
                 distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
                 attempt: 0,
                 delete_history: false,
+                drain: true,
+            }),
+            vec![800]
+        );
+        assert!(
+            idx.command_targets(&Command::BeginResourceDeletion {
+                resource_key: 50,
+                drain: true
+            })
+            .is_empty()
+        );
+        for release in [false, true] {
+            assert!(
+                idx.command_targets(&Command::FenceResourceDeletion {
+                    resource_key: 50,
+                    release,
+                    attempt: 3,
+                    drain: true,
+                })
+                .is_empty()
+            );
+        }
+        assert!(
+            idx.command_targets(&Command::DeleteResource {
+                resource_key: 50,
+                distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Form),
+                attempt: 0,
+                delete_history: false,
+                drain: true,
             })
             .is_empty()
         );

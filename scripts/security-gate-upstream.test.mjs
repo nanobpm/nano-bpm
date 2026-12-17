@@ -20,7 +20,7 @@ const pin = readPin();
 test('the pin is a full commit sha of camunda/sdk-infra and lists the three forked files', () => {
   assert.equal(pin.repo, 'camunda/sdk-infra');
   assert.match(pin.commit, /^[0-9a-f]{40}$/);
-  assert.equal(pin.commit, '1a4d2e5be00d9abddff565b73c64ce954b60e246', 'bump this assertion together with the headers after porting upstream');
+  assert.equal(pin.commit, 'be7dff4a340a41241f960f028d469fa03b21c358', 'bump this assertion together with the headers after porting upstream');
   assert.deepEqual(pin.files.map((f) => f.local).sort(), [
     '.github/workflows/security-gate.yml',
     'scripts/security-gate.mjs',
@@ -57,7 +57,7 @@ test('drift issue body: none when nothing changed, diff and compare link otherwi
   assert.equal(issueBody(pin, 'f'.repeat(40), []), null);
   const body = issueBody(pin, 'f'.repeat(40), [{ upstream: 'a.mjs', local: 'scripts/a.mjs', diff: '-x\n+y\n' }]);
   assert.ok(body.startsWith(MARKER));
-  assert.match(body, /compare\/1a4d2e5be00d9abddff565b73c64ce954b60e246\.\.\.f{40}/);
+  assert.match(body, /compare\/be7dff4a340a41241f960f028d469fa03b21c358\.\.\.f{40}/);
   assert.match(body, /```diff\n-x\n\+y\n```/);
   const huge = issueBody(pin, 'f'.repeat(40), [{ upstream: 'a', local: 'b', diff: 'x'.repeat(200000) }]);
   assert.ok(huge.length < MAX_BODY + 200);

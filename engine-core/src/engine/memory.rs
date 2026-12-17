@@ -160,6 +160,7 @@ impl Engine {
             remote_buffered_delivery: true,
             remote_backlog_scan_pending: false,
             defer_gate_follow_ons: false,
+            inline_drain_finalize: true,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
             activations_this_run: BTreeMap::new(),
@@ -178,6 +179,7 @@ impl Engine {
             start_admission_shed: false,
             buffer_candidates: std::collections::BTreeMap::new(),
             sweep_from: 0,
+            drain_watch: Default::default(),
             raft_applied: snapshot.raft_applied,
         }
     }
@@ -313,6 +315,7 @@ impl Engine {
             }
             event.advance_allocator(self.partition_id, &mut self.next_local);
             state::apply(&mut self.state, &event);
+            self.drain_watch.forget_counts();
             self.spill_index
                 .note_event(&event, self.state.instances.len());
             if let Some(instance_key) = event.instance_key() {
@@ -1335,6 +1338,18 @@ impl Engine {
             self.forget_stranded(key);
         }
         let instance = self.state.remove_instance(key)?;
+        // #3237: the lifted tokens leave state without an event, so drop any
+        // still-unattributed ones and keep pending work bounded by residency.
+        for token in timers
+            .iter()
+            .map(|t| t.key)
+            .chain(message_subscriptions.iter().map(|s| s.key))
+            .chain(signal_subscriptions.iter().map(|s| s.key))
+            .chain(conditional_subscriptions.iter().map(|s| s.key))
+        {
+            self.spill_index.forget_token(token);
+        }
+        self.spill_index.bound_pending(self.state.instances.len());
         Some(state::InstanceSnapshot {
             instance,
             jobs,
@@ -1365,8 +1380,16 @@ impl Engine {
         for sub in &snapshot.conditional_subscriptions {
             self.spill_index.touch_token(sub.key);
         }
+        // Rehydration re-inserts conditional subscriptions with their ORIGINAL
+        // (old) keys, below a retained conditional index's watermark, where
+        // `absorb_fresh` would never see them (#3340 review r4955217494). Any
+        // path that adds subscriptions outside key-minting order must drop the
+        // index so the next evaluation rebuilds it from the full state.
+        self.conditional_index = None;
         let key = snapshot.instance.key;
         state::restore_instance_snapshot(&mut self.state, snapshot);
+        // #3237: rehydration records tokens without an event; bound them.
+        self.spill_index.bound_pending(self.state.instances.len());
         self.stranded_watch.touch(key, &self.state.instances);
     }
 

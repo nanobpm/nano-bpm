@@ -156,6 +156,7 @@ impl EngineError {
             | E::InstanceTransitionInvalid { .. }
             | E::ProcessDefinitionSuspended { .. }
             | E::ResourceHasLiveInstances { .. }
+            | E::ResourceDeletionDraining { .. }
             | E::IncidentNotResolvable { .. }
             | E::UserTaskNotActive { .. }
             | E::UserTaskAlreadyAssigned { .. }

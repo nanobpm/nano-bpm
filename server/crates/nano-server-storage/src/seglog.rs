@@ -7502,6 +7502,7 @@ mod tests {
                 distributed: None,
                 attempt: 0,
                 delete_history: false,
+                drain: true,
             })
             .unwrap();
         let refs: Vec<&Event> = deleted.iter().collect();
@@ -8435,6 +8436,7 @@ mod tests {
                     distributed: None,
                     attempt: 0,
                     delete_history: false,
+                    drain: true,
                 },
             ],
         ));
@@ -8817,12 +8819,112 @@ mod tests {
         let _ = fs::remove_dir_all(&engine_dir);
     }
 
+    /// #3247: a below-floor reseed races a definition deletion that is
+    /// committed (the engine state no longer holds the definition) but not yet
+    /// projected (the shard still has it live). An instance of that definition
+    /// was pruned into the terminal archive, so the reseed restores it from the
+    /// archive — and it must still resolve its taken flows against the
+    /// definition XML, or its endpoint flow ids are lost.
+    #[test]
+    fn reseed_racing_an_unprojected_deletion_keeps_archived_instance_xml() {
+        use nanobpmn_engine_core::{Engine, ProcessInstanceState};
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("reseed-unprojected-deletion-3247");
+        fs::create_dir_all(&dir).unwrap();
+        let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap();
+        let mut def = ProcessBuilder::new("demo")
+            .start_event("start")
+            .end_event("end")
+            .connect("start", "end")
+            .build()
+            .unwrap();
+        def.xml = "<definitions id=\"demo-3247\"/>".to_string();
+        let mut engine = Engine::new();
+        let mut journal = engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let def_key = journal
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .expect("definition deployed");
+        let started = engine
+            .apply_command(Command::create_instance("demo"))
+            .unwrap();
+        let instance = started.iter().find_map(|e| e.instance_key()).unwrap();
+        journal.extend(started);
+        // A newer completed instance of a *different* definition, so a
+        // keep-one prune evicts `instance` and leaves no projected instance
+        // referencing `def_key`: its XML is needed only by the archive.
+        let other = ProcessBuilder::new("other")
+            .start_event("start")
+            .end_event("end")
+            .connect("start", "end")
+            .build()
+            .unwrap();
+        journal.extend(engine.apply_command(Command::DeployProcess(other)).unwrap());
+        journal.extend(
+            engine
+                .apply_command(Command::create_instance("other"))
+                .unwrap(),
+        );
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(
+            store.process_instance(instance).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        let taken = store.sequence_flows_taken(instance);
+        assert!(!taken.is_empty(), "the instance took a flow");
+        // Prune the terminal instance: it now lives only in the archive.
+        store.prune_terminal_instances(1, 16).unwrap();
+        assert!(store.process_instance(instance).is_none());
+
+        // Commit the deletion on the engine, but never project it.
+        let deleted = engine
+            .apply_command(Command::DeleteResource {
+                resource_key: def_key,
+                distributed: None,
+                attempt: 0,
+                delete_history: false,
+                drain: true,
+            })
+            .unwrap();
+        assert!(!deleted.is_empty(), "deletion committed");
+        assert!(store.process_definition_xml(def_key).is_some());
+        // The host evicts the projected completed instance from hot state, so
+        // the reseed can only recover it from the terminal archive.
+        assert!(
+            engine.evict_instance(instance),
+            "completed instance evicted"
+        );
+        assert!(!engine.state().instances.contains_key(&instance));
+
+        reseed_from_engine_state(&store, 100, engine.state(), &[]).unwrap();
+        assert_eq!(
+            store.process_instance(instance).map(|r| r.state),
+            Some(ProcessInstanceState::Completed),
+            "the archived instance is restored"
+        );
+        assert_eq!(store.sequence_flows_taken(instance), taken);
+        assert_eq!(
+            store.history_definition_xml(def_key).as_deref(),
+            Some("<definitions id=\"demo-3247\"/>"),
+            "the restored instance's definition XML survives the reseed"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn reprojection_restores_terminal_history_from_durable_archive() {
         // Issue #831 end-to-end at the reprojection entrypoint: a terminal instance
         // is archived durably when it completes, and a below-floor reprojection
         // (whose engine snapshot holds only live state) restores that completed
-        // history from the archive rather than losing it (the merlin.local defect).
+        // history from the archive rather than losing it (the production defect).
         use crate::readstore::ReadStore;
 
         let dir = temp_dir("readmodel-archive-reproject-831");

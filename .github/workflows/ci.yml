@@ -364,6 +364,30 @@ jobs:
           ENFORCE: ${{ vars.INTERMITTENT_GATE_ENFORCE }}
         run: node scripts/intermittent-tests.mjs gate --repo "$REPO" --pr "$PR" --event "$EVENT" --head-ref "$HEAD_REF" --max-age-days 3 --enforce "$ENFORCE"
 
+  merge-gates:
+    # REQUIRED merge gate (#3307): every job of every pull_request workflow
+    # must be in AGENTS.md's merge-protocol requiredChecks or optionalChecks,
+    # and .mergify.yml must match requiredChecks (scripts/merge-gates.test.mjs).
+    # Deliberately no `needs: changes` / `if:`: a guard behind a path filter
+    # skips on exactly the PR that adds an unclassified job (#3281).
+    name: merge-gates (CI job classification)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Install guard dependencies (locked)
+        working-directory: scripts
+        run: npm ci
+      - name: Every PR workflow job is required or explicitly optional
+        working-directory: scripts
+        run: node --test merge-gates.test.mjs
+
   fmt:
     name: rustfmt (pinned nightly)
     # linker: rustfmt only — never compiles or links Rust.
@@ -393,6 +417,12 @@ jobs:
         run: ./scripts/fmt-stub-codegen.sh
       - name: Format check
         run: make fmt-check
+      # The curl-retry guard scans every shell script and workflow under
+      # .github, formal and scripts. It also runs in parity-coverage, but that
+      # job is path-filtered, so a PR adding a curl elsewhere (formal/reflex,
+      # PR 3263) skipped it and broke main. This job runs for any code change.
+      - name: Every curl download retries on all errors (repo-wide guard)
+        run: node --test formal/parity/coverage/pinned-fetch.test.mjs
       # #1716: a checkout path containing a space must not break the Makefile
       # (word-splitting of unquoted path expansions). The guard scans the
       # Makefile for unquoted path-derived shell words; with
@@ -936,7 +966,7 @@ jobs:
   engine-wasm-read-model:
     # REQUIRED merge gate (#3086): the only run of the read-model search-parity
     # tests. Every ci.yml job must be in AGENTS.md's merge-protocol
-    # requiredChecks or optionalChecks (console/scripts/merge-gates.test.mjs).
+    # requiredChecks or optionalChecks (scripts/merge-gates.test.mjs).
     name: engine-wasm (read-model wasm32 type-check)
     runs-on: ubuntu-24.04
     needs: changes
@@ -1014,7 +1044,7 @@ jobs:
     # Deliberately NOT '@nanobpm/engine-testkit (build + test)': Mergify parses a
     # leading @scope/name as an app-qualified check from the wrong publisher and
     # never matches the GitHub Actions result (#1138), so a required check must
-    # not start with @ (guarded by console/scripts/merge-gates.test.mjs).
+    # not start with @ (guarded by scripts/merge-gates.test.mjs).
     name: 'engine-testkit (build + test)'
     runs-on: ubuntu-24.04
     needs: [changes]
@@ -1467,7 +1497,7 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       # lean/aeneas are multi-GB: restore everywhere, save only on main (#3087).
       - id: lean-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # elan installs the toolchain pinned in formal/lean/lean-toolchain on
           # first `lake` invocation; cache it plus the Lake build outputs. Key on
@@ -1496,7 +1526,7 @@ jobs:
       # `ZeebeJoinReady` for all graphs. A separate Lake package with its own
       # Lean/Mathlib pin (the Aeneas library's), so its own cache.
       - id: aeneas-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/nanobpm-aeneas
@@ -1511,7 +1541,7 @@ jobs:
           lake build
       - name: Save Lean cache (main only, #3087)
         if: github.ref == 'refs/heads/main' && steps.lean-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.elan
@@ -1519,7 +1549,7 @@ jobs:
           key: ${{ steps.lean-cache.outputs.cache-primary-key }}
       - name: Save Aeneas cache (main only, #3087)
         if: github.ref == 'refs/heads/main' && steps.aeneas-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/nanobpm-aeneas

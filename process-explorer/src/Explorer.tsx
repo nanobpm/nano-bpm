@@ -6,6 +6,7 @@ import { usePaneResize } from "./usePaneResize";
 import { ResizeHandle } from "./ResizeHandle";
 import InstanceDetail from "./InstanceDetail";
 import { InstanceRow } from "./InstanceRow";
+import { archiveNotice } from "./archiveNotice";
 import { Button, useIsNarrow } from "./ui";
 import {
   ProcessDefinitionsList,
@@ -158,6 +159,14 @@ export default function Explorer({
     );
     setPage(0);
   };
+  const setIncludeArchive = (includeArchive: boolean) => {
+    setSearchParams(
+      (prev) =>
+        applyFilterChange(prev, { kind: "includeArchive", includeArchive }),
+      { replace: true },
+    );
+    setPage(0);
+  };
   const setHasIncident = (hasIncident: boolean) => {
     setSearchParams(
       (prev) => applyFilterChange(prev, { kind: "hasIncident", hasIncident }),
@@ -194,6 +203,16 @@ export default function Explorer({
   });
 
   const total = data?.total ?? 0;
+  // The archive completeness notice: only for an `include=archive` page; a
+  // truncated, degraded or unreported archive read is never presented as complete.
+  const notice =
+    data == null
+      ? null
+      : archiveNotice(
+          filters.includeArchive === true,
+          data.archive,
+          isPlaceholderData,
+        );
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const rangeStart = total === 0 ? 0 : page * PAGE_SIZE + 1;
   const rangeEnd = Math.min(
@@ -296,6 +315,14 @@ export default function Explorer({
         />
         Has incident
       </label>
+      <label className="inline-flex items-center gap-1.5 text-xs text-fg-muted">
+        <input
+          type="checkbox"
+          checked={filters.includeArchive === true}
+          onChange={(e) => setIncludeArchive(e.target.checked)}
+        />
+        Include archive
+      </label>
       <ProcessFilterControls filters={filters} onChange={changeFilter} />
     </div>
   );
@@ -357,6 +384,12 @@ export default function Explorer({
       >
         Incident
       </FilterChip>
+      <FilterChip
+        active={filters.includeArchive === true}
+        onClick={() => setIncludeArchive(!filters.includeArchive)}
+      >
+        Archive
+      </FilterChip>
     </div>
   );
   const mobileDefinitionFilters = source.definitions ? (
@@ -391,6 +424,26 @@ export default function Explorer({
         {isLoading && <p className="p-5 text-fg-muted">Loading…</p>}
         {error && (
           <p className="p-5 text-danger">Failed to load: {String(error)}</p>
+        )}
+        {notice && (
+          <div
+            role={notice.tone === "warn" ? "alert" : "status"}
+            aria-busy={notice.tone === "pending" || undefined}
+            className={`mx-3 mt-3 rounded-md border px-3 py-2 text-xs ${
+              notice.tone === "warn"
+                ? "border-warn/40 bg-warn/10 text-fg"
+                : "border-edge bg-raised text-fg-muted"
+            }`}
+          >
+            <p className="font-medium">{notice.title}</p>
+            {notice.details.length > 0 && (
+              <ul className="mt-1 list-disc pl-4">
+                {notice.details.map((d) => (
+                  <li key={d}>{d}</li>
+                ))}
+              </ul>
+            )}
+          </div>
         )}
         {data && data.items.length === 0 && (
           <p className="p-5 text-fg-faint">

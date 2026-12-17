@@ -302,6 +302,16 @@ pub const FEATURE_RESOURCE_DELETION_FENCE: &str = "resource-deletion-fence-v1";
 /// does not.
 pub const FEATURE_RESOURCE_DELETION_HISTORY_INTENT: &str = "resource-deletion-history-intent-v1";
 
+/// Draining resource deletion (#3209, Camunda 8.10): this binary accepts a
+/// deletion of a process definition with running instances, applies the
+/// `Event::ResourceDeletionDraining` record and the
+/// `Command::FinalizeResourceDeletion` command, and answers a re-delivered
+/// copy of a deletion still draining with a refusal. An older binary rejects
+/// the deletion instead (409) and decodes neither, so a gateway deletes a
+/// resource only while every peer advertises this, and an entry carrying a
+/// deletion or finalize never ships to a peer that does not.
+pub const FEATURE_RESOURCE_DELETION_DRAIN: &str = "resource-deletion-drain-v1";
+
 /// Cluster-wide history listing for `deleteHistory` (#2281): this binary
 /// answers `ListDefinitionInstances { ended: true }` with every ended instance
 /// of the definitions across its live read model and terminal archive, failing
@@ -328,6 +338,17 @@ pub const FEATURE_FENCED_DEFINITION_HISTORY_LISTING: &str = "definition-history-
 /// (503) while any peer does not advertise this.
 pub const FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING: &str =
     "decision-requirements-history-listing-v1";
+
+/// REST parity owner reads (#3206 review): this binary answers
+/// `GetByKey { kind: ProcessInstanceElementStatistics }` with the per-element
+/// statistics of a process instance it owns, and `ListDecisionEvaluations`
+/// with every decision evaluation key its read model holds (live store and
+/// terminal archive) whose decision instances match a `DecisionInstanceFilter`,
+/// behind the owned-partition Raft fence. An older binary decodes neither, so
+/// a gateway forwards the statistics read, and collects a filtered
+/// `DELETE_DECISION_INSTANCE` batch, only while the peer advertises this;
+/// otherwise it fails closed rather than answering empty or partial.
+pub const FEATURE_REST_PARITY_READS: &str = "rest-parity-reads-v1";
 
 /// Failure variables on `FailJob` (#2614): this binary decodes and applies
 /// the `variables` of `Command::FailJob` and of a forwarded FALCON `FailJob`
@@ -369,6 +390,12 @@ pub const FEATURE_IDENTITY_REVISION: &str = "identity-revision-v1";
 /// this probe; a leader that does not advertise it is never probed, so the
 /// follower fails closed (reports that partition as unconfirmed).
 pub const FEATURE_LEADER_QUORUM_PROBE: &str = "leader-quorum-probe-v1";
+/// Sliced deployment installs (#3166): this binary reassembles the
+/// intra-cluster `InstallDeploymentSlice` frames of an `InstallDeployment`
+/// too large for one cluster WebSocket frame (the identity whole-state
+/// sync). An oversized install is sliced only to a peer advertising this;
+/// to any other it fails closed (the sender retries), never truncated.
+pub const FEATURE_INSTALL_DEPLOYMENT_TRANSFER: &str = "install-deployment-transfer-v1";
 
 /// Receive tasks (#2751): this binary decodes `ElementKind::ReceiveTask` in a
 /// deployed process definition (deploy commands, `ProcessDeployed` install
@@ -406,9 +433,11 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
     FEATURE_RESOURCE_DELETION_FENCE,
     FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+    FEATURE_RESOURCE_DELETION_DRAIN,
     FEATURE_DEFINITION_HISTORY_LISTING,
     FEATURE_FENCED_DEFINITION_HISTORY_LISTING,
     FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING,
+    FEATURE_REST_PARITY_READS,
     FEATURE_START_DISPATCH_ACK,
     FEATURE_STORED_VALUE_BOUNDS,
     FEATURE_STORED_VALUE_BOUNDS_V2,
@@ -421,6 +450,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_IDENTITY_REVISION,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
     FEATURE_LEADER_QUORUM_PROBE,
+    FEATURE_INSTALL_DEPLOYMENT_TRANSFER,
     FEATURE_ADHOC_SCRIPT_TOOLS,
     FEATURE_RECEIVE_TASK,
     FEATURE_FANOUT_BYTE_BOUNDS,

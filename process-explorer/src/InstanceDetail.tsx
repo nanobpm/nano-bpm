@@ -25,7 +25,7 @@ import { usePaneResize } from "./usePaneResize";
 import { ResizeHandle } from "./ResizeHandle";
 import BpmnViewer from "./BpmnViewer";
 import AgentSessionPanel from "./AgentSessionPanel";
-import { agentBadge, agentsByElement } from "./agentHistory";
+import { agentBadge, agentsByElement, historyMayChange } from "./agentHistory";
 import {
   AGENT_HISTORY_KEY,
   AGENT_INSTANCES_KEY,
@@ -78,14 +78,6 @@ export default function InstanceDetail({
   // from the same event stream, so refresh it on the same signal too. Agent
   // sessions ride the same edge: a committed AgentHistory item advances the
   // exported position, so the scrubber is live at turn granularity (#1314).
-  useLiveInvalidation([
-    "instance",
-    "trace",
-    AGENT_INSTANCES_KEY,
-    AGENT_HISTORY_KEY,
-  ]);
-  const qc = useQueryClient();
-  const source = useExplorerData();
   const narrow = useIsNarrow();
   // Which drill-down is open full-screen on mobile (Model / Variables / Trace).
   const [panel, setPanel] = useState<null | "model" | "variables" | "trace">(
@@ -109,6 +101,15 @@ export default function InstanceDetail({
   // process instance, grouped by BPMN element, drawn as badges; `agentElement`
   // is the element whose session scrubber is open.
   const { data: agentInstances } = useAgentInstances(instanceKey);
+  // A final (COMPLETED/UNKNOWN) run's history is immutable: leave it out of live refetches
+  // (nano-bpm#3255). Its status still refreshes via AGENT_INSTANCES_KEY, so a
+  // resumed run becomes live again on the next edge.
+  useLiveInvalidation(
+    ["instance", "trace", AGENT_INSTANCES_KEY, AGENT_HISTORY_KEY],
+    (queryKey) => historyMayChange(queryKey, agentInstances),
+  );
+  const qc = useQueryClient();
+  const source = useExplorerData();
   const agentMap = useMemo(
     () => agentsByElement(agentInstances ?? []),
     [agentInstances],
@@ -362,9 +363,12 @@ export default function InstanceDetail({
   const jobEls = jobs
     .filter((j) => j.state === "Created" || j.state === "Activated")
     .map((j) => j.element_id);
-  const activeEls = Array.from(
-    new Set([...jobEls, ...active_elements.map((e) => e.element_id)]),
-  );
+  // An archived (evicted) instance has no live tokens or jobs (#1783).
+  const activeEls = instance.archived
+    ? []
+    : Array.from(
+        new Set([...jobEls, ...active_elements.map((e) => e.element_id)]),
+      );
   const incidentEls = incidents
     .filter((i) => i.state === "Active")
     .map((i) => i.element_id);
@@ -376,6 +380,11 @@ export default function InstanceDetail({
           {instance.process_id}
         </h1>
         <Badge tone="neutral">{instance.state}</Badge>
+        {instance.archived && (
+          <Badge tone="neutral" className="uppercase tracking-wide">
+            Archived
+          </Badge>
+        )}
         {instance.has_incident && <Badge tone="danger">Incident</Badge>}
         <div className="ml-auto flex shrink-0 items-center gap-2">
           {source.suspendInstance && isSuspendable(instance.state) && (
@@ -422,6 +431,14 @@ export default function InstanceDetail({
           suspendedDate={instance.suspendedDate}
         />
       </div>
+      {instance.archived && (
+        <p role="status" className="mt-2 text-xs text-fg-muted">
+          Read from the history archive (segment{" "}
+          <span className="font-mono">{instance.archived.segment}</span>,
+          archived {instance.archived.archivedAt}). It has been evicted from the
+          live read model: no live tokens or jobs.
+        </p>
+      )}
     </header>
   );
 

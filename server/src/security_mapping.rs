@@ -196,6 +196,10 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
         (ResourceType::Incident, "resolution") => Action::Update,
         // `POST /v2/resources/{key}/deletion` deletes, like Falcon `DeleteResource`.
         (ResourceType::Resource, "deletion") => Action::Delete,
+        // Deleting one decision instance or a batch of them deletes history,
+        // like the Falcon `DeleteDecisionInstance` frame: never DECISION/CREATE
+        // (review of https://github.com/nanobpm/nano-bpm/pull/3264).
+        (ResourceType::Decision, "deletion") => Action::Delete,
         (ResourceType::Job, "batch-update") => Action::Update,
         // Suspending/resuming modifies existing definitions: same action as
         // the Falcon `SetProcessDefinitionSuspension` frame.
@@ -345,7 +349,9 @@ pub fn rest(method: &Method, path: &str) -> Option<(Action, Resource)> {
 fn read_kind_resource(kind: ReadKind) -> ResourceType {
     use ResourceType as R;
     match kind {
-        ReadKind::ProcessInstance | ReadKind::ProcessInstanceHistory => R::ProcessInstance,
+        ReadKind::ProcessInstance
+        | ReadKind::ProcessInstanceHistory
+        | ReadKind::ProcessInstanceElementStatistics => R::ProcessInstance,
         ReadKind::Incident => R::Incident,
         ReadKind::UserTask => R::UserTask,
         ReadKind::Variable => R::Variable,
@@ -371,7 +377,9 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         F::AwaitInstance { .. } | F::ListDefinitionInstances { .. } => {
             (Action::Read, R::ProcessInstance)
         }
-        F::ListDecisionRequirementsEvaluations { .. } => (Action::Read, R::Decision),
+        F::ListDecisionRequirementsEvaluations { .. } | F::ListDecisionEvaluations { .. } => {
+            (Action::Read, R::Decision)
+        }
         F::GetByKey { kind, .. } => (Action::Read, read_kind_resource(*kind)),
         F::Heartbeat => (Action::Read, R::System),
         F::Deploy { .. } => (Action::Create, R::Deployment),
@@ -394,6 +402,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         // Intra-cluster control/data plane (only on the `/cluster` channel).
         F::InstallDeployment { .. }
         | F::InstallDeploymentIntoPartition { .. }
+        | F::InstallDeploymentSlice { .. }
         | F::RouteSubscription { .. }
         | F::AwaitPendingOpens { .. }
         | F::ConfirmLeaderQuorum { .. }
@@ -738,6 +747,29 @@ mod tests {
         );
     }
 
+    /// Every `.../deletion` route deletes: none may fall through to `Create`
+    /// (a DECISION/CREATE-only caller must not delete decision history).
+    #[test]
+    fn deletion_routes_never_map_to_create() {
+        for p in [
+            "/v2/decision-instances/deletion",
+            "/v2/decision-instances/1/deletion",
+            "/v2/process-instances/deletion",
+            "/v2/process-instances/1/deletion",
+            "/v2/resources/1/deletion",
+        ] {
+            let (a, _) = rest(&Method::POST, p).expect(p);
+            assert!(
+                matches!(a, Action::Delete | Action::DeleteProcessInstance),
+                "POST {p} mapped to {a:?}"
+            );
+        }
+        assert_eq!(
+            rest(&Method::POST, "/v2/decision-instances/deletion"),
+            Some((Action::Delete, Resource::of(ResourceType::Decision)))
+        );
+    }
+
     /// REST routes with a Falcon twin need the same permission on both
     /// surfaces (review of https://github.com/nanobpm/nano-bpm/pull/2558).
     #[test]
@@ -969,6 +1001,10 @@ mod tests {
             (ReadKind::ProcessInstance, ResourceType::ProcessInstance),
             (
                 ReadKind::ProcessInstanceHistory,
+                ResourceType::ProcessInstance,
+            ),
+            (
+                ReadKind::ProcessInstanceElementStatistics,
                 ResourceType::ProcessInstance,
             ),
             (ReadKind::Incident, ResourceType::Incident),

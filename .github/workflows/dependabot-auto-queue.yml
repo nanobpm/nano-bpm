@@ -42,7 +42,7 @@
 #
 # Both jobs run in the base-branch context (workflow_run)
 # and never check out or execute PR code. Guarded by
-# console/scripts/merge-gates.test.mjs and scripts/dependabot-auto-queue.test.mjs.
+# scripts/merge-gates.test.mjs and scripts/dependabot-auto-queue.test.mjs.
 
 name: Dependabot auto-queue
 

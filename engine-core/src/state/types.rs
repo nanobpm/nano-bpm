@@ -1568,7 +1568,7 @@ pub struct AdHocState {
     /// Execution-path seeds keyed by the tool's `#innerInstance` key (#2906):
     /// the activate-element variables a tool was started with, before its own
     /// input mappings. Reconstructed from `AdHocToolActivated::path_seed`; an
-    /// entry is swept once its inner instance is no longer active.
+    /// entry is dropped when its inner instance completes or terminates (#3082).
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
@@ -3277,6 +3277,30 @@ pub struct State {
     #[cfg_attr(feature = "serde", serde(default))]
     pub deletion_release_outbox:
         BTreeMap<Key, BTreeMap<u64, crate::engine::resource_deletion::ReleaseOutboxEntry>>,
+    /// #3209 (Zeebe `DRAINING`): deletions accepted on this partition while
+    /// instances of the process definition were still live here, by resource
+    /// key. The definition refuses new instances while it drains; the
+    /// partition's `ResourceDeleted` (emitted by
+    /// `Command::FinalizeResourceDeletion` once no local instance is live)
+    /// removes the entry. Per-partition, maintained by
+    /// `ResourceDeletionDraining`. Omitted when empty, so older snapshots
+    /// deserialize with none and unaffected snapshots keep their bytes.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub draining_resource_deletions:
+        BTreeMap<Key, crate::engine::resource_deletion::DrainingDeletion>,
+    /// One-way latch (#3209): this partition has applied a
+    /// `ResourceDeletionDraining` record. See
+    /// `Engine::resource_deletion_drain_ever_used`. Omitted while unlatched,
+    /// so older snapshots deserialize unlatched and unaffected snapshots
+    /// keep their bytes.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub resource_deletion_drain_used: bool,
     /// One-way latch (#2279): this partition has applied a
     /// `ResourceDeletionFenceChanged` record. See
     /// `Engine::resource_deletion_fence_ever_used`. `serde(default)` so older
@@ -3705,6 +3729,17 @@ pub struct State {
     /// [`State::rebuild_children_index`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub children_by_parent: BTreeMap<Key, std::collections::BTreeSet<Key>>,
+    /// Reverse index of agent-instance key → the process instance whose
+    /// [`ProcessInstance::agent_instances`] holds it (#3123). Lets
+    /// `PATCH /v2/agent-instances/{key}` resolve its agent instance in
+    /// `O(log n)` instead of scanning every resident instance. Derived from
+    /// `instances[*].agent_instances`, maintained by [`State::insert_instance`],
+    /// [`State::remove_instance`] and the agent-instance apply arms. Readers
+    /// validate a hit against `instances`, so the index is a fast path, never
+    /// a source of truth. In-memory only: rebuilt by
+    /// [`State::rebuild_children_index`] on snapshot restore.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub agent_instance_owners: BTreeMap<Key, Key>,
     /// Per-process-definition **in-flight instance count** (created but not yet
     /// terminal), keyed by BPMN process id. Maintained by [`apply_event`] at
     /// `ProcessInstanceCreated` (+1) and the terminal transitions
@@ -4851,6 +4886,19 @@ impl State {
                 .or_default()
                 .insert(key);
         }
+        // Drop the overwritten instance's owner entries first: a replacement
+        // with fewer agents (e.g. a snapshot restore) must not leave stale
+        // owners that a later `remove_instance` can no longer see (#3123).
+        if let Some(previous) = self.instances.get(&key) {
+            for agent_instance_key in previous.agent_instances.keys() {
+                if self.agent_instance_owners.get(agent_instance_key) == Some(&key) {
+                    self.agent_instance_owners.remove(agent_instance_key);
+                }
+            }
+        }
+        for agent_instance_key in instance.agent_instances.keys() {
+            self.agent_instance_owners.insert(*agent_instance_key, key);
+        }
         if let Some(previous) = self.instances.insert(key, instance) {
             // An overwrite that re-parented the instance (never expected, but
             // keep the index exact rather than leak the old link).
@@ -4928,6 +4976,11 @@ impl State {
     /// removed, so an entry empties (and is dropped) with its last child.
     pub fn remove_instance(&mut self, key: Key) -> Option<ProcessInstance> {
         let instance = self.instances.remove(&key)?;
+        for agent_instance_key in instance.agent_instances.keys() {
+            if self.agent_instance_owners.get(agent_instance_key) == Some(&key) {
+                self.agent_instance_owners.remove(agent_instance_key);
+            }
+        }
         if let Some(parent) = instance.parent_process_instance_key {
             self.unlink_child(parent, key);
         }
@@ -5037,8 +5090,17 @@ impl State {
 
     /// Re-derives [`State::children_by_parent`] from `instances` in one pass.
     /// The index is serde-skipped, so a restored snapshot carries it empty.
+    /// Also re-derives [`State::agent_instance_owners`] (#3123), the other
+    /// serde-skipped index over `instances`.
     pub fn rebuild_children_index(&mut self) {
         self.children_by_parent.clear();
+        self.agent_instance_owners.clear();
+        for instance in self.instances.values() {
+            for agent_instance_key in instance.agent_instances.keys() {
+                self.agent_instance_owners
+                    .insert(*agent_instance_key, instance.key);
+            }
+        }
         for instance in self.instances.values() {
             if let Some(parent) = instance.parent_process_instance_key {
                 self.children_by_parent
@@ -5361,6 +5423,29 @@ impl State {
             Some(crate::engine::resource_deletion::DeletedResourceKind::Resource)
         } else {
             None
+        }
+    }
+
+    /// Whether a new instance of the definition `key` is refused here because
+    /// a deletion fence is held on it (#2279) or its deletion is draining
+    /// (#3209). The single gather for the `creation_fenced` kernel.
+    pub fn creation_blocked_by_deletion(&self, key: &Key) -> bool {
+        crate::engine::resource_deletion::creation_fenced(
+            self.deletion_fenced_resources.contains(key),
+            self.draining_resource_deletions.contains_key(key),
+        )
+    }
+
+    /// The kind of the deletion this partition has decided or applied for
+    /// `key` (#3209): its tombstone, else its draining record. `None` when
+    /// no deletion of `key` was decided here.
+    pub fn decided_deletion_kind(
+        &self,
+        key: &Key,
+    ) -> Option<crate::engine::resource_deletion::DeletedResourceKind> {
+        match self.deleted_resources.get(key) {
+            Some(kind) => Some(*kind),
+            None => self.draining_resource_deletions.get(key).map(|d| d.kind),
         }
     }
 

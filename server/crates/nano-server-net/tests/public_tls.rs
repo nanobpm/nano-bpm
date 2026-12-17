@@ -406,3 +406,68 @@ async fn half_written_rotation_keeps_serving_the_last_good_pair() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
+
+/// #2631: the `cluster-tls` CA tooling issues the public listener's server
+/// certificate and its workers' client certificates from one CA, and a
+/// `[server.tls] client-ca` pointing at that CA's `ca.pem` admits the worker
+/// and refuses a worker from another CA.
+#[tokio::test]
+async fn cluster_tls_issue_client_certificates_pass_client_ca() {
+    use nano_server_net::cluster_ca::run_cli_now;
+    let dir = tempfile::tempdir().unwrap();
+    let d = |p: &str| dir.path().join(p).to_str().unwrap().to_string();
+    let run = |v: &[&str]| run_cli_now(&v.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+    for ca in ["ca", "rogue"] {
+        run(&["init", "--out", &d(ca), "--alg", "ecdsa-p384"]).unwrap();
+        run(&[
+            "issue-client",
+            "--ca",
+            &d(ca),
+            "--name",
+            "worker",
+            "--out",
+            &d(&format!("{ca}-w")),
+        ])
+        .unwrap();
+    }
+    run(&[
+        "issue",
+        "--ca",
+        &d("ca"),
+        "--node",
+        "server",
+        "--san",
+        "localhost",
+        "--out",
+        &d("srv"),
+    ])
+    .unwrap();
+    let ca_pem = dir.path().join("ca/ca.pem");
+    let mut s = section(
+        &dir.path().join("srv/server.pem"),
+        &dir.path().join("srv/server-key.pem"),
+    );
+    s.client_ca = Some(ca_pem.clone());
+    s.client_auth = Some(ClientAuthMode::Required);
+    let addr = serve(
+        server_config(&s, &WatchedFileFactory::default())
+            .unwrap()
+            .unwrap(),
+    )
+    .await;
+    let identity = |ca: &str| {
+        (
+            dir.path().join(format!("{ca}-w/worker.pem")),
+            dir.path().join(format!("{ca}-w/worker-key.pem")),
+        )
+    };
+    let (c, k) = identity("ca");
+    let worker = client_config(&ca_pem, Some((&c, &k)), PqMode::Prefer);
+    let (ok, _) = tls_request(addr, worker, GET_TOPOLOGY).await.unwrap();
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    let (c, k) = identity("rogue");
+    let intruder = client_config(&ca_pem, Some((&c, &k)), PqMode::Prefer);
+    assert!(tls_request(addr, intruder, GET_TOPOLOGY).await.is_none());
+    let anonymous = client_config(&ca_pem, None, PqMode::Prefer);
+    assert!(tls_request(addr, anonymous, GET_TOPOLOGY).await.is_none());
+}

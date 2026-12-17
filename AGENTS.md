@@ -108,6 +108,14 @@ Do not count the work as done if a proof needs the whole engine, or needs an
 unwind bound sized to the full command path. Factor the code until the proof is
 small.
 
+## No Internal Infrastructure in Public Artefacts
+
+Never put internal infrastructure details in issues, PRs, comments, commit
+messages, code, tests or docs: host or machine names, network or VPN names and
+providers, IP addresses, ports, tunnels, URLs of private instances, or account
+names. Describe them by role ("the engine host", "a worker host", "a reverse
+proxy in front of the engine"). Use `example.com` / `localhost` in samples.
+
 ## Formatting: pinned nightly rustfmt (never bare `cargo fmt`)
 
 The canonical Rust style relies on **unstable** rustfmt options — `rustfmt.toml`
@@ -631,7 +639,7 @@ closes and reopens the PR so CI runs on the new head (a secret-free
 queue and the required gates. A red Dependabot PR stays open for triage: fix it
 on its branch, or close it and add an `ignore` to `.github/dependabot.yml` if the
 bump is not wanted. Mergify `pull_request_rules` are sunset and never fire, so
-`.mergify.yml` must not contain them; `console/scripts/merge-gates.test.mjs`
+`.mergify.yml` must not contain them; `scripts/merge-gates.test.mjs`
 guards this and the workflow's triggers and conditions.
 
 **Closed PRs release their runners (#3146).** CI and Publish c8ctl binaries give
@@ -650,7 +658,7 @@ This repository does **not** auto-merge pull requests. Opening a PR is *not* the
 same as committing to `main` — a PR sits open until a human or agent deliberately
 merges it:
 
-<!-- Machine-readable merge protocol (consumed by Merlin / any merge-driving agent —
+<!-- Machine-readable merge protocol (consumed by any merge-driving agent —
      jwulf/urban-pr-review#43). This block is the single, AUTHORITATIVE source of truth
      automation reads to land a PR here; the prose below is a human-readable gloss that
      may lag and never overrides this block. Update this block first, then the prose. -->
@@ -677,6 +685,8 @@ merges it:
     { "name": "parity-coverage (nano llvm-cov)", "acceptedConclusions": ["success", "skipped"] },
     { "name": "determinism (seed/profile/platform/previous-release)", "acceptedConclusions": ["success", "skipped"] },
     { "name": "site (pages build)", "acceptedConclusions": ["success", "skipped"] },
+    { "name": "spec-app (Urban App manifest)", "acceptedConclusions": ["success", "skipped"] },
+    { "name": "merge-gates (CI job classification)", "acceptedConclusions": ["success", "skipped"] },
     { "name": "intermittent-tests (age gate)", "acceptedConclusions": ["success", "skipped"] }
   ],
   "optionalChecks": [
@@ -686,35 +696,69 @@ merges it:
     { "name": "server (build test archive)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "server (test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "@nanobpm/ai-assert (build + test)", "reason": "Cannot be required as named: Mergify reads a leading @ as an app-qualified check (#1138). Rename (as engine-testkit/nano-bernd did) to promote it." },
-    { "name": "spec-app (Urban App manifest)", "reason": "Not yet promoted; guards the committed Urban App manifest artifact, which no other surface consumes at merge time." },
     { "name": "schemas (nanobpm.io publish build)", "reason": "Not yet promoted; publish-build smoke for the nanobpm.io schemas, re-run by the publish workflow." },
     { "name": "website snippet (typecheck)", "reason": "Not yet promoted; website snippet typecheck, the deployed site itself is gated by the required 'site (pages build)'." },
     { "name": "dap-adapter (typecheck + test)", "reason": "Not yet promoted; change-gated to the DAP adapter, which nothing else in the repo depends on." },
-    { "name": "parity-runtime (two-backend)", "reason": "Deliberately optional: its live Camunda 8 differential depends on an external runtime, so a skip or missing runtime must never block a sibling PR." }
+    { "name": "parity-runtime (two-backend)", "reason": "Deliberately optional: its live Camunda 8 differential depends on an external runtime, so a skip or missing runtime must never block a sibling PR." },
+    { "workflow": "cancel-closed-pr-runs.yml", "name": "cancel the closed PR's runs", "reason": "Runs on pull_request: closed only, after the merge decision; housekeeping, not a gate." },
+    { "workflow": "dependabot-push.yml", "name": "record Dependabot push", "reason": "Dependabot bookkeeping on synchronize; records state for the auto-queue, validates nothing." },
+    { "workflow": "dependency-audit.yml", "name": "cargo deny (${{ matrix.workspace }})", "reason": "Advisory-database audit: a new upstream advisory fails it regardless of the PR, so gating would block unrelated PRs." },
+    { "workflow": "dependency-audit.yml", "name": "npm audit (${{ matrix.package }})", "reason": "Advisory-database audit: a new upstream advisory fails it regardless of the PR, so gating would block unrelated PRs." },
+    { "workflow": "dependency-audit.yml", "name": "vendored openraft == crates.io + patch", "reason": "Runs with the advisory audit lane; the vendored tree only changes in deliberate openraft bumps reviewed by hand." },
+    { "workflow": "kani-nightly.yml", "name": "kani (list harnesses)", "reason": "Path-gated PR smoke of a nightly/daily lane; Kani runs nightly and does not gate merges (AGENTS.md Write Provable Code)." },
+    { "workflow": "kani-nightly.yml", "name": "kani (${{ matrix.harness }})", "reason": "Path-gated PR smoke of a nightly/daily lane; Kani runs nightly and does not gate merges (AGENTS.md Write Provable Code)." },
+    { "workflow": "kani-nightly.yml", "name": "kani (report failures)", "reason": "Path-gated PR smoke of a nightly/daily lane; aggregate of the non-gating Kani legs." },
+    { "workflow": "parity-camunda-daily.yml", "name": "parity-runtime (nano vs live Camunda 8)", "reason": "Path-gated PR smoke of a nightly/daily lane; depends on a live Camunda 8 runtime, so it must never block a sibling PR." },
+    { "workflow": "parity-camunda-daily.yml", "name": "parity-coverage (zeebe JaCoCo)", "reason": "Path-gated PR smoke of a nightly/daily lane; the Zeebe half of the coverage ratchet needs the live runtime; the nano half is the required 'parity-coverage (nano llvm-cov)'." },
+    { "workflow": "parity-exhaustive-nightly.yml", "name": "parity (bounded-exhaustive, TLC + nano + live Camunda 8)", "reason": "Path-gated PR smoke of a nightly/daily lane; depends on a live Camunda 8 runtime." },
+    { "workflow": "parity-fuzz-nightly.yml", "name": "parity (differential fuzz, PR smoke)", "reason": "Path-gated PR smoke of a nightly/daily lane; runs only when its own workflow or the fuzzer changes." },
+    { "workflow": "parity-fuzz-nightly.yml", "name": "parity (differential fuzz, nano + live Camunda 8)", "reason": "Never runs on pull_request (if: event != pull_request); depends on a live Camunda 8 runtime." },
+    { "workflow": "parity-identity-daily.yml", "name": "parity-identity (harness unit tests)", "reason": "Path-gated PR smoke of a nightly/daily lane; runs only when the identity harness changes." },
+    { "workflow": "parity-identity-daily.yml", "name": "parity-identity (nano vs live Camunda)", "reason": "Never runs on pull_request (if: event != pull_request); depends on a live Camunda runtime." },
+    { "workflow": "parity-mutation-nightly.yml", "name": "spec guard mutants (TokenFlow + ZeebeTokenFlow)", "reason": "Path-gated PR smoke of a nightly/daily lane; mutation testing is too slow to gate every PR." },
+    { "workflow": "parity-mutation-nightly.yml", "name": "engine guard mutants (join / gateway / teardown vs parity corpus)", "reason": "Path-gated PR smoke of a nightly/daily lane; mutation testing is too slow to gate every PR." },
+    { "workflow": "publish-c8ctl-binaries.yml", "name": "Generate REST layer + build console", "reason": "Release-pipeline PR dry run (AGENTS.md: the non-required dry run); skipped on Mergify batch drafts." },
+    { "workflow": "publish-c8ctl-binaries.yml", "name": "Darwin dry run needed?", "reason": "Release-pipeline PR dry run plumbing; decides whether the darwin dry run is needed." },
+    { "workflow": "publish-c8ctl-binaries.yml", "name": "Build ${{ matrix.asset }}", "reason": "Release-pipeline PR dry run; skipped on Mergify batch drafts, so it could never satisfy a required check there." },
+    { "workflow": "publish-c8ctl-binaries.yml", "name": "Build darwin (PR dry run)", "reason": "Release-pipeline PR dry run on scarce macOS runners; conditional on the darwin gate." },
+    { "workflow": "publish-c8ctl-binaries.yml", "name": "Prune expired determinism allowlist entries", "reason": "Tag-only release job (if: ref_type == tag); never runs on a PR." },
+    { "workflow": "publish-c8ctl-binaries.yml", "name": "security-gate", "reason": "Tag-only release job (if: ref_type == tag); never runs on a PR." },
+    { "workflow": "publish-c8ctl-binaries.yml", "name": "Upload binaries + trigger plugin release", "reason": "Tag-only release job (if: ref_type == tag); never runs on a PR." },
+    { "workflow": "security-gate-check.yml", "name": "resolve", "reason": "Path-gated self-test of the release security gate; runs only when the gate itself changes." },
+    { "workflow": "security-gate-check.yml", "name": "security-gate", "reason": "Path-gated self-test of the release security gate; runs only when the gate itself changes." },
+    { "workflow": "upgrade-harness-nightly.yml", "name": "upgrade-harness (previous release <-> HEAD, 3-node raft, ${{ matrix.feature }})", "reason": "Path-gated PR smoke of a nightly/daily lane; needs the previous release's binaries and a 3-node cluster; the required determinism gate covers the previous-release replay." },
+    { "workflow": "upgrade-harness-nightly.yml", "name": "cluster-tls-interop (previous release <-> HEAD, /cluster mTLS)", "reason": "Path-gated PR smoke of a nightly/daily lane; needs the previous release's binaries." },
+    { "workflow": "zeebe-conformance-nightly.yml", "name": "warm", "reason": "Path-gated PR smoke of a nightly/daily lane; cache warm-up plumbing for the conformance leg." },
+    { "workflow": "zeebe-conformance-nightly.yml", "name": "zeebe-conformance (pinned Zeebe traces vs ZeebeTokenFlow.tla)", "reason": "Path-gated PR smoke of a nightly/daily lane; needs captured Zeebe traces; the required 'formal (tlc)' gates the TLA+ model." },
+    { "workflow": "zeebe-fuzz-nightly.yml", "name": "warm", "reason": "Path-gated PR smoke of a nightly/daily lane; cache warm-up plumbing for the fuzz leg." },
+    { "workflow": "zeebe-fuzz-nightly.yml", "name": "zeebe-fuzz (nano vs pinned Zeebe, rotating seeds)", "reason": "Path-gated PR smoke of a nightly/daily lane; rotating seeds by design, so it is a discovery lane, not a deterministic gate." }
   ],
-  "checksSemantics": "Every entry in requiredChecks gates the merge and must reach one of its acceptedConclusions. Sixteen of the seventeen checks are change-gated in ci.yml; the seventeenth, 'intermittent-tests (age gate)' (#2531), is never change-gated (it runs on every PR and merge-queue run and is skipped only on push to main), and reports every open `intermittent-test` issue older than 3 days unless the PR closes it; it is report-only (passes) unless the repo variable INTERMITTENT_GATE_ENFORCE is `true`, when it fails on them: 'site (pages build)' runs the same `.github/actions/site-build` that pages.yml deploys, gated by the `site` filter (pages.yml's `push.paths` plus ci.yml; merge-gates.test.mjs guards that the lists agree, #2592), the eight code checks share the `code` filter (`*code_gate`) — 'engine-wasm (read-model wasm32 type-check)' among them, required since #3086 after a read-model search-parity regression (#2932, #3026) merged through it and turned main red —, 'determinism (seed/profile/platform/previous-release)' runs on the same `code` gate but with `always()` so a failed `determinism-cell` matrix leg FAILS it rather than skipping it (ADR 0066 slice 6, #1665), 'console-ts (server TS typecheck + test)' runs on the `code` OR `console` filter (the embedded TS lives under `server/crates/nano-server-console/src/`, but its `typescript`/`@types/node` resolve from `console/node_modules`), 'processos (clippy + test)' has its own `processos` filter, 'parity-coverage (nano llvm-cov)' (the nano half of the parity-corpus coverage ratchet, #1247; required since #1977 after #1944 merged it red) has its own `paritycoverage` filter (`formal/parity/coverage/**`, the parity corpora, `engine-core/**`, `rust-toolchain.toml`, `.github/workflows/ci.yml`) and runs unconditionally only on push, workflow_dispatch and GitHub-native `merge_group` events (unused here) — Mergify batches validate via `pull_request` runs, so they stay change-gated by that filter like every PR, 'formal (tlc)' has its own `formal` filter (`formal/**`, `engine-core/src/**`, `engine-core/tests/**` — tests cited as Zeebe-parity evidence — `engine-core/examples/**` — the FEEL differential-fuzz harness the Lean layer diffs against — `engine-core/Cargo.toml` — a dependency or feature change there can alter compiled FEEL behaviour without touching `src/**`, so it must trigger the differential gate too — `engine-core/Cargo.lock` — a resolved-dependency version bump can alter compiled FEEL behaviour the differential-fuzz gate diffs without touching `Cargo.toml` — `rust-toolchain.toml` — the pinned Rust toolchain compiles that harness — and `.github/workflows/ci.yml`), and both console jobs ('console (typecheck + test)' and 'console (journey e2e)') are gated by the `console` filter (inputs `console/**`, `process-explorer/**` — the shared Process Explorer package the console builds from source —, `spec-console/**`, `spec-app/**`, `spec/**` — the console's generated Camunda REST subset client derives from it —, `.github/workflows/ci.yml`, `AGENTS.md`, and `.mergify.yml`; the typecheck job additionally runs on the `docs` filter for its bundled-docs guard), so each is SKIPPED for PRs (and merge_group batches) that don't touch its inputs (e.g. a Rust-only PR skips both console jobs; a console-only PR skips every code check) and RUNS when they do. A skipped check never reports success, so each accepts 'skipped' too (required-when-run, skip-tolerant). Without this, a merge orchestrator that treats a skipped required check as unsatisfied blocks console-only PRs that GitHub itself reports as CLEAN. 'console (typecheck + test)' is required because it is the only gate on the console `tsc -p tsconfig.test.json` type surface and the `src/gen` / `src/gen-c8` client-drift guard; leaving it non-required let a foundation slice that added a REQUIRED field to a console generated type (without updating the e2e fixture defaults in console/e2e/fixtures.ts) land on main red, forcing each following slice to repair the prior slice's break (epic #1119).",
+  "checksSemantics": "Every entry in requiredChecks gates the merge and must reach one of its acceptedConclusions. Seventeen of the nineteen checks are change-gated in ci.yml ('spec-app (Urban App manifest)', required since #3307 after Dependabot's #3291 merged it red, has its own `specapp` filter); 'merge-gates (CI job classification)' (#3307) runs on every event, never change-gated, because it is the guard that every pull-request workflow job is classified; 'intermittent-tests (age gate)' (#2531) is never change-gated (it runs on every PR and merge-queue run and is skipped only on push to main), and reports every open `intermittent-test` issue older than 3 days unless the PR closes it; it is report-only (passes) unless the repo variable INTERMITTENT_GATE_ENFORCE is `true`, when it fails on them: 'site (pages build)' runs the same `.github/actions/site-build` that pages.yml deploys, gated by the `site` filter (pages.yml's `push.paths` plus ci.yml; merge-gates.test.mjs guards that the lists agree, #2592), the eight code checks share the `code` filter (`*code_gate`) — 'engine-wasm (read-model wasm32 type-check)' among them, required since #3086 after a read-model search-parity regression (#2932, #3026) merged through it and turned main red —, 'determinism (seed/profile/platform/previous-release)' runs on the same `code` gate but with `always()` so a failed `determinism-cell` matrix leg FAILS it rather than skipping it (ADR 0066 slice 6, #1665), 'console-ts (server TS typecheck + test)' runs on the `code` OR `console` filter (the embedded TS lives under `server/crates/nano-server-console/src/`, but its `typescript`/`@types/node` resolve from `console/node_modules`), 'processos (clippy + test)' has its own `processos` filter, 'parity-coverage (nano llvm-cov)' (the nano half of the parity-corpus coverage ratchet, #1247; required since #1977 after #1944 merged it red) has its own `paritycoverage` filter (`formal/parity/coverage/**`, the parity corpora, `engine-core/**`, `rust-toolchain.toml`, `.github/workflows/ci.yml`) and runs unconditionally only on push, workflow_dispatch and GitHub-native `merge_group` events (unused here) — Mergify batches validate via `pull_request` runs, so they stay change-gated by that filter like every PR, 'formal (tlc)' has its own `formal` filter (`formal/**`, `engine-core/src/**`, `engine-core/tests/**` — tests cited as Zeebe-parity evidence — `engine-core/examples/**` — the FEEL differential-fuzz harness the Lean layer diffs against — `engine-core/Cargo.toml` — a dependency or feature change there can alter compiled FEEL behaviour without touching `src/**`, so it must trigger the differential gate too — `engine-core/Cargo.lock` — a resolved-dependency version bump can alter compiled FEEL behaviour the differential-fuzz gate diffs without touching `Cargo.toml` — `rust-toolchain.toml` — the pinned Rust toolchain compiles that harness — and `.github/workflows/ci.yml`), and both console jobs ('console (typecheck + test)' and 'console (journey e2e)') are gated by the `console` filter (inputs `console/**`, `process-explorer/**` — the shared Process Explorer package the console builds from source —, `spec-console/**`, `spec-app/**`, `spec/**` — the console's generated Camunda REST subset client derives from it —, `.github/workflows/ci.yml`, `AGENTS.md`, and `.mergify.yml`; the typecheck job additionally runs on the `docs` filter for its bundled-docs guard), so each is SKIPPED for PRs (and merge_group batches) that don't touch its inputs (e.g. a Rust-only PR skips both console jobs; a console-only PR skips every code check) and RUNS when they do. A skipped check never reports success, so each accepts 'skipped' too (required-when-run, skip-tolerant). Without this, a merge orchestrator that treats a skipped required check as unsatisfied blocks console-only PRs that GitHub itself reports as CLEAN. 'console (typecheck + test)' is required because it is the only gate on the console `tsc -p tsconfig.test.json` type surface and the `src/gen` / `src/gen-c8` client-drift guard; leaving it non-required let a foundation slice that added a REQUIRED field to a console generated type (without updating the e2e fixture defaults in console/e2e/fixtures.ts) land on main red, forcing each following slice to repair the prior slice's break (epic #1119).",
   "doc": "AGENTS.md#merging-prs"
 }
 ```
 
 Required check names must not start with `@`: Mergify interprets
 `@scope/name` as a GitHub App-qualified check, not an npm package name.
-`console/scripts/merge-gates.test.mjs` guards required job names and Mergify's
+`scripts/merge-gates.test.mjs` guards required job names and Mergify's
 success-or-skipped conditions against the canonical protocol above. It also
-fails when a `ci.yml` job is in neither `requiredChecks` nor `optionalChecks`
-(each optional entry states why), so a new or renamed job cannot silently stay
-non-required (#3086).
+fails when a job of **any** workflow triggered by `pull_request` /
+`pull_request_target` is in neither `requiredChecks` nor `optionalChecks` (each
+optional entry states why; `workflow` names its file and defaults to `ci.yml`),
+so a new or renamed job cannot silently stay non-required (#3086, #3307). It
+runs in the required `merge-gates (CI job classification)` job, which has no
+path filter, so it cannot skip on the PR that needs it.
 
 When required checks change, synchronize **live GitHub branch protection** too.
-From the repository root, with console dependencies installed and an admin-capable
+From the repository root, with `scripts/` dependencies installed (`cd scripts && npm ci`) and an admin-capable
 `gh` login, derive the update from this protocol rather than hand-copying names:
 
 ```bash
 gh api repos/nanobpm/nano-bpm/branches/main/protection/required_status_checks > /tmp/nano-checks-before.json
-node console/scripts/merge-gates.mjs --protection-update /tmp/nano-checks-before.json > /tmp/nano-checks-update.json
+node scripts/merge-gates.mjs --protection-update /tmp/nano-checks-before.json > /tmp/nano-checks-update.json
 gh api --method PATCH repos/nanobpm/nano-bpm/branches/main/protection/required_status_checks --input /tmp/nano-checks-update.json
 gh api repos/nanobpm/nano-bpm/branches/main/protection/required_status_checks > /tmp/nano-checks-after.json
-node console/scripts/merge-gates.mjs --check-protection /tmp/nano-checks-after.json
+node scripts/merge-gates.mjs --check-protection /tmp/nano-checks-after.json
 ```
 
 The update preserves `strict` and pins every required check to GitHub Actions.

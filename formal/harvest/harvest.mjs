@@ -25,7 +25,7 @@
 // Nano differential).
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -1780,13 +1780,26 @@ function mvnPath(groupId, artifactId, version) {
   return `${g}/${artifactId}/${version}/${artifactId}-${version}.jar`;
 }
 
+/** Default downloader: fetch `url` to `out` with curl, retrying with backoff.
+ * Throws on failure. */
+function curlDownload(url, out) {
+  execFileSync('curl', [
+    '-fsSL', '--retry', '6', '--retry-delay', '10', '--retry-max-time', '300',
+    '--retry-all-errors', url, '-o', out,
+  ], { stdio: 'inherit' });
+}
+
 /** Ensure the pinned model jars are present (download + sha256-verify) and
- * return their absolute paths. Cached under ~/.cache/nanobpm-harvest/lib. */
-export function ensureModelJars(cacheRoot) {
+ * return their absolute paths. Cached under ~/.cache/nanobpm-harvest/lib.
+ * `opts.download(url, out)` and `opts.artifacts` are injection seams for the
+ * offline tests; production uses curl and the pinned artifacts. */
+export function ensureModelJars(cacheRoot, opts = {}) {
+  const download = opts.download ?? curlDownload;
+  const artifacts = opts.artifacts ?? PIN.modelArtifacts;
   const libDir = join(cacheRoot, 'lib');
   mkdirSync(libDir, { recursive: true });
   const jars = [];
-  for (const a of PIN.modelArtifacts) {
+  for (const a of artifacts) {
     const rel = mvnPath(a.groupId, a.artifactId, a.version);
     const dest = join(libDir, `${a.artifactId}-${a.version}.jar`);
     if (!existsSync(dest)) {
@@ -1800,14 +1813,12 @@ export function ensureModelJars(cacheRoot) {
       let lastErr = null;
       for (const base of MAVEN_CENTRAL_SOURCES) {
         try {
-          execFileSync('curl', [
-            '-fsSL', '--retry', '6', '--retry-delay', '10', '--retry-max-time', '300',
-            '--retry-all-errors', `${base}/${rel}`, '-o', part,
-          ], { stdio: 'inherit' });
+          download(`${base}/${rel}`, part);
           lastErr = null;
           break;
         } catch (e) {
           lastErr = e;
+          rmSync(part, { force: true });
         }
       }
       if (lastErr) throw lastErr;

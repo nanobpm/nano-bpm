@@ -11,9 +11,9 @@
     "test": "node --test scenarios.test.mjs"
   },
   "dependencies": {
-    "@nanobpm/bojtos-kit": "^0.15.4",
-    "@nanobpm/bojtos-react": "^0.15.4",
-    "@nanobpm/engine-wasm": "^0.19.0",
+    "@nanobpm/bojtos-kit": "^0.15.6",
+    "@nanobpm/bojtos-react": "^0.15.6",
+    "@nanobpm/engine-wasm": "^0.21.0",
     "bpmn-js": "^18.33.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

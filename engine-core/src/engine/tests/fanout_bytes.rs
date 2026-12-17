@@ -698,3 +698,203 @@ fn drain_opened_conditional_subscriptions_are_not_revisited() {
         "conditional candidate visits must be linear in recipients: {visits}"
     );
 }
+
+/// #3102: a small byte budget splits a broadcast into one command per
+/// recipient. The conditional index must not be rebuilt from every open
+/// subscription on each continuation, or N continuations over N waiting
+/// conditional subscriptions cost N^2 index-build visits.
+#[test]
+fn small_budget_continuations_do_not_rebuild_conditional_index() {
+    const N: usize = 300;
+    let mut engine = engine_with(&signal_and_waiting_conditional(), N, 1);
+    let payload: BTreeMap<String, Value> = [("ping".to_string(), Value::Int(1))].into();
+    crate::engine::resolve::reset_conditional_index_build_visits();
+    crate::engine::resolve::reset_conditional_candidate_visits();
+    let commands = drive(&mut engine, &payload);
+    let builds = crate::engine::resolve::conditional_index_build_visits();
+    let visits = crate::engine::resolve::conditional_candidate_visits();
+    assert_eq!(commands.len(), N, "one recipient per command");
+    let fired: usize = commands.iter().map(|c| correlated(c)).sum();
+    assert_eq!(fired, N, "every recipient is delivered");
+    assert!(
+        builds <= 4 * N as u64,
+        "conditional index build visits must be linear in recipients: {builds}"
+    );
+    assert!(
+        visits <= 4 * N as u64,
+        "conditional candidate visits must be linear in recipients: {visits}"
+    );
+}
+
+/// #3340 review r4955217494: the conditional index is retained across a
+/// broadcast's continuation chain, but a cold-spilled instance rehydrated
+/// mid-chain brings back conditional subscriptions with keys BELOW the
+/// index watermark. The retained index would never see them, so
+/// rehydration must drop it.
+#[test]
+fn rehydration_drops_the_retained_conditional_index() {
+    let mut engine = engine_with(&signal_and_waiting_conditional(), 2, 1);
+    let owner = engine
+        .state
+        .conditional_subscriptions
+        .values()
+        .next()
+        .map(|s| s.instance_key)
+        .unwrap();
+    let snapshot = engine.snapshot_instance(owner).unwrap();
+    engine.conditional_index = Some(Box::new(
+        crate::engine::timers_catch::ConditionalIndex::build(
+            &engine.state.conditional_subscriptions,
+        ),
+    ));
+    engine.rehydrate_instance(snapshot);
+    assert!(
+        engine.conditional_index.is_none(),
+        "rehydrated subscriptions sit below the watermark; the index must be rebuilt"
+    );
+}
+
+/// `N` signal subscribers in ONE instance: a parallel multi-instance
+/// sub-process whose children each wait on the signal.
+fn same_instance_subscribers() -> ProcessDefinition {
+    ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .sub_process("each", "s_start")
+        .start_event("s_start")
+        .signal_intermediate_catch_event("await", "all-clear")
+        .end_event("s_end")
+        .contained_in("s_start", "each")
+        .contained_in("await", "each")
+        .contained_in("s_end", "each")
+        .connect("s_start", "await")
+        .connect("await", "s_end")
+        .with_multi_instance(
+            "each",
+            crate::model::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: Some("item".to_string()),
+                output_collection: None,
+                output_element: None,
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        )
+        .end_event("end")
+        .connect("start", "each")
+        .connect("each", "end")
+        .build()
+        .unwrap()
+}
+
+/// #3075: a byte-bounded broadcast drains its recipients one at a time and
+/// sweeps for drained sub-processes after each. When every recipient lives
+/// in one instance, the sweep must visit what the recipient changed, never
+/// the instance's whole active map (and every scope per sub-process in it):
+/// that made one broadcast O(N^3) on the partition apply thread.
+/// Like [`same_instance_subscribers`], each child then starts a call
+/// activity whose child process waits on a user task: every recipient's
+/// sweep also visits a freshly created child instance.
+fn same_instance_subscribers_with_calls() -> ProcessDefinition {
+    ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .sub_process("each", "s_start")
+        .start_event("s_start")
+        .signal_intermediate_catch_event("await", "all-clear")
+        .call_activity("call", "child")
+        .end_event("s_end")
+        .contained_in("s_start", "each")
+        .contained_in("await", "each")
+        .contained_in("call", "each")
+        .contained_in("s_end", "each")
+        .connect("s_start", "await")
+        .connect("await", "call")
+        .connect("call", "s_end")
+        .with_multi_instance(
+            "each",
+            crate::model::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: Some("item".to_string()),
+                output_collection: None,
+                output_element: None,
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        )
+        .end_event("end")
+        .connect("start", "each")
+        .connect("each", "end")
+        .build()
+        .unwrap()
+}
+
+/// Drives one broadcast over `N` same-instance subscribers of `def` with
+/// `budget`; returns the drain-sweep visits and the commands' output.
+fn sweep_visits(def: &ProcessDefinition, n: usize, budget: u64) -> (u64, Vec<Vec<Event>>) {
+    let items = Value::List((0..n as i64).map(Value::Int).collect());
+    let mut engine = engine_with_vars(def, 1, budget, &[("items".to_string(), items)].into());
+    crate::engine::drain_watch::reset_drain_sweep_visits();
+    let commands = drive(&mut engine, &BTreeMap::new());
+    let visits = crate::engine::drain_watch::drain_sweep_visits();
+    let fired: usize = commands.iter().map(|c| correlated(c)).sum();
+    assert_eq!(fired, n, "every recipient is delivered");
+    (visits, commands)
+}
+
+/// #3075 review: a one-recipient byte budget makes every recipient its own
+/// `ContinueFanout` command; the sweep must not rebuild the instance's
+/// child counts (or scan its active map) once per command.
+#[test]
+fn one_recipient_continuations_drain_sweep_is_not_quadratic() {
+    const N: usize = 300;
+    let (visits, commands) = sweep_visits(&same_instance_subscribers(), N, 1);
+    assert!(
+        commands.len() > N / 2,
+        "the broadcast is split per recipient"
+    );
+    assert!(
+        visits <= 16 * N as u64,
+        "drain sweep visits must be linear in recipients: {visits}"
+    );
+}
+
+/// #3075 review: recipients that start a waiting child process make every
+/// sweep visit that child too; its counts must not evict the parent's.
+#[test]
+fn call_activity_recipients_drain_sweep_is_not_quadratic() {
+    const N: usize = 300;
+    for budget in [u64::MAX / 4, 1] {
+        let (visits, _) = sweep_visits(&same_instance_subscribers_with_calls(), N, budget);
+        assert!(
+            visits <= 32 * N as u64,
+            "drain sweep visits must be linear in recipients (budget {budget}): {visits}"
+        );
+    }
+}
+
+#[test]
+fn same_instance_broadcast_drain_sweep_is_not_quadratic() {
+    const N: usize = 300;
+    let items = Value::List((0..N as i64).map(Value::Int).collect());
+    let mut engine = engine_with_vars(
+        &same_instance_subscribers(),
+        1,
+        u64::MAX / 4,
+        &[("items".to_string(), items)].into(),
+    );
+    crate::engine::drain_watch::reset_drain_sweep_visits();
+    let commands = drive(&mut engine, &BTreeMap::new());
+    let visits = crate::engine::drain_watch::drain_sweep_visits();
+    let fired: usize = commands.iter().map(|c| correlated(c)).sum();
+    assert_eq!(fired, N, "every recipient is delivered");
+    let completed = commands
+        .iter()
+        .flatten()
+        .any(|e| matches!(e, Event::ProcessInstanceCompleted { .. }));
+    assert!(completed, "the instance completes once every child drained");
+    assert!(
+        visits <= 16 * N as u64,
+        "drain sweep visits must be linear in recipients: {visits}"
+    );
+}

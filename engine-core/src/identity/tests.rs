@@ -170,3 +170,21 @@ fn multi_tenancy_disabled_rejection_rule() {
     state.enforcement.multi_tenancy_checks_enabled = true;
     assert_eq!(r(&state, Some("acme"), "X"), None);
 }
+
+/// #3169: `project` folds a command's records into a copy without touching
+/// the original, and a rejected command projects nothing.
+#[test]
+fn project_previews_the_post_command_state_without_committing() {
+    let state = IdentityState::default();
+    let create = IdentityCommand::CreateGroup {
+        group_id: "g".into(),
+        name: "G".into(),
+        description: "d".repeat(100),
+    };
+    let projected = state.project(&create, false).expect("accepted");
+    assert!(state.groups.is_empty(), "the original is untouched");
+    assert_eq!(projected.groups.get("g").map(|g| g.key), Some(Key::MAX));
+    assert!(projected.approx_bytes() > state.approx_bytes());
+    // A duplicate is rejected exactly as `decide` would reject it.
+    assert!(projected.project(&create, false).is_err());
+}
