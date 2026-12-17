@@ -1005,3 +1005,73 @@ async fn session_and_logout_handlers_apply_isolation_provenance() {
         }
     }
 }
+
+fn hdrs(pairs: &[(&'static str, &str)]) -> HeaderMap {
+    let mut h = HeaderMap::new();
+    for (k, v) in pairs {
+        h.append(*k, HeaderValue::from_str(v).unwrap());
+    }
+    h
+}
+
+#[test]
+fn app_provenance_requires_full_app_origin_or_fetch_metadata_or_referer() {
+    let o = "https://apps.example.com";
+    // Origin: exact full origin only (a wrong scheme is another origin).
+    assert!(app_provenance(&hdrs(&[("origin", o)]), o));
+    assert!(!app_provenance(
+        &hdrs(&[("origin", "http://apps.example.com")]),
+        o
+    ));
+    assert!(!app_provenance(&hdrs(&[("origin", "null")]), o));
+    // Fetch Metadata.
+    assert!(app_provenance(
+        &hdrs(&[("sec-fetch-site", "same-origin")]),
+        o
+    ));
+    assert!(!app_provenance(
+        &hdrs(&[("sec-fetch-site", "same-site")]),
+        o
+    ));
+    // Neither: a Referer from the app origin is required.
+    assert!(!app_provenance(&hdrs(&[]), o));
+    assert!(app_provenance(
+        &hdrs(&[("referer", "https://apps.example.com/")]),
+        o
+    ));
+    assert!(app_provenance(
+        &hdrs(&[("referer", "https://apps.example.com")]),
+        o
+    ));
+    assert!(!app_provenance(
+        &hdrs(&[("referer", "http://apps.example.com/")]),
+        o
+    ));
+    assert!(!app_provenance(
+        &hdrs(&[("referer", "https://apps.example.com.evil.test/")]),
+        o
+    ));
+    assert!(!app_provenance(
+        &hdrs(&[("referer", "https://apps.example.com:8443/")]),
+        o
+    ));
+}
+
+#[test]
+fn app_cache_control_is_gateway_owned() {
+    let cc = |v: &[&str]| {
+        let mut h = HeaderMap::new();
+        for x in v {
+            h.append(header::CACHE_CONTROL, HeaderValue::from_str(x).unwrap());
+        }
+        app_cache_control(&h)
+    };
+    assert_eq!(cc(&[]), "private, no-cache");
+    assert_eq!(cc(&["public, max-age=600"]), "private, no-cache");
+    // An extension or quoted value mentioning no-store cannot keep `public`.
+    assert_eq!(cc(&["public, x-no-store-hint"]), "private, no-cache");
+    assert_eq!(cc(&["public, ext=\"no-store\""]), "private, no-cache");
+    // A real no-store directive in any field wins.
+    assert_eq!(cc(&["public", "No-Store"]), "no-store");
+    assert_eq!(cc(&["max-age=0, no-store"]), "no-store");
+}

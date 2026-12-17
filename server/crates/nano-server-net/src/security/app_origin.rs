@@ -488,10 +488,7 @@ impl AuthProvider for AppSessionProvider {
         // The same canonical origin routing matched: `Origin` must be the
         // configured app origin exactly (a `Host` spelled `:443` by a proxy
         // still matches), else the usual same-origin provenance rules apply.
-        if !super::basic::browser_origin_permitted(
-            req,
-            std::slice::from_ref(&self.sessions.origin.origin),
-        ) {
+        if !app_provenance(req.headers, &self.sessions.origin.origin) {
             return Some(Err(AuthError::new(
                 NAME,
                 AuthFailureReason::InvalidCredential,
@@ -651,6 +648,58 @@ async fn handoff_redeem(
     resp
 }
 
+/// Whether an app-session request comes from the app origin itself. An
+/// `Origin` must be the configured app origin exactly (scheme included);
+/// `Sec-Fetch-Site` must be `same-origin` or `none`. With neither (a browser
+/// without Fetch Metadata), a `Referer` whose origin is the app origin is
+/// required: the cookie alone is no provenance. Fails closed on any
+/// unreadable header.
+fn app_provenance(headers: &HeaderMap, app_origin: &str) -> bool {
+    if let Some(o) = headers.get(header::ORIGIN) {
+        return o.to_str().is_ok_and(|o| {
+            o.trim()
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(app_origin)
+        });
+    }
+    if let Some(site) = headers.get("sec-fetch-site") {
+        return matches!(site.to_str().map(str::trim), Ok("same-origin" | "none"));
+    }
+    let Some(referer) = headers.get(header::REFERER).and_then(|r| r.to_str().ok()) else {
+        return false;
+    };
+    let Some(prefix) = referer.get(..app_origin.len()) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case(app_origin)
+        && matches!(
+            referer.as_bytes().get(app_origin.len()),
+            None | Some(b'/' | b'?' | b'#')
+        )
+}
+
+/// The response's `Cache-Control` replaced by the gateway's own policy for
+/// session-gated app responses: `no-store` when any upstream field carries a
+/// `no-store` directive, else `private, no-cache`. Directives are parsed by
+/// name, so an extension or quoted value that merely mentions `no-store`
+/// cannot keep an upstream `public` policy.
+fn app_cache_control(headers: &HeaderMap) -> HeaderValue {
+    let no_store = headers.get_all(header::CACHE_CONTROL).iter().any(|v| {
+        v.to_str().is_ok_and(|v| {
+            v.split(',').any(|d| {
+                d.split('=')
+                    .next()
+                    .is_some_and(|n| n.trim().eq_ignore_ascii_case("no-store"))
+            })
+        })
+    });
+    HeaderValue::from_static(if no_store {
+        "no-store"
+    } else {
+        "private, no-cache"
+    })
+}
+
 /// Whether a handoff request was started by the console origin itself or by
 /// the user (typed URL, bookmark). Fails closed: any other `Sec-Fetch-Site`
 /// value (`same-site`, `cross-site`, unknown) is refused. A request without
@@ -710,7 +759,12 @@ fn landing_page(to: &str) -> Response {
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static("default-src 'none'; base-uri 'none'; form-action 'none'"),
     );
-    no_store(resp)
+    // Send only the app origin onward (never the token URL), so the first
+    // same-origin navigation has a `Referer` provenance signal.
+    let mut resp = no_store(resp);
+    resp.headers_mut()
+        .insert(header::REFERRER_POLICY, HeaderValue::from_static("origin"));
+    resp
 }
 
 fn html_escape(s: &str) -> String {
@@ -820,18 +874,8 @@ pub async fn origin_guard(
         // `private` keeps the browser's own cache for the app's assets.
         // A stricter `no-store` (the handoff pages) is kept.
         let mut resp = next.run(req).await;
-        let strict = resp
-            .headers()
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.to_ascii_lowercase().contains("no-store"));
-        if strict {
-            return resp;
-        }
-        resp.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("private, no-cache"),
-        );
+        let cc = app_cache_control(resp.headers());
+        resp.headers_mut().insert(header::CACHE_CONTROL, cc);
         return resp;
     }
     // Only browsers are moved: app JavaScript runs in a browser, and only a
