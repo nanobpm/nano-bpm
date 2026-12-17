@@ -108,6 +108,14 @@ Do not count the work as done if a proof needs the whole engine, or needs an
 unwind bound sized to the full command path. Factor the code until the proof is
 small.
 
+## No Internal Infrastructure in Public Artefacts
+
+Never put internal infrastructure details in issues, PRs, comments, commit
+messages, code, tests or docs: host or machine names, network or VPN names and
+providers, IP addresses, ports, tunnels, URLs of private instances, or account
+names. Describe them by role ("the engine host", "a worker host", "a reverse
+proxy in front of the engine"). Use `example.com` / `localhost` in samples.
+
 ## Formatting: pinned nightly rustfmt (never bare `cargo fmt`)
 
 The canonical Rust style relies on **unstable** rustfmt options — `rustfmt.toml`
@@ -650,7 +658,7 @@ This repository does **not** auto-merge pull requests. Opening a PR is *not* the
 same as committing to `main` — a PR sits open until a human or agent deliberately
 merges it:
 
-<!-- Machine-readable merge protocol (consumed by Merlin / any merge-driving agent —
+<!-- Machine-readable merge protocol (consumed by any merge-driving agent —
      jwulf/urban-pr-review#43). This block is the single, AUTHORITATIVE source of truth
      automation reads to land a PR here; the prose below is a human-readable gloss that
      may lag and never overrides this block. Update this block first, then the prose. -->

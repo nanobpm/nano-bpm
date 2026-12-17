@@ -5342,7 +5342,7 @@ impl ReadStore {
     /// Copies every terminal instance currently in the read model into the
     /// durable archive **once** (issue #831), gated by a `meta` flag so it runs a
     /// single time per (re)built read model. This captures history that completed
-    /// *before* the archive existed — the exact merlin.local data that was
+    /// *before* the archive existed — the exact production data that was
     /// unrecoverable — so it becomes durable on the first boot of a binary carrying
     /// this fix, not only for instances that complete afterwards. Best-effort: a
     /// failure is logged and swallowed so it never blocks startup.
@@ -17732,7 +17732,7 @@ mod definition_xml_tests {
 
     #[test]
     fn preexisting_terminal_history_is_backfilled_into_the_archive() {
-        // History that completed BEFORE the archive existed (the merlin.local data)
+        // History that completed BEFORE the archive existed (the production data)
         // is captured once on the first boot carrying this fix, so it too survives a
         // later reprojection — not only instances that complete afterwards.
         let n = std::time::SystemTime::now()
@@ -17804,7 +17804,7 @@ mod definition_xml_tests {
         // durable terminal-audit archive as it completes, so that after a below-floor
         // snapshot reprojection wipes the read model (which the engine snapshot can
         // only refill with *live* instances), the completed history is restored from
-        // the archive. Reproduces the merlin.local loss and asserts it no longer
+        // the archive. Reproduces the production loss and asserts it no longer
         // occurs.
         let n = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -29069,7 +29069,7 @@ mod variable_pushdown_tests {
         let store = fixture();
         assert!(plan(&store, &VariablePushdown::default()).contains("SCAN variables"));
         for p in [
-            // processInstanceKey + name: the merlin query shape from #1886.
+            // processInstanceKey + name: the production query shape from #1886.
             VariablePushdown {
                 instance_keys: Some(vec![1_234]),
                 names: Some(vec!["v3".to_string()]),
@@ -29098,7 +29098,7 @@ mod variable_pushdown_tests {
                 "{p:?} must not full-scan variables; plan: {plan}"
             );
         }
-        // And the selective merlin shape returns exactly its one row.
+        // And the selective production shape returns exactly its one row.
         let rows = store.variables_matching(&VariablePushdown {
             instance_keys: Some(vec![1_234]),
             names: Some(vec!["v3".to_string()]),
