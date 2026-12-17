@@ -1472,6 +1472,46 @@ const LEASE_RETRY_STEP_MS: u64 = 10;
 /// on the same node after a short delay. 0.9 admitted these writes, so the
 /// batcher retries them (bounded) instead of surfacing a spurious
 /// "leader unavailable" to the client (#3399).
+/// How long a membership change waits for a fresh leader to commit its own
+/// blank log before giving up (see [`retry_while_leader_log_uncommitted`]).
+const LEADER_LOG_COMMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `true` when `e` is openraft 0.10's `UncommittedLeaderLog`: the leader has
+/// not yet committed the blank log of its own term, so it refuses any
+/// membership change. This is transient right after an election, not a fault.
+fn is_uncommitted_leader_log(e: &RaftError<RaftConfig, ClientWriteError<RaftConfig>>) -> bool {
+    matches!(
+        e,
+        RaftError::APIError(ClientWriteError::ChangeMembershipError(
+            openraft::error::ChangeMembershipError::UncommittedLeaderLog(_)
+        ))
+    )
+}
+
+/// Runs a membership change, retrying while the leader has not yet committed
+/// its own blank log (openraft 0.10 rejects membership changes until then;
+/// 0.9 queued them). Every membership change in this crate goes through here,
+/// so callers that change membership right after an election do not each have
+/// to know about the window. Bounded by [`LEADER_LOG_COMMIT_WAIT`]; after that
+/// the last error is returned.
+async fn retry_while_leader_log_uncommitted<T, F, Fut>(
+    mut op: F,
+) -> Result<T, RaftError<RaftConfig, ClientWriteError<RaftConfig>>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, RaftError<RaftConfig, ClientWriteError<RaftConfig>>>>,
+{
+    let deadline = tokio::time::Instant::now() + LEADER_LOG_COMMIT_WAIT;
+    loop {
+        match op().await {
+            Err(e) if is_uncommitted_leader_log(&e) && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
 fn is_lease_expired(e: &RaftError<RaftConfig, ClientWriteError<RaftConfig>>) -> bool {
     e.forward_to_leader()
         .is_some_and(|f| f.reason == openraft::errors::ForwardReason::LeaseExpired)
@@ -5842,8 +5882,7 @@ impl Batcher {
                     && written.as_ref().is_err_and(is_lease_expired)
                 {
                     lease_retries += 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(LEASE_RETRY_STEP_MS))
-                        .await;
+                    tokio::time::sleep(std::time::Duration::from_millis(LEASE_RETRY_STEP_MS)).await;
                     written = raft.client_write(batch.clone()).await;
                 }
                 cutover_done = next_cutover_latch(
@@ -7049,7 +7088,11 @@ impl RaftPartition {
     /// call returns immediately rather than waiting for the learner to catch up —
     /// catch-up proceeds asynchronously, which is the whole point of the tier.
     pub async fn add_learner(&self, node_id: NodeId, node: BasicNode) -> anyhow::Result<()> {
-        match self.raft.add_learner(node_id, node, false).await {
+        let r = retry_while_leader_log_uncommitted(|| {
+            self.raft.add_learner(node_id, node.clone(), false)
+        })
+        .await;
+        match r {
             Ok(_) => Ok(()),
             // Already a member (learner or voter): nothing to do.
             Err(e) if e.to_string().contains("already") => Ok(()),
@@ -7074,7 +7117,11 @@ impl RaftPartition {
         node_id: NodeId,
         node: BasicNode,
     ) -> anyhow::Result<()> {
-        match self.raft.add_learner(node_id, node, true).await {
+        let r = retry_while_leader_log_uncommitted(|| {
+            self.raft.add_learner(node_id, node.clone(), true)
+        })
+        .await;
+        match r {
             Ok(_) => Ok(()),
             Err(e) if e.to_string().contains("already") => Ok(()),
             Err(e) => Err(anyhow::anyhow!("add_learner_blocking({node_id}): {e}")),
@@ -7096,8 +7143,7 @@ impl RaftPartition {
     /// new voter sets). Callers must treat a mid-flight failure as "joint
     /// suspected" and NOT fall back to forming a fresh competing group (Phase D).
     pub async fn change_voters_to(&self, voters: Vec<NodeId>) -> anyhow::Result<()> {
-        self.raft
-            .change_membership(voters, true)
+        retry_while_leader_log_uncommitted(|| self.raft.change_membership(voters.clone(), true))
             .await
             .map(|_| ())
             .map_err(|e| anyhow::anyhow!("change_voters_to: {e}"))
@@ -7643,6 +7689,64 @@ pub fn spawn_compaction_governor(registry: Arc<RaftRegistry>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod leader_log_retry_tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    use openraft::LogId;
+    use openraft::error::{ChangeMembershipError, ClientWriteError, ForwardToLeader, RaftError};
+    use openraft::errors::UncommittedLeaderLog;
+
+    use super::*;
+
+    fn uncommitted() -> RaftError<RaftConfig, ClientWriteError<RaftConfig>> {
+        RaftError::APIError(ClientWriteError::ChangeMembershipError(
+            ChangeMembershipError::UncommittedLeaderLog(UncommittedLeaderLog {
+                committed: None,
+                leader_log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
+            }),
+        ))
+    }
+
+    #[test]
+    fn classifies_only_uncommitted_leader_log() {
+        assert!(is_uncommitted_leader_log(&uncommitted()));
+        let fwd = RaftError::APIError(ClientWriteError::ForwardToLeader(ForwardToLeader::empty()));
+        assert!(!is_uncommitted_leader_log(&fwd));
+    }
+
+    /// A membership change proposed before a new leader commits its blank log
+    /// (openraft 0.10 rejects it) succeeds once the log commits, instead of
+    /// failing the caller.
+    #[tokio::test]
+    async fn retries_until_the_leader_log_commits() {
+        let calls = AtomicU32::new(0);
+        let r = retry_while_leader_log_uncommitted(|| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            async move { if n < 3 { Err(uncommitted()) } else { Ok(n) } }
+        })
+        .await;
+        assert_eq!(r.ok(), Some(3));
+    }
+
+    /// Any other error is returned at once, not retried.
+    #[tokio::test]
+    async fn does_not_retry_other_errors() {
+        let calls = AtomicU32::new(0);
+        let r: Result<(), _> = retry_while_leader_log_uncommitted(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                Err(RaftError::APIError(ClientWriteError::ForwardToLeader(
+                    ForwardToLeader::empty(),
+                )))
+            }
+        })
+        .await;
+        assert!(r.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[cfg(test)]
@@ -9555,11 +9659,10 @@ mod tests {
     #[test]
     fn only_a_lease_expired_forward_is_retried_on_the_same_node() {
         use openraft::errors::{ForwardReason, ForwardToLeader};
-        let lease: RaftError<RaftConfig, ClientWriteError<RaftConfig>> = RaftError::APIError(
-            ClientWriteError::ForwardToLeader(
+        let lease: RaftError<RaftConfig, ClientWriteError<RaftConfig>> =
+            RaftError::APIError(ClientWriteError::ForwardToLeader(
                 ForwardToLeader::empty().with_reason(ForwardReason::LeaseExpired),
-            ),
-        );
+            ));
         assert!(is_lease_expired(&lease));
         let redirect: RaftError<RaftConfig, ClientWriteError<RaftConfig>> =
             RaftError::APIError(ClientWriteError::ForwardToLeader(ForwardToLeader::empty()));
