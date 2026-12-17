@@ -359,3 +359,31 @@ fn literal_job_type_with_leading_whitespace_before_eq_is_quoted() {
     let l = global("g", "plain", &[G::Creating], 0, false);
     assert_eq!(l.to_task_listener(T::Creating).job_type, "plain");
 }
+
+/// #3277 review: an eventless distributed delete copy (record already gone)
+/// restates the original fan-out delete, so its ack must wait on the writer
+/// durability barrier. The authoritative (non-distributed) delete never
+/// succeeds eventlessly and so is not classified.
+#[test]
+fn distributed_delete_copies_restate_the_earlier_write() {
+    assert!(Command::DeleteGlobalTaskListener {
+        id: "l".into(),
+        distributed: true,
+    }
+    .eventless_success_restates_earlier_write());
+    assert!(!Command::DeleteGlobalTaskListener {
+        id: "l".into(),
+        distributed: false,
+    }
+    .eventless_success_restates_earlier_write());
+}
+
+#[test]
+fn distributed_cluster_variable_delete_copy_restates_the_earlier_write() {
+    assert!(Command::DeleteClusterVariable {
+        tenant_id: None,
+        name: "v".into(),
+        distributed: true,
+    }
+    .eventless_success_restates_earlier_write());
+}

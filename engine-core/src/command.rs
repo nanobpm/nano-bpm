@@ -1816,6 +1816,17 @@ impl Command {
                 | Command::AckResourceDeletionRelease { .. }
                 | Command::FinalizeResourceDeletion { .. }
                 | Command::CompleteDeferredHistoryCleanup { .. }
+                // #3277: a distributed delete copy that finds its record
+                // already gone applies eventlessly; it restates the original
+                // fan-out delete, which may still be awaiting fsync.
+                | Command::DeleteGlobalTaskListener {
+                    distributed: true,
+                    ..
+                }
+                | Command::DeleteClusterVariable {
+                    distributed: true,
+                    ..
+                }
         ) || self.routed_delivery_key().is_some()
     }
 
