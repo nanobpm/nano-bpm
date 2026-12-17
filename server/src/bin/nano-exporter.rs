@@ -693,6 +693,35 @@ impl ArchiveDir {
         Arc::clone(writers.entry(partition).or_default())
     }
 
+    /// Persists the node-time watermark after a content write; `Some(at)`
+    /// when it advanced. The watermark only ever names a time whose content
+    /// was made durable here (a deduplicated retry wrote nothing at `at`).
+    fn persist_watermark(
+        &self,
+        partition: u64,
+        at: u64,
+        archived_at: Option<u64>,
+        wrote: bool,
+        newest: Option<u64>,
+    ) -> Result<Option<u64>, AppendError> {
+        #[cfg(test)]
+        if self
+            .crash_before_watermark
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(AppendError::Io(std::io::Error::other(
+                "injected crash before the watermark write",
+            )));
+        }
+        if wrote && archived_at.is_some() && newest.is_none_or(|seen| at > seen) {
+            // Fail closed: if the watermark cannot be made durable the batch
+            // is not acknowledged (the node retries; `at == seen` is allowed).
+            persist_newest(&self.dir, partition, at)?;
+            return Ok(Some(at));
+        }
+        Ok(None)
+    }
+
     /// Appends one batch to `partition`'s archive, stamped with the node's
     /// archive time `archived_at` (this host's clock only for an older node
     /// that sends none); `Ok` once it is `fsync`ed, and only then.
@@ -744,23 +773,17 @@ impl ArchiveDir {
         let wrote = dedupe_append(&mut slot.recent, lines, archived_at.is_some(), |l| {
             writer.append(l, at)
         })?;
-        #[cfg(test)]
-        if self
-            .crash_before_watermark
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(AppendError::Io(std::io::Error::other(
-                "injected crash before the watermark write",
-            )));
-        }
-        // The watermark only ever names a time whose content was made durable
-        // here (a deduplicated retry wrote nothing at `at`), so it never
-        // points past durable content.
-        if wrote && archived_at.is_some() && slot.newest.is_none_or(|seen| at > seen) {
-            // Fail closed: if the watermark cannot be made durable the batch
-            // is not acknowledged (the node retries; `at == seen` is allowed).
-            persist_newest(&self.dir, partition, at)?;
-            slot.newest = Some(at);
+        // Any failure after the content write must drop the cached digests:
+        // otherwise the node's retry dedupes against this batch, skips the
+        // watermark write and is acknowledged with the old watermark in force.
+        let persisted = self.persist_watermark(partition, at, archived_at, wrote, slot.newest);
+        match persisted {
+            Ok(Some(new)) => slot.newest = Some(new),
+            Ok(None) => {}
+            Err(e) => {
+                slot.recent.clear();
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -2031,6 +2054,30 @@ mod tests {
             assert!(hit.is_some(), "acknowledged record {key} lost");
         }
         assert_eq!(durable_newest(dir.path(), 3).unwrap(), Some(NODE_MS + 10));
+    }
+
+    /// #2678 durability: a failed watermark write after the content write
+    /// succeeded must not leave the batch cached, or the retry (same process,
+    /// no restart) dedupes, skips the watermark and is acknowledged with the
+    /// old watermark still in force, letting a delayed older snapshot in.
+    #[test]
+    fn a_failed_watermark_write_forces_the_retry_to_persist_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let a = vec![serde_json::json!({"instanceKey": 1, "v": "a"}).to_string()];
+        let b = vec![serde_json::json!({"instanceKey": 1, "v": "b"}).to_string()];
+        ad.append(3, &a, Some(NODE_MS)).unwrap();
+        ad.crash_before_watermark
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(ad.append(3, &b, Some(NODE_MS + 10)).is_err(), "not acked");
+        ad.crash_before_watermark
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        ad.append(3, &b, Some(NODE_MS + 10)).unwrap(); // the node's retry
+        assert_eq!(durable_newest(dir.path(), 3).unwrap(), Some(NODE_MS + 10));
+        assert!(matches!(
+            ad.append(3, &a, Some(NODE_MS + 5)),
+            Err(AppendError::Superseded { .. })
+        ));
     }
 
     /// #2678 durability: a watermark that points past durable content (its
