@@ -12,6 +12,13 @@
 //! new endpoint would forget it), this layer secures the whole class: a
 //! `500` whose problem body is the engine's `FORBIDDEN` problem is answered
 //! with the status the body states, `403`.
+//!
+//! The layer lifts **any** error status (not only `500`) whose body is the
+//! `FORBIDDEN` problem, so an adapter answering a typed `400` / `503` variant
+//! is covered too. The adapters therefore only have to keep the body: every
+//! catch-all that re-derives a status from an engine error or a `(status,
+//! detail)` outcome goes through [`or_forbidden`] / [`engine_status`] (#3440),
+//! the one place that carries the engine's `403` and problem kind through.
 
 use axum::body::Body;
 use axum::extract::Request;
@@ -19,7 +26,7 @@ use axum::http::StatusCode;
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use axum::middleware::Next;
 use axum::response::Response;
-use nanobpmn_engine_core::ProblemKind;
+use nanobpmn_engine_core::{EngineError, ProblemKind};
 
 use crate::error_parity::Prefix;
 
@@ -54,24 +61,58 @@ pub(crate) fn is_forbidden_problem(body: &[u8]) -> bool {
         && v.get("title").and_then(serde_json::Value::as_str) == Some(forbidden.title())
 }
 
+/// Whether `status` is the engine's authorization-rejection status (`403`).
+pub(crate) fn is_forbidden_status(status: u16) -> bool {
+    status == ProblemKind::Forbidden.status()
+}
+
+/// The status an adapter must keep for an engine error: `Some(403)` for an
+/// authorization rejection, `None` otherwise (the adapter's own mapping
+/// applies). Derived from the shared engine problem kind, never re-matched
+/// per variant.
+pub(crate) fn engine_status(e: &EngineError) -> Option<u16> {
+    let kind = e.problem_kind();
+    (kind == ProblemKind::Forbidden).then(|| kind.status())
+}
+
+/// The problem body for an adapter's catch-all: the engine's `FORBIDDEN`
+/// problem when `status` is `403`, else `fallback(detail)`. Whatever variant
+/// the adapter wraps it in, [`guard`] answers a `FORBIDDEN` body with `403`.
+pub(crate) fn or_forbidden(
+    status: u16,
+    detail: String,
+    fallback: impl FnOnce(String) -> crate::models::ProblemDetail,
+) -> crate::models::ProblemDetail {
+    if is_forbidden_status(status) {
+        crate::rejection(ProblemKind::Forbidden, detail)
+    } else {
+        fallback(detail)
+    }
+}
+
 /// The status a typed adapter must answer for a problem it received under
-/// `variant_status`: a `500` carrying the engine's `FORBIDDEN` problem is
-/// `403` (the same rule as [`guard`], for transports that bypass the HTTP
-/// layer, e.g. Falcon's REST-backed create path). Anything else keeps
-/// `variant_status`.
+/// `variant_status`: an error variant carrying the engine's `FORBIDDEN`
+/// problem is `403` (the same rule as [`guard`], for transports that bypass
+/// the HTTP layer, e.g. Falcon's REST-backed create path). Anything else
+/// keeps `variant_status`.
 pub(crate) fn problem_status(variant_status: u16, problem_status: u16, title: &str) -> u16 {
     let forbidden = ProblemKind::Forbidden;
-    if variant_status == 500 && problem_status == forbidden.status() && title == forbidden.title() {
+    if variant_status >= 400 && problem_status == forbidden.status() && title == forbidden.title() {
         forbidden.status()
     } else {
         variant_status
     }
 }
 
-/// Axum middleware answering the engine's `FORBIDDEN` problem with `403`.
+/// Axum middleware answering the engine's `FORBIDDEN` problem with `403`,
+/// whatever error status the adapter's typed variant carried.
 pub(crate) async fn guard(req: Request, next: Next) -> Response {
     let res = next.run(req).await;
-    if res.status() != StatusCode::INTERNAL_SERVER_ERROR || !is_problem_json(&res) {
+    let status = res.status();
+    if !(status.is_client_error() || status.is_server_error())
+        || status == StatusCode::FORBIDDEN
+        || !is_problem_json(&res)
+    {
         return res;
     }
     let (mut parts, body) = res.into_parts();
@@ -100,7 +141,6 @@ mod tests {
     use axum::http::Request;
     use axum::response::IntoResponse;
     use axum::routing::get;
-    use nanobpmn_engine_core::EngineError;
     use nanobpmn_engine_core::identity::authz::AuthorizationRejectionType;
     use tower::ServiceExt;
 
@@ -194,7 +234,8 @@ mod tests {
         assert_eq!(problem_status(500, 403, "FORBIDDEN"), 403);
         assert_eq!(problem_status(500, 500, "INTERNAL"), 500);
         assert_eq!(problem_status(500, 403, "OTHER"), 500);
-        assert_eq!(problem_status(400, 403, "FORBIDDEN"), 400);
+        assert_eq!(problem_status(400, 403, "FORBIDDEN"), 403);
+        assert_eq!(problem_status(200, 403, "FORBIDDEN"), 200);
     }
 
     /// The layer recognises exactly the body the shared engine mapping

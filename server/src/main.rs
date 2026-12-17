@@ -1107,12 +1107,17 @@ fn cluster_variable_kind(v: &StoredClusterVariable) -> models::ClusterVariableKi
 /// reason other than its documented 404 / 409 (e.g. a peer that cannot yet take
 /// the replicated commands during a rolling upgrade, or a quorum loss). The
 /// underlying status is kept in the detail.
+///
+/// An authorization denial (`403`) keeps the engine's `FORBIDDEN` problem
+/// instead, which `engine_forbidden::layer` answers with `403` (#3440).
 fn cluster_variable_internal((status, detail): (u16, String)) -> models::ProblemDetail {
-    problem(
-        "Cluster variable write failed",
-        500,
-        format!("({status}) {detail}"),
-    )
+    engine_forbidden::or_forbidden(status, detail, |detail| {
+        problem(
+            "Cluster variable write failed",
+            500,
+            format!("({status}) {detail}"),
+        )
+    })
 }
 
 /// Validates a create/update metadata bag against the serialized-size cap
@@ -6457,6 +6462,18 @@ async fn settle_job_proposal(
 #[cfg(test)]
 mod await_job_command_durable_tests;
 
+/// The catch-all problem for an engine error an adapter has no dedicated
+/// variant for: the engine's own `FORBIDDEN` problem for an authorization
+/// rejection (lifted to `403` by `engine_forbidden::layer`, #3440), else a
+/// `500` titled `title`.
+fn engine_problem(e: &EngineError, title: &str) -> models::ProblemDetail {
+    engine_forbidden::or_forbidden(
+        engine_forbidden::engine_status(e).unwrap_or(500),
+        e.to_string(),
+        |d| problem(title, 500, d),
+    )
+}
+
 fn rejection(kind: ProblemKind, detail: String) -> models::ProblemDetail {
     problem(kind.title(), kind.status(), detail)
 }
@@ -6505,6 +6522,10 @@ const DEPLOYMENTS_ENDPOINT_PATH: &str = "/v2/deployments";
 const DEPLOY_OWNERS_SATURATED: &str = "Deployment owners saturated";
 /// Title of a deployment the engine rejected (400).
 const DEPLOY_INVALID: &str = "Invalid deployment";
+/// Title of a deployment the engine refused as unauthorized (403, #3440):
+/// the engine's own `FORBIDDEN` problem title, so the status is derived from
+/// the shared problem kind rather than collapsed into [`DEPLOY_INVALID`].
+const DEPLOY_FORBIDDEN: &str = "FORBIDDEN";
 /// Title of a deployment the gateway refused as too large to replicate
 /// (400): refused before any engine saw it, so it is audited by the gateway
 /// (#2815).
@@ -6526,7 +6547,9 @@ const DEFAULT_DEPLOY_OWNER_CAP: usize = 64;
 /// HTTP status for a local deploy error title: owner saturation is a
 /// retryable 503, every other local deploy failure is a client 400.
 fn deploy_error_status(title: &str) -> u16 {
-    if title == DEPLOY_OWNERS_SATURATED
+    if title == DEPLOY_FORBIDDEN {
+        ProblemKind::Forbidden.status()
+    } else if title == DEPLOY_OWNERS_SATURATED
         || title == DEPLOY_PARTITION_UNAVAILABLE
         || title == DEPLOY_RECEIVE_TASK_UNAVAILABLE
         || title == DEPLOY_MODEL_CAPABILITY_UNAVAILABLE
@@ -6541,7 +6564,9 @@ fn deploy_error_status(title: &str) -> u16 {
 /// reach partition 0's Raft leader (or failed to replicate) is retryable (503,
 /// #2224).
 fn deploy_error_title(status: u16) -> &'static str {
-    if status >= 500 {
+    if engine_forbidden::is_forbidden_status(status) {
+        DEPLOY_FORBIDDEN
+    } else if status >= 500 {
         DEPLOY_PARTITION_UNAVAILABLE
     } else {
         DEPLOY_INVALID
@@ -6582,6 +6607,12 @@ fn forward_deploy_response(
         Ok(result) => Resp::Status200_TheResourcesAreDeployed(result),
         Err((400, detail)) => {
             Resp::Status400_TheProvidedDataIsNotValid(deploy_problem(400, detail))
+        }
+        // An authorization denial keeps the engine's `FORBIDDEN` problem; the
+        // endpoint declares no 403, so `engine_forbidden::layer` answers it
+        // with 403 (#3440).
+        Err((status, detail)) if engine_forbidden::is_forbidden_status(status) => {
+            Resp::Status400_TheProvidedDataIsNotValid(rejection(ProblemKind::Forbidden, detail))
         }
         Err((_, detail)) => {
             Resp::Status503_TheServiceIsCurrentlyUnavailable(deploy_problem(503, detail))
@@ -10297,12 +10328,12 @@ impl ServerImpl {
                     Err((503, detail)) => Resp::Status503_TheServiceIsCurrentlyUnavailable(
                         rejection(ProblemKind::Unavailable, detail),
                     ),
-                    Err((_, detail)) => {
-                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                            "Job completion failed",
-                            500,
-                            detail,
-                        ))
+                    Err((status, detail)) => {
+                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                            engine_forbidden::or_forbidden(status, detail, |d| {
+                                problem("Job completion failed", 500, d)
+                            }),
+                        )
                     }
                 },
             );
@@ -10429,21 +10460,19 @@ impl ServerImpl {
                     ),
                 )))
             }
-            Err(e) => {
-                Ok(match business_id_rejection_status(&e) {
-                    Some(400) => Resp::Status400_TheProvidedDataIsNotValid(problem(
-                        "Invalid business id",
-                        400,
-                        e.to_string(),
-                    )),
-                    Some(_) => Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(
-                        rejection(ProblemKind::InvalidState, e.to_string()),
-                    ),
-                    None => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        problem("Internal error", 500, e.to_string()),
-                    ),
-                })
-            }
+            Err(e) => Ok(match business_id_rejection_status(&e) {
+                Some(400) => Resp::Status400_TheProvidedDataIsNotValid(problem(
+                    "Invalid business id",
+                    400,
+                    e.to_string(),
+                )),
+                Some(_) => Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(
+                    rejection(ProblemKind::InvalidState, e.to_string()),
+                ),
+                None => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_problem(&e, "Internal error"),
+                ),
+            }),
         }
     }
 
@@ -10586,12 +10615,12 @@ impl ServerImpl {
                     Err((503, detail)) => Resp::Status503_TheServiceIsCurrentlyUnavailable(
                         rejection(ProblemKind::Unavailable, detail),
                     ),
-                    Err((_, detail)) => {
-                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                            "Job failure failed",
-                            500,
-                            detail,
-                        ))
+                    Err((status, detail)) => {
+                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                            engine_forbidden::or_forbidden(status, detail, |d| {
+                                problem("Job failure failed", 500, d)
+                            }),
+                        )
                     }
                 },
             );
@@ -10695,10 +10724,9 @@ impl ServerImpl {
                 ),
             )),
             Err(e) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(engine_problem(
+                    &e,
                     "Internal error",
-                    500,
-                    e.to_string(),
                 )),
             ),
         }
@@ -10823,12 +10851,12 @@ impl ServerImpl {
                     Err((503, detail)) => Resp::Status503_TheServiceIsCurrentlyUnavailable(
                         rejection(ProblemKind::Unavailable, detail),
                     ),
-                    Err((_, detail)) => {
-                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                            "Job error failed",
-                            500,
-                            detail,
-                        ))
+                    Err((status, detail)) => {
+                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                            engine_forbidden::or_forbidden(status, detail, |d| {
+                                problem("Job error failed", 500, d)
+                            }),
+                        )
                     }
                 },
             );
@@ -10928,10 +10956,9 @@ impl ServerImpl {
                 )),
             ),
             Err(e) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(engine_problem(
+                    &e,
                     "Internal error",
-                    500,
-                    e.to_string(),
                 )),
             ),
         }
@@ -11490,11 +11517,11 @@ impl ServerImpl {
             // variant — but we preserve the real upstream status in the
             // ProblemDetail body for troubleshooting, mirroring the other
             // forwarders in this file (see `forward_resolve_incident`).
-            other => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                "Upstream error",
-                other,
-                detail,
-            )),
+            other => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                engine_forbidden::or_forbidden(other, detail, |d| {
+                    problem("Upstream error", other, d)
+                }),
+            ),
         };
 
         if let Err((status, detail)) = self
@@ -15977,15 +16004,17 @@ impl ServerImpl {
                     ProblemKind::Unavailable,
                     detail,
                 )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Peer error",
-                    500,
-                    if detail.is_empty() {
-                        format!("peer node {node} returned status {s}")
-                    } else {
-                        detail
-                    },
-                )),
+                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::or_forbidden(
+                        s,
+                        if detail.is_empty() {
+                            format!("peer node {node} returned status {s}")
+                        } else {
+                            detail
+                        },
+                        |d| problem("Peer error", 500, d),
+                    ),
+                ),
             });
         }
 
@@ -16004,12 +16033,12 @@ impl ServerImpl {
                 ProblemKind::Unavailable,
                 detail,
             ))),
-            Err((_, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Internal error",
-                    500,
-                    detail,
-                )),
+            Err((status, detail)) => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::or_forbidden(status, detail, |d| {
+                        problem("Internal error", 500, d)
+                    }),
+                ),
             ),
         }
     }
@@ -16112,11 +16141,9 @@ impl ServerImpl {
                         m,
                     ))
                 } else {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Peer error",
-                        s,
-                        m,
-                    ))
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        engine_forbidden::or_forbidden(s, m, |m| problem("Peer error", s, m)),
+                    )
                 };
             }
         };
@@ -16152,11 +16179,11 @@ impl ServerImpl {
                     problem("Gateway timeout", 504, peer_detail(&r)),
                 )
             }
-            Ok(r) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                "Peer error",
-                500,
-                peer_detail(&r),
-            )),
+            Ok(r) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                engine_forbidden::or_forbidden(r.status, peer_detail(&r), |d| {
+                    problem("Peer error", 500, d)
+                }),
+            ),
             Err(e) => peer_transport_failure(
                 node,
                 job_key,
@@ -16199,11 +16226,9 @@ impl ServerImpl {
                         m,
                     ))
                 } else {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Peer error",
-                        s,
-                        m,
-                    ))
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        engine_forbidden::or_forbidden(s, m, |m| problem("Peer error", s, m)),
+                    )
                 };
             }
         };
@@ -16228,11 +16253,11 @@ impl ServerImpl {
                     problem("Gateway timeout", 504, peer_detail(&r)),
                 )
             }
-            Ok(r) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                "Peer error",
-                500,
-                peer_detail(&r),
-            )),
+            Ok(r) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                engine_forbidden::or_forbidden(r.status, peer_detail(&r), |d| {
+                    problem("Peer error", 500, d)
+                }),
+            ),
             Err(e) => peer_transport_failure(
                 node,
                 job_key,
@@ -16273,11 +16298,9 @@ impl ServerImpl {
                         m,
                     ))
                 } else {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Peer error",
-                        s,
-                        m,
-                    ))
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        engine_forbidden::or_forbidden(s, m, |m| problem("Peer error", s, m)),
+                    )
                 };
             }
         };
@@ -16308,11 +16331,11 @@ impl ServerImpl {
                     problem("Gateway timeout", 504, peer_detail(&r)),
                 )
             }
-            Ok(r) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                "Peer error",
-                500,
-                peer_detail(&r),
-            )),
+            Ok(r) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                engine_forbidden::or_forbidden(r.status, peer_detail(&r), |d| {
+                    problem("Peer error", 500, d)
+                }),
+            ),
             Err(e) => peer_transport_failure(
                 node,
                 job_key,
@@ -16508,6 +16531,10 @@ impl ServerImpl {
             // race) so callers can map it to Out::Unavailable instead of a
             // non-retryable 500 during the incident-resolution retry phase.
             Ok(r) if r.status == 503 => Err((503, peer_detail(&r))),
+            // Keep an authorization denial's 403 (#3440).
+            Ok(r) if engine_forbidden::is_forbidden_status(r.status) => {
+                Err((r.status, peer_detail(&r)))
+            }
             Ok(r) => Err((500, peer_detail(&r))),
             Err(e) => Err((e.http_status(), e.to_string())),
         }
@@ -17195,11 +17222,10 @@ impl ServerImpl {
                 ));
             }
             // A definite refusal by a partition that applied nothing (#2609).
-            Err(CorrelateError::Rejected(_, detail)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )));
+            Err(CorrelateError::Rejected(status, detail)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    correlate_rejection(status, detail),
+                ));
             }
             Err(e @ CorrelateError::SubscriptionOpenPending) => {
                 return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
@@ -17208,11 +17234,14 @@ impl ServerImpl {
                 )));
             }
             // An out-of-range businessId (the only engine correlation failure).
-            Err(e @ CorrelateError::Engine(_)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    e.to_string(),
-                )));
+            // An authorization denial keeps its 403 (#3440).
+            Err(CorrelateError::Engine(e)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    correlate_rejection(
+                        engine_forbidden::engine_status(&e).unwrap_or(400),
+                        e.to_string(),
+                    ),
+                ));
             }
         };
 
@@ -17368,11 +17397,10 @@ impl ServerImpl {
         {
             Ok(correlated) => correlated,
             // A definite refusal by a partition that applied nothing (#2609).
-            Err(CorrelateError::Rejected(_, detail)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )));
+            Err(CorrelateError::Rejected(status, detail)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    correlate_rejection(status, detail),
+                ));
             }
             Err(e @ CorrelateError::SubscriptionOpenPending) => {
                 return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
@@ -17381,11 +17409,14 @@ impl ServerImpl {
                 )));
             }
             // An out-of-range businessId (the only engine correlation failure).
-            Err(e @ CorrelateError::Engine(_)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    e.to_string(),
-                )));
+            // An authorization denial keeps its 403 (#3440).
+            Err(CorrelateError::Engine(e)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    correlate_rejection(
+                        engine_forbidden::engine_status(&e).unwrap_or(400),
+                        e.to_string(),
+                    ),
+                ));
             }
         };
         // No key means this node owns no target partition and every owning peer
@@ -18161,12 +18192,12 @@ impl ServerImpl {
                 ProblemKind::Unavailable,
                 detail,
             ))),
-            Err((_, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Internal error",
-                    500,
-                    detail,
-                )),
+            Err((status, detail)) => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::or_forbidden(status, detail, |d| {
+                        problem("Internal error", 500, d)
+                    }),
+                ),
             ),
         }
     }
@@ -20599,15 +20630,17 @@ impl ServerImpl {
                     504,
                     detail,
                 )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Peer error",
-                    500,
-                    if detail.is_empty() {
-                        format!("peer node {node} returned status {s}")
-                    } else {
-                        detail
-                    },
-                )),
+                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::or_forbidden(
+                        s,
+                        if detail.is_empty() {
+                            format!("peer node {node} returned status {s}")
+                        } else {
+                            detail
+                        },
+                        |d| problem("Peer error", 500, d),
+                    ),
+                ),
             });
         }
         let command = Command::AssignUserTask {
@@ -20634,12 +20667,12 @@ impl ServerImpl {
                 ProblemKind::Unavailable,
                 detail,
             ))),
-            Err((_, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Internal error",
-                    500,
-                    detail,
-                )),
+            Err((status, detail)) => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::or_forbidden(status, detail, |d| {
+                        problem("Internal error", 500, d)
+                    }),
+                ),
             ),
         }
     }
@@ -20700,15 +20733,17 @@ impl ServerImpl {
                     504,
                     detail,
                 )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Peer error",
-                    500,
-                    if detail.is_empty() {
-                        format!("peer node {node} returned status {s}")
-                    } else {
-                        detail
-                    },
-                )),
+                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::or_forbidden(
+                        s,
+                        if detail.is_empty() {
+                            format!("peer node {node} returned status {s}")
+                        } else {
+                            detail
+                        },
+                        |d| problem("Peer error", 500, d),
+                    ),
+                ),
             });
         }
         let variables = body
@@ -20745,12 +20780,12 @@ impl ServerImpl {
                 ProblemKind::Unavailable,
                 detail,
             ))),
-            Err((_, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Internal error",
-                    500,
-                    detail,
-                )),
+            Err((status, detail)) => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::or_forbidden(status, detail, |d| {
+                        problem("Internal error", 500, d)
+                    }),
+                ),
             ),
         }
     }
@@ -21032,15 +21067,17 @@ impl ServerImpl {
                     504,
                     detail,
                 )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Peer error",
-                    500,
-                    if detail.is_empty() {
-                        format!("peer node {node} returned status {s}")
-                    } else {
-                        detail
-                    },
-                )),
+                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::or_forbidden(
+                        s,
+                        if detail.is_empty() {
+                            format!("peer node {node} returned status {s}")
+                        } else {
+                            detail
+                        },
+                        |d| problem("Peer error", 500, d),
+                    ),
+                ),
             });
         }
         let command = Command::unassign_user_task(user_task_key);
@@ -21063,12 +21100,12 @@ impl ServerImpl {
                 ProblemKind::Unavailable,
                 detail,
             ))),
-            Err((_, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Internal error",
-                    500,
-                    detail,
-                )),
+            Err((status, detail)) => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::or_forbidden(status, detail, |d| {
+                        problem("Internal error", 500, d)
+                    }),
+                ),
             ),
         }
     }
@@ -21137,15 +21174,17 @@ impl ServerImpl {
                     504,
                     detail,
                 )),
-                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Peer error",
-                    500,
-                    if detail.is_empty() {
-                        format!("peer node {node} returned status {s}")
-                    } else {
-                        detail
-                    },
-                )),
+                s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::or_forbidden(
+                        s,
+                        if detail.is_empty() {
+                            format!("peer node {node} returned status {s}")
+                        } else {
+                            detail
+                        },
+                        |d| problem("Peer error", 500, d),
+                    ),
+                ),
             });
         }
 
@@ -21219,12 +21258,12 @@ impl ServerImpl {
                 ProblemKind::Unavailable,
                 detail,
             ))),
-            Err((_, detail)) => Ok(
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Internal error",
-                    500,
-                    detail,
-                )),
+            Err((status, detail)) => Ok(
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                    engine_forbidden::or_forbidden(status, detail, |d| {
+                        problem("Internal error", 500, d)
+                    }),
+                ),
             ),
         }
     }
@@ -25033,11 +25072,11 @@ impl ServerImpl {
                 ProblemKind::Unavailable,
                 detail,
             )),
-            _ => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                "Internal error",
-                500,
-                detail,
-            )),
+            other => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                engine_forbidden::or_forbidden(other, detail, |d| {
+                    problem("Internal error", 500, d)
+                }),
+            ),
         };
         let event = match self.apply_create_command(command).await {
             Ok(events) => events
@@ -25299,17 +25338,19 @@ impl ServerImpl {
                         .engine
                         .deploy_partition()
                         .with(move |engine: &mut Journal| {
-                            let (events, commit) =
-                                engine.apply_command(command).map_err(|e| e.to_string())?;
+                            let (events, commit) = engine.apply_command(command).map_err(|e| {
+                                let title = engine_forbidden::engine_status(&e)
+                                    .map_or(DEPLOY_INVALID, deploy_error_title);
+                                (title, e.to_string())
+                            })?;
                             let resolution =
                                 nano_server_raft::deploy_resolution::resolve_deployment(
                                     engine.state(),
                                     &requested,
                                 );
-                            Ok::<_, String>((events, commit, resolution))
+                            Ok::<_, (&'static str, String)>((events, commit, resolution))
                         })
-                        .await
-                        .map_err(|detail| (DEPLOY_INVALID, detail))?;
+                        .await?;
                     // Durability first.
                     commit.wait().await;
                     (events, resolution)
@@ -32348,7 +32389,9 @@ impl ServerImpl {
             ) => Err((409, e.to_string())),
             Err(e @ EngineError::JobUpdateInvalid { .. }) => Err((400, e.to_string())),
             Err(e) => Err((
-                business_id_rejection_status(&e).unwrap_or(500),
+                business_id_rejection_status(&e)
+                    .or_else(|| engine_forbidden::engine_status(&e))
+                    .unwrap_or(500),
                 e.to_string(),
             )),
         }
@@ -37734,8 +37777,19 @@ fn buffered_publication_undelivered(
 pub(crate) fn publish_rejection_status(e: &EngineError) -> u16 {
     match e {
         EngineError::MessageAlreadyExists { .. } | EngineError::MessageRetryMismatch { .. } => 409,
-        _ => business_id_rejection_status(e).unwrap_or(400),
+        _ => business_id_rejection_status(e)
+            .or_else(|| engine_forbidden::engine_status(e))
+            .unwrap_or(400),
     }
+}
+
+/// The problem for a refused publish / correlate (`status`, `detail`): the
+/// engine's `FORBIDDEN` problem for an authorization denial (answered `403`
+/// by `engine_forbidden::layer`, #3440), else `INVALID_ARGUMENT`.
+fn correlate_rejection(status: u16, detail: String) -> models::ProblemDetail {
+    engine_forbidden::or_forbidden(status, detail, |d| {
+        rejection(ProblemKind::InvalidArgument, d)
+    })
 }
 
 /// HTTP status for a job-completion business-id rejection (Camunda 8.10
@@ -44292,13 +44346,14 @@ fn buffered_deadline_of(events: &[Event]) -> Option<u64> {
 /// task) may have committed. The same split [`RouteAttempt::from_status`]
 /// makes for routed follow-ups.
 ///
-/// Only 400 (invalid data) and 409 (a duplicate/conflict) qualify — exactly
-/// the statuses the fan-out callers map a rejection to. Any other 4xx is NOT
-/// definite: 408/429 are transient back-pressure (falcon answers 429 when the
-/// submission window or await cap is exhausted) and must stay retryable, and
-/// a 403/404 from a peer is a routing/auth fault, not "invalid data".
+/// 400 (invalid data), 409 (a duplicate/conflict) and 403 (an engine
+/// authorization denial, #3440: checked before planning, so nothing was
+/// committed) qualify. Any other 4xx is NOT definite: 408/429 are transient
+/// back-pressure (falcon answers 429 when the submission window or await cap
+/// is exhausted) and must stay retryable, and a 404 from a peer is a routing
+/// fault, not "invalid data".
 fn is_definite_rejection(status: u16) -> bool {
-    matches!(status, 400 | 409)
+    matches!(status, 400 | 409) || engine_forbidden::is_forbidden_status(status)
 }
 
 #[cfg(test)]
