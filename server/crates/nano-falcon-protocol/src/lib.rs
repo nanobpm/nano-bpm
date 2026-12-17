@@ -2136,6 +2136,20 @@ pub enum ClientFrame {
         #[schemars(with = "serde_json::Value")]
         command: nanobpmn_engine_core::Command,
     },
+    /// **Intra-cluster only.** Sets (`phase: Some`) and/or reads the
+    /// replicated exporting phase (#3276) of global partition `partition`,
+    /// which the receiving node leads, through its replicated funnel. Sent
+    /// only once every peer advertises
+    /// [`cluster_join::FEATURE_EXPORTING_CONTROL`]. Answered by a
+    /// `CommandResult`: 200 carrying the partition's phase after the change
+    /// (JSON), or an error status with its detail.
+    #[serde(rename_all = "camelCase")]
+    ExportingPhase {
+        corr: u64,
+        partition: u64,
+        #[schemars(with = "Option<String>")]
+        phase: Option<nanobpmn_engine_core::ExportingPhase>,
+    },
     /// **Intra-cluster only.** A gateway that does not lead the deploy
     /// partition (partition 0) forwards an identity command (#2702) to its
     /// leader, which applies it as the single identity write path and fans the
@@ -2264,6 +2278,7 @@ impl ClientFrame {
             Self::Raft { corr, .. } => *corr,
             Self::PromoteSync { corr, .. } => *corr,
             Self::ApplyClusterVariable { corr, .. } => *corr,
+            Self::ExportingPhase { corr, .. } => *corr,
             Self::ApplyIdentityCommand { corr, .. } => *corr,
             Self::ApplyResourceDeletion { corr, .. } => *corr,
             Self::ApplyResourceDeletionFence { corr, .. } => *corr,

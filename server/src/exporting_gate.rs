@@ -1,0 +1,350 @@
+//! The exporter's exporting-phase gate (#3276).
+//!
+//! `POST /v2/exporting/pause` commits a `SetExportingPhase { Paused }` on every
+//! partition's replicated log; `resume` commits `{ Exporting }`. Each partition's
+//! exporter sees those events **in log order** on its channel, and this gate
+//! turns them into exporter behaviour:
+//!
+//! - **Hard pause** — every batch after the pause event (events, projection
+//!   fences, reseed markers alike) is *held*, in order, never projected and
+//!   never dropped, until the resume event arrives on the same channel; then
+//!   the held batches are released ahead of everything after them.
+//! - **Soft pause** — batches keep flowing; only the compaction hold differs.
+//!
+//! On every phase event the gate records the phase in the sink
+//! ([`ProjectionSink::record_exporting_phase`]), which sets or lifts the
+//! compaction hold at the sink's acknowledged position. The compaction gates
+//! cap their watermark by that hold, so neither a hard nor a soft pause lets
+//! the journal compact past what was acknowledged when the pause took effect.
+//! The hold is recorded on intake, before batches queued ahead of the pause are
+//! exported, so it can only be lower (more conservative) than the pause point.
+//!
+//! The boot tail (events above the watermark at startup) passes through the same
+//! rules: [`ExportingGate::boot`] splits it at phase events, returns the part
+//! that may be redelivered now and keeps the rest held for release on resume.
+
+use std::collections::VecDeque;
+
+use nano_server_storage::journal::ExportBatch;
+use nano_server_storage::readstore::ProjectionSink;
+use nanobpmn_engine_core::{Event, ExportingPhase};
+
+/// The last exporting-phase change carried by `events`, if any.
+pub(crate) fn phase_change(events: &[Event]) -> Option<ExportingPhase> {
+    events.iter().rev().find_map(|e| match e {
+        Event::ExportingPhaseSet { phase } => Some(*phase),
+        _ => None,
+    })
+}
+
+/// What the gate hands the exporter loop next.
+pub(crate) enum GateItem {
+    /// A held boot-tail segment released by a resume: redeliver it exactly
+    /// like the boot tail.
+    Boot(Vec<Event>),
+    /// A live batch to export.
+    Batch(ExportBatch),
+}
+
+pub(crate) struct ExportingGate {
+    paused: bool,
+    /// Boot-tail events held by a hard pause (released first on resume).
+    held_boot: Vec<Event>,
+    /// Live batches held by a hard pause, in channel order.
+    held: VecDeque<ExportBatch>,
+    /// Items released for export, in order.
+    ready: VecDeque<GateItem>,
+}
+
+impl ExportingGate {
+    /// A gate starting in the phase the sink last recorded.
+    pub(crate) fn new(sink: &dyn ProjectionSink) -> Self {
+        Self {
+            paused: sink.exporting_state().0 == ExportingPhase::Paused,
+            held_boot: Vec::new(),
+            held: VecDeque::new(),
+            ready: VecDeque::new(),
+        }
+    }
+
+    /// Whether a hard pause is holding batches.
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    fn record(sink: &dyn ProjectionSink, phase: ExportingPhase) {
+        // Retried like an export: a lost hold record would let compaction
+        // outrun a pause, and a lost lift would keep compaction held.
+        let mut attempt = 0u64;
+        while let Err(e) = sink.record_exporting_phase(phase) {
+            attempt += 1;
+            if attempt == 1 || attempt.is_multiple_of(64) {
+                tracing::warn!(attempt, "recording exporting phase {phase:?} failed ({e}); retrying");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Applies the boot tail: returns the events to redeliver now (everything
+    /// up to the first hard pause still in effect) and holds the rest.
+    pub(crate) fn boot(&mut self, tail: Vec<Event>, sink: &dyn ProjectionSink) -> Vec<Event> {
+        let mut now = Vec::new();
+        for event in tail {
+            let change = match &event {
+                Event::ExportingPhaseSet { phase } => Some(*phase),
+                _ => None,
+            };
+            if self.paused {
+                self.held_boot.push(event);
+            } else {
+                now.push(event);
+            }
+            if let Some(phase) = change {
+                Self::record(sink, phase);
+                let paused = phase == ExportingPhase::Paused;
+                if self.paused && !paused {
+                    now.append(&mut self.held_boot);
+                }
+                self.paused = paused;
+            }
+        }
+        now
+    }
+
+    /// Admits one batch from the channel.
+    pub(crate) fn intake(&mut self, batch: ExportBatch, sink: &dyn ProjectionSink) {
+        let change = phase_change(&batch.events);
+        if self.paused {
+            self.held.push_back(batch);
+        } else {
+            self.ready.push_back(GateItem::Batch(batch));
+        }
+        let Some(phase) = change else {
+            return;
+        };
+        Self::record(sink, phase);
+        let paused = phase == ExportingPhase::Paused;
+        if self.paused && !paused {
+            if !self.held_boot.is_empty() {
+                self.ready
+                    .push_back(GateItem::Boot(std::mem::take(&mut self.held_boot)));
+            }
+            self.ready
+                .extend(self.held.drain(..).map(GateItem::Batch));
+        }
+        self.paused = paused;
+    }
+
+    /// The next released item, if one is ready.
+    pub(crate) fn pop(&mut self) -> Option<GateItem> {
+        self.ready.pop_front()
+    }
+
+    /// The next released item only when it is a live batch (the exporter
+    /// merges consecutive batches; a released boot segment ends the merge).
+    pub(crate) fn pop_batch(&mut self) -> Option<ExportBatch> {
+        match self.ready.front() {
+            Some(GateItem::Batch(_)) => match self.ready.pop_front() {
+                Some(GateItem::Batch(b)) => Some(b),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Blocks for the next released item, admitting channel batches as they
+    /// arrive. `None` once the channel closed and nothing is released.
+    pub(crate) fn recv(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<ExportBatch>,
+        sink: &dyn ProjectionSink,
+    ) -> Option<GateItem> {
+        loop {
+            if let Some(item) = self.pop() {
+                return Some(item);
+            }
+            let batch = rx.recv().ok()?;
+            self.intake(batch, sink);
+        }
+    }
+
+    /// Non-blocking: the next released live batch, admitting whatever the
+    /// channel already holds.
+    pub(crate) fn try_recv_batch(
+        &mut self,
+        rx: &std::sync::mpsc::Receiver<ExportBatch>,
+        sink: &dyn ProjectionSink,
+    ) -> Option<ExportBatch> {
+        loop {
+            if !self.ready.is_empty() {
+                return self.pop_batch();
+            }
+            let batch = rx.try_recv().ok()?;
+            self.intake(batch, sink);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use nano_server_storage::readstore::ExportOutcome;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Recorder {
+        phases: Mutex<Vec<ExportingPhase>>,
+    }
+
+    impl ProjectionSink for Recorder {
+        fn export(&self, _events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+            Ok(ExportOutcome {
+                terminal_keys: Vec::new(),
+                inflight_delta: 0,
+            })
+        }
+        fn record_exporting_phase(&self, phase: ExportingPhase) -> anyhow::Result<()> {
+            self.phases.lock().unwrap_or_else(|e| e.into_inner()).push(phase);
+            Ok(())
+        }
+    }
+
+    fn phase(p: ExportingPhase) -> ExportBatch {
+        ExportBatch::events(Arc::new(vec![Event::ExportingPhaseSet { phase: p }]), 0)
+    }
+
+    fn marker(n: u64) -> Event {
+        Event::JobLockExpired {
+            job_key: n,
+            instance_key: 0,
+        }
+    }
+
+    fn plain(n: u64) -> ExportBatch {
+        ExportBatch::events(Arc::new(vec![marker(n)]), 0)
+    }
+
+    fn label(item: GateItem) -> String {
+        match item {
+            GateItem::Boot(events) => format!("boot{}", events.len()),
+            GateItem::Batch(b) => match b.events.first() {
+                Some(Event::ExportingPhaseSet { phase }) => format!("{phase:?}"),
+                Some(Event::JobLockExpired { job_key, .. }) => format!("e{job_key}"),
+                _ => "?".into(),
+            },
+        }
+    }
+
+    fn drain(gate: &mut ExportingGate) -> Vec<String> {
+        std::iter::from_fn(|| gate.pop()).map(label).collect()
+    }
+
+    #[test]
+    fn hard_pause_holds_everything_after_it_until_resume_in_order() {
+        let sink = Recorder::default();
+        let mut gate = ExportingGate::new(&sink);
+        gate.intake(plain(1), &sink);
+        gate.intake(phase(ExportingPhase::Paused), &sink);
+        gate.intake(plain(2), &sink);
+        gate.intake(plain(3), &sink);
+        assert_eq!(drain(&mut gate), ["e1", "Paused"]);
+        assert!(gate.is_paused());
+        gate.intake(phase(ExportingPhase::Exporting), &sink);
+        gate.intake(plain(4), &sink);
+        assert_eq!(drain(&mut gate), ["e2", "e3", "Exporting", "e4"]);
+        assert_eq!(
+            *sink.phases.lock().unwrap_or_else(|e| e.into_inner()),
+            [ExportingPhase::Paused, ExportingPhase::Exporting]
+        );
+    }
+
+    #[test]
+    fn soft_pause_keeps_exporting_and_records_the_hold() {
+        let sink = Recorder::default();
+        let mut gate = ExportingGate::new(&sink);
+        gate.intake(phase(ExportingPhase::SoftPaused), &sink);
+        gate.intake(plain(1), &sink);
+        assert_eq!(drain(&mut gate), ["SoftPaused", "e1"]);
+        assert!(!gate.is_paused());
+        assert_eq!(
+            *sink.phases.lock().unwrap_or_else(|e| e.into_inner()),
+            [ExportingPhase::SoftPaused]
+        );
+    }
+
+    #[test]
+    fn hard_pause_from_soft_pause_holds_and_resume_releases() {
+        let sink = Recorder::default();
+        let mut gate = ExportingGate::new(&sink);
+        gate.intake(phase(ExportingPhase::SoftPaused), &sink);
+        gate.intake(phase(ExportingPhase::Paused), &sink);
+        gate.intake(plain(1), &sink);
+        assert_eq!(drain(&mut gate), ["SoftPaused", "Paused"]);
+        gate.intake(phase(ExportingPhase::SoftPaused), &sink);
+        assert_eq!(drain(&mut gate), ["e1", "SoftPaused"]);
+    }
+
+    #[test]
+    fn boot_tail_is_split_at_the_pause_and_released_first_on_resume() {
+        let sink = Recorder::default();
+        let mut gate = ExportingGate::new(&sink);
+        let now = gate.boot(
+            vec![
+                marker(1),
+                Event::ExportingPhaseSet {
+                    phase: ExportingPhase::Paused,
+                },
+                marker(2),
+            ],
+            &sink,
+        );
+        assert_eq!(now.len(), 2, "events up to and including the pause");
+        assert!(gate.is_paused());
+        gate.intake(plain(3), &sink);
+        assert!(drain(&mut gate).is_empty());
+        gate.intake(phase(ExportingPhase::Exporting), &sink);
+        assert_eq!(drain(&mut gate), ["boot1", "e3", "Exporting"]);
+    }
+
+    #[test]
+    fn boot_tail_crossing_pause_and_resume_is_delivered_whole() {
+        let sink = Recorder::default();
+        let mut gate = ExportingGate::new(&sink);
+        let now = gate.boot(
+            vec![
+                Event::ExportingPhaseSet {
+                    phase: ExportingPhase::Paused,
+                },
+                marker(1),
+                Event::ExportingPhaseSet {
+                    phase: ExportingPhase::Exporting,
+                },
+            ],
+            &sink,
+        );
+        assert_eq!(now.len(), 3);
+        assert!(!gate.is_paused());
+    }
+
+    #[test]
+    fn try_recv_batch_stops_at_a_released_boot_segment() {
+        let sink = Recorder::default();
+        let mut gate = ExportingGate::new(&sink);
+        let _ = gate.boot(
+            vec![
+                Event::ExportingPhaseSet {
+                    phase: ExportingPhase::Paused,
+                },
+                marker(1),
+            ],
+            &sink,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(phase(ExportingPhase::Exporting)).ok();
+        assert!(gate.try_recv_batch(&rx, &sink).is_none());
+        assert!(matches!(gate.recv(&rx, &sink), Some(GateItem::Boot(_))));
+        assert!(gate.try_recv_batch(&rx, &sink).is_some());
+    }
+}

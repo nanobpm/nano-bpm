@@ -5671,6 +5671,59 @@ impl ReadStore {
         v.max(0) as usize
     }
 
+    /// The exporting phase this shard's exporter last recorded (#3276), and
+    /// the compaction hold that came with it: `(phase, hold)`. Persisted in
+    /// `meta` beside `exported_position`, so a restart resumes in the same
+    /// phase and keeps holding compaction at the same position. A shard that
+    /// never recorded one is `(Exporting, None)`.
+    pub fn exporting_state(&self) -> (nanobpmn_engine_core::ExportingPhase, Option<u64>) {
+        use nanobpmn_engine_core::ExportingPhase;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let get = |k: &str| -> Option<i64> {
+            conn.query_row("SELECT v FROM meta WHERE k = ?1", params![k], |r| r.get(0))
+                .optional()
+                .ok()
+                .flatten()
+        };
+        let phase = match get("exporting_phase") {
+            Some(1) => ExportingPhase::Paused,
+            Some(2) => ExportingPhase::SoftPaused,
+            _ => ExportingPhase::Exporting,
+        };
+        let hold = get("exporting_hold").map(|v| v.max(0) as u64);
+        (phase, hold)
+    }
+
+    /// Records the exporting phase and compaction hold (#3276); see
+    /// [`ReadStore::exporting_state`]. `hold: None` lifts the hold.
+    pub fn record_exporting_state(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+        hold: Option<u64>,
+    ) -> rusqlite::Result<()> {
+        use nanobpmn_engine_core::ExportingPhase;
+        let code: i64 = match phase {
+            ExportingPhase::Exporting => 0,
+            ExportingPhase::Paused => 1,
+            ExportingPhase::SoftPaused => 2,
+        };
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', ?1)",
+            params![code],
+        )?;
+        match hold {
+            Some(h) => tx.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_hold', ?1)",
+                params![i64::try_from(h).unwrap_or(i64::MAX)],
+            )?,
+            None => tx.execute("DELETE FROM meta WHERE k = 'exporting_hold'", [])?,
+        };
+        tx.commit()
+    }
+
     /// Advances `exported_position` by `n` events **without** projecting them
     /// into the instance/variable tables. Used by the remote-only projection
     /// sink: the heavy projection is offloaded to a remote target, but this
