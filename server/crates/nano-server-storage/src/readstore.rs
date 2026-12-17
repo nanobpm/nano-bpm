@@ -187,6 +187,17 @@ impl ProjectionSink for ReadStore {
 /// so a shard's `exported_position` is exactly its partition's projected event
 /// count. Process definitions are replicated to every owned partition under the
 /// same (partition-0) key, so any shard answers a definition query.
+/// Why [`ReadModel::agent_search_cancellable`] produced no result.
+#[derive(Debug)]
+pub enum AgentSearchFailure {
+    /// The permit semaphore was closed.
+    Closed,
+    /// The blocking task panicked or was aborted.
+    Join,
+    /// The search's read failed.
+    Read(rusqlite::Error),
+}
+
 pub struct ReadModel {
     /// Shards indexed positionally; `slot_by_partition` maps a global partition
     /// id to its index here.
@@ -755,6 +766,56 @@ impl ReadModel {
             .map(|shard| shard.agent_search_guard())
             .collect::<rusqlite::Result<Vec<_>>>()?;
         AgentSearchSnapshot::read(&guards, read)
+    }
+
+    /// [`Self::with_agent_search_snapshot`] on a blocking worker, bounded by
+    /// `permits`, and cancelled with its caller (#3398): dropping the returned
+    /// future (a client disconnect drops its request handler) marks the search
+    /// cancelled, so a search still queued for a permit, a blocking worker or
+    /// a shard's search connection never runs `read`. A search whose `read`
+    /// already started runs to completion. `Ok(None)` means the search was
+    /// cancelled; `Err` carries a read failure or a failed blocking task.
+    pub async fn agent_search_cancellable<T, F>(
+        self: Arc<Self>,
+        permits: &'static tokio::sync::Semaphore,
+        read: F,
+    ) -> Result<Option<T>, AgentSearchFailure>
+    where
+        T: Send + 'static,
+        F: FnOnce(&AgentSearchSnapshot<'_, '_>) -> rusqlite::Result<T> + Send + 'static,
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+        let permit = permits
+            .acquire()
+            .await
+            .map_err(|_| AgentSearchFailure::Closed)?;
+        // The permit moves into the blocking task, so a cancelled caller still
+        // holds it until the blocking work really ends.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if cancelled.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            self.with_agent_search_snapshot(|snapshot| {
+                // Re-checked once every shard's search connection is held:
+                // the wait for them is where a queued search spends its time.
+                if cancelled.load(Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                read(snapshot).map(Some)
+            })
+            .map_err(AgentSearchFailure::Read)
+        })
+        .await
+        .map_err(|_| AgentSearchFailure::Join)?
     }
 
     /// A single agent instance by its dedicated key, returning the first shard's
@@ -1336,6 +1397,51 @@ mod tests {
 
     fn shard() -> Arc<ReadStore> {
         Arc::new(ReadStore::open(None).expect("open in-memory read store"))
+    }
+
+    /// #3398: a search queued behind a busy shard search connection whose
+    /// caller is dropped (a client disconnect) never runs its read, while an
+    /// uncancelled search still returns its result.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_search_is_cancelled_with_its_caller() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let permits: &'static tokio::sync::Semaphore =
+            Box::leak(Box::new(tokio::sync::Semaphore::new(1)));
+        let model = Arc::new(ReadModel::single_in_memory());
+        let ran = Arc::new(AtomicBool::new(false));
+        let busy = model.shards[0].agent_search_guard().unwrap();
+        let search = tokio::spawn(Arc::clone(&model).agent_search_cancellable(permits, {
+            let ran = Arc::clone(&ran);
+            move |_| {
+                ran.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }));
+        // Wait until the search holds its permit (it is now queued on the
+        // shard's search connection), then drop it as a disconnect would.
+        for _ in 0..500 {
+            if permits.available_permits() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(permits.available_permits(), 0, "the search never started");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        search.abort();
+        let _ = search.await;
+        drop(busy);
+        // The permit comes back only when the blocking task has ended.
+        let permit = permits.acquire().await.unwrap();
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "a cancelled search ran its read"
+        );
+        drop(permit);
+        let out = Arc::clone(&model)
+            .agent_search_cancellable(permits, |_| Ok(7))
+            .await
+            .unwrap();
+        assert_eq!(out, Some(7));
     }
 
     /// #2634: boot-staged redelivery tails are per partition, accumulate in

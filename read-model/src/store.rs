@@ -15396,16 +15396,27 @@ impl ReadStore {
     /// and the exporter use; an in-memory store (no path, nothing to share)
     /// reads through `conn`. Hold it across [`AgentSearchSnapshot::read`] so
     /// both search phases see one snapshot.
+    ///
+    /// Whether the store is in-memory is asked of the shared connection
+    /// itself, not inferred from the configured `path`: a configured
+    /// `:memory:` (or `file::memory:` URI) path is an in-memory database
+    /// SQLite reports with no file name, and opening that path again would
+    /// open a second, empty database. The dedicated connection opens the
+    /// file SQLite resolved for `conn`, so it is always the same database.
     pub fn agent_search_guard(&self) -> rusqlite::Result<AgentSearchGuard<'_>> {
-        let Some(path) = self.path.as_ref() else {
-            return Ok(AgentSearchGuard::Shared(
-                self.conn.lock().unwrap_or_else(|e| e.into_inner()),
-            ));
-        };
         let mut slot = self.search_conn.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
+            let shared = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            let file = match shared.path() {
+                Some(file) if !file.is_empty() => file.to_owned(),
+                _ => {
+                    drop(slot);
+                    return Ok(AgentSearchGuard::Shared(shared));
+                }
+            };
+            drop(shared);
             let conn = Connection::open_with_flags(
-                path,
+                &file,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
@@ -35236,6 +35247,29 @@ mod agent_instance_search_tests {
                 remove_scratch(&path);
             }
         }
+    }
+
+    /// #3398: a store opened at a configured `:memory:` path is in-memory, so
+    /// the search must read the shared connection, not open `:memory:` again
+    /// (a second, empty database that would return no rows).
+    #[test]
+    fn agent_search_on_a_memory_path_reads_the_same_database() {
+        let store = ReadStore::open_inner(Some(std::path::Path::new(":memory:")), false).unwrap();
+        let event = Event::AgentInstanceCreated {
+            instance_key: 1_001,
+            agent_instance: agent(1, 16),
+        };
+        store.export(&[&event]).unwrap();
+        let (summaries, page) = store
+            .with_agent_search_snapshot(|snap| {
+                Ok((
+                    snap.summaries(&AgentInstancePushdown::default())?,
+                    snap.by_keys(&[1])?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(summaries.len(), 1, "phase one must see the stored row");
+        assert_eq!(page.len(), 1, "phase two must see the stored row");
     }
 
     fn store_prompt_len(row: &AgentInstanceRow) -> usize {
