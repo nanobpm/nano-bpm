@@ -698,6 +698,10 @@ jobs:
         # with-fmt-stubs.sh must provide the codegen stubs, remove only the ones
         # it created (even on failure), and defer to an outer owner.
         run: node --test scripts/with-fmt-stubs.test.mjs
+      - name: with-codegen-stubs.sh keeps the tree clean (#3390)
+        # Stubs, console/dist placeholder and server/Cargo.lock are restored and
+        # the exit status kept; the live cargo check runs in server (clippy).
+        run: node --test scripts/with-codegen-stubs.test.mjs
       - name: Rust toolchain pin (every workflow uses rust-toolchain.toml)
         # Fails if any workflow installs an unpinned/other Rust toolchain
         # (`@stable` let Rust 1.99 break clippy + the armv6 release link).
@@ -1854,6 +1858,11 @@ jobs:
       # resolved cargo-xwin version.
       - name: cargo-xwin CRT/SDK (cached)
         uses: ./.github/actions/xwin-cache
+      - name: Server crates check in a fresh clone without codegen (#3390)
+        # Runs BEFORE `make generate`, on the clean checkout: the wrapper must
+        # type-check a non-generated member, refuse a generated-dependent one
+        # naming `make generate`, and leave `git status` clean.
+        run: NANO_CODEGEN_STUBS_LIVE=1 node --test scripts/with-codegen-stubs.test.mjs
       - name: Restore the cached openapi-generator JAR (#1684)
         uses: ./.github/actions/openapi-generator-cache
       - name: Generate REST layer + stub impls
