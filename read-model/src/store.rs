@@ -41,7 +41,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 39;
+const SCHEMA_VERSION: i64 = 40;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -120,6 +120,12 @@ const ADHOC_CONTAINER_TYPE_SCHEMA_VERSION: i64 = 37;
 /// ID, captured on in-flight paced reservations; a migration backfills the
 /// reservations a pre-v38 store holds from their open waits.
 const SUBSCRIPTION_BUSINESS_ID_SCHEMA_VERSION: i64 = 38;
+/// v40: `decision_instances.event_position`, the durable journal position of
+/// each evaluation (#3165). A migrated live row is stamped with the warm
+/// cursor: it already reflects every event below it, and every deletion below
+/// the cursor was already applied, so a surviving row followed each of them.
+/// Archived rows keep `0` (unknown) and fall back to the in-batch look-ahead.
+const DECISION_EVENT_POSITION_SCHEMA_VERSION: i64 = 40;
 /// `meta` key flagging that this store's DRG/decision version tables await an
 /// additive backfill from the boot engine snapshot before it resumes
 /// projecting (an upgrade boundary, #1954: see
@@ -166,7 +172,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -3141912574679218170;
+const SCHEMA_FINGERPRINT: i64 = -4682011203079682085;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -509,7 +515,13 @@ CREATE TABLE decision_instances (
     result_json               TEXT NOT NULL,
     inputs_json               TEXT NOT NULL,
     rules_json                TEXT NOT NULL,
-    tenant_id                 TEXT NOT NULL
+    tenant_id                 TEXT NOT NULL,
+    -- Durable replay identity (#1347, #3165): the absolute, 1-based journal
+    -- position of the `DecisionEvaluated` that projected this row (0 =
+    -- unknown: an archived row migrated from before v40). A deletion retracts
+    -- only rows whose position is below its own, so an overlapping re-export
+    -- split at the deletion cannot retract an evaluation that followed it.
+    event_position            INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE definition_elements (
     process_definition_key INTEGER NOT NULL,
@@ -1946,6 +1958,7 @@ fn chronological_decision_deletions(
                 *decision_evaluation_key,
                 &later,
                 pos,
+                None,
             )?;
             let mut here: Vec<(Key, Key)> = resolution
                 .keys
@@ -1986,15 +1999,15 @@ fn chronological_decision_deletions(
 /// matched evaluation's `(decision_evaluation_key, element_instance_key)`.
 fn concrete_decision_keys_sql(schema: &str) -> String {
     format!(
-        "SELECT decision_evaluation_key, element_instance_key, root_decision_key \
+        "SELECT decision_evaluation_key, element_instance_key, root_decision_key, event_position \
          FROM {schema}.decision_instances \
          WHERE decision_evaluation_key = ?2 AND +instance_key = ?1 \
          UNION \
-         SELECT decision_evaluation_key, element_instance_key, root_decision_key \
+         SELECT decision_evaluation_key, element_instance_key, root_decision_key, event_position \
          FROM {schema}.decision_instances \
          WHERE instance_key = ?1 AND root_decision_key = ?2 \
          UNION \
-         SELECT decision_evaluation_key, element_instance_key, root_decision_key \
+         SELECT decision_evaluation_key, element_instance_key, root_decision_key, event_position \
          FROM {schema}.decision_instances \
          WHERE instance_key = ?1 AND element_instance_key = ?2 AND ?1 <> 0 \
            AND decision_evaluation_key = root_decision_key"
@@ -2010,7 +2023,7 @@ fn concrete_decision_keys(
     schema: &str,
     instance_key: Key,
     decision_evaluation_key: Key,
-) -> rusqlite::Result<Vec<(Key, Key, bool)>> {
+) -> rusqlite::Result<Vec<(Key, Key, bool, u64)>> {
     let mut stmt = conn.prepare_cached(&concrete_decision_keys_sql(schema))?;
     let keys = stmt
         .query_map(
@@ -2020,13 +2033,14 @@ fn concrete_decision_keys(
                     r.get::<_, i64>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
                 ))
             },
         )?
-        .collect::<rusqlite::Result<Vec<(i64, i64, i64)>>>()?;
+        .collect::<rusqlite::Result<Vec<(i64, i64, i64, i64)>>>()?;
     Ok(keys
         .into_iter()
-        .map(|(k, e, root)| (k as Key, e as Key, k == root))
+        .map(|(k, e, root, p)| (k as Key, e as Key, k == root, p.max(0) as u64))
         .collect())
 }
 
@@ -2052,6 +2066,7 @@ fn resolve_decision_deletion(
     decision_evaluation_key: Key,
     later: &LaterEvaluations,
     pos: usize,
+    deletion_position: Option<u64>,
 ) -> rusqlite::Result<DeletionResolution> {
     let mut rows = concrete_decision_keys(conn, "main", instance_key, decision_evaluation_key)?;
     if archived {
@@ -2067,9 +2082,10 @@ fn resolve_decision_deletion(
     let mut keys = Vec::new();
     let mut seen: std::collections::HashSet<Key> = std::collections::HashSet::new();
     let matched = !rows.is_empty();
-    for (k, e, legacy) in rows {
+    for (k, e, legacy, row_position) in rows {
         let identity = instance_key != 0 && e != 0;
-        if later.key_after(instance_key, k, pos)
+        if evaluated_after(row_position, deletion_position)
+            || later.key_after(instance_key, k, pos)
             || (identity && later.key_after(instance_key, e, pos))
             || (legacy && identity && later.activation_after(instance_key, e, pos))
         {
@@ -2094,13 +2110,21 @@ fn resolve_decision_deletion(
         if identity
             && !seen.contains(&e)
             && !later.activation_after(instance_key, e, pos)
-            && legacy_copy_exists(conn, archived, instance_key, e)?
+            && legacy_copy_exists(conn, archived, instance_key, e, deletion_position)?
         {
             seen.insert(e);
             keys.push(e);
         }
     }
     Ok(DeletionResolution { keys, matched })
+}
+
+/// Whether a row projected at journal `row_position` (0 = unknown) was
+/// evaluated AFTER a deletion at `deletion_position` (#3165): the durable,
+/// batch-independent form of the [`LaterEvaluations`] look-ahead, so an
+/// overlapping re-export split at the deletion still protects it.
+fn evaluated_after(row_position: u64, deletion_position: Option<u64>) -> bool {
+    deletion_position.is_some_and(|d| row_position != 0 && row_position > d)
 }
 
 /// A resolved decision deletion (#2478 review): the concrete keys to
@@ -2121,7 +2145,10 @@ fn legacy_copy_exists(
     archived: bool,
     instance_key: Key,
     element_instance_key: Key,
+    deletion_position: Option<u64>,
 ) -> rusqlite::Result<bool> {
+    // A copy evaluated after the deletion (#3165) is protected, never aliased.
+    let before = deletion_position.unwrap_or(0) as i64;
     let schemas: &[&str] = if archived {
         &["main", "terminal_archive"]
     } else {
@@ -2132,9 +2159,14 @@ fn legacy_copy_exists(
             .prepare_cached(&format!(
                 "SELECT 1 FROM {schema}.decision_instances \
                  WHERE instance_key = ?1 AND element_instance_key = ?2 \
-                   AND decision_evaluation_key = root_decision_key"
+                   AND decision_evaluation_key = root_decision_key \
+                   AND (?3 = 0 OR event_position = 0 OR event_position < ?3)"
             ))?
-            .exists(params![instance_key as i64, element_instance_key as i64])?;
+            .exists(params![
+                instance_key as i64,
+                element_instance_key as i64,
+                before
+            ])?;
         if found {
             return Ok(true);
         }
@@ -5023,6 +5055,14 @@ impl ReadStore {
                 [],
             )?;
         }
+        if stored_version.is_none_or(|v| v < DECISION_EVENT_POSITION_SCHEMA_VERSION) {
+            conn.execute(
+                "UPDATE decision_instances SET event_position = \
+                 COALESCE((SELECT v FROM meta WHERE k = 'exported_position'), 0) \
+                 WHERE event_position = 0",
+                [],
+            )?;
+        }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
         conn.execute(
             "INSERT INTO meta (k, v) VALUES ('schema_version', ?1) \
@@ -5109,7 +5149,25 @@ impl ReadStore {
         // replay that typically follows still honours the deletion.
         // #2045: a replay-from-journal rebuild re-derives every correlation
         // snapshot, so stale ones must not survive to shadow the replayed rows.
-        rebuild_schema_preserving_retractions(&conn, RebuildKeep::RetractionsOnly)
+        rebuild_schema_preserving_retractions(&conn, RebuildKeep::RetractionsOnly)?;
+        // #3165: the cursor restarts at 0 (a rebuild from a possibly rewritten
+        // journal), so archived evaluation positions no longer order against
+        // the positions replayed next: mark them unknown, which falls back to
+        // the in-batch look-ahead instead of protecting a row from a deletion
+        // that really followed it.
+        if let Some(archive) = self.archive_path.as_deref()
+            && archive_present(archive)?
+        {
+            attach_archive(&conn, archive)?;
+            let cleared = conn.execute(
+                "UPDATE terminal_archive.decision_instances SET event_position = 0 \
+                 WHERE event_position <> 0",
+                [],
+            );
+            let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+            cleared?;
+        }
+        Ok(())
     }
 
     /// Like [`ReadStore::reset`], but keeps the consumption-time correlation
@@ -5303,6 +5361,7 @@ impl ReadStore {
                     *decision_evaluation_key,
                     &later,
                     i,
+                    Some(position),
                 )?;
                 let mut keys = resolution.keys;
                 if !resolution.matched && !live_process_instance(&tx, *instance_key)? {
@@ -12995,9 +13054,11 @@ fn project_event(
                       decision_name, decision_type, version, decision_requirements_id, \
                       decision_requirements_key, root_decision_key, instance_key, \
                       element_instance_key, process_definition_key, state, evaluation_failure, \
-                      evaluation_date_ms, result_json, inputs_json, rules_json, tenant_id, business_id) \
+                      evaluation_date_ms, result_json, inputs_json, rules_json, tenant_id, business_id, \
+                      event_position) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
-                      ?16, ?17, ?18, ?19, ?20, ?21, (SELECT business_id FROM process_instances WHERE key = ?12)) \
+                      ?16, ?17, ?18, ?19, ?20, ?21, (SELECT business_id FROM process_instances WHERE key = ?12), \
+                      ?22) \
                      ON CONFLICT(eval_instance_key) DO NOTHING",
                     params![
                         eval_instance_key,
@@ -13021,6 +13082,7 @@ fn project_event(
                         inputs_json,
                         rules_json,
                         "<default>",
+                        position as i64,
                     ],
                 )?;
             }
@@ -20125,7 +20187,7 @@ mod decision_deletion_tests {
                  decision_requirements_id, decision_requirements_key, root_decision_key, \
                  instance_key, element_instance_key, process_definition_key, state, \
                  evaluation_failure, evaluation_date_ms, result_json, inputs_json, \
-                 rules_json, tenant_id FROM terminal_archive.decision_instances \
+                 rules_json, tenant_id, 0 FROM terminal_archive.decision_instances \
                  WHERE instance_key = 5",
             );
             assert_eq!(n, 1, "the evaluation must have been archived");
@@ -20215,7 +20277,7 @@ mod decision_deletion_tests {
                  decision_requirements_id, decision_requirements_key, root_decision_key, \
                  instance_key, element_instance_key, process_definition_key, state, \
                  evaluation_failure, evaluation_date_ms, result_json, inputs_json, \
-                 rules_json, tenant_id FROM terminal_archive.decision_instances \
+                 rules_json, tenant_id, 0 FROM terminal_archive.decision_instances \
                  WHERE instance_key = 5",
             );
             assert_eq!(n, 1, "the evaluation must have been archived");
@@ -20453,6 +20515,94 @@ mod decision_deletion_tests {
                 .collect();
             assert_eq!(keys, vec![101], "re-export lost the later evaluation");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3165: the split-batch variant of
+    /// [`re_export_keeps_an_archived_evaluation_created_after_a_deletion`]. An
+    /// overlapping re-export (the cursor regressed below the batch) split AT
+    /// the deletion cannot see the later evaluation 101 in the deletion's own
+    /// batch, so only its durable journal position — recorded on the live and
+    /// archived row — tells the deletion that 101 followed it. The repeated
+    /// completion is no terminal transition, so a wrongly retracted 101 would
+    /// never be re-archived.
+    #[test]
+    fn split_re_export_keeps_an_archived_evaluation_created_after_a_deletion() {
+        let dir = temp_dir("re-export-chronological-split");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            let deleted = Event::DecisionInstanceDeleted {
+                instance_key: 5,
+                decision_evaluation_key: ROOT_DECISION_KEY,
+            };
+            let e100 = evaluated_in(5, 100, 60);
+            let e101 = evaluated_in(5, 101, 80);
+            store
+                .export(&[&created, &e100, &deleted, &e101, &completed])
+                .unwrap();
+            // Overlapping re-export: the cursor regresses to the batch start,
+            // so every event is re-projected at its ORIGINAL position.
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE meta SET v = 0 WHERE k = 'exported_position'", [])
+                .unwrap();
+            store.export(&[&created, &e100, &deleted]).unwrap();
+            store.export(&[&e101, &completed]).unwrap();
+            store.reset().unwrap();
+            store.replay_terminal_archive().unwrap();
+            let keys: Vec<u64> = store
+                .decision_instances()
+                .iter()
+                .filter(|r| r.instance_key == 5)
+                .map(|r| r.decision_evaluation_key)
+                .collect();
+            assert_eq!(keys, vec![101], "split re-export lost the later evaluation");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3165: a v39 store's live decision rows carry no position; the v40
+    /// migration stamps them with the warm cursor (every deletion below it was
+    /// already applied, so a surviving row followed each of them).
+    #[test]
+    fn v40_migration_stamps_live_decision_positions_to_the_cursor() {
+        let dir = temp_dir("decision-position-migration");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, _] = instance(5);
+            store
+                .export(&[&created, &evaluated_in(5, 100, 60)])
+                .unwrap();
+            store.advance_exported(7).unwrap();
+
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "UPDATE decision_instances SET event_position = 0; \
+                     UPDATE meta SET v = 39 WHERE k = 'schema_version';",
+                )
+                .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let p: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT event_position FROM decision_instances WHERE instance_key = 5",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(p, 9, "migrated row must be stamped with the warm cursor");
+        drop(store);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
