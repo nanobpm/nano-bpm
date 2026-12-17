@@ -466,7 +466,12 @@ function ExplorerBody({
               : "No instances yet. Deploy a process and create one."}
           </p>
         )}
-        <ul className={isNarrow ? "flex flex-col gap-2 p-3" : ""}>
+        <ul
+          data-focus-list=""
+          tabIndex={-1}
+          aria-label="Instances"
+          className={isNarrow ? "flex flex-col gap-2 p-3" : ""}
+        >
           {pinned && (
             <li key={`pinned-${pinned.key}`}>
               <InstanceRow

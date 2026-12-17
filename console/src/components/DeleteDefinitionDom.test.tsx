@@ -716,3 +716,73 @@ test("after deleting a last version across a breakpoint switch, focus lands on t
   assertFocused(root.querySelector('select[aria-label="Process"]'));
   await m.unmount();
 });
+
+// nano-bpm#3437: in the list layout (no detail "Instances" fallback), another
+// client deletes the target, the delete button unmounts, and Cancel must not
+// drop focus to <body>: it lands on the nearest list item, or the list itself.
+async function cancelAfterConcurrentDelete(items: string[]) {
+  const m = mount();
+  let deleteElsewhere: () => void = () => {};
+  function Host() {
+    const [open, setOpen] = useState(false);
+    const [present, setPresent] = useState(true);
+    deleteElsewhere = () => setPresent(false);
+    return createElement(
+      "div",
+      null,
+      present &&
+        createElement(
+          "button",
+          {
+            id: "opener",
+            "aria-label": "Delete Order version 2",
+            onClick: () => setOpen(true),
+          },
+          "Delete",
+        ),
+      createElement(
+        "ul",
+        { id: "list", "data-focus-list": "", tabIndex: -1 },
+        ...items.map((k) =>
+          createElement(
+            "li",
+            { key: k },
+            createElement("button", { id: `row-${k}` }, k),
+          ),
+        ),
+      ),
+      open &&
+        createElement(ui.Modal, {
+          title: "T",
+          onClose: () => setOpen(false),
+          children: createElement(
+            "button",
+            { onClick: () => setOpen(false) },
+            "Cancel",
+          ),
+        }),
+    );
+  }
+  await m.render(createElement(Host));
+  const opener = document.getElementById("opener") as unknown as HTMLElement;
+  opener.focus();
+  await act(async () => opener.click());
+  await act(async () => deleteElsewhere());
+  assert.equal(opener.isConnected, false, "the opener unmounted");
+  await act(async () =>
+    byText(m.el as unknown as Element, "button", "Cancel").click(),
+  );
+  return m;
+}
+
+test("cancel after a concurrent delete focuses the nearest list item", async () => {
+  const m = await cancelAfterConcurrentDelete(["a", "b"]);
+  assertFocused(document.getElementById("row-a"));
+  await m.unmount();
+});
+
+test("cancel after a concurrent delete focuses an empty list itself", async () => {
+  const m = await cancelAfterConcurrentDelete([]);
+  assertFocused(document.getElementById("list"));
+  await m.unmount();
+});

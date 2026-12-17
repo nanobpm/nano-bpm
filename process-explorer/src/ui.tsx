@@ -396,7 +396,8 @@ export const attrEsc = (v: string) =>
  *  (e.g. responsive controls re-rendered across a breakpoint), focus its
  *  mounted equivalent — same `data-focus-key` (or `aria-label`) — so focus
  *  never falls to <body>; with no twin, focus the view's `data-focus-fallback`
- *  control (the narrow detail view's "Instances" button). The first match wins, so twins must carry a
+ *  control (the narrow detail view's "Instances" button), else the first item
+ *  of its `data-focus-list` (or that list, given `tabIndex={-1}`). The first match wins, so twins must carry a
  *  unique key/label (the delete openers' labels include name + version). */
 export function restoreFocus(opener: HTMLElement | null): void {
   if (!opener || typeof document === "undefined") return;
@@ -414,8 +415,14 @@ export function restoreFocus(opener: HTMLElement | null): void {
   const twin = sel ? document.querySelector<HTMLElement>(sel) : null;
   // No twin (e.g. the layout switched to a view without the opener's control):
   // fall back to the view's declared stable control, never <body>.
+  // With no declared control either (the list layout, after another client
+  // deleted the opener's target): the nearest item of the view's list
+  // (`data-focus-list`), or the list itself when it is empty (nano-bpm#3437).
+  const list = document.querySelector<HTMLElement>("[data-focus-list]");
   const target =
-    twin ?? document.querySelector<HTMLElement>("[data-focus-fallback]");
+    twin ??
+    document.querySelector<HTMLElement>("[data-focus-fallback]") ??
+    (list ? (focusableIn(list)[0] ?? list) : null);
   target?.focus?.();
 }
 
