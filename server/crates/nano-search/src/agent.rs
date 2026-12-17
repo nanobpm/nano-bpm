@@ -22,8 +22,10 @@ use crate::{
 /// result; every filter/sort column is real), the full spec matcher, sort and
 /// page run over those, and `load` re-reads only the returned page's full rows.
 ///
-/// The phases are separate reads, so the exporter can change or delete a row
-/// between them. The search is therefore optimistic: it accepts the page only
+/// Callers run both phases inside one read snapshot per shard
+/// ([`readstore::AgentSearchSnapshot`]), so the candidates and the page come
+/// from the same commit. The closures do not enforce that, so the search is
+/// also optimistic as a defence in depth: it accepts the page only
 /// when every loaded row still has exactly the summary it was matched, sorted
 /// and paged on ([`readstore::AgentInstanceRow::search_summary`]), which makes
 /// the response identical to one read from the phase-one snapshot. Otherwise
@@ -54,9 +56,11 @@ pub fn search_agent_instances<E>(
                 .map(|row| (row.agent_instance_key, row))
                 .collect()
         };
+        // Membership through the `full` map (O(1)), not a scan of the page: a
+        // page row missing from `full` fails the consistency check below.
         let matched: HashMap<Key, &readstore::AgentInstanceRow> = summaries
             .iter()
-            .filter(|row| page_keys.contains(&row.agent_instance_key))
+            .filter(|row| full.contains_key(&row.agent_instance_key))
             .map(|row| (row.agent_instance_key, row))
             .collect();
         let unchanged = |key: &Key, row: &readstore::AgentInstanceRow| {

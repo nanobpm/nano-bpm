@@ -6467,7 +6467,7 @@ impl ReadStore {
         // best-effort: a concurrent reader can hold it back, and that is fine —
         // the next sweep retries.
         if self.wal_len_bytes() >= read_wal_truncate_bytes() {
-            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            truncate_wal_fail_fast(&conn);
         }
         Ok(summary)
     }
@@ -6641,7 +6641,7 @@ impl ReadStore {
             return false;
         }
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        truncate_wal_fail_fast(conn);
         true
     }
 
@@ -14904,7 +14904,21 @@ impl AgentInstanceRow {
     /// column a search filters or sorts on. Pinned against the SQL by
     /// `summary_row_is_the_full_row_minus_payload`.
     pub fn search_summary(&self) -> AgentInstanceRow {
+        // Every field is listed (no `..self.clone()`), so the payload columns
+        // are never deep-copied only to be discarded, and a new field must be
+        // classified here before this compiles.
         AgentInstanceRow {
+            agent_instance_key: self.agent_instance_key,
+            agent_definition_key: self.agent_definition_key,
+            element_instance_key: self.element_instance_key,
+            element_id: self.element_id.clone(),
+            process_instance_key: self.process_instance_key,
+            root_process_instance_key: self.root_process_instance_key,
+            process_definition_key: self.process_definition_key,
+            process_definition_id: self.process_definition_id.clone(),
+            process_definition_version: self.process_definition_version,
+            tenant_id: self.tenant_id.clone(),
+            status: self.status,
             agent_type: String::new(),
             model: None,
             provider: None,
@@ -14921,8 +14935,12 @@ impl AgentInstanceRow {
             tool_calls: 0,
             job_key: 0,
             tools_json: "[]".to_string(),
+            creation_date_ms: self.creation_date_ms,
+            last_updated_date_ms: self.last_updated_date_ms,
+            completion_date_ms: self.completion_date_ms,
+            process_definition_version_tag: self.process_definition_version_tag.clone(),
+            element_instance_keys: self.element_instance_keys.clone(),
             job_lease: String::new(),
-            ..self.clone()
         }
     }
 }
@@ -14991,6 +15009,149 @@ fn commit_status_from_label(s: &str) -> AgentHistoryCommitStatus {
         "DISCARDED" => AgentHistoryCommitStatus::Discarded,
         _ => AgentHistoryCommitStatus::Committed,
     }
+}
+
+/// `wal_checkpoint(TRUNCATE)` that gives up at once when a reader (an
+/// agent search's snapshot, #3398) holds the WAL, instead of waiting out the
+/// connection's busy timeout while the caller may hold `write_lock` and block
+/// exports. Truncation is best-effort: the next pruner wake retries. The
+/// connection's busy timeout is restored afterwards.
+fn truncate_wal_fail_fast(conn: &Connection) {
+    let previous: i64 = conn
+        .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+        .unwrap_or(0);
+    let _ = conn.busy_timeout(std::time::Duration::ZERO);
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(
+        u64::try_from(previous).unwrap_or(0),
+    ));
+}
+
+/// A locked agent-search connection of one shard; see
+/// [`ReadStore::agent_search_guard`].
+pub enum AgentSearchGuard<'a> {
+    /// An in-memory store's shared connection.
+    Shared(std::sync::MutexGuard<'a, Connection>),
+    /// A file-backed shard's dedicated read-only search connection.
+    Own(std::sync::MutexGuard<'a, Option<Connection>>),
+}
+
+impl AgentSearchGuard<'_> {
+    fn conn(&self) -> rusqlite::Result<&Connection> {
+        match self {
+            Self::Shared(conn) => Ok(conn),
+            Self::Own(slot) => slot.as_ref().ok_or(rusqlite::Error::InvalidQuery),
+        }
+    }
+}
+
+/// Both phases of an agent-instance search (#3398) over one read snapshot per
+/// shard: every shard's search connection is locked and inside one read
+/// transaction for the whole of [`Self::read`], so the candidate summaries and
+/// the page's full rows can never come from different commits.
+pub struct AgentSearchSnapshot<'s, 'a> {
+    guards: &'s [AgentSearchGuard<'a>],
+}
+
+impl AgentSearchSnapshot<'_, '_> {
+    /// Runs `read` with every guard's connection inside one read transaction,
+    /// rolled back afterwards (whatever `read` returns).
+    pub fn read<T, E: From<rusqlite::Error>>(
+        guards: &[AgentSearchGuard<'_>],
+        read: impl FnOnce(&AgentSearchSnapshot<'_, '_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let mut begun = 0;
+        let mut began = Ok(());
+        for guard in guards {
+            began = guard.conn().and_then(|c| c.execute_batch("BEGIN"));
+            if began.is_err() {
+                break;
+            }
+            begun += 1;
+        }
+        let out = match began {
+            Ok(()) => {
+                // A deferred transaction takes its snapshot at its first read:
+                // pin every shard's snapshot now, before either phase runs.
+                let pinned = guards.iter().try_for_each(|g| {
+                    g.conn()?
+                        .query_row("SELECT 1 FROM sqlite_schema LIMIT 1", [], |_| Ok(()))
+                        .or_else(|e| match e {
+                            rusqlite::Error::QueryReturnedNoRows => Ok(()),
+                            e => Err(e),
+                        })
+                });
+                match pinned {
+                    Ok(()) => read(&AgentSearchSnapshot { guards }),
+                    Err(e) => Err(E::from(e)),
+                }
+            }
+            Err(e) => Err(E::from(e)),
+        };
+        for guard in guards.iter().take(begun) {
+            if let Ok(conn) = guard.conn() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+        }
+        out
+    }
+
+    /// Phase one over every shard: the candidate summary rows (unordered).
+    pub fn summaries(
+        &self,
+        pushdown: &AgentInstancePushdown,
+    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let mut rows = Vec::new();
+        for guard in self.guards {
+            rows.extend(agent_instance_summaries_on(guard.conn()?, pushdown)?);
+        }
+        Ok(rows)
+    }
+
+    /// Phase two over every shard: the page's full rows.
+    pub fn by_keys(&self, keys: &[Key]) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let mut rows = Vec::new();
+        for guard in self.guards {
+            rows.extend(agent_instances_by_keys_on(guard.conn()?, keys)?);
+        }
+        Ok(rows)
+    }
+}
+
+fn agent_instance_summaries_on(
+    conn: &Connection,
+    pushdown: &AgentInstancePushdown,
+) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+    if pushdown.is_empty_result() {
+        return Ok(Vec::new());
+    }
+    let (sql, args) = pushdown.select_sql();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), map_agent_instance)?;
+    rows.collect()
+}
+
+fn agent_instances_by_keys_on(
+    conn: &Connection,
+    keys: &[Key],
+) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+    let mut out = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(PUSHDOWN_MAX_IN) {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {AGENT_INSTANCE_COLS} FROM agent_instances \
+             WHERE agent_instance_key IN ({}) ORDER BY agent_instance_key",
+            vec!["?"; chunk.len()].join(",")
+        ))?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
+            map_agent_instance,
+        )?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    out.sort_by_key(|r| r.agent_instance_key);
+    Ok(out)
 }
 
 fn map_agent_instance(r: &rusqlite::Row) -> rusqlite::Result<AgentInstanceRow> {
@@ -15138,20 +15299,14 @@ impl ReadStore {
     /// filter/sort column is real, the large payload columns are placeholders
     /// (see [`AGENT_INSTANCE_SUMMARY_COLS`]). Read from the covering
     /// `idx_agent_instances_search`, so the scan never touches the prompt
-    /// overflow pages and holds the connection only briefly. Unordered.
+    /// overflow pages. Unordered. A search that also loads its page reads both
+    /// through [`Self::agent_search_guard`] so they share one snapshot.
     pub fn try_agent_instance_summaries(
         &self,
         pushdown: &AgentInstancePushdown,
     ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
-        if pushdown.is_empty_result() {
-            return Ok(Vec::new());
-        }
-        let (sql, args) = pushdown.select_sql();
-        self.with_search_conn(|conn| {
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(args), map_agent_instance)?;
-            rows.collect()
-        })
+        let guard = self.agent_search_guard()?;
+        agent_instance_summaries_on(guard.conn()?, pushdown)
     }
 
     /// The full rows of the given agent instances (the returned page of a
@@ -15160,39 +15315,31 @@ impl ReadStore {
         &self,
         keys: &[Key],
     ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
-        let mut out = self.with_search_conn(|conn| {
-            let mut out = Vec::with_capacity(keys.len());
-            for chunk in keys.chunks(PUSHDOWN_MAX_IN) {
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT {AGENT_INSTANCE_COLS} FROM agent_instances \
-                     WHERE agent_instance_key IN ({}) ORDER BY agent_instance_key",
-                    vec!["?"; chunk.len()].join(",")
-                ))?;
-                let rows = stmt.query_map(
-                    rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
-                    map_agent_instance,
-                )?;
-                for row in rows {
-                    out.push(row?);
-                }
-            }
-            Ok(out)
-        })?;
-        out.sort_by_key(|r| r.agent_instance_key);
-        Ok(out)
+        let guard = self.agent_search_guard()?;
+        agent_instances_by_keys_on(guard.conn()?, keys)
     }
 
-    /// Runs an agent-instance search read (#3398) on the shard's dedicated
-    /// read-only search connection, opening it on first use, so the read never
-    /// holds the shared `conn` other request handlers and the exporter use. An
-    /// in-memory store (no path, nothing to share) reads through `conn`.
-    fn with_search_conn<T>(
+    /// Runs `read` over this store's [`AgentSearchSnapshot`] (#3398): both
+    /// search phases inside one read transaction on the search connection.
+    pub fn with_agent_search_snapshot<T>(
         &self,
-        read: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+        read: impl FnOnce(&AgentSearchSnapshot<'_, '_>) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<T> {
+        let guards = [self.agent_search_guard()?];
+        AgentSearchSnapshot::read(&guards, read)
+    }
+
+    /// Locks the connection an agent-instance search reads through (#3398): a
+    /// file-backed shard's dedicated read-only connection (opened on first
+    /// use), so the read never holds the shared `conn` other request handlers
+    /// and the exporter use; an in-memory store (no path, nothing to share)
+    /// reads through `conn`. Hold it across [`AgentSearchSnapshot::read`] so
+    /// both search phases see one snapshot.
+    pub fn agent_search_guard(&self) -> rusqlite::Result<AgentSearchGuard<'_>> {
         let Some(path) = self.path.as_ref() else {
-            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-            return read(&conn);
+            return Ok(AgentSearchGuard::Shared(
+                self.conn.lock().unwrap_or_else(|e| e.into_inner()),
+            ));
         };
         let mut slot = self.search_conn.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_none() {
@@ -15204,10 +15351,7 @@ impl ReadStore {
             conn.busy_timeout(std::time::Duration::from_secs(5))?;
             *slot = Some(conn);
         }
-        match slot.as_ref() {
-            Some(conn) => read(conn),
-            None => Err(rusqlite::Error::InvalidQuery),
-        }
+        Ok(AgentSearchGuard::Own(slot))
     }
 
     /// A single AgentInstance by its dedicated key.
@@ -34791,6 +34935,11 @@ mod agent_instance_search_tests {
         );
         for (shape, index) in [
             (
+                // Deliberate, bounded exception: a key-led lookup reads table
+                // rows, at most one per requested key (the `$in` list), so its
+                // cost is bounded by the request, not by the table. A
+                // key-led covering index would duplicate every summary column
+                // on every export for that bounded saving.
                 AgentInstancePushdown {
                     keys: Some(vec![3, 4]),
                     ..Default::default()
@@ -34847,12 +34996,25 @@ mod agent_instance_search_tests {
         };
         export(1..=5);
         {
-            let _held = store.conn.lock().unwrap();
-            let rows = store
-                .try_agent_instance_summaries(&AgentInstancePushdown::default())
-                .unwrap();
-            assert_eq!(rows.len(), 5);
-            assert_eq!(store.try_agent_instances_by_keys(&[2, 4]).unwrap().len(), 2);
+            // Both reads run on a scoped worker with a timeout, so a regression
+            // that falls back to the held (non-reentrant) `conn` fails the test
+            // instead of deadlocking it. The guard is released before joining.
+            let held = store.conn.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let rows = store
+                        .try_agent_instance_summaries(&AgentInstancePushdown::default())
+                        .map(|r| r.len());
+                    let page = store.try_agent_instances_by_keys(&[2, 4]).map(|r| r.len());
+                    let _ = tx.send((rows, page));
+                });
+                let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+                drop(held);
+                let (rows, page) = got.expect("search blocked on the shared conn");
+                assert_eq!(rows.unwrap(), 5);
+                assert_eq!(page.unwrap(), 2);
+            });
         }
         export(6..=8);
         let rows = store
@@ -34866,6 +35028,115 @@ mod agent_instance_search_tests {
                 let _ = std::fs::remove_file(format!("{}{suffix}", base.display()));
             }
         }
+    }
+
+    fn remove_scratch(path: &std::path::Path) {
+        let archive = ReadStore::terminal_archive_path(path);
+        for base in [path, archive.as_path()] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", base.display()));
+            }
+        }
+    }
+
+    /// #3398: both search phases read one snapshot. An export that changes a
+    /// returned row's payload and deletes another match after phase one is
+    /// invisible to phase two, so the page's payload and the total agree.
+    #[test]
+    fn agent_search_snapshot_pins_both_phases_to_one_commit() {
+        let path = super::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let export = |ai: AgentInstance| {
+            let event = Event::AgentInstanceCreated {
+                instance_key: 1_000 + ai.agent_instance_key % 50,
+                agent_instance: ai,
+            };
+            store.export(&[&event]).unwrap();
+        };
+        for k in 1..=3 {
+            export(agent(k, 16));
+        }
+        let (summaries, page) = store
+            .with_agent_search_snapshot(|snap| {
+                let summaries = snap.summaries(&AgentInstancePushdown::default())?;
+                // A committed export between the phases: payload of row 1
+                // changes, row 3 is deleted.
+                export(agent(1, 64));
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "DELETE FROM agent_instances WHERE agent_instance_key = 3",
+                        [],
+                    )
+                    .unwrap();
+                Ok((summaries, snap.by_keys(&[1, 3])?))
+            })
+            .unwrap();
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(page.len(), 2, "phase two must see the phase-one commit");
+        let old = store_prompt_len(&page[0]);
+        assert_eq!(old, store_prompt_len(&agent_row(16)));
+        // Outside the snapshot the new commit is visible.
+        assert_eq!(store.try_agent_instances_by_keys(&[1, 3]).unwrap().len(), 1);
+        drop(store);
+        remove_scratch(&path);
+    }
+
+    fn store_prompt_len(row: &AgentInstanceRow) -> usize {
+        format!("{:?}", row.system_prompt).len()
+    }
+
+    fn agent_row(prompt_bytes: usize) -> AgentInstanceRow {
+        let store = ReadStore::open(None).unwrap();
+        let event = Event::AgentInstanceCreated {
+            instance_key: 1_001,
+            agent_instance: agent(1, prompt_bytes),
+        };
+        store.export(&[&event]).unwrap();
+        store.try_agent_instances_by_keys(&[1]).unwrap().remove(0)
+    }
+
+    /// #3398: a search holding a read snapshot must not make the pruner's WAL
+    /// TRUNCATE wait out the busy timeout while it holds `write_lock`.
+    #[cfg(feature = "native")]
+    #[test]
+    fn wal_truncate_fails_fast_behind_a_pinned_reader() {
+        let path = super::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        for k in 1..=20 {
+            let event = Event::AgentInstanceCreated {
+                instance_key: 1_000 + k,
+                agent_instance: agent(k, 256),
+            };
+            store.export(&[&event]).unwrap();
+        }
+        let conn = store.prune_connection().unwrap().expect("file-backed");
+        let elapsed = store
+            .with_agent_search_snapshot(|_snap| {
+                // A commit that lands after the reader started.
+                let event = Event::AgentInstanceCreated {
+                    instance_key: 1_100,
+                    agent_instance: agent(100, 256),
+                };
+                store.export(&[&event]).unwrap();
+                let started = std::time::Instant::now();
+                assert!(store.checkpoint_wal_if_larger_than(&conn, 1));
+                Ok(started.elapsed())
+            })
+            .unwrap();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "TRUNCATE waited {elapsed:?} for the pinned reader"
+        );
+        let timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert!(timeout > 0, "the busy timeout must be restored");
+        drop(conn);
+        drop(store);
+        remove_scratch(&path);
     }
 
     /// Every agent search index holds every real column of the summary SELECT,

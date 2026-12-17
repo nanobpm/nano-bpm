@@ -741,36 +741,20 @@ impl ReadModel {
         Ok(rows)
     }
 
-    /// Routes [`ReadStore::try_agent_instance_summaries`] (#3398) over every
-    /// shard: the search candidates as summary rows (unordered).
-    pub fn try_agent_instance_summaries(
+    /// Runs `read` over an [`AgentSearchSnapshot`] of every shard (#3398):
+    /// each shard's search connection is locked and inside one read
+    /// transaction for the whole call, so a search's candidate scan and its
+    /// page load read the same commit of each shard.
+    pub fn with_agent_search_snapshot<T>(
         &self,
-        pushdown: &AgentInstancePushdown,
-    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
-        let mut rows = Vec::new();
-        if pushdown.is_empty_result() {
-            return Ok(rows);
-        }
-        for shard in &self.shards {
-            rows.extend(shard.try_agent_instance_summaries(pushdown)?);
-        }
-        Ok(rows)
-    }
-
-    /// Routes [`ReadStore::try_agent_instances_by_keys`] (#3398) over every
-    /// shard: the full rows of a search's returned page.
-    pub fn try_agent_instances_by_keys(
-        &self,
-        keys: &[Key],
-    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
-        let mut rows = Vec::new();
-        if keys.is_empty() {
-            return Ok(rows);
-        }
-        for shard in &self.shards {
-            rows.extend(shard.try_agent_instances_by_keys(keys)?);
-        }
-        Ok(rows)
+        read: impl FnOnce(&AgentSearchSnapshot<'_, '_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let guards = self
+            .shards
+            .iter()
+            .map(|shard| shard.agent_search_guard())
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        AgentSearchSnapshot::read(&guards, read)
     }
 
     /// A single agent instance by its dedicated key, returning the first shard's

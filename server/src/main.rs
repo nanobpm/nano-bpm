@@ -671,6 +671,10 @@ pub(crate) struct ServerReadSource<'a>(pub(crate) &'a ReadModel);
 
 nanobpmn_search::impl_read_source!(ServerReadSource<'_>, |s| s.0);
 
+/// How many agent-instance searches (#3398) may run on blocking workers at
+/// once; further searches queue asynchronously for a permit.
+const AGENT_SEARCH_CONCURRENCY: usize = 8;
+
 impl ServerImpl {
     /// This node's read model as a shared-search row source.
     pub(crate) fn read_source(&self) -> ServerReadSource<'_> {
@@ -20771,11 +20775,27 @@ impl ServerImpl {
     ) -> Result<apis::agent_instance::SearchAgentInstancesResponse, ()> {
         use apis::agent_instance::SearchAgentInstancesResponse as Resp;
 
-        let result = nanobpmn_search::agent::search_agent_instances(
-            body.as_ref(),
-            |pushdown| self.store.try_agent_instance_summaries(pushdown),
-            |keys| self.store.try_agent_instances_by_keys(keys),
-        )
+        // The search reads SQLite synchronously and waits on each shard's
+        // search-connection mutex, so it runs on a blocking worker, never on a
+        // Tokio worker (#3398): a burst of searches cannot starve unrelated
+        // routes. The semaphore bounds how many blocking workers it occupies.
+        static AGENT_SEARCH_PERMITS: tokio::sync::Semaphore =
+            tokio::sync::Semaphore::const_new(AGENT_SEARCH_CONCURRENCY);
+        let _permit = AGENT_SEARCH_PERMITS.acquire().await.map_err(|_| ())?;
+        let store = Arc::clone(&self.store);
+        let body = body.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            store.with_agent_search_snapshot(|snapshot| {
+                Ok(nanobpmn_search::agent::search_agent_instances(
+                    body.as_ref(),
+                    |pushdown| snapshot.summaries(pushdown),
+                    |keys| snapshot.by_keys(keys),
+                ))
+            })
+        })
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?
         .map_err(|_| ())?;
         Ok(Resp::Status200_TheAgentInstanceSearchResult(result))
     }

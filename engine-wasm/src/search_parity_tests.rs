@@ -733,12 +733,16 @@ fn agent_searches_match_the_server_for_every_spec_operator_sort_and_page() {
         }),
         server: Box::new(|b| {
             let body = server_body::<models::AgentInstanceSearchQuery>(b)?;
-            let r = nanobpmn_search::agent::search_agent_instances(
-                body.as_ref(),
-                |pushdown| rm.try_agent_instance_summaries(pushdown),
-                |keys| rm.try_agent_instances_by_keys(keys),
-            )
-            .map_err(|e| e.to_string())?;
+            let r = rm
+                .with_agent_search_snapshot(|snapshot| {
+                    Ok(nanobpmn_search::agent::search_agent_instances(
+                        body.as_ref(),
+                        |pushdown| snapshot.summaries(pushdown),
+                        |keys| snapshot.by_keys(keys),
+                    ))
+                })
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(r).unwrap())
         }),
         sample: serde_json::from_str::<J>(

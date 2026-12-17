@@ -1553,12 +1553,17 @@ impl TestEngine {
             }
             Op::SearchAgentInstances => {
                 let q = search::<models::AgentInstanceSearchQuery>(raw)?;
-                let result = nanobpmn_search::agent::search_agent_instances(
-                    q.as_ref(),
-                    |pushdown| self.read_model.try_agent_instance_summaries(pushdown),
-                    |keys| self.read_model.try_agent_instances_by_keys(keys),
-                )
-                .map_err(source_failure)?;
+                let result = self
+                    .read_model
+                    .with_agent_search_snapshot(|snapshot| {
+                        Ok(nanobpmn_search::agent::search_agent_instances(
+                            q.as_ref(),
+                            |pushdown| snapshot.summaries(pushdown),
+                            |keys| snapshot.by_keys(keys),
+                        ))
+                    })
+                    .map_err(source_failure)?
+                    .map_err(source_failure)?;
                 ok_json(&result)
             }
             Op::SearchAgentInstanceHistory => {
