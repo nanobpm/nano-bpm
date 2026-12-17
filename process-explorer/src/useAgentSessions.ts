@@ -3,9 +3,11 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useExplorerData } from "./dataSource.tsx";
 import {
   AGENT_HISTORY_KEY,
-  needsFinalRefresh,
+  initialSeenStatus,
+  observeStatus,
   orderHistory,
   refreshFinalHistory,
+  type SeenStatus,
 } from "./agentHistory.ts";
 import type { AgentInstanceStatusEnum } from "./gen-c8/types.gen";
 import {
@@ -46,19 +48,20 @@ export function useAgentHistory(
 ) {
   const agents = useExplorerData().agents;
   const qc = useQueryClient();
-  const seen = useRef<{
-    key: string | undefined;
-    status?: AgentInstanceStatusEnum;
-  }>({ key: agentInstanceKey, status });
+  const seen = useRef<SeenStatus>(initialSeenStatus(agentInstanceKey));
   useEffect(() => {
-    const prev =
-      seen.current.key === agentInstanceKey ? seen.current.status : undefined;
-    seen.current = { key: agentInstanceKey, status };
-    if (
+    const { seen: next, refresh } = observeStatus(
+      seen.current,
+      agentInstanceKey,
+      status,
       agentInstanceKey !== undefined &&
-      status !== undefined &&
-      needsFinalRefresh(prev, status)
-    ) {
+        qc.isFetching({
+          queryKey: [AGENT_HISTORY_KEY, agentInstanceKey],
+          exact: true,
+        }) > 0,
+    );
+    seen.current = next;
+    if (refresh && agentInstanceKey !== undefined) {
       void refreshFinalHistory(qc, agentInstanceKey);
     }
   }, [qc, agentInstanceKey, status]);
