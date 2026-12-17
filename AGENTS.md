@@ -695,6 +695,7 @@ merges it:
     { "name": "server (clippy)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "server (build test archive)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "server (test)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
+    { "name": "server (console login TLS e2e)", "reason": "Member of the required aggregate 'server (clippy + test)'." },
     { "name": "@nanobpm/ai-assert (build + test)", "reason": "Cannot be required as named: Mergify reads a leading @ as an app-qualified check (#1138). Rename (as engine-testkit/nano-bernd did) to promote it." },
     { "name": "schemas (nanobpm.io publish build)", "reason": "Not yet promoted; publish-build smoke for the nanobpm.io schemas, re-run by the publish workflow." },
     { "name": "website snippet (typecheck)", "reason": "Not yet promoted; website snippet typecheck, the deployed site itself is gated by the required 'site (pages build)'." },

@@ -673,7 +673,9 @@ export function harnessSource(workflowText, readAction) {
  * valid package (returned as ""). `readFile(path)` returns a file's text or
  * null. Returns [] when unknown or not a Playwright package.
  */
-const PLAYWRIGHT_CONFIGS = ["ts", "js", "mjs", "cjs", "mts", "cts"].map((e) => `playwright.config.${e}`);
+const PLAYWRIGHT_CONFIG_RE = /^playwright(\.[\w-]+)?\.config\.(ts|js|mjs|cjs|mts|cts)$/;
+/** A Playwright config file name: `playwright.config.<ext>` or `playwright.<name>.config.<ext>`. */
+export const isPlaywrightConfigName = (name) => PLAYWRIGHT_CONFIG_RE.test(name);
 /** `rel` resolved against repo dir `d`; null when it escapes the repository. */
 function resolveRel(d, rel) {
   const parts = d === "" ? [] : d.split("/");
@@ -1185,14 +1187,31 @@ export function playwrightTestDirs(text) {
     return pure;
   }
 }
+/**
+ * Browser e2e suites that drive a Rust binary rather than (only) their
+ * package's own app (#2855): the console login TLS suite runs the native
+ * gateway. A spec under `testDir` is attributed to `crate`'s whole Cargo
+ * path-dependency closure as well as its package's subject dirs, so a gateway
+ * change that breaks it is the change's own, never filed as intermittent.
+ */
+export const E2E_SUITE_CRATES = Object.freeze([{ testDir: "console/e2e-tls", crate: "nanobpm-gateway-rest-server" }]);
+
+/** The Rust crate a browser e2e spec drives (E2E_SUITE_CRATES), or undefined. */
+export function e2eSuiteCrate(srcPath) {
+  if (!srcPath) return undefined;
+  return E2E_SUITE_CRATES.find((s) => srcPath.startsWith(`${s.testDir}/`))?.crate;
+}
+
 export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   if (!srcPath) return [];
   const files = new Set(repoFiles ?? []);
   let d = dirOf(srcPath);
   while (d !== "" && !files.has(inDir(d, "package.json"))) d = dirOf(d);
   if (!files.has(inDir(d, "package.json"))) return [];
-  const config = PLAYWRIGHT_CONFIGS.map((c) => inDir(d, c)).find((c) => files.has(c));
-  if (!config) return [];
+  // Every Playwright config in the package counts: `playwright.config.*` and
+  // named variants such as `playwright.tls.config.ts` (#2855).
+  const configs = [...files].filter((f) => dirOf(f) === d && isPlaywrightConfigName(f.slice(d === "" ? 0 : d.length + 1))).sort();
+  if (configs.length === 0) return [];
   // Only a spec Playwright selects is a browser test: a package's node:test or
   // vitest junit failures share it but are not (review of PR 2919). The spec
   // must lie under one of the config's `testDir`s (default: the config's
@@ -1203,8 +1222,12 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   // `[]` would be a known non-match, and classify would then still call the
   // failure intermittent when the change touches nothing else — uncertainty
   // must stay a real red (never suppress a failure; #2888, #2889, #2991).
-  const testDirs = playwrightTestDirs(readFile(config));
-  if (testDirs === null) throw new Error(`cannot determine the Playwright testDirs of ${config}: classification is uncertain`);
+  const testDirs = [];
+  for (const config of configs) {
+    const t = playwrightTestDirs(readFile(config));
+    if (t === null) throw new Error(`cannot determine the Playwright testDirs of ${config}: classification is uncertain`);
+    testDirs.push(...t);
+  }
   const under = testDirs.some((rel) => {
     const td = resolveRel(d, rel);
     return td !== null && (td === "" || srcPath.startsWith(`${td}/`));
@@ -2017,7 +2040,13 @@ export function suspectClassifier({ changed, ctxFor, repoFiles: listFiles, fileA
     const browser = t.framework === "junit" || t.framework === "playwright";
     const subjectDirs = !browser ? [] : e2eSubjectDirs(srcPath, repoFiles, cachedFileAt);
     const rust = (t.framework === "nextest" || t.framework === "cargo") && t.binary;
-    const crateDirs = rust ? closureOf(t.binary.split("::")[0]) : undefined;
+    const suiteCrate = browser ? e2eSuiteCrate(srcPath) : undefined;
+    let crateDirs = rust ? closureOf(t.binary.split("::")[0]) : undefined;
+    if (suiteCrate) {
+      crateDirs = closureOf(suiteCrate);
+      // Unknown closure: uncertain, so fail safe (a real red), never intermittent.
+      if (crateDirs === undefined) throw new Error(`cannot determine the Cargo closure of ${suiteCrate} for ${srcPath}: classification is uncertain`);
+    }
     return classify(t, changed, { ...ctx, repoFiles, subjectDirs, crateDirs, source: srcPath ? cachedFileAt(srcPath) : null });
   };
 }
