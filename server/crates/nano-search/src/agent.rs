@@ -610,7 +610,12 @@ mod search_pushdown_tests {
             process_definition_key: 99 + key % 3,
             process_definition_version: (1 + key % 2) as i32,
             process_definition_version_tag: key.is_multiple_of(5).then(|| "v1".to_string()),
-            tenant_id: if key.is_multiple_of(7) { "t7" } else { "<default>" }.to_string(),
+            tenant_id: if key.is_multiple_of(7) {
+                "t7"
+            } else {
+                "<default>"
+            }
+            .to_string(),
             agent_type: AgentType::AiAgentTask,
             status,
             definition: AgentDefinition {
