@@ -3538,6 +3538,15 @@ pub struct State {
     /// in-memory only: rebuilt by [`State::rebuild_armed_timer_index`].
     #[cfg_attr(feature = "serde", serde(skip))]
     pub armed_timers_by_due: BTreeSet<(u64, Key)>,
+    /// Element-instance index of every job, timer and message / signal /
+    /// conditional subscription record (#3349): `(element_instance_key,
+    /// record key)` pairs, so the per-completion boundary and event
+    /// sub-process disarm reads `O(log n + records on that element)` instead
+    /// of scanning every resource ever created. Maintained by the
+    /// `State::put_*` writers and [`State::forget_element_resources`];
+    /// in-memory only: rebuilt by [`State::rebuild_element_resource_index`].
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub element_resources: super::element_index::ElementResourceIndex,
     /// Next [`BufferedMessage::seq`] to assign (#1874): bumped by every
     /// applied `MessageBuffered`, never reused (an expired or removed message
     /// leaves its slot behind), so enqueue order is total and replayable.
@@ -4953,6 +4962,11 @@ impl State {
                 for job_key in job_keys {
                     if let Some(job) = self.jobs.remove(&job_key) {
                         self.deindex_job(&job.job_type, job_key, job.priority);
+                        self.element_resources.jobs.remove(&(
+                            job.element_instance_key,
+                            job.instance_key,
+                            job_key,
+                        ));
                     }
                 }
             }
@@ -4961,17 +4975,45 @@ impl State {
             .retain(|_, t| !victims.contains(&t.instance_key));
         self.incidents
             .retain(|_, i| !victims.contains(&i.instance_key));
-        self.timers
-            .retain(|_, t| !victims.contains(&t.instance_key));
+        let ix = &mut self.element_resources;
+        self.timers.retain(|_, t| {
+            let keep = !victims.contains(&t.instance_key);
+            if !keep {
+                ix.timers
+                    .remove(&(t.element_instance_key, t.instance_key, t.key));
+            }
+            keep
+        });
         let timers = &self.timers;
         self.armed_timers_by_due
             .retain(|(_, key)| timers.contains_key(key));
-        self.message_subscriptions
-            .retain(|_, s| !victims.contains(&s.instance_key));
-        self.signal_subscriptions
-            .retain(|_, s| !victims.contains(&s.instance_key));
-        self.conditional_subscriptions
-            .retain(|_, s| !victims.contains(&s.instance_key));
+        self.message_subscriptions.retain(|_, s| {
+            let keep = !victims.contains(&s.instance_key);
+            if !keep {
+                ix.message_subscriptions
+                    .remove(&(s.element_instance_key, s.instance_key, s.key));
+            }
+            keep
+        });
+        self.signal_subscriptions.retain(|_, s| {
+            let keep = !victims.contains(&s.instance_key);
+            if !keep {
+                ix.signal_subscriptions
+                    .remove(&(s.element_instance_key, s.instance_key, s.key));
+            }
+            keep
+        });
+        self.conditional_subscriptions.retain(|_, s| {
+            let keep = !victims.contains(&s.instance_key);
+            if !keep {
+                ix.conditional_subscriptions.remove(&(
+                    s.element_instance_key,
+                    s.instance_key,
+                    s.key,
+                ));
+            }
+            keep
+        });
     }
 
     /// `root` plus every call-activity descendant reachable through
@@ -5884,7 +5926,7 @@ pub fn restore_instance_snapshot(state: &mut State, snapshot: InstanceSnapshot) 
             .entry(key)
             .or_default()
             .insert(job_key);
-        state.jobs.insert(job_key, job);
+        state.put_job(job);
         resync_job_index(state, job_key);
     }
     for timer in timers {
@@ -5892,16 +5934,16 @@ pub fn restore_instance_snapshot(state: &mut State, snapshot: InstanceSnapshot) 
             state.deindex_timer(&old);
         }
         state.index_timer(&timer);
-        state.timers.insert(timer.key, timer);
+        state.put_timer(timer);
     }
     for sub in message_subscriptions {
-        state.message_subscriptions.insert(sub.key, sub);
+        state.put_message_subscription(sub);
     }
     for sub in signal_subscriptions {
-        state.signal_subscriptions.insert(sub.key, sub);
+        state.put_signal_subscription(sub);
     }
     for sub in conditional_subscriptions {
-        state.conditional_subscriptions.insert(sub.key, sub);
+        state.put_conditional_subscription(sub);
     }
     for task in user_tasks {
         state.user_tasks.insert(task.key, task);

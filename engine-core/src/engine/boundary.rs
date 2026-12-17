@@ -1404,20 +1404,11 @@ impl Engine {
     ) -> Vec<Event> {
         let timers: Vec<&state::Timer> = match index {
             Some(index) => bucket(&index.timers, element_instance_key),
-            None => {
-                self.count_resource_scan();
-                let mut v: Vec<&state::Timer> = self
-                    .state
-                    .timers
-                    .values()
-                    .filter(|t| {
-                        t.element_instance_key == element_instance_key
-                            && t.state == state::TimerState::Created
-                    })
-                    .collect();
-                v.sort_by_key(|t| t.key);
-                v
-            }
+            None => self
+                .state
+                .timers_on(element_instance_key)
+                .filter(|t| timer_live(t))
+                .collect(),
         };
         timers
             .into_iter()
@@ -1445,19 +1436,11 @@ impl Engine {
     ) -> Vec<Event> {
         let subs: Vec<&state::MessageSubscription> = match index {
             Some(index) => bucket(&index.message_subscriptions, element_instance_key),
-            None => {
-                self.count_resource_scan();
-                let mut v: Vec<&state::MessageSubscription> = self
-                    .state
-                    .message_subscriptions
-                    .values()
-                    .filter(|s| {
-                        s.element_instance_key == element_instance_key && message_sub_open(s)
-                    })
-                    .collect();
-                v.sort_by_key(|s| s.key);
-                v
-            }
+            None => self
+                .state
+                .message_subscriptions_on(element_instance_key)
+                .filter(|s| message_sub_open(s))
+                .collect(),
         };
         subs.into_iter()
             .map(Self::disarm_subscription_event)
@@ -1517,14 +1500,11 @@ impl Engine {
                 .get(&element_instance_key)
                 .and_then(|b| b.first())
                 .map(|j| j.key),
-            None => {
-                self.count_resource_scan();
-                self.state
-                    .jobs
-                    .values()
-                    .find(|j| j.element_instance_key == element_instance_key && job_in_play(j))
-                    .map(|j| j.key)
-            }
+            None => self
+                .state
+                .jobs_on(element_instance_key)
+                .find(|j| job_in_play(j))
+                .map(|j| j.key),
         }
     }
 
@@ -2262,13 +2242,11 @@ impl Engine {
     /// another way (it completed normally or a different boundary interrupted
     /// it), so a stale timer never fires later.
     pub(crate) fn cancel_boundary_timers_on(&self, element_instance_key: Key) -> Vec<Event> {
-        let mut timers: Vec<&state::Timer> = self
+        let timers: Vec<&state::Timer> = self
             .state
-            .timers
-            .values()
+            .timers_on(element_instance_key)
             .filter(|t| {
-                t.element_instance_key == element_instance_key
-                    && t.state == state::TimerState::Created
+                t.state == state::TimerState::Created
                     && matches!(
                         t.kind,
                         state::TimerKind::InterruptingBoundary { .. }
@@ -2276,7 +2254,6 @@ impl Engine {
                     )
             })
             .collect();
-        timers.sort_by_key(|t| t.key);
         timers
             .into_iter()
             .map(|t| Event::TimerCanceled {
@@ -2297,25 +2274,21 @@ impl Engine {
         &self,
         element_instance_key: Key,
     ) -> Vec<Event> {
-        let mut subs: Vec<&state::MessageSubscription> = self
+        let subs: Vec<&state::MessageSubscription> = self
             .state
-            .message_subscriptions
-            .values()
+            .message_subscriptions_on(element_instance_key)
             .filter(|s| {
-                s.element_instance_key == element_instance_key
-                    && matches!(
-                        s.state,
-                        state::MessageSubscriptionState::Open
-                            | state::MessageSubscriptionState::Opening
-                    )
-                    && matches!(
-                        s.kind,
-                        state::MessageSubscriptionKind::InterruptingBoundary { .. }
-                            | state::MessageSubscriptionKind::NonInterruptingBoundary { .. }
-                    )
+                matches!(
+                    s.state,
+                    state::MessageSubscriptionState::Open
+                        | state::MessageSubscriptionState::Opening
+                ) && matches!(
+                    s.kind,
+                    state::MessageSubscriptionKind::InterruptingBoundary { .. }
+                        | state::MessageSubscriptionKind::NonInterruptingBoundary { .. }
+                )
             })
             .collect();
-        subs.sort_by_key(|s| s.key);
         subs.into_iter()
             .map(Self::disarm_subscription_event)
             .collect()
@@ -2329,21 +2302,17 @@ impl Engine {
         &self,
         element_instance_key: Key,
     ) -> Vec<Event> {
-        let mut subs: Vec<&state::MessageSubscription> = self
+        let subs: Vec<&state::MessageSubscription> = self
             .state
-            .message_subscriptions
-            .values()
+            .message_subscriptions_on(element_instance_key)
             .filter(|s| {
-                s.element_instance_key == element_instance_key
-                    && matches!(
-                        s.state,
-                        state::MessageSubscriptionState::Open
-                            | state::MessageSubscriptionState::Opening
-                    )
-                    && s.kind == state::MessageSubscriptionKind::IntermediateCatch
+                matches!(
+                    s.state,
+                    state::MessageSubscriptionState::Open
+                        | state::MessageSubscriptionState::Opening
+                ) && s.kind == state::MessageSubscriptionKind::IntermediateCatch
             })
             .collect();
-        subs.sort_by_key(|s| s.key);
         subs.into_iter()
             .map(Self::disarm_subscription_event)
             .collect()
@@ -2356,13 +2325,11 @@ impl Engine {
         &self,
         element_instance_key: Key,
     ) -> Vec<Event> {
-        let mut subs: Vec<&state::SignalSubscription> = self
+        let subs: Vec<&state::SignalSubscription> = self
             .state
-            .signal_subscriptions
-            .values()
+            .signal_subscriptions_on(element_instance_key)
             .filter(|s| {
-                s.element_instance_key == element_instance_key
-                    && s.state == state::MessageSubscriptionState::Open
+                s.state == state::MessageSubscriptionState::Open
                     && matches!(
                         s.kind,
                         state::MessageSubscriptionKind::InterruptingBoundary { .. }
@@ -2370,7 +2337,6 @@ impl Engine {
                     )
             })
             .collect();
-        subs.sort_by_key(|s| s.key);
         subs.into_iter()
             .map(|s| Event::SignalSubscriptionCanceled {
                 subscription_key: s.key,
@@ -2388,13 +2354,11 @@ impl Engine {
         &self,
         element_instance_key: Key,
     ) -> Vec<Event> {
-        let mut subs: Vec<&state::ConditionalSubscription> = self
+        let subs: Vec<&state::ConditionalSubscription> = self
             .state
-            .conditional_subscriptions
-            .values()
+            .conditional_subscriptions_on(element_instance_key)
             .filter(|s| {
-                s.element_instance_key == element_instance_key
-                    && s.state == state::MessageSubscriptionState::Open
+                s.state == state::MessageSubscriptionState::Open
                     && matches!(
                         s.kind,
                         state::MessageSubscriptionKind::InterruptingBoundary { .. }
@@ -2402,7 +2366,6 @@ impl Engine {
                     )
             })
             .collect();
-        subs.sort_by_key(|s| s.key);
         subs.into_iter()
             .map(|s| Event::ConditionalSubscriptionCanceled {
                 subscription_key: s.key,
@@ -2431,20 +2394,11 @@ impl Engine {
     ) -> Vec<Event> {
         let subs: Vec<&state::SignalSubscription> = match index {
             Some(index) => bucket(&index.signal_subscriptions, element_instance_key),
-            None => {
-                self.count_resource_scan();
-                let mut v: Vec<&state::SignalSubscription> = self
-                    .state
-                    .signal_subscriptions
-                    .values()
-                    .filter(|s| {
-                        s.element_instance_key == element_instance_key
-                            && s.state == state::MessageSubscriptionState::Open
-                    })
-                    .collect();
-                v.sort_by_key(|s| s.key);
-                v
-            }
+            None => self
+                .state
+                .signal_subscriptions_on(element_instance_key)
+                .filter(|s| signal_sub_open(s))
+                .collect(),
         };
         subs.into_iter()
             .map(|s| Event::SignalSubscriptionCanceled {
@@ -2474,20 +2428,11 @@ impl Engine {
     ) -> Vec<Event> {
         let subs: Vec<&state::ConditionalSubscription> = match index {
             Some(index) => bucket(&index.conditional_subscriptions, element_instance_key),
-            None => {
-                self.count_resource_scan();
-                let mut v: Vec<&state::ConditionalSubscription> = self
-                    .state
-                    .conditional_subscriptions
-                    .values()
-                    .filter(|s| {
-                        s.element_instance_key == element_instance_key
-                            && s.state == state::MessageSubscriptionState::Open
-                    })
-                    .collect();
-                v.sort_by_key(|s| s.key);
-                v
-            }
+            None => self
+                .state
+                .conditional_subscriptions_on(element_instance_key)
+                .filter(|s| conditional_sub_open(s))
+                .collect(),
         };
         subs.into_iter()
             .map(|s| Event::ConditionalSubscriptionCanceled {
