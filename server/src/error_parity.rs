@@ -498,7 +498,7 @@ pub(crate) fn shape_enforcing(
 }
 
 /// Result of [`read_prefix`].
-enum Prefix {
+pub(crate) enum Prefix {
     /// The whole body fit within the cap.
     Complete(Bytes),
     /// The body is longer than the cap: the read prefix chained with the
@@ -508,7 +508,7 @@ enum Prefix {
 
 /// Reads `body` up to `cap` bytes without ever losing data: either the whole
 /// body, or a replacement body carrying the prefix plus the rest of the stream.
-async fn read_prefix(body: Body, cap: usize) -> Result<Prefix, axum::Error> {
+pub(crate) async fn read_prefix(body: Body, cap: usize) -> Result<Prefix, axum::Error> {
     use futures_util::StreamExt as _;
     let mut stream = body.into_data_stream();
     let mut chunks: Vec<Bytes> = Vec::new();

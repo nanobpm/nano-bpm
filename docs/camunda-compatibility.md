@@ -490,8 +490,19 @@ cannot be updated or deleted nor their authorizations deleted
   `USER`/`CLIENT`/`GROUP`/`ROLE`/`MAPPING_RULE` owners), they never grant
   access in the engine authorization check (`ResolvedCaller::owns`). Grant
   tenant members access through a group or role instead.
-- **Mapping rules** are stored and joinable; claim evaluation lands with the
-  engine-side enforcement slice of ADR 0071.
+- **Mapping rules** are stored and joinable, and matched against the
+  command's token claims by the engine authorization check (#2828).
+- **Engine authorization deviations (#2828).** Under the replicated
+  enforcement policy the engine checks each client command as Camunda's
+  processors do (see `docs/security/authorizations.md`), with these
+  differences: job activation is not filtered by process permission (the
+  gateway grant still gates it); signal broadcasts, ad-hoc activations and
+  Nano-only surfaces (agent instances) have no engine check; a command
+  without caller claims is treated as engine-internal rather than refused
+  with `No authenticated user or client could be determined` (the gateway
+  refuses unauthenticated requests first); deletion of a non-process
+  resource checks `RESOURCE` `DELETE_RESOURCE` on `*`; and, with no tenancy
+  model for process execution, no command carries a tenant check yet.
 
 ### The command caller — a lead record, not a record-envelope field
 
@@ -718,8 +729,8 @@ Camunda 8 platform. The following are intentionally not present:
 - **Elasticsearch / an exporter data lake.** Nano keeps a built-in read model; there
   is no Elasticsearch dependency and no Camunda exporter protocol.
 - **Authorization enforcement, multi-tenancy.** The C8 identity-management
-  endpoints are served (§4) but grants are not yet enforced by the engine
-  (ADR 0071). There is no tenancy
+  endpoints are served (§4); the engine enforces grants per command once the
+  replicated enforcement policy is on (ADR 0071, #2828). There is no tenancy
   model for process execution or isolation; tenancy exists only as a scope for
   cluster variables (§4). Treat Nano as single-tenant.
 - **Zeebe gRPC.** Nano serves the **v2 REST** API (and a Falcon WebSocket command
