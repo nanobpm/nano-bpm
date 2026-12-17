@@ -12794,7 +12794,16 @@ mod tests {
         // cap. The window is also charged by resident-instance growth.
         use nanobpmn_engine_core::Value;
 
-        const CAP: usize = 8192;
+        // #3484: the loop samples the O(resident) reference scan after every
+        // create (and in a debug build each backstop scan re-derives the
+        // candidate index too), so the test is quadratic in CAP: 8192 timed
+        // out at nextest's 180 s debug limit. The smallest cap whose cap/8
+        // skip window is not below the SPILL_CHECK_INTERVAL floor keeps the
+        // property: an uncharged window of cap/8 two-candidate creates
+        // overshoots the cap/8 headroom by cap/8, far over the `+ 2` slack
+        // (verified: with the charge check disabled this fails at 2304).
+        const CAP: usize = 2048;
+        const _: () = assert!(CAP / 8 >= super::SPILL_CHECK_INTERVAL as usize);
         let child = ProcessBuilder::new("mc_child")
             .start_event("cs")
             .service_task("cwork", "child-work")
