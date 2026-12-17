@@ -1,0 +1,140 @@
+//! #3270: bounded job-command durability waits (`await_job_command_durable`).
+
+use tokio::sync::oneshot;
+
+use super::{Commit, await_job_command_durable};
+
+#[tokio::test]
+async fn acked_or_ready_write_is_durable() {
+    let (tx, rx) = oneshot::channel();
+    tx.send(()).unwrap();
+    assert!(
+        await_job_command_durable(Commit::from_ack(rx))
+            .await
+            .is_ok()
+    );
+    assert!(await_job_command_durable(Commit::ready()).await.is_ok());
+}
+
+/// #3189 defect class: a vanished writer or a write that never reached it
+/// must yield the retryable 503 body, never a success.
+#[tokio::test]
+async fn unacknowledged_write_is_a_503() {
+    let (tx, rx) = oneshot::channel::<()>();
+    drop(tx);
+    for commit in [Commit::from_ack(rx), Commit::failed()] {
+        let problem = await_job_command_durable(commit).await.unwrap_err();
+        assert_eq!(problem.status, 503);
+        assert_eq!(problem.detail, crate::falcon::JOB_COMMAND_NOT_DURABLE);
+    }
+}
+
+/// #3270 (Raft path): a job-command proposal that never finishes (its
+/// apply waits on a wedged journal writer) is answered with a retryable
+/// 503 within the bound, and the detached proposal keeps running so it
+/// still owns its eventual completion.
+#[tokio::test(start_paused = true)]
+async fn stalled_raft_proposal_is_a_bounded_503_and_keeps_running() {
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let proposal = tokio::spawn(async move {
+        let _ = release_rx.await;
+        let _ = done_tx.send(());
+        Ok::<u8, (u16, String)>(7)
+    });
+    let before = crate::metrics::job_ack_timeouts();
+    let err = super::bound_job_proposal(proposal, std::time::Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, 503);
+    assert_eq!(err.1, crate::falcon::JOB_COMMAND_ACK_TIMED_OUT);
+    assert!(crate::metrics::job_ack_timeouts() > before);
+    release_tx.send(()).unwrap();
+    done_rx
+        .await
+        .expect("the detached proposal must run to completion");
+}
+
+#[tokio::test]
+async fn finished_raft_proposal_passes_through() {
+    let ok = tokio::spawn(async { Ok::<u8, (u16, String)>(7) });
+    assert_eq!(
+        super::bound_job_proposal(ok, std::time::Duration::from_secs(1)).await,
+        Ok(7)
+    );
+    let rejected = tokio::spawn(async { Err::<u8, _>((409, "x".to_string())) });
+    assert_eq!(
+        super::bound_job_proposal(rejected, std::time::Duration::from_secs(1)).await,
+        Err((409, "x".to_string()))
+    );
+}
+
+/// #3270: the durability gate a routing task holds (a `tee`d half) still
+/// sees an ack that lands AFTER the reply's bounded wait timed out, so a
+/// late-durable completion still routes its off-partition follow-ups.
+#[tokio::test(start_paused = true)]
+async fn routing_gate_sees_an_ack_after_the_reply_deadline() {
+    let (tx, rx) = oneshot::channel::<()>();
+    let (reply, gate) = Commit::from_ack(rx).tee();
+    let problem = await_job_command_durable(reply).await.unwrap_err();
+    assert_eq!(problem.detail, crate::falcon::JOB_COMMAND_ACK_TIMED_OUT);
+    tx.send(()).unwrap();
+    assert!(gate.wait_durable().await);
+}
+
+/// #3270: a REST job command whose write is never answered (a wedged
+/// writer) is answered with a retryable 503 within the bound instead of
+/// hanging its request forever.
+#[tokio::test(start_paused = true)]
+async fn unanswered_write_is_a_bounded_503() {
+    let (_held_tx, rx) = oneshot::channel::<()>();
+    let problem = await_job_command_durable(Commit::from_ack(rx))
+        .await
+        .unwrap_err();
+    assert_eq!(problem.status, 503);
+    assert_eq!(problem.detail, crate::falcon::JOB_COMMAND_ACK_TIMED_OUT);
+}
+
+/// Structural guard: no REST job-command handler (complete / fail /
+/// throwError, on either the Raft or the direct path) may gate its success
+/// reply on the fail-open `Commit::wait`.
+#[test]
+fn rest_job_command_handlers_never_use_fail_open_wait() {
+    let src = include_str!("main.rs");
+    // The needles are assembled with `concat!` so this test's own source
+    // never contains them verbatim: `find` must hit the real declaration
+    // (indented inside the impl block), not a literal in this array.
+    let names = [
+        concat!("\n    async fn complete_", "job_impl("),
+        concat!("\n    async fn fail_", "job_impl("),
+        concat!("\n    async fn throw_", "job_error_impl("),
+    ];
+    for name in names {
+        assert_eq!(
+            src.matches(name).count(),
+            1,
+            "{name} must be declared exactly once"
+        );
+        let start = src.find(name).unwrap();
+        let rest = &src[start + name.len()..];
+        let end = rest.find("\n    async fn ").unwrap();
+        let body = &rest[..end];
+        let wait = concat!("commit", ".wait()");
+        assert!(
+            !body.contains(wait),
+            "{name} uses the fail-open Commit::wait"
+        );
+        assert!(
+            body.contains("await_job_command_durable(commit)"),
+            "{name} must gate its reply on await_job_command_durable"
+        );
+        assert!(
+            !body.contains("spawn_routing_if_needed("),
+            "{name} must gate routing with route_after_durable before its bounded wait (#3270)"
+        );
+        assert!(
+            !body.contains(concat!(".propose_partition", "_command(")),
+            "{name} must propose through propose_job_command_bounded (#3270)"
+        );
+    }
+}
