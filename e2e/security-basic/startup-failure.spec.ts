@@ -88,3 +88,31 @@ exit 1
     rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+test("a gateway spawn failure rejects, keeps the worker alive and removes the temp dir", async () => {
+  const scratch = mkdtempSync(path.join(tmpdir(), "nano-basic-e2e-spawn-"));
+  const stackTmp = path.join(scratch, "tmp");
+  mkdirSync(stackTmp);
+  // A fake gateway that answers `security hash` and then makes itself
+  // non-executable, so the gateway `spawn` fails (EACCES) with an `error`
+  // event instead of an `exit`.
+  const fake = path.join(scratch, "fake-gateway.sh");
+  writeFileSync(
+    fake,
+    `#!/bin/sh
+if [ "$1" = security ]; then cat >/dev/null; chmod -x "$0"; echo fake-hash; exit 0; fi
+exit 1
+`,
+  );
+  chmodSync(fake, 0o755);
+  const prevTmp = process.env.TMPDIR;
+  process.env.TMPDIR = stackTmp;
+  try {
+    await expect(startStack({ u: "p" }, fake)).rejects.toThrow(/failed to spawn/);
+    expect(readdirSync(stackTmp)).toEqual([]);
+  } finally {
+    if (prevTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmp;
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
