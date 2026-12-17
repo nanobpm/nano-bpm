@@ -90,15 +90,16 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                 instance.active.remove(element_instance_key);
                 instance.activating.remove(element_instance_key);
                 instance.latched_activations.remove(element_instance_key);
-                instance.scopes.remove(element_instance_key);
+                let parent_scope = instance.scopes.remove(element_instance_key);
                 instance.parked_joins.remove(element_instance_key);
                 // An ad-hoc tool's `#innerInstance` ending drops its path seed
-                // (#2906) at teardown: O(containers · log n) per teardown instead
-                // of re-sweeping every seed on each tool completion (#3082).
-                for adhoc in instance.adhoc_instances.values_mut() {
-                    if adhoc.path_seeds.remove(element_instance_key).is_some() {
-                        break;
-                    }
+                // (#2906) at teardown (#3082). The inner wrapper's scope is its
+                // owning container, so one keyed lookup suffices: O(log n), not
+                // a probe of every container per teardown.
+                if let Some(adhoc) =
+                    parent_scope.and_then(|parent| instance.adhoc_instances.get_mut(&parent))
+                {
+                    adhoc.path_seeds.remove(element_instance_key);
                 }
                 // Zeebe drops a scope's local variables (an activity's input
                 // mappings, a sub-process's or multi-instance child's locals) when
