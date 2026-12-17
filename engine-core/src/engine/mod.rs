@@ -472,6 +472,13 @@ pub struct Engine {
     /// `true` unless a Raft entry says otherwise; host-set per command, never
     /// persisted.
     adhoc_script_tools: bool,
+    /// Whether an all-duplicate deployment names the definition it reused
+    /// on its `DeploymentCreated` (#3080, `CLUSTER_VERSION` 13). `false`
+    /// emits the previous release's record bit-for-bit, so a replicated
+    /// entry written before every member supports it journals identically on
+    /// every replica. `true` unless a Raft entry says otherwise; host-set per
+    /// command, never persisted.
+    deployment_reused_definition: bool,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.

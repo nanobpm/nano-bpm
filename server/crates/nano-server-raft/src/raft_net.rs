@@ -921,11 +921,12 @@ pub fn required_features_for_with(
         FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_CALLER_ATTRIBUTION,
         FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
-        FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
-        FEATURE_FANOUT_BYTE_BOUNDS, FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION,
-        FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
-        FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
-        FEATURE_RECEIVE_TASK, FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
+        FEATURE_DEPLOYMENT_REUSED_DEFINITION, FEATURE_EVENT_GATEWAY_RUNTIME,
+        FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS, FEATURE_FANOUT_BYTE_BOUNDS,
+        FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION, FEATURE_MESSAGE_BUFFERING,
+        FEATURE_MESSAGE_CORRELATION_ACK, FEATURE_MESSAGE_CORRELATION_ACK_V2,
+        FEATURE_PROCESS_INSTANCE_HISTORY_DELETION, FEATURE_RECEIVE_TASK,
+        FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
         FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY, FEATURE_RESOURCE_DELETION_DRAIN,
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
         FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
@@ -1066,6 +1067,14 @@ pub fn required_features_for_with(
             // would chunk a broadcast by count only on a peer without it.
             if item.fanout_byte_bounds && !required.contains(&FEATURE_FANOUT_BYTE_BOUNDS) {
                 required.push(FEATURE_FANOUT_BYTE_BOUNDS);
+            }
+            // #3080: an entry marked for the reused-definition record would
+            // journal an identical redeployment's `DeploymentCreated`
+            // without it on a peer without the capability.
+            if item.deployment_reused_definition
+                && !required.contains(&FEATURE_DEPLOYMENT_REUSED_DEFINITION)
+            {
+                required.push(FEATURE_DEPLOYMENT_REUSED_DEFINITION);
             }
             // #2906: an entry marked for the ad-hoc script-tool semantics
             // would route a tool's job result the previous way on a peer
@@ -1627,6 +1636,35 @@ mod codec_tests {
         assert!(required_features_for(&req(false)).is_empty());
     }
 
+    /// #3080: an entry marked for the reused-definition record never ships to
+    /// a peer without `deployment-reused-definition-v1` (it would journal an
+    /// identical redeployment's `DeploymentCreated` without it and diverge);
+    /// an unmarked one requires nothing.
+    #[test]
+    fn a_deployment_reused_definition_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.deployment_reused_definition = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
     /// #2751: an entry carrying a receive-task definition never ships to a
     /// peer without `receive-task-v1` (it cannot deserialize the element
     /// kind); one without requires nothing.
@@ -1783,6 +1821,7 @@ mod codec_tests {
                     adhoc_tool_boundaries: false,
                     adhoc_script_tools: false,
                     fanout_byte_bounds: false,
+                    deployment_reused_definition: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                     entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                 },
@@ -2675,6 +2714,7 @@ mod codec_tests {
                         adhoc_tool_boundaries: false,
                         adhoc_script_tools: false,
                         fanout_byte_bounds: false,
+                        deployment_reused_definition: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                         entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                     },

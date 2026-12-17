@@ -213,6 +213,17 @@ pub const FEATURE_FANOUT_BYTE_BOUNDS: &str = "fanout-byte-bounds-v1";
 /// that does not advertise it, and a marked entry carries `CLUSTER_VERSION`
 /// 11, which a previous release refuses on log reload.
 pub const FEATURE_ADHOC_SCRIPT_TOOLS: &str = "adhoc-script-tools-v1";
+/// Reused definition on an identical redeployment (#3080): when every
+/// process a deployment submits is a duplicate of its latest version, this
+/// binary names the first reused definition on the `DeploymentCreated` record
+/// (`reused_process_definition_key`). A previous release journals the record
+/// without it, so replicas would journal different events for the same
+/// command and their entry digest chains would diverge. The Raft leader marks
+/// an entry `deployment_reused_definition` only while every member advertises
+/// this, every replica applies the entry under its mark, a marked entry never
+/// ships to a peer that does not advertise it, and it carries
+/// `CLUSTER_VERSION` 13, which a previous release refuses on log reload.
+pub const FEATURE_DEPLOYMENT_REUSED_DEFINITION: &str = "deployment-reused-definition-v1";
 /// Disk-pressure start admission (#2277): this binary honours an entry's
 /// `start_admission_shed` stamp, withholding the engine-internal starts
 /// (message starts, timer starts, routed start dispatches) of a command the
@@ -476,6 +487,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_ADHOC_SCRIPT_TOOLS,
     FEATURE_RECEIVE_TASK,
     FEATURE_FANOUT_BYTE_BOUNDS,
+    FEATURE_DEPLOYMENT_REUSED_DEFINITION,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

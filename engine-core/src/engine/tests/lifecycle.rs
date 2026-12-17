@@ -332,6 +332,44 @@ fn inflight_by_process_tracks_create_and_terminal_transitions() {
     assert_eq!(*created, 2, "created is monotonic across completion");
 }
 
+/// #3080 rolling-upgrade boundary: an entry NOT marked
+/// `deployment-reused-definition-v1` journals an identical redeployment's
+/// `DeploymentCreated` exactly as the previous release did (no reused key),
+/// so a mixed-version group never diverges; a marked one names the reused
+/// definition.
+#[test]
+fn an_unmarked_identical_redeployment_journals_the_previous_record() {
+    for marked in [false, true] {
+        let mut engine = Engine::new();
+        let first = engine
+            .apply_command(Command::DeployProcess(linear_with_task()))
+            .unwrap();
+        let key = first
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap();
+        engine.set_deployment_reused_definition(marked);
+        let again = engine
+            .apply_command(Command::DeployProcess(linear_with_task()))
+            .unwrap();
+        let expected = if marked { key } else { 0 };
+        assert!(
+            matches!(
+                again.as_slice(),
+                [Event::DeploymentCreated { reused_process_definition_key, .. }]
+                    if *reused_process_definition_key == expected
+            ),
+            "marked={marked}: {again:?}"
+        );
+    }
+}
+
 #[test]
 fn redeploying_an_identical_definition_is_idempotent() {
     // A byte-for-byte identical redeploy of the latest version reuses its
