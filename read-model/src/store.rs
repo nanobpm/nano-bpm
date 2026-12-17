@@ -41,7 +41,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 40;
+const SCHEMA_VERSION: i64 = 41;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -130,10 +130,10 @@ const DECISION_EVENT_POSITION_SCHEMA_VERSION: i64 = 40;
 /// starts with no taken-flow history while its warm cursor keeps the
 /// already-projected `SequenceFlowTaken` events below it, so the migration
 /// flags a backfill from the surviving journal ([`SEQUENCE_FLOWS_BACKFILL_KEY`],
-/// #3241). The boundary is v40, not v39: a v38 store already upgraded by the
+/// #3241). The boundary is v41, not v39: a v38 store already upgraded by the
 /// v39 binary has the tables but still lacks the flows projected before that
 /// upgrade, so it is repaired too.
-const SEQUENCE_FLOWS_BACKFILL_SCHEMA_VERSION: i64 = 40;
+const SEQUENCE_FLOWS_BACKFILL_SCHEMA_VERSION: i64 = 41;
 /// `meta` key flagging that the taken-flow tables await a backfill from the
 /// surviving journal at boot (see [`ReadStore::backfill_sequence_flows`]).
 const SEQUENCE_FLOWS_BACKFILL_KEY: &str = "sequence_flows_backfill_pending";
@@ -183,7 +183,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -4682011203079682085;
+const SCHEMA_FINGERPRINT: i64 = -3077797926269864192;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -21262,7 +21262,7 @@ mod decision_deletion_tests {
                  decision_requirements_id, decision_requirements_key, root_decision_key, \
                  instance_key, element_instance_key, process_definition_key, state, \
                  evaluation_failure, evaluation_date_ms, result_json, inputs_json, \
-                 rules_json, tenant_id FROM terminal_archive.decision_instances \
+                 rules_json, tenant_id, event_position FROM terminal_archive.decision_instances \
                  WHERE instance_key = 7",
             );
             assert_eq!(n, 1, "the evaluation must have been archived");
@@ -30785,7 +30785,7 @@ mod history_deletion_tests {
 
     /// #3241 review: a v38 store the v39 binary already upgraded has the
     /// taken-flow tables but none of the flows projected before that
-    /// upgrade, so the v40 open still flags and runs the backfill.
+    /// upgrade, so the v41 open still flags and runs the backfill.
     #[test]
     fn v39_store_still_backfills_sequence_flows() {
         let path =
