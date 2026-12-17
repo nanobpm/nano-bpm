@@ -9,7 +9,7 @@
 // before `make generate`.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const SCRIPTS = ['with-codegen-stubs.sh', 'with-fmt-stubs.sh', 'fmt-stub-codegen.sh'];
-const CREATED = ['server/src/stub_impls.rs', 'generated/Cargo.toml', 'generated-console/Cargo.toml', 'console/dist/index.html'];
+const CREATED = ['server/src/stub_impls.rs', 'generated/Cargo.toml', 'generated-console/Cargo.toml', 'console/dist/index.html', 'console/dist-observe/index.html'];
 
 function freshRepo() {
   const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'codegen stubs '));
@@ -59,6 +59,37 @@ test('a real console/dist is never touched', () => {
     writeFileSync(join(dir, 'console/dist/index.html'), 'real\n');
     assert.equal(run(dir, 'true').status, 0);
     assert.equal(readFileSync(join(dir, 'console/dist/index.html'), 'utf8'), 'real\n');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('no command is a usage error, not a re-entrant loop', () => {
+  const dir = freshRepo();
+  try {
+    const r = spawnSync(join(dir, 'scripts', 'with-codegen-stubs.sh'), [], { cwd: dir, encoding: 'utf8', timeout: 20000 });
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /usage/);
+    assert.deepEqual(present(dir), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('overlapping invocations never restore or remove each other\'s state', async () => {
+  const dir = freshRepo();
+  try {
+    // A changes the lockfile and holds; B starts meanwhile and must not run
+    // (and back up A's temporary lockfile) until A has cleaned up.
+    const a = spawn(join(dir, 'scripts', 'with-codegen-stubs.sh'),
+      ['sh', '-c', 'echo A > server/Cargo.lock; touch a.started; sleep 2; [ -f console/dist-observe/index.html ] || exit 9'],
+      { cwd: dir });
+    const aDone = new Promise((res) => a.on('exit', (code) => res(code)));
+    while (!existsSync(join(dir, 'a.started'))) await new Promise((r) => setTimeout(r, 50));
+    const b = spawnSync(join(dir, 'scripts', 'with-codegen-stubs.sh'),
+      ['sh', '-c', 'cat server/Cargo.lock'], { cwd: dir, encoding: 'utf8' });
+    assert.equal(await aDone, 0);
+    assert.equal(b.status, 0, b.stderr);
+    assert.equal(b.stdout, 'original\n');
+    assert.equal(readFileSync(join(dir, 'server/Cargo.lock'), 'utf8'), 'original\n');
+    rmSync(join(dir, 'a.started'));
+    assert.deepEqual(present(dir), []);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
