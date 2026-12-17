@@ -30,7 +30,10 @@ const MIN: usize = MAX / 4;
 
 #[derive(Clone)]
 enum Node<K, V> {
-    Leaf(Vec<(K, V)>),
+    /// Each value sits behind its own `Arc`, so copying a shared leaf on
+    /// write bumps refcounts instead of deep-cloning unrelated (possibly
+    /// large) neighbour values; only the value actually written is cloned.
+    Leaf(Vec<(K, Arc<V>)>),
     /// `keys[i]` is the smallest key reachable through `children[i + 1]`;
     /// `keys.len() + 1 == children.len()`.
     Internal {
@@ -162,7 +165,7 @@ impl<K: Ord, V> SharedMap<K, V> {
                     let i = entries
                         .binary_search_by(|(k, _)| k.borrow().cmp(key))
                         .ok()?;
-                    return entries.get(i).map(|(k, v)| (k, v));
+                    return entries.get(i).map(|(k, v)| (k, &**v));
                 }
             }
         }
@@ -182,6 +185,7 @@ impl<K: Ord, V> SharedMap<K, V> {
         K: Borrow<Q>,
     {
         let Some(root) = self.root.as_deref() else {
+            // Like `BTreeMap`, an empty map answers any bounds with nothing.
             return Range {
                 front: Vec::new(),
                 back: Vec::new(),
@@ -189,12 +193,13 @@ impl<K: Ord, V> SharedMap<K, V> {
                 back_stop: None,
             };
         };
+        check_range_bounds(range.start_bound(), range.end_bound());
         // Position of the first entry in range (a gap between entries).
         let start = |keys: &[K]| match range.start_bound() {
             Bound::Unbounded => 0,
             Bound::Included(s) | Bound::Excluded(s) => child_index(keys, s),
         };
-        let start_leaf = |e: &[(K, V)]| match range.start_bound() {
+        let start_leaf = |e: &[(K, Arc<V>)]| match range.start_bound() {
             Bound::Unbounded => 0,
             Bound::Included(s) => e.partition_point(|(k, _)| k.borrow() < s),
             Bound::Excluded(s) => e.partition_point(|(k, _)| k.borrow() <= s),
@@ -204,7 +209,7 @@ impl<K: Ord, V> SharedMap<K, V> {
             Bound::Unbounded => keys.len(),
             Bound::Included(e) | Bound::Excluded(e) => child_index(keys, e),
         };
-        let end_leaf = |es: &[(K, V)]| match range.end_bound() {
+        let end_leaf = |es: &[(K, Arc<V>)]| match range.end_bound() {
             Bound::Unbounded => es.len(),
             Bound::Included(e) => es.partition_point(|(k, _)| k.borrow() <= e),
             Bound::Excluded(e) => es.partition_point(|(k, _)| k.borrow() < e),
@@ -228,7 +233,7 @@ impl<K: Ord, V> SharedMap<K, V> {
         let root = match &mut self.root {
             Some(r) => r,
             None => {
-                self.root = Some(Arc::new(Node::Leaf(vec![(key, value)])));
+                self.root = Some(Arc::new(Node::Leaf(vec![(key, Arc::new(value))])));
                 self.len = 1;
                 return None;
             }
@@ -267,7 +272,7 @@ impl<K: Ord, V> SharedMap<K, V> {
                     let i = entries
                         .binary_search_by(|(k, _)| k.borrow().cmp(key))
                         .ok()?;
-                    return entries.get_mut(i).map(|(_, v)| v);
+                    return entries.get_mut(i).map(|(_, v)| Arc::make_mut(v));
                 }
             }
         }
@@ -284,6 +289,16 @@ impl<K: Ord, V> SharedMap<K, V> {
 
     /// Remove `key`, returning the stored key and value.
     pub fn remove_entry<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<(K, V)>
+    where
+        K: Borrow<Q> + Clone,
+        V: Clone,
+    {
+        self.remove_shared(key).map(|(k, v)| (k, unwrap_value(v)))
+    }
+
+    /// Remove `key`, returning its value still in its `Arc`: a caller that
+    /// discards it never deep-copies a value a snapshot still shares.
+    fn remove_shared<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<(K, Arc<V>)>
     where
         K: Borrow<Q> + Clone,
         V: Clone,
@@ -347,7 +362,30 @@ impl<K: Ord, V> SharedMap<K, V> {
     }
 
     /// Keep only the entries for which `f` returns true.
-    pub fn retain<F: FnMut(&K, &mut V) -> bool>(&mut self, mut f: F)
+    ///
+    /// Unlike `BTreeMap::retain`, the predicate sees `&V` (as `Vec::retain`
+    /// does): a read-only filter must not copy every shared node, so only the
+    /// paths to removed entries are written. Use [`SharedMap::retain_mut`]
+    /// when the predicate must mutate.
+    pub fn retain<F: FnMut(&K, &V) -> bool>(&mut self, mut f: F)
+    where
+        K: Clone,
+        V: Clone,
+    {
+        let drop_keys: Vec<K> = self
+            .iter()
+            .filter(|(k, v)| !f(k, v))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in drop_keys {
+            self.remove_shared(&k);
+        }
+    }
+
+    /// `BTreeMap::retain`'s contract: keep the entries for which `f` returns
+    /// true, letting it mutate values. Copies every shared node (and value) it
+    /// visits; prefer [`SharedMap::retain`] for read-only predicates.
+    pub fn retain_mut<F: FnMut(&K, &mut V) -> bool>(&mut self, mut f: F)
     where
         K: Clone,
         V: Clone,
@@ -359,7 +397,7 @@ impl<K: Ord, V> SharedMap<K, V> {
             }
         }
         for k in drop_keys {
-            self.remove(&k);
+            self.remove_shared(&k);
         }
     }
 
@@ -391,6 +429,35 @@ impl<K: Ord, V> SharedMap<K, V> {
     }
 }
 
+/// Reject the bounds `BTreeMap::range` rejects (with its panics): a start
+/// past the end, or equal bounds that are both excluded. Without this the two
+/// range cursors would start on opposite sides of each other's stop markers
+/// and yield entries outside the range.
+fn check_range_bounds<Q: Ord + ?Sized>(start: Bound<&Q>, end: Bound<&Q>) {
+    match (start, end) {
+        (Bound::Excluded(s), Bound::Excluded(e)) if s == e => {
+            invalid_range("range start and end are equal and excluded in SharedMap")
+        }
+        (Bound::Included(s) | Bound::Excluded(s), Bound::Included(e) | Bound::Excluded(e))
+            if s > e =>
+        {
+            invalid_range("range start is greater than range end in SharedMap")
+        }
+        _ => {}
+    }
+}
+
+#[cold]
+#[allow(clippy::panic, reason = "mirrors BTreeMap::range's contract")]
+fn invalid_range(msg: &str) -> ! {
+    panic!("{msg}")
+}
+
+/// Take a value out of its `Arc`, cloning only if another map still shares it.
+fn unwrap_value<V: Clone>(v: Arc<V>) -> V {
+    Arc::try_unwrap(v).unwrap_or_else(|a| (*a).clone())
+}
+
 /// The new right sibling (and its separator key) produced by a node split.
 type Split<K, V> = Option<(K, Arc<Node<K, V>>)>;
 
@@ -402,11 +469,17 @@ fn insert_rec<K: Ord + Clone, V: Clone>(
     match node {
         Node::Leaf(entries) => match entries.binary_search_by(|(k, _)| k.cmp(&key)) {
             Ok(i) => match entries.get_mut(i) {
-                Some(slot) => (Some(std::mem::replace(&mut slot.1, value)), None),
+                Some(slot) => (
+                    Some(unwrap_value(std::mem::replace(
+                        &mut slot.1,
+                        Arc::new(value),
+                    ))),
+                    None,
+                ),
                 None => (None, None),
             },
             Err(i) => {
-                entries.insert(i, (key, value));
+                entries.insert(i, (key, Arc::new(value)));
                 if entries.len() > MAX {
                     let right = entries.split_off(entries.len() / 2);
                     let sep = match right.first() {
@@ -449,7 +522,7 @@ fn insert_rec<K: Ord + Clone, V: Clone>(
 fn remove_rec<K: Ord + Clone + Borrow<Q>, V: Clone, Q: Ord + ?Sized>(
     node: &mut Node<K, V>,
     key: &Q,
-) -> Option<(K, V)> {
+) -> Option<(K, Arc<V>)> {
     match node {
         Node::Leaf(entries) => {
             let i = entries
@@ -576,7 +649,7 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
         }
         let (k, v) = step_fwd(&mut self.stack)?;
         self.remaining -= 1;
-        Some((k, v))
+        Some((k, &**v))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -591,7 +664,7 @@ impl<'a, K, V> DoubleEndedIterator for Iter<'a, K, V> {
         }
         let (k, v) = step_bwd(&mut self.back)?;
         self.remaining -= 1;
-        Some((k, v))
+        Some((k, &**v))
     }
 }
 
@@ -620,7 +693,7 @@ impl<'a, K, V> Iterator for Range<'a, K, V> {
             return None;
         }
         self.back_stop = Some(addr(e));
-        Some((&e.0, &e.1))
+        Some((&e.0, &*e.1))
     }
 }
 
@@ -633,14 +706,14 @@ impl<K, V> DoubleEndedIterator for Range<'_, K, V> {
             return None;
         }
         self.front_stop = Some(addr(e));
-        Some((&e.0, &e.1))
+        Some((&e.0, &*e.1))
     }
 }
 
 impl<K, V> std::iter::FusedIterator for Range<'_, K, V> {}
 
 /// Address identity of an entry (for cursor-meeting checks).
-fn addr<K, V>(e: &(K, V)) -> usize {
+fn addr<K, V>(e: &(K, Arc<V>)) -> usize {
     std::ptr::from_ref(e) as usize
 }
 
@@ -650,7 +723,7 @@ fn addr<K, V>(e: &(K, V)) -> usize {
 fn seek<'a, K, V>(
     root: &'a Node<K, V>,
     go: impl Fn(&[K]) -> usize,
-    leaf: impl Fn(&[(K, V)]) -> usize,
+    leaf: impl Fn(&[(K, Arc<V>)]) -> usize,
 ) -> (Vec<Frame<'a, K, V>>, Vec<Frame<'a, K, V>>) {
     let (mut fwd, mut bwd) = (Vec::new(), Vec::new());
     let mut node = root;
@@ -683,7 +756,7 @@ fn seek<'a, K, V>(
     }
 }
 
-fn step_fwd<'a, K, V>(stack: &mut Vec<Frame<'a, K, V>>) -> Option<&'a (K, V)> {
+fn step_fwd<'a, K, V>(stack: &mut Vec<Frame<'a, K, V>>) -> Option<&'a (K, Arc<V>)> {
     loop {
         let top = stack.last_mut()?;
         if top.lo >= top.hi {
@@ -707,7 +780,7 @@ fn step_fwd<'a, K, V>(stack: &mut Vec<Frame<'a, K, V>>) -> Option<&'a (K, V)> {
     }
 }
 
-fn step_bwd<'a, K, V>(stack: &mut Vec<Frame<'a, K, V>>) -> Option<&'a (K, V)> {
+fn step_bwd<'a, K, V>(stack: &mut Vec<Frame<'a, K, V>>) -> Option<&'a (K, Arc<V>)> {
     loop {
         let top = stack.last_mut()?;
         if top.hi <= top.lo {
@@ -774,7 +847,7 @@ impl<'a, K, V> DoubleEndedIterator for Values<'a, K, V> {
 /// Mutable-value iterator of a [`SharedMap`].
 pub struct IterMut<'a, K, V> {
     nodes: Vec<std::slice::IterMut<'a, Arc<Node<K, V>>>>,
-    leaf: Option<std::slice::IterMut<'a, (K, V)>>,
+    leaf: Option<std::slice::IterMut<'a, (K, Arc<V>)>>,
     remaining: usize,
 }
 
@@ -795,7 +868,7 @@ impl<'a, K: Clone, V: Clone> Iterator for IterMut<'a, K, V> {
             if let Some(leaf) = &mut self.leaf {
                 if let Some((k, v)) = leaf.next() {
                     self.remaining = self.remaining.saturating_sub(1);
-                    return Some((&*k, v));
+                    return Some((&*k, Arc::make_mut(v)));
                 }
                 self.leaf = None;
             }
@@ -837,14 +910,14 @@ impl<K, V> DoubleEndedIterator for IntoIter<K, V> {
 
 fn drain_into<K: Clone, V: Clone>(node: Arc<Node<K, V>>, out: &mut Vec<(K, V)>) {
     match Arc::try_unwrap(node) {
-        Ok(Node::Leaf(mut e)) => out.append(&mut e),
+        Ok(Node::Leaf(e)) => out.extend(e.into_iter().map(|(k, v)| (k, unwrap_value(v)))),
         Ok(Node::Internal { children, .. }) => {
             for c in children {
                 drain_into(c, out);
             }
         }
         Err(shared) => match &*shared {
-            Node::Leaf(e) => out.extend(e.iter().cloned()),
+            Node::Leaf(e) => out.extend(e.iter().map(|(k, v)| (k.clone(), V::clone(v)))),
             Node::Internal { children, .. } => {
                 for c in children {
                     drain_into(c.clone(), out);
@@ -931,7 +1004,7 @@ fn occupied_get<'a, K: Ord + Clone, V: Clone>(map: &'a mut SharedMap<K, V>, key:
             Node::Leaf(entries) => {
                 return match entries.binary_search_by(|(k, _)| k.cmp(key)) {
                     Ok(i) => match entries.get_mut(i) {
-                        Some((_, v)) => v,
+                        Some((_, v)) => Arc::make_mut(v),
                         None => unreachable_entry(),
                     },
                     Err(_) => unreachable_entry(),
@@ -986,7 +1059,7 @@ impl<'a, K: Ord + Clone, V: Clone> Entry<'a, K, V> {
     /// The entry's key.
     pub fn key(&self) -> &K {
         match self {
-            Entry::Occupied(o) => &o.key,
+            Entry::Occupied(o) => o.key(),
             Entry::Vacant(v) => &v.key,
         }
     }
@@ -1041,9 +1114,13 @@ impl<'a, K: Ord + Clone, V: Clone> OccupiedEntry<'a, K, V> {
         }
     }
 
-    /// The entry's key.
+    /// The stored key (which may differ from the lookup key when `Ord`
+    /// ignores some of its fields), as `BTreeMap` returns.
     pub fn key(&self) -> &K {
-        &self.key
+        match self.map.get_key_value(&self.key) {
+            Some((k, _)) => k,
+            None => unreachable_entry(),
+        }
     }
 }
 

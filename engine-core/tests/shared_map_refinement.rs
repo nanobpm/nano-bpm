@@ -25,6 +25,7 @@ enum Op {
     PopFirst,
     PopLast,
     Retain(u16),
+    RetainMut(u16),
     Snapshot,
     Range(Bound<u16>, Bound<u16>),
 }
@@ -47,6 +48,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::PopFirst),
         1 => Just(Op::PopLast),
         1 => (2u16..9).prop_map(Op::Retain),
+        1 => (2u16..9).prop_map(Op::RetainMut),
         1 => Just(Op::Snapshot),
         2 => (bound(), bound()).prop_map(|(a, b)| Op::Range(a, b)),
     ]
@@ -113,12 +115,28 @@ proptest! {
                 Op::PopFirst => prop_assert_eq!(s.pop_first(), b.pop_first()),
                 Op::PopLast => prop_assert_eq!(s.pop_last(), b.pop_last()),
                 Op::Retain(m) => {
-                    s.retain(|k, v| { *v = v.wrapping_add(1); k % m != 0 });
+                    s.retain(|k, v| k % m != 0 && *v % 7 != 0);
+                    b.retain(|k, v| k % m != 0 && *v % 7 != 0);
+                }
+                Op::RetainMut(m) => {
+                    s.retain_mut(|k, v| { *v = v.wrapping_add(1); k % m != 0 });
                     b.retain(|k, v| { *v = v.wrapping_add(1); k % m != 0 });
                 }
                 Op::Snapshot => frozen.push((s.clone(), b.clone())),
                 Op::Range(lo, hi) => {
-                    if valid(lo, hi) {
+                    if !valid(lo, hi) {
+                        // Invalid bounds: both reject (panic) or, on an empty
+                        // map, both answer nothing; never out-of-range entries.
+                        let sp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.range((lo, hi)).map(|(k, v)| (*k, *v)).collect::<Vec<_>>()));
+                        let bp = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| b.range((lo, hi)).map(|(k, v)| (*k, *v)).collect::<Vec<_>>()));
+                        // (std's empty-map answer depends on whether it still
+                        // holds an allocated root, so compare non-empty maps.)
+                        if !b.is_empty() {
+                            prop_assert_eq!(sp.ok(), bp.ok());
+                        } else {
+                            prop_assert_eq!(sp.ok(), Some(Vec::new()));
+                        }
+                    } else {
                         prop_assert!(s.range((lo, hi)).eq(b.range((lo, hi))));
                         prop_assert!(s.range((lo, hi)).rev().eq(b.range((lo, hi)).rev()));
                         let mut sr = s.range((lo, hi));
@@ -189,4 +207,113 @@ fn serde_is_byte_identical_to_std() {
     let back: SharedSet<(u64, u64)> =
         serde_json::from_str(&serde_json::to_string(&bs).unwrap()).unwrap();
     assert_eq!(back, ss);
+}
+
+/// A value that counts its deep clones, to prove which writes copy payloads.
+#[derive(Debug, PartialEq, Eq)]
+struct Counted(u32, std::rc::Rc<std::cell::Cell<usize>>);
+
+impl Clone for Counted {
+    fn clone(&self) -> Self {
+        self.1.set(self.1.get() + 1);
+        Counted(self.0, self.1.clone())
+    }
+}
+
+fn counted_map(n: u16) -> (SharedMap<u16, Counted>, std::rc::Rc<std::cell::Cell<usize>>) {
+    let c = std::rc::Rc::new(std::cell::Cell::new(0));
+    let m = (0..n)
+        .map(|k| (k, Counted(u32::from(k), c.clone())))
+        .collect();
+    c.set(0);
+    (m, c)
+}
+
+/// The first write to a leaf shared with a snapshot copies only the written
+/// value, never its unchanged neighbours.
+#[test]
+fn shared_leaf_write_does_not_clone_neighbours() {
+    let (mut m, clones) = counted_map(1000);
+    let snap = m.clone();
+    m.get_mut(&500).unwrap().0 = 7;
+    assert_eq!(clones.get(), 1, "only the written value is copied");
+    *m.entry(501).or_insert(Counted(0, clones.clone())) = Counted(9, clones.clone());
+    assert_eq!(clones.get(), 2, "entry() copies only its own value");
+    // insert/remove hand back the old owned value, which the snapshot still
+    // shares: that one value is copied, never its leaf neighbours.
+    m.insert(502, Counted(3, clones.clone()));
+    assert_eq!(clones.get(), 3);
+    m.remove(&503);
+    assert_eq!(clones.get(), 4);
+    assert_eq!(snap.get(&500).unwrap().0, 500);
+    assert_eq!(snap.get(&501).unwrap().0, 501);
+    assert_eq!(snap.get(&503).unwrap().0, 503);
+}
+
+/// A read-only `retain` on a snapshot-shared map copies no value.
+#[test]
+fn read_only_retain_does_not_clone_values() {
+    let (mut m, clones) = counted_map(1000);
+    let snap = m.clone();
+    m.retain(|k, _| k % 100 != 0);
+    assert_eq!(clones.get(), 0);
+    assert_eq!(m.len(), 990);
+    assert_eq!(snap.len(), 1000);
+}
+
+/// A key whose `Ord` ignores metadata: entry accessors return the STORED key.
+#[derive(Clone, Debug)]
+struct Tagged(u16, &'static str);
+impl PartialEq for Tagged {
+    fn eq(&self, o: &Self) -> bool {
+        self.0 == o.0
+    }
+}
+impl Eq for Tagged {}
+impl PartialOrd for Tagged {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for Tagged {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&o.0)
+    }
+}
+
+#[test]
+fn occupied_entry_key_is_the_stored_key() {
+    let mut s: SharedMap<Tagged, u8> = SharedMap::new();
+    let mut b: BTreeMap<Tagged, u8> = BTreeMap::new();
+    s.insert(Tagged(1, "stored"), 0);
+    b.insert(Tagged(1, "stored"), 0);
+    let se = s.entry(Tagged(1, "lookup"));
+    let be = b.entry(Tagged(1, "lookup"));
+    assert_eq!(se.key().1, be.key().1);
+    assert_eq!(se.key().1, "stored");
+    match se {
+        nanobpmn_engine_core::shared_map::Entry::Occupied(o) => assert_eq!(o.key().1, "stored"),
+        nanobpmn_engine_core::shared_map::Entry::Vacant(_) => panic!("present"),
+    }
+}
+
+/// Invalid range bounds are rejected (as `BTreeMap` does), never answered
+/// with entries outside the range.
+#[test]
+fn invalid_ranges_are_rejected() {
+    let s: SharedMap<u16, u16> = (0..10).map(|k| (k, k)).collect();
+    let empty: SharedMap<u16, u16> = SharedMap::new();
+    let cases = [
+        (Bound::Included(8), Bound::Excluded(3)),
+        (Bound::Excluded(8), Bound::Included(3)),
+        (Bound::Excluded(5), Bound::Excluded(5)),
+    ];
+    for (lo, hi) in cases {
+        let r = std::panic::catch_unwind(|| s.range((lo, hi)).count());
+        assert!(r.is_err(), "{lo:?}..{hi:?} must be rejected");
+        let b: BTreeMap<u16, u16> = (0..10).map(|k| (k, k)).collect();
+        assert!(std::panic::catch_unwind(|| b.range((lo, hi)).count()).is_err());
+        // Like BTreeMap, an empty map has nothing to yield either way.
+        assert_eq!(empty.range((lo, hi)).count(), 0);
+    }
 }
