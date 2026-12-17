@@ -1382,36 +1382,49 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
     // post-latch log with legacy semantics.
     c.kill(2);
     c.start(2, Bin::Old);
+    // Either refusal is correct downgrade protection: a journal carrying a
+    // record the old binary cannot decode fails closed on replay (the process
+    // exits non-zero), while a journal it CAN still read (this scenario
+    // deploys only `demo`, so e.g. the `adhoc-script-tools-v1` cell leaves no
+    // undecodable record) is refused per partition by the committed-cluster-
+    // version check (#2404): the process stays up but hosts none of its
+    // partitions, so it applies nothing with legacy semantics.
+    let version_refused = |log: &str| {
+        (0..PARTITIONS).all(|p| {
+            log.contains(&format!(
+                "failed to host partition {p}: replicated entry carries committed cluster version"
+            ))
+        }) && log.contains("downgrading is not supported")
+    };
     let deadline = Instant::now() + Duration::from_secs(90);
-    let status = loop {
+    loop {
         if let Some(status) = c.exited(2) {
-            break status;
+            let old_log = c.log_of_boot(2, c.last_boot(2));
+            assert!(
+                !status.success(),
+                "the old binary exited successfully on post-latch data\n{}",
+                tail(&old_log)
+            );
+            assert!(
+                (old_log.contains("cannot replay") && old_log.contains("fail-closed"))
+                    || version_refused(&old_log),
+                "the old binary did not refuse post-latch data with a clear error\n{}",
+                tail(&old_log)
+            );
+            break;
+        }
+        let old_log = c.log_of_boot(2, c.last_boot(2));
+        if version_refused(&old_log) {
+            c.kill(2);
+            break;
         }
         assert!(
             Instant::now() < deadline,
-            "the old binary kept running on post-latch data\n{}",
-            tail(&c.log_of_boot(2, c.last_boot(2)))
+            "the old binary kept running on post-latch data without refusing it\n{}",
+            tail(&old_log)
         );
         std::thread::sleep(Duration::from_millis(200));
-    };
-    let old_log = c.log_of_boot(2, c.last_boot(2));
-    assert!(
-        !status.success(),
-        "the old binary exited successfully on post-latch data\n{}",
-        tail(&old_log)
-    );
-    // Either refusal is correct downgrade protection: a journal carrying a
-    // record the old binary cannot decode fails closed on replay, while a
-    // journal it CAN still read (this scenario deploys only `demo`, so e.g.
-    // the `adhoc-script-tools-v1` cell leaves no undecodable record) is
-    // refused by the committed-cluster-version check (#2404).
-    assert!(
-        (old_log.contains("cannot replay") && old_log.contains("fail-closed"))
-            || (old_log.contains("committed cluster version")
-                && old_log.contains("downgrading is not supported")),
-        "the old binary did not refuse post-latch data with a clear error\n{}",
-        tail(&old_log)
-    );
+    }
 
     assert_latch_ordering(&c, &barrier);
 
