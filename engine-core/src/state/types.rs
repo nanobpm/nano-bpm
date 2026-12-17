@@ -1314,10 +1314,19 @@ impl ProcessInstance {
     /// on the source identity (#3391), pruning those keys from every earlier
     /// entry and dropping earlier entries left empty. A duplicate key keeps
     /// its first element id; a key in both lists counts as re-homed.
+    ///
+    /// A `kept` row an earlier entry already names keeps that earlier
+    /// provenance: the migration did not move it, so replay leaves it where
+    /// the earlier entry put it (#3391 review). `source_process_definition_key`
+    /// is the instance's RESOLVED current definition key (a legacy unpinned
+    /// instance stores `0`); when it is `0` (unresolvable) the new `kept`
+    /// rows are not logged, so snapshot adoption never overwrites a row's
+    /// known source key with `0`.
     pub fn record_migration(
         &mut self,
         target_process_id: &str,
         target_process_definition_key: Key,
+        source_process_definition_key: Key,
         rows: Vec<(Key, ElementId)>,
         kept: Vec<(Key, ElementId)>,
     ) {
@@ -1333,14 +1342,17 @@ impl ProcessInstance {
         let carried = sorted(rows);
         let mut kept = sorted(kept);
         let named = |v: &[CarriedRow], k: Key| v.binary_search_by_key(&k, |c| c.key).is_ok();
-        kept.retain(|r| !named(&carried, r.key));
+        kept.retain(|r| {
+            source_process_definition_key != 0
+                && !named(&carried, r.key)
+                && !self
+                    .migrations
+                    .iter()
+                    .any(|e| named(&e.carried, r.key) || named(&e.kept, r.key))
+        });
         for entry in &mut self.migrations {
-            entry
-                .carried
-                .retain(|r| !named(&carried, r.key) && !named(&kept, r.key));
-            entry
-                .kept
-                .retain(|r| !named(&carried, r.key) && !named(&kept, r.key));
+            entry.carried.retain(|r| !named(&carried, r.key));
+            entry.kept.retain(|r| !named(&carried, r.key));
         }
         self.migrations
             .retain(|e| !e.carried.is_empty() || !e.kept.is_empty());
@@ -1349,7 +1361,7 @@ impl ProcessInstance {
             target_process_definition_key,
             carried,
             source_process_id: self.process_id.clone(),
-            source_process_definition_key: self.process_definition_key,
+            source_process_definition_key,
             kept,
         });
     }

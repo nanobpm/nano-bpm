@@ -9580,6 +9580,9 @@ fn rehome_rows_by_provenance(
     // Built once per instance (#3391 review): a per-row scan of the log is
     // quadratic in the number of migrations.
     let logged = inst.migrated_identities();
+    type ElementMeta = std::collections::HashMap<String, (String, Option<String>)>;
+    let mut def_meta: std::collections::HashMap<Key, Option<ElementMeta>> =
+        std::collections::HashMap::new();
     // (table, key column, live-row predicate, has a version column, live-in-state test)
     type LiveInState<'a> = &'a dyn Fn(Key) -> bool;
     let elem_live = |k: Key| inst.active.contains_key(&k);
@@ -9645,21 +9648,28 @@ fn rehome_rows_by_provenance(
                     // archived (a deleted definition with history retained
                     // has no `definition_elements` rows, #3391 review) —
                     // then from the projected definitions.
-                    let from_state = state
-                        .process_by_key(m.definition_key)
-                        .or_else(|| {
-                            state
-                                .deleted_resource_archive
-                                .processes
-                                .get(&m.definition_key)
-                        })
-                        .and_then(|d| {
-                            definition_element_rows(&d.definition)
-                                .into_iter()
-                                .find(|(id, _, _)| id == m.element_id)
-                        });
+                    // Derived once per definition key (#3391 review): a
+                    // per-row rebuild is O(rows x elements).
+                    let meta = def_meta.entry(m.definition_key).or_insert_with(|| {
+                        state
+                            .process_by_key(m.definition_key)
+                            .or_else(|| {
+                                state
+                                    .deleted_resource_archive
+                                    .processes
+                                    .get(&m.definition_key)
+                            })
+                            .map(|d| {
+                                let mut by_id = ElementMeta::new();
+                                for (id, ty, name) in definition_element_rows(&d.definition) {
+                                    by_id.entry(id).or_insert((ty, name));
+                                }
+                                by_id
+                            })
+                    });
+                    let from_state = meta.as_ref().and_then(|by_id| by_id.get(m.element_id));
                     let (found, ty, name) = match from_state {
-                        Some((_, ty, name)) => (true, Some(ty), name),
+                        Some((ty, name)) => (true, Some(ty.clone()), name.clone()),
                         None => (false, None, None),
                     };
                     tx.cexecute(

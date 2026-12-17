@@ -241,7 +241,7 @@ pub enum FieldRule {
     StructMap(&'static [(&'static str, FieldRule)]),
     /// `ProcessInstance.migrations` (#3391): a chronological list of records,
     /// projected like [`FieldRule::Exact`] (record order kept), with each
-    /// record's `carried` rows re-sorted by their canonical key (raw-key
+    /// record's `carried` and `kept` rows re-sorted by their canonical key (raw-key
     /// order is permuted by a remint).
     MigrationLog,
 }
@@ -396,7 +396,7 @@ pub const INSTANCE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ),
     ("agent_instances", FieldRule::KeyedMap),
     ("agent_history", FieldRule::KeyedMap),
-    // #3391 migration provenance: chronological records, each `carried` list
+    // #3391 migration provenance: chronological records, each `carried`/`kept` list
     // re-sorted by its canonical row key.
     ("migrations", FieldRule::MigrationLog),
 ];
@@ -1116,12 +1116,14 @@ fn project_join_map(v: &Json, side: &ProjectionSide<'_>, keyed_values: bool) -> 
 }
 
 /// [`FieldRule::MigrationLog`]: each (already projected) record's `carried`
-/// rows re-sorted by their canonical form; record order is kept.
+/// and `kept` rows re-sorted by their canonical form; record order is kept.
 fn sort_carried_rows(mut log: Json) -> Json {
     if let Json::Array(records) = &mut log {
         for record in records {
-            if let Some(Json::Array(rows)) = record.get_mut("carried") {
-                rows.sort_by_key(ToString::to_string);
+            for list in ["carried", "kept"] {
+                if let Some(Json::Array(rows)) = record.get_mut(list) {
+                    rows.sort_by_key(ToString::to_string);
+                }
             }
         }
     }
@@ -3742,6 +3744,22 @@ mod migration_log_tests {
     fn carried_rows_compare_equal_whatever_the_raw_key_order() {
         let a = log(&[("job#1", "t"), ("job#2", "u")], "pc");
         let b = log(&[("job#2", "u"), ("job#1", "t")], "pc");
+        assert_ne!(a, b, "precondition: raw order differs");
+        assert_eq!(sort_carried_rows(a), sort_carried_rows(b));
+    }
+
+    /// The same holds for the `kept` rows (#3391 review).
+    #[test]
+    fn kept_rows_compare_equal_whatever_the_raw_key_order() {
+        let kept = |rows: &[(&str, &str)]| {
+            let rows: Vec<Json> = rows
+                .iter()
+                .map(|(k, e)| serde_json::json!({"key": k, "element_id": e}))
+                .collect();
+            serde_json::json!([{"target_process_id": "pb", "carried": [], "kept": rows}])
+        };
+        let a = kept(&[("job#1", "t"), ("job#2", "u")]);
+        let b = kept(&[("job#2", "u"), ("job#1", "t")]);
         assert_ne!(a, b, "precondition: raw order differs");
         assert_eq!(sort_carried_rows(a), sort_carried_rows(b));
     }

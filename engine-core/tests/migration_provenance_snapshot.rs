@@ -95,8 +95,8 @@ fn migration_log_is_bounded_and_resolves_latest_carrier() {
             )
         })
     };
-    inst.record_migration("pb", 2, rows(&[12, 10, 11], "t2"), Vec::new());
-    inst.record_migration("pc", 3, rows(&[12, 13], "t3"), Vec::new());
+    inst.record_migration("pb", 2, 1, rows(&[12, 10, 11], "t2"), Vec::new());
+    inst.record_migration("pc", 3, 2, rows(&[12, 13], "t3"), Vec::new());
     assert_eq!(inst.migrations.len(), 2);
     let kept: Vec<u64> = inst.migrations[0].carried.iter().map(|r| r.key).collect();
     assert_eq!(kept, vec![10, 11], "sorted, and pruned of re-carried keys");
@@ -105,9 +105,44 @@ fn migration_log_is_bounded_and_resolves_latest_carrier() {
     assert_eq!(ident(&inst, 9), None);
 
     // Every earlier key re-carried: the earlier entry empties and is dropped.
-    inst.record_migration("pd", 4, rows(&[10, 11, 12, 13], "t4"), Vec::new());
+    inst.record_migration("pd", 4, 3, rows(&[10, 11, 12, 13], "t4"), Vec::new());
     assert_eq!(inst.migrations.len(), 1);
     assert_eq!(ident(&inst, 11), Some(("pd".into(), 4, "t4".into())));
+}
+
+/// #3391 review: a row two successive migrations both leave unmapped keeps
+/// the provenance of the FIRST (replay leaves it on the original
+/// definition), and an unresolvable source (`0`) never logs a kept row.
+#[test]
+fn kept_row_keeps_its_earliest_provenance_and_unresolved_source_logs_nothing() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(def("pa")))
+        .unwrap();
+    engine
+        .apply_command(Command::create_instance("pa"))
+        .unwrap();
+    let mut inst: ProcessInstance = engine.state().instances.values().next().unwrap().clone();
+    inst.migrations.clear();
+    let source_key = inst.process_definition_key;
+    let rows = |ks: &[u64], e: &str| -> Vec<(u64, String)> {
+        ks.iter().map(|k| (*k, e.to_string())).collect()
+    };
+    // A -> B maps only u (20); t (30) is kept on A.
+    inst.record_migration("pb", 2, source_key, rows(&[20], "u"), rows(&[30], "t"));
+    inst.process_id = "pb".into();
+    inst.process_definition_key = 2;
+    // B -> C maps only u again; t is again unmapped.
+    inst.record_migration("pc", 3, 2, rows(&[20], "u"), rows(&[30], "t"));
+    let m = inst.migrated_identity_of(30).unwrap();
+    assert_eq!((m.process_id, m.definition_key), ("pa", source_key));
+
+    // Unresolvable source: the kept row is not logged at all.
+    let mut legacy = inst.clone();
+    legacy.migrations.clear();
+    legacy.record_migration("pd", 4, 0, rows(&[20], "u"), rows(&[31], "t"));
+    assert!(legacy.migrated_identity_of(31).is_none());
+    assert!(legacy.migrated_identity_of(20).is_some());
 }
 
 /// #3391 review: a completed job on a MAPPED element is re-homed by the event
