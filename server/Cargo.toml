@@ -40,6 +40,7 @@ nano-server-storage = { path = "crates/nano-server-storage" }
 # pagination, generated result models).
 nanobpmn-search = { path = "crates/nano-search" }
 nanobpmn-agent-command = { path = "crates/nano-agent-command" }
+nanobpmn-document-store = { path = "crates/nano-document-store" }
 nanobpmn-request-diagnostics = { path = "crates/nano-request-diagnostics" }
 # Falcon protocol wire types (ADR 0064 Phase 2). The falcon handlers/dispatcher
 # stay in this binary (`src/falcon.rs`), which re-exports the frames at that

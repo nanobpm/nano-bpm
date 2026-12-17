@@ -1754,6 +1754,167 @@ async fn non_raft_identity_change_is_redelivered_until_acknowledged() {
     );
 }
 
+/// #3166: without Raft the whole identity state rides ONE `IdentityChanged`
+/// record. Once it outgrows the cluster WebSocket frame cap, the receiver
+/// refused that frame on every redelivery and the peer never converged; it
+/// is now sliced and reassembled atomically, so the peer converges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_raft_identity_sync_above_the_frame_cap_converges() {
+    identity_sync_above_the_frame_cap_converges(64 * 1024, 0, 200).await;
+}
+
+/// #3166 review: the identity bootstrap repair (`broadcast_seed_acknowledged`)
+/// sent its batches unsliced, so an identity state above the frame cap was
+/// refused on every bootstrap retry. It now slices like every other install.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bootstrap_repair_above_the_frame_cap_is_acknowledged() {
+    let (n0, n1) = crate::subscription_placement_tests::two_node_cluster().await;
+    assert!(!n0.deploys_through_raft(), "precondition: no Raft");
+    let cap = 64 * 1024;
+    for node in [&n0, &n1] {
+        node.cluster_ws_cap_for_test
+            .store(cap, std::sync::atomic::Ordering::SeqCst);
+    }
+    let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
+    n0.apply_identity_command(init).await.expect("commits");
+    for i in 0..40 {
+        let command = nanobpmn_engine_core::identity::IdentityCommand::CreateUser {
+            username: format!("user-{i}"),
+            name: "n".repeat(4 * 1024),
+            email: format!("user-{i}@example.com"),
+            password_hash: "h".repeat(64),
+        };
+        n0.apply_identity_command(command).await.expect("commits");
+    }
+    let events = n0
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| Ok::<_, ()>(identity_sync_events(j.engine().state())))
+        .await
+        .expect("reads");
+    let bytes = serde_json::to_vec(&events).map(|v| v.len()).unwrap_or(0);
+    assert!(bytes > cap, "precondition: {bytes} B exceeds the frame cap");
+    n0.broadcast_seed_acknowledged(&std::sync::Arc::new(events))
+        .await
+        .expect("the oversized repair is sliced and acknowledged");
+}
+
+/// #3166 review: a healthy but slow multi-slice transfer whose TOTAL time
+/// exceeds `IDENTITY_SYNC_ATTEMPT_LIMIT` (each slice well inside it) must
+/// still converge. A whole-transfer deadline timed it out and restarted it
+/// forever; the deadline is now per slice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_multi_slice_identity_sync_converges() {
+    identity_sync_above_the_frame_cap_converges(8 * 1024, 300, 600).await;
+}
+
+async fn identity_sync_above_the_frame_cap_converges(
+    cap: usize,
+    slice_delay_ms: u64,
+    polls: usize,
+) {
+    let (n0, n1) = crate::subscription_placement_tests::two_node_cluster().await;
+    assert!(!n0.deploys_through_raft(), "precondition: no Raft");
+    for node in [&n0, &n1] {
+        node.cluster_ws_cap_for_test
+            .store(cap, std::sync::atomic::Ordering::SeqCst);
+    }
+    n1.install_slice_delay_ms_for_test
+        .store(slice_delay_ms, std::sync::atomic::Ordering::SeqCst);
+    // Every live copy to node 1 is lost, so only the whole-state sync can
+    // bring it up to date.
+    n0.peers
+        .seed_link_with_features(
+            1,
+            nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES,
+        )
+        .await;
+    let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
+    n0.apply_identity_command(init).await.expect("commits");
+    const USERS: usize = 40;
+    for i in 0..USERS {
+        let command = nanobpmn_engine_core::identity::IdentityCommand::CreateUser {
+            username: format!("user-{i}"),
+            name: "n".repeat(4 * 1024),
+            email: format!("user-{i}@example.com"),
+            password_hash: "h".repeat(64),
+        };
+        n0.apply_identity_command(command).await.expect("commits");
+    }
+    let sync_bytes = n0
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| {
+            Ok::<_, ()>(
+                serde_json::to_vec(&identity_sync_events(j.engine().state()))
+                    .map(|v| v.len())
+                    .unwrap_or(0),
+            )
+        })
+        .await
+        .expect("reads");
+    assert!(
+        sync_bytes > cap,
+        "precondition: the whole-state sync ({sync_bytes} B) exceeds the frame cap"
+    );
+    let min_slices = u64::try_from(sync_bytes / cap).unwrap_or(u64::MAX);
+    assert!(
+        slice_delay_ms == 0
+            || u128::from(min_slices.saturating_mul(slice_delay_ms))
+                > crate::IDENTITY_SYNC_ATTEMPT_LIMIT.as_millis(),
+        "precondition: the slow transfer ({min_slices}+ slices x {slice_delay_ms} ms) outlasts \
+         one whole-transfer attempt limit"
+    );
+    let users_on = |node: &ServerImpl, p: u64| {
+        let handle = node.engine_handle_for(p).expect("hosted");
+        async move {
+            handle
+                .with(|j| Ok::<_, ()>(j.engine().state().identity.users.len()))
+                .await
+                .unwrap_or(0)
+        }
+    };
+    assert_eq!(users_on(&n1, 1).await, 0, "precondition: node 1 missed it");
+    n0.peers.drop_link(1).await;
+    let mut converged = false;
+    for _ in 0..polls {
+        if users_on(&n1, 1).await == USERS && users_on(&n1, 3).await == USERS {
+            converged = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        converged,
+        "node 1 converges on an identity state larger than the frame cap"
+    );
+}
+
+/// #3166 (fail closed): an install larger than the frame cap is never sent
+/// to a peer that cannot reassemble slices (it would reject the frame, or
+/// misread the unknown slice tag); the sender answers 413 itself.
+#[tokio::test]
+async fn oversized_install_to_a_peer_without_transfer_support_is_refused_unsent() {
+    let (n0, _n1) = crate::subscription_placement_tests::two_node_cluster().await;
+    let without = nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != nano_falcon_protocol::cluster_join::FEATURE_INSTALL_DEPLOYMENT_TRANSFER)
+        .collect::<Vec<_>>();
+    n0.peers.seed_link_with_features(1, &without).await;
+    let link = n0.peers.link(1).await.expect("seeded link");
+    let record = nanobpmn_engine_core::identity::IdentityRecord::Initialized;
+    let events = vec![Event::IdentityChanged {
+        record,
+        revision: 0,
+    }];
+    let reply = link
+        .install_deployment_sized(events, None, 16, None)
+        .await
+        .expect("answered without sending");
+    assert_eq!(reply.status, 413, "{:?}", reply.body);
+}
+
 /// Applies `command` on this server's partition `p`.
 async fn apply_on_partition(server: &ServerImpl, p: u64, command: Command) {
     server
@@ -3498,7 +3659,12 @@ async fn falcon_install_deployment_into_fenced_peer_is_503() {
     let before = engine_fingerprint(&node1).await;
     let link = node0.peers.link(1).await.expect("link to the peer");
     let reply = link
-        .install_deployment(demo_deployment_events().await, None)
+        .install_deployment_sized(
+            demo_deployment_events().await,
+            None,
+            node0.cluster_ws_cap(),
+            None,
+        )
         .await
         .expect("the peer answers");
     assert_eq!(reply.status, 503, "{reply:?}");
@@ -18681,6 +18847,38 @@ async fn rf3_unchanged_retry_fails_closed_when_repair_cannot_run() {
     parity_shutdown(nodes, serve).await;
 }
 
+/// #3169 review: on the Raft path, identity growth is sized only after
+/// partition 0's read barrier proves the leader applied every committed
+/// identity change; a failed barrier fails closed (retryable 503) even
+/// when every peer supports revisions (so the stamp decision skips it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_identity_sync_admission_fails_closed_without_read_barrier() {
+    use std::sync::atomic::Ordering;
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 0).await;
+    assert!(n0.deploys_through_raft());
+    let create = || nanobpmn_engine_core::identity::IdentityCommand::CreateGroup {
+        group_id: "g".into(),
+        name: "G".into(),
+        description: String::new(),
+    };
+    n0.fail_reconcile_barrier_for_test
+        .store(true, Ordering::SeqCst);
+    let err = n0
+        .apply_identity_command_local(create())
+        .await
+        .expect_err("growth is not sized against possibly stale state");
+    assert_eq!(err.0, 503, "retryable: {err:?}");
+    n0.fail_reconcile_barrier_for_test
+        .store(false, Ordering::SeqCst);
+    n0.apply_identity_command_local(create())
+        .await
+        .expect("admitted once the barrier holds");
+    parity_shutdown(nodes, serve).await;
+}
+
 /// #2252 review: the barrier succeeds but one partition rejects the
 /// install mid fan-out (partition 1 takes it, partition 2 does not). The
 /// unchanged retry must fail closed with `pending` still set, and a retry
@@ -26134,5 +26332,175 @@ async fn identity_bootstrap_repair_refuses_non_durable_seed() {
         .await
         .expect("read");
     assert!(p1_unused, "non-durable identity must not reach partition 1");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #3169 regression: identity state ACCUMULATED over many small commands
+/// must never outgrow one replicated frame, because its whole-state
+/// `Synced` seed is a single event `chunk_seed_events` cannot split. The
+/// issue's shape (groups with 8 KiB descriptions under
+/// `NANOBPMN_RAFT_MAX_RPC_BYTES=4194304`) is grown until admission refuses:
+/// every admitted state's sync fits the limit, and a removal is still
+/// admitted so the state can shrink again.
+#[test]
+fn accumulated_identity_state_is_bounded_to_one_replicated_frame() {
+    use nanobpmn_engine_core::identity::{IdentityCommand, IdentityState};
+    // The production derivation: a 4 MiB RPC cap with default batching
+    // (1 MiB fill, 16 entries per RPC) yields the command budget.
+    let command_limit =
+        crate::raft_net::replication_bounds_for_cap(4 * 1024 * 1024, 1024 * 1024, 16)
+            .command_limit_bytes;
+    let limit = identity_sync_limit_bytes(command_limit);
+    assert!(limit < 4 * 1024 * 1024);
+    let description = "d".repeat(8 * 1024);
+    let mut state = IdentityState::default();
+    let mut admitted = 0usize;
+    let refusal = loop {
+        let command = IdentityCommand::CreateGroup {
+            group_id: format!("group-{admitted}"),
+            name: format!("Group {admitted}"),
+            description: description.clone(),
+        };
+        // Every candidate is checked, so the test hits the exact
+        // production rejection point.
+        if let Err(message) = check_identity_sync_size(&state, &command, limit) {
+            break message;
+        }
+        state = state.project(&command, false).expect("accepted");
+        assert!(identity_sync_event_bytes(&state) <= limit);
+        admitted += 1;
+        assert!(admitted < 1_100, "the issue's oversized state was admitted");
+    };
+    assert!(
+        admitted > 100,
+        "the bound is not needlessly tight: {admitted}"
+    );
+    assert!(refusal.contains("too large"), "{refusal}");
+    // Every seed batch the admitted state yields fits the frame limit.
+    let seed: Vec<Event> = state
+        .sync_records()
+        .into_iter()
+        .map(|record| Event::IdentityChanged {
+            record,
+            revision: 0,
+        })
+        .collect();
+    for batch in chunk_seed_events(seed, SEED_BATCH_MAX_BYTES) {
+        assert!(serde_json::to_vec(&batch).map_or(usize::MAX, |v| v.len()) <= limit + 2);
+    }
+    // Shrinking is always admitted.
+    let delete = IdentityCommand::DeleteGroup {
+        group_id: "group-0".into(),
+    };
+    assert!(check_identity_sync_size(&state, &delete, limit).is_ok());
+}
+
+/// #3169: the identity sync bound never exceeds one seed batch, however
+/// large the configured replicated command limit.
+#[test]
+fn identity_sync_limit_is_capped_by_the_seed_batch() {
+    assert_eq!(
+        identity_sync_limit_bytes(u64::MAX),
+        MAX_REPLICATED_EVENT_BYTES
+    );
+    assert_eq!(identity_sync_limit_bytes(0), 0);
+}
+
+/// #3169 review: driven through `apply_identity_command_local` on a
+/// multi-partition server whose partition-0 identity state already STARTS
+/// above the sync bound (e.g. accumulated before the bound shipped) and
+/// STAYS above it after one removal: every growth is refused with 400,
+/// while every deletion is still applied, so an operator can always
+/// shrink the state back under the bound.
+#[tokio::test]
+async fn oversized_identity_state_still_admits_deletions_but_refuses_growth() {
+    use nanobpmn_engine_core::identity::IdentityCommand;
+    let dir = std::env::temp_dir().join(format!(
+        "nanobpmn-3169-oversized-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let topology = cluster::Topology::single(2);
+    let owned = topology.local_partitions();
+    let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+    let (writer, recovery) =
+        SharedWriter::open_segmented(&dir, &owned, 2, Some(&varstore)).unwrap();
+    let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+        recovery.engines.into_iter().collect();
+    let journals: Vec<Journal> = owned
+        .iter()
+        .map(|&p| {
+            let engine = engines
+                .remove(&p)
+                .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+            Journal::from_engine_shared(p, engine, true, &writer)
+        })
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    assert!(server.engine.partition_count() > 1);
+    let limit = identity_sync_limit_bytes(crate::raft::replicated_command_limit_bytes());
+    let p0 = server.engine_handle_for(0).expect("hosted");
+    // Seed partition 0 past the bound directly, bypassing admission.
+    let description = "d".repeat(64 * 1024);
+    let mut seeded = 0usize;
+    loop {
+        let size = p0
+            .with(|j| Ok::<_, ()>(identity_sync_event_bytes(&j.engine().state().identity)))
+            .await
+            .expect("read");
+        // Past the bound by at least two groups, so one deletion leaves
+        // the state still oversized.
+        if size > limit + 3 * description.len() {
+            break;
+        }
+        let command = IdentityCommand::CreateGroup {
+            group_id: format!("group-{seeded}"),
+            name: format!("Group {seeded}"),
+            description: description.clone(),
+        };
+        p0.with(move |j| {
+            j.apply_synced(Command::Identity {
+                command,
+                local_users_enabled: false,
+                stamp_revisions: false,
+            })
+            .map(|_| ())
+        })
+        .await
+        .expect("seed");
+        seeded += 1;
+        assert!(seeded < 10_000, "seeding never exceeded the bound");
+    }
+    let size = || async {
+        p0.with(|j| Ok::<_, ()>(identity_sync_event_bytes(&j.engine().state().identity)))
+            .await
+            .expect("read")
+    };
+    let grow = |i: usize| IdentityCommand::CreateGroup {
+        group_id: format!("extra-{i}"),
+        name: "Extra".into(),
+        description: String::new(),
+    };
+    for round in 0..2 {
+        let before = size().await;
+        assert!(before > limit, "starts and stays oversized");
+        let err = server
+            .apply_identity_command_local(grow(round))
+            .await
+            .expect_err("growth of an oversized state is refused");
+        assert_eq!(err.0, 400, "{err:?}");
+        assert!(err.1.contains("too large"), "{err:?}");
+        assert_eq!(size().await, before, "a refused growth changes nothing");
+        server
+            .apply_identity_command_local(IdentityCommand::DeleteGroup {
+                group_id: format!("group-{round}"),
+            })
+            .await
+            .expect("a deletion is applied even while oversized");
+        let after = size().await;
+        assert!(after < before, "the deletion shrank the state");
+    }
+    assert!(size().await > limit, "still oversized after the deletions");
     let _ = std::fs::remove_dir_all(&dir);
 }

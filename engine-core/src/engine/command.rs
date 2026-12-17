@@ -7558,6 +7558,7 @@ impl Engine {
         let ended = event.terminal_instance_key();
         let verify_spill_index = self.spill_index_test_baseline();
         let scope_watch = self.scope_watch_before(&event);
+        self.stranded_before_apply(&event);
         state::apply(&mut self.state, &event);
         if let Some(before) = scope_watch {
             self.scope_watch_after(before);
@@ -7567,10 +7568,7 @@ impl Engine {
         if verify_spill_index {
             self.refresh_spill_index();
         }
-        if let Some(instance_key) = event.instance_key() {
-            self.stranded_watch
-                .touch(instance_key, &self.state.instances);
-        }
+        self.stranded_after_apply(&event);
         log.push(event);
         if let Some(instance_key) = ended {
             self.release_message_start_lock_of(log, instance_key);

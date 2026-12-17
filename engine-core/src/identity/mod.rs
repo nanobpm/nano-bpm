@@ -1290,6 +1290,32 @@ impl IdentityState {
     ) -> Result<Vec<IdentityRecord>, IdentityRejection> {
         validate::decide(self, command, local_users, mint)
     }
+
+    /// The state `command` would leave behind, without committing anything
+    /// (#3169): the records [`Self::decide`] produces folded into a copy of
+    /// this state. Keys are minted downward from `Key::MAX`, the widest form
+    /// they can take, so the projection's serialized size bounds the real
+    /// one. Admission sizes the next whole-state [`IdentityRecord::Synced`]
+    /// with it, because a sync is one event and cannot be split across
+    /// frames.
+    pub fn project(
+        &self,
+        command: &IdentityCommand,
+        local_users: bool,
+    ) -> Result<IdentityState, IdentityRejection> {
+        let mut next_key = Key::MAX;
+        let records = self.decide(command, local_users, &mut || {
+            let key = next_key;
+            next_key = next_key.saturating_sub(1);
+            key
+        })?;
+        let mut projected = self.clone();
+        for record in &records {
+            let revision = projected.next_revision();
+            projected.apply(record, revision);
+        }
+        Ok(projected)
+    }
 }
 
 /// The commands creating Camunda's built-in default roles and their grants

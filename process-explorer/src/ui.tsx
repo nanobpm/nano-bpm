@@ -381,6 +381,44 @@ export function Badge({
   );
 }
 
+/** Escape a value for a double-quoted CSS attribute selector: quotes,
+ *  backslashes and every control character (newlines are valid in names). */
+export const attrEsc = (v: string) =>
+  typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(v)
+    : v.replace(/["\\]/g, "\\$&").replace(
+        // eslint-disable-next-line no-control-regex
+        /[\u0000-\u001f\u007f]/g,
+        (c) => `\\${c.charCodeAt(0).toString(16)} `,
+      );
+
+/** Return focus to the dialog's opener. When the opener has since unmounted
+ *  (e.g. responsive controls re-rendered across a breakpoint), focus its
+ *  mounted equivalent — same `data-focus-key` (or `aria-label`) — so focus
+ *  never falls to <body>; with no twin, focus the view's `data-focus-fallback`
+ *  control (the narrow detail view's "Instances" button). The first match wins, so twins must carry a
+ *  unique key/label (the delete openers' labels include name + version). */
+export function restoreFocus(opener: HTMLElement | null): void {
+  if (!opener || typeof document === "undefined") return;
+  if (opener.isConnected) {
+    opener.focus?.();
+    return;
+  }
+  const key = opener.getAttribute?.("data-focus-key");
+  const label = opener.getAttribute?.("aria-label");
+  const sel = key
+    ? `[data-focus-key="${attrEsc(key)}"]`
+    : label
+      ? `${opener.tagName.toLowerCase()}[aria-label="${attrEsc(label)}"]`
+      : null;
+  const twin = sel ? document.querySelector<HTMLElement>(sel) : null;
+  // No twin (e.g. the layout switched to a view without the opener's control):
+  // fall back to the view's declared stable control, never <body>.
+  const target =
+    twin ?? document.querySelector<HTMLElement>("[data-focus-fallback]");
+  target?.focus?.();
+}
+
 /** The console's shared centered dialog: a backdrop that closes on click, a
  * raised panel that stops propagation, and a title over caller-supplied
  * content (including any footer buttons). Every simple confirmation/edit
@@ -412,7 +450,7 @@ export function Modal({
     if (el && !el.contains(document.activeElement)) {
       (focusableIn(el)[0] ?? el).focus();
     }
-    return () => opener?.focus?.();
+    return () => restoreFocus(opener);
   }, [opener]);
   // Content can change while the dialog stays open (a button disabled while a
   // request runs, then replaced by a result view). The browser then drops

@@ -13,7 +13,9 @@ use super::config::{ProviderName, SecurityConfig};
 use super::console_login::ConsoleLogin;
 use super::loopback::LoopbackProvider;
 use super::none::NoneProvider;
-use super::{AuthProvider, ConfigError, WatchedFileFactory, basic, oidc, static_tokens};
+use super::{
+    AuthProvider, ConfigError, WatchedFileFactory, basic, client_cert, oidc, static_tokens,
+};
 
 /// Inputs to the registry that do not come from the config file.
 #[derive(Debug, Clone, Default)]
@@ -59,6 +61,9 @@ pub fn build_chain(
     let oidc = oidc::from_config(&cfg.oidc, files)?;
     let basic = basic::from_config(&cfg.basic, files, &inputs.loopback.allowed_origins)?;
 
+    let client_cert =
+        client_cert::from_config(&cfg.client_cert, files, &inputs.loopback.allowed_origins)?;
+
     let order = cfg.provider_order();
     for (name, configured) in [
         (ProviderName::Oidc, oidc.is_some()),
@@ -79,6 +84,7 @@ pub fn build_chain(
             ProviderName::StaticTokens => static_tokens.clone().map(|p| p as Arc<dyn AuthProvider>),
             ProviderName::Oidc => oidc.clone().map(|p| p as Arc<dyn AuthProvider>),
             ProviderName::Basic => basic.clone().map(|p| p as Arc<dyn AuthProvider>),
+            ProviderName::ClientCert => client_cert.clone().map(|p| p as Arc<dyn AuthProvider>),
             ProviderName::None => Some(Arc::new(NoneProvider::new_logged())),
         };
         out.extend(p);

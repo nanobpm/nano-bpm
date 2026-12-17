@@ -985,7 +985,7 @@ async fn cluster_ws_handler(
         .load(std::sync::atomic::Ordering::Relaxed);
     let worker = params.worker.unwrap_or_default();
     // Bound peer frames (#2302): never buffer an unbounded message from a peer.
-    let ws_cap = nano_server_raft::raft_net::max_cluster_ws_message_bytes();
+    let ws_cap = state.server.cluster_ws_cap();
     let ws = ws.max_message_size(ws_cap).max_frame_size(ws_cap);
     let mut response =
         ws.on_upgrade(move |socket| handle_socket(socket, state, worker, None, None));
@@ -1478,9 +1478,47 @@ async fn handle_client_frame(
     frame: ClientFrame,
     channel: Channel,
 ) {
-    use std::time::Instant;
-    let start = Instant::now();
+    handle_client_frame_timed(
+        server,
+        registry,
+        conn,
+        default_worker,
+        frame,
+        channel,
+        crate::metrics::record_stream_frame_processing,
+    )
+    .await;
+}
 
+/// Runs [`handle_client_frame_body`] and hands its elapsed time to `record`
+/// exactly once. Recorded around the whole body, so every exit path —
+/// including the early `return`s of inline creates and rejections — is timed
+/// (#3155). `record` is injected so tests observe the recording call itself
+/// (the process-wide histogram is shared by concurrently running tests).
+async fn handle_client_frame_timed(
+    server: &ServerImpl,
+    registry: &Arc<Registry>,
+    conn: &Arc<Connection>,
+    default_worker: &str,
+    frame: ClientFrame,
+    channel: Channel,
+    record: impl FnOnce(std::time::Duration),
+) {
+    let start = std::time::Instant::now();
+    handle_client_frame_body(server, registry, conn, default_worker, frame, channel).await;
+    record(start.elapsed());
+}
+
+/// The frame dispatch behind [`handle_client_frame`]. It may `return` from any
+/// arm: the caller records `nanobpm_stream_frame_processing_seconds` for it.
+async fn handle_client_frame_body(
+    server: &ServerImpl,
+    registry: &Arc<Registry>,
+    conn: &Arc<Connection>,
+    default_worker: &str,
+    frame: ClientFrame,
+    channel: Channel,
+) {
     // Record frame type
     let frame_type = match &frame {
         ClientFrame::Subscribe { .. } => "subscribe",
@@ -1494,6 +1532,7 @@ async fn handle_client_frame(
         ClientFrame::Deploy { .. } => "deploy",
         ClientFrame::InstallDeployment { .. } => "install_deployment",
         ClientFrame::InstallDeploymentIntoPartition { .. } => "install_deployment_into_partition",
+        ClientFrame::InstallDeploymentSlice { .. } => "install_deployment_slice",
         ClientFrame::PublishMessage { .. } => "publish_message",
         ClientFrame::BroadcastSignal { .. } => "broadcast_signal",
         ClientFrame::CancelInstance { .. } => "cancel_instance",
@@ -2445,6 +2484,31 @@ async fn handle_client_frame(
             };
             conn.send(ServerFrame::CommandResult { corr, status, body });
         }
+        ClientFrame::InstallDeploymentSlice {
+            corr,
+            transfer,
+            seq,
+            bytes,
+            last,
+            operation_reference,
+        } => {
+            // #3166: an install too large for one frame, reassembled here and
+            // installed atomically on its last slice.
+            let (status, body) = match server
+                .install_replicated_deployment_slice(
+                    transfer,
+                    seq,
+                    &bytes,
+                    last,
+                    operation_reference,
+                )
+                .await
+            {
+                Ok(()) => (200, None),
+                Err((status, detail)) => (status, Some(Value::from(detail))),
+            };
+            conn.send(ServerFrame::CommandResult { corr, status, body });
+        }
         ClientFrame::PublishMessage {
             corr,
             name,
@@ -3356,9 +3420,6 @@ async fn handle_client_frame(
                 .await;
         }
     }
-
-    // Record frame processing time
-    crate::metrics::record_stream_frame_processing(start.elapsed());
 }
 
 /// Completes a job-lifecycle command (completeJob / failJob / throwError) without
@@ -7652,6 +7713,50 @@ mod subscription_caller_tests {
             .collect()
     }
 
+    /// #3155: an inline create (here non-Raft, carrying REST-only fields)
+    /// returns early from the frame dispatch; its processing time must still
+    /// land in `nanobpm_stream_frame_processing_seconds`.
+    #[tokio::test]
+    async fn inline_create_records_frame_processing_time() {
+        let server = ServerImpl::default();
+        let registry = Registry::new();
+        let (conn, mut rx) = test_connection(9);
+        conn.submission_outstanding.store(16, Ordering::Relaxed);
+        let frame = ClientFrame::CreateInstance {
+            corr: 1,
+            process_definition_id: Some("missing".into()),
+            process_definition_key: None,
+            variables: None,
+            await_completion: None,
+            fetch_variables: None,
+            request_timeout: None,
+            rest: CreateInstanceRestFields {
+                business_id: Some(serde_json::json!("order-1")),
+                ..Default::default()
+            },
+        };
+        let recorded = std::cell::Cell::new(0u32);
+        handle_client_frame_timed(
+            &server,
+            &registry,
+            &conn,
+            "w",
+            frame,
+            Channel::Client,
+            |_| recorded.set(recorded.get() + 1),
+        )
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ServerFrame::CommandResult { corr: 1, .. })
+        ));
+        assert_eq!(
+            recorded.get(),
+            1,
+            "inline create must record frame processing time exactly once"
+        );
+    }
+
     /// #2619: a `createInstance` frame carrying the REST-only create fields
     /// applies them exactly as REST `createProcessInstance` does — same
     /// created event (business id, tags, pinned version) and the same
@@ -7713,9 +7818,16 @@ mod subscription_caller_tests {
                 .unwrap_or(0.0)
         };
         let before = stream_creates();
+        let frames_before = crate::metrics::stream_frame_processing_count();
         let (status, body) = send(frame(1, rest.clone())).await;
         assert_eq!(status, 200, "{body:?}");
         assert!(stream_creates() > before, "FALCON create counted as stream");
+        // The REST-field create returns early from `handle_client_frame`; its
+        // processing time must still be recorded (#3115).
+        assert!(
+            crate::metrics::stream_frame_processing_count() > frames_before,
+            "REST-field create early return records frame processing time"
+        );
         let falcon_created = created_events(&path);
         let body = rest_create_instruction(Some("sub-caller".into()), None, None, rest.clone())
             .expect("REST instruction");

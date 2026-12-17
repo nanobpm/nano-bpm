@@ -18,6 +18,14 @@ is a downgrade, and Nano BPM does not support downgrades.
   that committed the transition, or restore a backup taken before the
   upgrade.
 
+## `activateJobs` no longer returns `jobs[].leaseToken` (#3230)
+
+The deprecated pre-8.10 alias `leaseToken` on each activated job (#1283) has
+been removed. Activated jobs carry the lease token only as `jobLeaseToken`, as
+in Camunda 8.10. Upgrade workers (including `c8ctl-plugin-nano`) to a release
+that reads `jobLeaseToken` before upgrading the gateway. The legacy `leaseToken`
+request field on job commands is still accepted.
+
 ## Cluster version 12: ad-hoc script tools (#2906)
 
 The release that ships #2906 bumps the supported cluster version to **12**
@@ -159,9 +167,13 @@ On the first start of v0.16.0:
   happens.
 - A v4 snapshot that does hold such an instance is refused, and the node
   rebuilds its state by replaying the journal (the cold archive plus the hot
-  log), then writes a fresh v5 snapshot. The node logs a `WARN` line:
-  `snapshot unreadable (…); migrated by replaying the journal (cold archive +
-  surviving tail) and rewriting a fresh v5 snapshot`.
+  log), then writes a fresh v5 snapshot. The node logs `INFO` lines: one when
+  the migration starts (`snapshot-format migration starting: snapshot
+  unreadable (…); replaying N events …`), a progress line about every 5
+  seconds (events replayed / total, percent, events per second, ETA), and one
+  when it finishes (`snapshot-format migration finished in …: N events
+  replayed, new snapshot written`). Progress lines mean the node is working,
+  not hung.
 - If the retained journal cannot rebuild the whole history (part of the cold
   archive was pruned), the node refuses to start rather than start with lost
   state. Restore the backup and contact the maintainers.

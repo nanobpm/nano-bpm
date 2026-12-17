@@ -6,19 +6,10 @@
 
 use std::sync::{Arc, RwLock};
 
-/// Compares a `presented` credential against the `expected` secret.
-///
-/// Both sides are reduced to fixed-size SHA-256 digests, which are compared
-/// with `subtle`'s constant-time equality. The comparison itself is therefore
-/// independent of where the inputs differ and of either length; only the
-/// hashing cost scales (in 64-byte blocks) with the input sizes.
-pub fn secret_eq(presented: &[u8], expected: &[u8]) -> bool {
-    use sha2::{Digest, Sha256};
-    use subtle::ConstantTimeEq;
-    let p = Sha256::digest(presented);
-    let e = Sha256::digest(expected);
-    bool::from(p.as_slice().ct_eq(e.as_slice()))
-}
+/// The canonical comparison lives in the dependency-light, wasm-compatible
+/// `nanobpmn-secret-eq` crate so the in-browser engine's document links
+/// (#3200) share it; re-exported here for every gateway caller.
+pub use nanobpmn_secret_eq::secret_eq;
 
 /// The environment variable holding the single intra-cluster shared secret
 /// (ADR 0039). The shorthand for a one-secret [`ClusterSecretSet`].

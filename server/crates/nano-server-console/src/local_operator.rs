@@ -76,8 +76,10 @@ pub fn is_self_authenticating_request(req: &nano_server_net::security::RequestPa
         || (is_app_view_agentic_upgrade(req.method, req.headers, req.path)
             // A request that presents gateway credentials is not exempted: the
             // chain verifies them (a bad one is a 401), so the proxy can trust
-            // a credentialed principal ([`has_gateway_credentials`]).
-            && !req.headers.contains_key(axum::http::header::AUTHORIZATION))
+            // a credentialed principal ([`has_gateway_credentials`]). A
+            // verified client certificate (#2630) is such a credential too.
+            && !req.headers.contains_key(axum::http::header::AUTHORIZATION)
+            && req.client_cert.is_none())
 }
 
 /// An app's agentic visibility WebSocket reached through the app-view proxy
@@ -177,11 +179,13 @@ pub fn remote_agentic_allowed(
     gateway_credentialed || (declared == AgenticMode::Secure && reported == AgenticMode::Secure)
 }
 
-/// Whether the gateway admitted this request on an `Authorization` credential
-/// it verified: the principal is a client or user, the request carries an
-/// `Authorization` header (so [`is_self_authenticating_request`] did not exempt
-/// it and the chain checked it), and no console session cookie (so the
-/// principal cannot have come from the session provider).
+/// Whether the gateway admitted this request on a credential it verified: the
+/// principal is a client or user, it came from a verified client certificate
+/// (the `client-cert` provider, #2630, which only a TLS-verified leaf can
+/// produce) or the request carries an `Authorization` header (so
+/// [`is_self_authenticating_request`] did not exempt it and the chain checked
+/// it), and no console session cookie (so the principal cannot have come from
+/// the session provider).
 pub fn has_gateway_credentials(
     principal: Option<&nano_server_net::security::Principal>,
     headers: &axum::http::HeaderMap,
@@ -194,8 +198,10 @@ pub fn has_gateway_credentials(
         nano_server_net::security::session::SESSION_COOKIE,
     )
     .is_some();
+    let cert_principal =
+        principal.is_some_and(|p| p.provider == nano_server_net::security::client_cert::NAME);
     credentialed_kind
-        && headers.contains_key(axum::http::header::AUTHORIZATION)
+        && (cert_principal || headers.contains_key(axum::http::header::AUTHORIZATION))
         && !has_session_cookie
 }
 
@@ -894,6 +900,37 @@ mod tests {
             format!("{SESSION_COOKIE}=s").parse().unwrap(),
         );
         assert!(!has_gateway_credentials(Some(&user), &cookie_only));
+        // A certificate principal (#2630) is credentialed with no
+        // `Authorization` header, but never alongside a session cookie.
+        let cert = Principal::new(
+            "spiffe://corp/w",
+            PrincipalKind::Client,
+            nano_server_net::security::client_cert::NAME,
+        );
+        assert!(has_gateway_credentials(
+            Some(&cert),
+            &axum::http::HeaderMap::new()
+        ));
+        assert!(!has_gateway_credentials(Some(&cert), &cookie_only));
+        // Another provider's principal without the header is not.
+        assert!(!has_gateway_credentials(
+            Some(&client),
+            &axum::http::HeaderMap::new()
+        ));
+    }
+
+    /// A certificate-only agentic upgrade (#2630) is not exempted: the chain's
+    /// `client-cert` provider must verify it.
+    #[test]
+    fn certificate_only_agentic_upgrade_is_not_exempt() {
+        let h = ws_headers();
+        let p = "/console/app-view/acme/agentic";
+        let get = axum::http::Method::GET;
+        let der = [0u8; 4];
+        let parts = nano_server_net::security::RequestParts::new(&h, None, p, None)
+            .with_method(&get)
+            .with_client_cert(&der);
+        assert!(!is_self_authenticating_request(&parts));
     }
 
     /// A credentialed agentic upgrade is not exempted from gateway auth: the
