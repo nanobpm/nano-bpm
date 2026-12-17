@@ -145,6 +145,36 @@ pub trait ProjectionSink: Send + Sync {
     /// Called after the exporter added an export's outcome to the in-flight
     /// gauge (#2634 review). A no-op for sinks with no in-flight index.
     fn outcome_published(&self) {}
+
+    /// The exporting phase and compaction hold this sink's watermark keeper
+    /// last recorded (#3276), persisted so a restart resumes in that phase.
+    /// `(Exporting, None)` for a sink that keeps no watermark.
+    fn exporting_state(&self) -> (nanobpmn_engine_core::ExportingPhase, Option<u64>) {
+        (nanobpmn_engine_core::ExportingPhase::Exporting, None)
+    }
+
+    /// Records that the exporter entered `phase` (#3276), setting or lifting
+    /// the compaction hold per [`nanobpmn_engine_core::next_exporting_hold`].
+    /// A no-op for a sink that keeps no watermark.
+    fn record_exporting_phase(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+    ) -> anyhow::Result<()> {
+        let _ = phase;
+        Ok(())
+    }
+}
+
+/// [`ProjectionSink::record_exporting_phase`] for a watermark-keeping
+/// [`ReadStore`] (#3276): the single implementation every sink delegates to.
+pub fn record_store_exporting_phase(
+    store: &ReadStore,
+    phase: nanobpmn_engine_core::ExportingPhase,
+) -> anyhow::Result<()> {
+    let (_, hold) = store.exporting_state();
+    let hold =
+        nanobpmn_engine_core::next_exporting_hold(phase, hold, store.exported_position() as u64);
+    Ok(store.record_exporting_state(phase, hold)?)
 }
 
 impl ProjectionSink for ReadStore {
@@ -171,6 +201,17 @@ impl ProjectionSink for ReadStore {
         state: &nanobpmn_engine_core::State,
     ) -> anyhow::Result<i64> {
         Ok(crate::seglog::reseed_from_adopted_state(self, state)?)
+    }
+
+    fn exporting_state(&self) -> (nanobpmn_engine_core::ExportingPhase, Option<u64>) {
+        ReadStore::exporting_state(self)
+    }
+
+    fn record_exporting_phase(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+    ) -> anyhow::Result<()> {
+        record_store_exporting_phase(self, phase)
     }
 }
 
@@ -1325,16 +1366,37 @@ impl ReadModel {
     }
 
     /// Per-partition exported watermarks indexed by global partition id (length
-    /// `num_partitions`; non-owned partitions stay 0). Feeds
-    /// [`crate::seglog::compact_multi`]'s per-partition export gate.
+    /// `num_partitions`; non-owned partitions stay 0), each capped by its
+    /// exporting-pause hold (#3276) so neither a hard nor a soft pause lets the
+    /// journal compact past the position acknowledged when it took effect.
+    /// Feeds [`crate::seglog::compact_multi`]'s per-partition export gate.
     pub fn exported_watermarks(&self, num_partitions: usize) -> Vec<u64> {
         let mut v = vec![0u64; num_partitions];
         for (&pid, &idx) in &self.slot_by_partition {
             if (pid as usize) < num_partitions {
-                v[pid as usize] = self.shards[idx].exported_position() as u64;
+                let shard = &self.shards[idx];
+                v[pid as usize] = nanobpmn_engine_core::exporting_compaction_watermark(
+                    shard.exported_position() as u64,
+                    shard.exporting_state().1,
+                );
             }
         }
         v
+    }
+
+    /// Sum of every shard's compaction watermark (#3276): each shard's
+    /// `exported_position` capped by its exporting-pause hold. The single
+    /// value the single-partition compaction tick gates on.
+    pub fn compaction_watermark(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| {
+                nanobpmn_engine_core::exporting_compaction_watermark(
+                    s.exported_position() as u64,
+                    s.exporting_state().1,
+                )
+            })
+            .sum()
     }
 }
 
