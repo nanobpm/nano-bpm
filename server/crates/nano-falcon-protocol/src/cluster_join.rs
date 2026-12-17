@@ -376,6 +376,15 @@ pub const FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING: &str =
 /// otherwise it fails closed rather than answering empty or partial.
 pub const FEATURE_REST_PARITY_READS: &str = "rest-parity-reads-v1";
 
+/// All-owners instance fact collection (#3282): this binary answers
+/// `CollectInstanceFacts` with the facts its owned shards hold for a
+/// statistics endpoint or a filter-based process-instance batch selection,
+/// behind the owned-partition Raft fence. An older binary cannot decode the
+/// frame, so a gateway serving such a request in a multi-owner cluster fails
+/// closed while any peer does not advertise this, rather than answering from
+/// its own shards only.
+pub const FEATURE_CLUSTER_INSTANCE_COLLECTION: &str = "cluster-instance-collection-v1";
+
 /// Failure variables on `FailJob` (#2614): this binary decodes and applies
 /// the `variables` of `Command::FailJob` and of a forwarded FALCON `FailJob`
 /// frame. An older binary ignores the field, so its replica would diverge and
@@ -467,6 +476,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FENCED_DEFINITION_HISTORY_LISTING,
     FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING,
     FEATURE_REST_PARITY_READS,
+    FEATURE_CLUSTER_INSTANCE_COLLECTION,
     FEATURE_START_DISPATCH_ACK,
     FEATURE_STORED_VALUE_BOUNDS,
     FEATURE_STORED_VALUE_BOUNDS_V2,

@@ -380,6 +380,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         F::ListDecisionRequirementsEvaluations { .. } | F::ListDecisionEvaluations { .. } => {
             (Action::Read, R::Decision)
         }
+        F::CollectInstanceFacts { .. } => (Action::Read, R::ProcessInstance),
         F::GetByKey { kind, .. } => (Action::Read, read_kind_resource(*kind)),
         F::Heartbeat => (Action::Read, R::System),
         F::Deploy { .. } => (Action::Create, R::Deployment),

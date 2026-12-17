@@ -211,7 +211,9 @@ debug = "line-tables-only"
 # by the panic strategy. (The unwinding tables cost a little binary size; node
 # availability during a single-partition fault is worth it.)
 [profile.release]
-strip = true
+# Keep the symbol table (function names) but drop DWARF debuginfo, so stack
+# dumps of a stuck production binary name their frames (#3270).
+strip = "debuginfo"
 lto = true
 codegen-units = 1
 panic = "unwind"

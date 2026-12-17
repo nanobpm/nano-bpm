@@ -15,6 +15,9 @@ mod console_api;
 mod identity_api;
 mod identity_forward;
 mod identity_init;
+mod instance_collection;
+#[cfg(test)]
+mod instance_collection_tests;
 mod keep_alive;
 mod route_metrics;
 // Always built (not console-gated): the REST poll registry feeds the published
@@ -34609,6 +34612,7 @@ impl ServerImpl {
     /// common no-variable-filter path pays nothing for the extra scan). Dropping
     /// it here would silently *broaden* the batch — a migration filtered to
     /// `batch = "alpha"` would also migrate every other eligible instance.
+    #[cfg(test)]
     fn batch_matched_process_instances(
         &self,
         filter: &models::ProcessInstanceFilter,
@@ -34625,6 +34629,7 @@ impl ServerImpl {
     /// override. Cancellation uses [`ProcessInstanceStatePolicy::LiveOnly`]
     /// (ACTIVE and SUSPENDED roots, `spec/process-instances.yaml:443-445`);
     /// every other batch keeps the ACTIVE-only override.
+    #[cfg(test)]
     fn batch_matched_process_instances_in(
         &self,
         filter: &models::ProcessInstanceFilter,
@@ -34676,15 +34681,26 @@ impl ServerImpl {
         // only ACTIVE/SUSPENDED **root** instances (spec §443-445): the call-activity
         // hierarchy filters must not scope this batch to a parent's children, and
         // an unfiltered request must not enqueue active call-activity children.
-        let items = self
-            .batch_matched_process_instances_in(
+        let items = match self
+            .cluster_batch_selection_keys(
                 &body.filter,
                 ProcessInstanceStatePolicy::LiveOnly,
                 BatchHierarchyPolicy::RootOnly,
             )
-            .into_iter()
-            .map(BatchItem::process_instance)
-            .collect();
+            .await
+        {
+            Ok(keys) => keys,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        batch_selection_unavailable(detail),
+                    ),
+                );
+            }
+        }
+        .into_iter()
+        .map(BatchItem::process_instance)
+        .collect();
         // Execute (#1863) through the single-instance cancel core, stamping the
         // request's `operationReference` on every per-item record.
         let operation_reference = body.operation_reference;
@@ -34740,35 +34756,35 @@ impl ServerImpl {
         // (root variables, elements, jobs, incidents), so a filter reading
         // such a facet cannot be evaluated against them — a negated predicate
         // (`$exists:false`, `$neq`, …) would match the ABSENT data and select
-        // history the filter excludes. Such filters select live rows only.
-        let live_only = ProcessInstanceMatcher::reads_live_secondary_data(&body.filter);
-        let candidates = match if live_only {
-            Ok(self.store.process_instances())
-        } else {
-            self.store.try_process_instances_any()
-        } {
-            Ok(rows) => rows,
-            Err(e) => {
+        // history the filter excludes. Such filters select live rows only
+        // (`instance_collection::ServerImpl::local_instance_facts`). The selection (live store and, unless the filter reads live-only
+        // facets, the terminal archive) spans EVERY owner (#3282).
+        let selected = match self
+            .cluster_batch_selection(
+                &body.filter,
+                ProcessInstanceStatePolicy::EndedOnly,
+                BatchHierarchyPolicy::HonourFilters,
+                false,
+            )
+            .await
+        {
+            Ok(facts) => facts,
+            Err((_, detail)) => {
                 return Ok(
                     Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
                         "Internal error",
                         500,
-                        format!("Failed to enumerate process instances for deletion: {e}"),
+                        format!("Failed to enumerate process instances for deletion: {detail}"),
                     )),
                 );
             }
         };
-        let selected = self.batch_matched_process_instances_from(
-            candidates,
-            &body.filter,
-            ProcessInstanceStatePolicy::EndedOnly,
-            BatchHierarchyPolicy::HonourFilters,
-        );
         // Ancestry spans the live store AND the terminal archive — the same
         // hierarchy deletion walks — so a selected grandchild under a pruned
-        // (archive-only) child is still recognised as covered by its root. A
-        // failed lookup keeps the item (it then fails or succeeds on its own).
-        let items = dedupe_selected_descendants(selected, |key| {
+        // (archive-only) child is still recognised as covered by its root. The
+        // owners report each selected instance's parent; a failed lookup keeps
+        // the item (it then fails or succeeds on its own).
+        let items = instance_collection::dedupe_selected_facts(&selected, |key| {
             self.store
                 .try_parent_process_instance_key_any(key)
                 .ok()
@@ -34819,33 +34835,32 @@ impl ServerImpl {
                     )));
                 }
             };
-        let matcher = ProcessInstanceMatcher::new(&filter, &self.read_source());
-        let instances: std::collections::HashSet<u64> = self
-            .store
-            .process_instances()
-            .into_iter()
-            .filter(|inst| {
-                matcher.matches(
-                    inst,
-                    ProcessInstanceStatePolicy::RunningHonourFilter,
-                    BatchHierarchyPolicy::HonourFilters,
+        // Every owner's element instances (#3282), never the receiving
+        // gateway's shards only.
+        let facts = match serde_json::to_value(&filter)
+            .map_err(|e| (500, format!("process instance filter: {e}")))
+        {
+            Ok(filter) => {
+                self.cluster_instance_facts::<instance_collection::ElementFact>(
+                    instance_collection::InstanceFactQuery::DefinitionElements {
+                        process_definition_key: raw.clone(),
+                        filter,
+                    },
                 )
-            })
-            .map(|inst| inst.key)
-            .collect();
-        let rows: Vec<readstore::ElementInstanceRow> = self
-            .store
-            .element_instances()
-            .into_iter()
-            // A migrated instance keeps its ended source-definition element
-            // rows under the source key: count only this definition's rows.
-            .filter(|row| {
-                instances.contains(&row.instance_key) && row.process_definition_key == *raw
-            })
-            .collect();
-        Ok(Resp::Status200_TheProcessDefinitionStatisticsResult(
-            models::ProcessDefinitionElementStatisticsQueryResult::new(element_statistics(&rows)),
-        ))
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        Ok(match facts {
+            Ok(facts) => Resp::Status200_TheProcessDefinitionStatisticsResult(
+                models::ProcessDefinitionElementStatisticsQueryResult::new(
+                    instance_collection::element_statistics_from_facts(&facts),
+                ),
+            ),
+            Err((_, detail)) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                statistics_unavailable(detail),
+            ),
+        })
     }
 
     /// `GET /v2/process-instances/{key}/statistics/element-instances` (#3206):
@@ -34912,13 +34927,25 @@ impl ServerImpl {
         body: &Option<models::ProcessDefinitionInstanceStatisticsQuery>,
     ) -> Result<apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse, ()> {
         use apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse as Resp;
+        let instances = match self
+            .cluster_instance_facts::<instance_collection::InstanceFact>(
+                instance_collection::InstanceFactQuery::ActiveInstances,
+            )
+            .await
+        {
+            Ok(facts) => facts,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
         let definitions = self.store.process_definitions();
         let mut groups: std::collections::BTreeMap<String, (i64, i64)> =
             std::collections::BTreeMap::new();
-        for inst in self.store.process_instances() {
-            if inst.state != ProcessInstanceState::Active {
-                continue;
-            }
+        for inst in instances {
             let counts = groups
                 .entry(inst.process_definition_id.clone())
                 .or_default();
@@ -35002,8 +35029,23 @@ impl ServerImpl {
         let id = &body.filter.process_definition_id;
         let mut groups: std::collections::BTreeMap<String, (i32, i64, i64)> =
             std::collections::BTreeMap::new();
-        for inst in self.store.process_instances() {
-            if inst.state != ProcessInstanceState::Active || &inst.process_definition_id != id {
+        let instances = match self
+            .cluster_instance_facts::<instance_collection::InstanceFact>(
+                instance_collection::InstanceFactQuery::ActiveInstances,
+            )
+            .await
+        {
+            Ok(facts) => facts,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
+        for inst in instances {
+            if &inst.process_definition_id != id {
                 continue;
             }
             let counts = groups
@@ -35073,43 +35115,14 @@ impl ServerImpl {
         )
     }
 
-    /// The `(error message, process instance)` pairs of every active incident
-    /// of an active process instance: the rows both incident statistics
-    /// endpoints (#3206) aggregate.
-    fn active_incident_errors(&self) -> Vec<(String, std::rc::Rc<readstore::ProcessInstanceRow>)> {
-        // One batched read for the owning instances (#3286), never a
-        // per-incident point lookup: collect the distinct instance keys of
-        // the active incidents and fetch them in a single keyed pushdown.
-        let incidents: Vec<(String, u64)> = self
-            .store
-            .incidents()
-            .into_iter()
-            .filter(|inc| inc.state == IncidentState::Active)
-            .map(|inc| (inc.reason, inc.instance_key))
-            .collect();
-        if incidents.is_empty() {
-            return Vec::new();
-        }
-        let keys: Vec<u64> = incidents
-            .iter()
-            .map(|(_, k)| *k)
-            .collect::<std::collections::BTreeSet<u64>>()
-            .into_iter()
-            .collect();
-        // Chunk at the canonical pushdown limit: a larger key list would drop
-        // the `IN` predicate and scan every instance row on every shard.
-        let mut instances = Vec::new();
-        for chunk in pushdown_key_chunks(&keys) {
-            instances.extend(self.store.process_instances_matching(
-                &nanobpmn_read_model::RowPushdown {
-                    keys: Some(chunk.to_vec()),
-                    instance_keys: None,
-                    definition_keys: None,
-                    states: None,
-                },
-            ));
-        }
-        join_active_incident_errors(incidents, instances)
+    /// Every active incident of an active process instance on EVERY owner
+    /// (#3282): the facts both incident statistics endpoints (#3206)
+    /// aggregate. Fails closed, never a partial total.
+    async fn active_incident_errors(
+        &self,
+    ) -> Result<Vec<instance_collection::IncidentErrorFact>, (u16, String)> {
+        self.cluster_instance_facts(instance_collection::InstanceFactQuery::ActiveIncidentErrors)
+            .await
     }
 
     /// `POST /v2/incidents/statistics/process-instances-by-error` (#3206): the
@@ -35121,11 +35134,19 @@ impl ServerImpl {
         body: &Option<models::IncidentProcessInstanceStatisticsByErrorQuery>,
     ) -> Result<apis::incident::GetProcessInstanceStatisticsByErrorResponse, ()> {
         use apis::incident::GetProcessInstanceStatisticsByErrorResponse as Resp;
-        let errors = self
-            .active_incident_errors()
-            .into_iter()
-            .map(|(message, inst)| (message, inst.key))
-            .collect();
+        let errors = match self.active_incident_errors().await {
+            Ok(facts) => facts
+                .into_iter()
+                .map(|f| (f.message, f.instance.key))
+                .collect(),
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
         let mut items: Vec<models::IncidentProcessInstanceStatisticsByErrorResult> =
             group_incident_errors_by_hash(errors)
                 .into_iter()
@@ -35177,7 +35198,22 @@ impl ServerImpl {
             String,
             (String, i32, std::collections::BTreeSet<u64>),
         > = std::collections::BTreeMap::new();
-        for (message, inst) in self.active_incident_errors() {
+        let errors = match self.active_incident_errors().await {
+            Ok(facts) => facts,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
+        for instance_collection::IncidentErrorFact {
+            message,
+            instance: inst,
+            ..
+        } in errors
+        {
             if java_string_hash(&message) != wanted {
                 continue;
             }
@@ -35382,15 +35418,26 @@ impl ServerImpl {
             ));
         }
         let op_type = models::BatchOperationTypeEnum::SuspendProcessInstance;
-        let items = self
-            .batch_matched_process_instances_in(
+        let items = match self
+            .cluster_batch_selection_keys(
                 &body.filter,
                 ProcessInstanceStatePolicy::ActiveHonourFilter,
                 BatchHierarchyPolicy::HonourFilters,
             )
-            .into_iter()
-            .map(BatchItem::process_instance)
-            .collect();
+            .await
+        {
+            Ok(keys) => keys,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        batch_selection_unavailable(detail),
+                    ),
+                );
+            }
+        }
+        .into_iter()
+        .map(BatchItem::process_instance)
+        .collect();
         let operation_reference = body.operation_reference;
         let key =
             self.drive_process_instance_batch(op_type, items, move |server, instance| async move {
@@ -35423,15 +35470,26 @@ impl ServerImpl {
             ));
         }
         let op_type = models::BatchOperationTypeEnum::ResumeProcessInstance;
-        let items = self
-            .batch_matched_process_instances_in(
+        let items = match self
+            .cluster_batch_selection_keys(
                 &body.filter,
                 ProcessInstanceStatePolicy::SuspendedOnly,
                 BatchHierarchyPolicy::HonourFilters,
             )
-            .into_iter()
-            .map(BatchItem::process_instance)
-            .collect();
+            .await
+        {
+            Ok(keys) => keys,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        batch_selection_unavailable(detail),
+                    ),
+                );
+            }
+        }
+        .into_iter()
+        .map(BatchItem::process_instance)
+        .collect();
         let operation_reference = body.operation_reference;
         let key =
             self.drive_process_instance_batch(op_type, items, move |server, instance| async move {
@@ -35600,11 +35658,26 @@ impl ServerImpl {
         let op_type = models::BatchOperationTypeEnum::MigrateProcessInstance;
         // Migration honours the supplied filters; `state` is overridden to
         // ACTIVE by the matcher (only ACTIVE instances can be migrated).
-        let items = self
-            .batch_matched_process_instances(&body.filter, BatchHierarchyPolicy::HonourFilters)
-            .into_iter()
-            .map(BatchItem::process_instance)
-            .collect();
+        let items = match self
+            .cluster_batch_selection_keys(
+                &body.filter,
+                ProcessInstanceStatePolicy::ActiveOnly,
+                BatchHierarchyPolicy::HonourFilters,
+            )
+            .await
+        {
+            Ok(keys) => keys,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        batch_selection_unavailable(detail),
+                    ),
+                );
+            }
+        }
+        .into_iter()
+        .map(BatchItem::process_instance)
+        .collect();
         let key = self.drive_process_instance_batch(op_type, items, move |server, instance| {
             let mappings = mappings.clone();
             async move {
@@ -35698,11 +35771,26 @@ impl ServerImpl {
         let op_type = models::BatchOperationTypeEnum::ModifyProcessInstance;
         // Modification honours the supplied filters; `state` is overridden to
         // ACTIVE by the matcher (only ACTIVE instances can be modified).
-        let items = self
-            .batch_matched_process_instances(&body.filter, BatchHierarchyPolicy::HonourFilters)
-            .into_iter()
-            .map(BatchItem::process_instance)
-            .collect();
+        let items = match self
+            .cluster_batch_selection_keys(
+                &body.filter,
+                ProcessInstanceStatePolicy::ActiveOnly,
+                BatchHierarchyPolicy::HonourFilters,
+            )
+            .await
+        {
+            Ok(keys) => keys,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        batch_selection_unavailable(detail),
+                    ),
+                );
+            }
+        }
+        .into_iter()
+        .map(BatchItem::process_instance)
+        .collect();
         let key = self.drive_process_instance_batch(op_type, items, move |server, instance| {
             let move_instructions = move_instructions.clone();
             async move {
@@ -35741,24 +35829,39 @@ impl ServerImpl {
         let op_type = models::BatchOperationTypeEnum::ResolveIncident;
         // Incident resolution honours the call-activity hierarchy filters; `state`
         // is ignored/overridden to ACTIVE by the matcher (spec §416-418).
-        let instances: std::collections::BTreeSet<u64> = self
-            .batch_matched_process_instances(&req.filter, BatchHierarchyPolicy::HonourFilters)
-            .into_iter()
-            .collect();
+        // The matched instances' ACTIVE incidents come from every owner
+        // (#3282), alongside the selection itself.
+        let selected = match self
+            .cluster_batch_selection(
+                &req.filter,
+                ProcessInstanceStatePolicy::ActiveOnly,
+                BatchHierarchyPolicy::HonourFilters,
+                true,
+            )
+            .await
+        {
+            Ok(facts) => facts,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        batch_selection_unavailable(detail),
+                    ),
+                );
+            }
+        };
         // The items are the ACTIVE incidents of the matched instances (Zeebe:
         // one item per incident key), each resolved through the single-incident
         // `resolve_incident_core` with the request's `operationReference` (#1863).
-        let mut items: Vec<BatchItem> = self
-            .store
-            .incidents()
+        let mut items: Vec<BatchItem> = selected
             .into_iter()
-            .filter(|i| {
-                i.state == nanobpmn_engine_core::IncidentState::Active
-                    && instances.contains(&i.instance_key)
-            })
-            .map(|i| BatchItem {
-                item_key: i.key,
-                process_instance_key: Some(i.instance_key),
+            .flat_map(|f| {
+                let instance = f.key;
+                f.active_incident_keys
+                    .into_iter()
+                    .map(move |incident| BatchItem {
+                        item_key: incident,
+                        process_instance_key: Some(instance),
+                    })
             })
             .collect();
         items.sort_unstable_by_key(|item| item.item_key);
@@ -41408,16 +41511,30 @@ async fn main() {
                         // projected: bound compaction by the exporter watermark
                         // as well as the snapshot.
                         let watermark = covered.min(store.exported_position() as u64);
-                        let removed = seglog::compact(&shared, watermark);
+                        // Compaction archives (decodes + deflates) whole sealed
+                        // segments: blocking file I/O that can run for minutes
+                        // under a large backlog, so it runs on the blocking pool,
+                        // never on an async runtime worker (#3270).
+                        let compact_shared = Arc::clone(&shared);
+                        let (removed, pruned) = tokio::task::spawn_blocking(move || {
+                            let removed = seglog::compact(&compact_shared, watermark);
+                            // Prune the cold archive one generation back now that
+                            // a fresh in-format snapshot is durable. Bounded disk:
+                            // net cold size ≈ one generation.
+                            let pruned =
+                                seglog::prune_cold_archive(&compact_shared.dir, prev_covered);
+                            (removed, pruned)
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::error!("journal compaction task panicked: {e}");
+                            (0, 0)
+                        });
                         if removed > 0 {
                             tracing::debug!(
                                 "journal compaction removed {removed} sealed segment(s) (watermark {watermark})"
                             );
                         }
-                        // Prune the cold archive one generation back now that a
-                        // fresh in-format snapshot is durable, then advance the
-                        // window. Bounded disk: net cold size ≈ one generation.
-                        let pruned = seglog::prune_cold_archive(&shared.dir, prev_covered);
                         if pruned > 0 {
                             tracing::debug!(
                                 "cold journal archive pruned {pruned} file(s) below {prev_covered}"
@@ -41638,12 +41755,6 @@ async fn main() {
                             .zip(var_position.iter())
                             .map(|(e, v)| (*e).min(*v))
                             .collect();
-                        let removed = seglog::compact_multi(&shared, &covered, &gate);
-                        if removed > 0 {
-                            tracing::debug!(
-                                "multi-partition journal compaction removed {removed} sealed segment(s) (exported {exported:?})"
-                            );
-                        }
                         // Prune the shared cold journal archive one generation back
                         // now that a fresh in-format combined snapshot is durable,
                         // then advance the window. The floor is the previous tick's
@@ -41651,7 +41762,29 @@ async fn main() {
                         // segment is only compacted once every owned partition
                         // covers it), keeping the archive bounded even on a
                         // clustered node that owns a subset of partitions (#1076).
-                        let pruned = seglog::prune_cold_archive(&shared.dir, prev_floor);
+                        // Both are blocking file I/O (archiving deflates whole
+                        // segments), so they run on the blocking pool (#3270).
+                        let compact_shared = Arc::clone(&shared);
+                        let compact_covered = covered.clone();
+                        let (removed, pruned) = tokio::task::spawn_blocking(move || {
+                            let removed =
+                                seglog::compact_multi(&compact_shared, &compact_covered, &gate);
+                            let pruned =
+                                seglog::prune_cold_archive(&compact_shared.dir, prev_floor);
+                            (removed, pruned)
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::error!(
+                                "multi-partition journal compaction task panicked: {e}"
+                            );
+                            (0, 0)
+                        });
+                        if removed > 0 {
+                            tracing::debug!(
+                                "multi-partition journal compaction removed {removed} sealed segment(s) (exported {exported:?})"
+                            );
+                        }
                         if pruned > 0 {
                             tracing::debug!(
                                 "cold journal archive pruned {pruned} file(s) below {prev_floor}"
@@ -45326,30 +45459,11 @@ struct WaitState {
 fn element_statistics(
     rows: &[readstore::ElementInstanceRow],
 ) -> Vec<models::ProcessElementStatisticsResult> {
-    let mut by_element: std::collections::BTreeMap<&str, [i64; 4]> =
-        std::collections::BTreeMap::new();
-    for row in rows {
-        let counts = by_element.entry(row.element_id.as_str()).or_default();
-        let slot = match row.state {
-            readstore::ElementInstanceState::Active if row.has_incident => 2,
-            readstore::ElementInstanceState::Active => 0,
-            readstore::ElementInstanceState::Terminated => 1,
-            readstore::ElementInstanceState::Completed => 3,
-        };
-        counts[slot] += 1;
-    }
-    by_element
-        .into_iter()
-        .map(|(id, [active, canceled, incidents, completed])| {
-            models::ProcessElementStatisticsResult {
-                element_id: id.to_string(),
-                active,
-                canceled,
-                incidents,
-                completed,
-            }
-        })
-        .collect()
+    let facts: Vec<instance_collection::ElementFact> = rows
+        .iter()
+        .map(instance_collection::ElementFact::of)
+        .collect();
+    instance_collection::element_statistics_from_facts(&facts)
 }
 
 /// The process-instance filter a process-definition statistics query selects
@@ -45448,10 +45562,10 @@ fn pushdown_key_chunks(keys: &[u64]) -> std::slice::Chunks<'_, u64> {
 /// `Active`. The caller fetches the instances in batches of at most
 /// `PUSHDOWN_MAX_IN` keys; this is the in-memory join, so no per-incident
 /// query is issued.
-fn join_active_incident_errors(
-    incidents: Vec<(String, u64)>,
+fn join_active_incident_errors<T>(
+    incidents: Vec<(T, u64)>,
     instances: Vec<readstore::ProcessInstanceRow>,
-) -> Vec<(String, std::rc::Rc<readstore::ProcessInstanceRow>)> {
+) -> Vec<(T, std::rc::Rc<readstore::ProcessInstanceRow>)> {
     let by_key: std::collections::HashMap<u64, std::rc::Rc<readstore::ProcessInstanceRow>> =
         instances
             .into_iter()
@@ -45560,6 +45674,18 @@ mod incident_error_hash_grouping_tests {
 
 /// Java's `String.hashCode` over UTF-16 code units — the `errorHashCode`
 /// Camunda reports for an incident error message (#3206).
+/// The 500 a statistics endpoint answers when the all-owners collection
+/// (#3282) fails closed.
+fn statistics_unavailable(detail: String) -> models::ProblemDetail {
+    problem("Statistics unavailable", 500, detail)
+}
+
+/// The 500 a process-instance batch answers when its all-owners selection
+/// (#3282) fails closed, before any batch exists.
+fn batch_selection_unavailable(detail: String) -> models::ProblemDetail {
+    problem("Batch selection unavailable", 500, detail)
+}
+
 fn java_string_hash(s: &str) -> i32 {
     s.encode_utf16()
         .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(c)))
