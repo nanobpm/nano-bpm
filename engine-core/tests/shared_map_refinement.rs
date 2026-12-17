@@ -261,6 +261,44 @@ fn read_only_retain_does_not_clone_values() {
     assert_eq!(snap.len(), 1000);
 }
 
+/// A selective update on a snapshot-shared map copies only the selected
+/// values, never the unmatched ones it scanned past.
+#[test]
+fn update_where_clones_only_matches() {
+    let (mut m, clones) = counted_map(1000);
+    let snap = m.clone();
+    let mut seen = Vec::new();
+    m.update_where(
+        |k, _| k % 100 == 0,
+        |k, v| {
+            seen.push(*k);
+            v.0 += 1;
+        },
+    );
+    assert_eq!(clones.get(), 10, "only the 10 matches are copied");
+    assert_eq!(seen, (0..10).map(|i| i * 100).collect::<Vec<u16>>());
+    assert_eq!(m.get(&100).unwrap().0, 101);
+    assert_eq!(snap.get(&100).unwrap().0, 100);
+    assert_eq!(m.get(&101).unwrap().0, 101);
+}
+
+/// A per-instance index whose inner set is itself shared: adding one key to
+/// one instance's set copies neither the other instances' sets nor that set's
+/// whole contents.
+#[test]
+fn nested_shared_set_insert_is_shallow() {
+    let mut by_instance: SharedMap<u64, SharedSet<u64>> = SharedMap::new();
+    for i in 0..10u64 {
+        by_instance.insert(i, (0..10_000u64).collect());
+    }
+    let snap = by_instance.clone();
+    by_instance.entry(3).or_default().insert(99_999);
+    assert!(by_instance[&3].contains(&99_999));
+    assert!(!snap[&3].contains(&99_999));
+    assert_eq!(snap[&3].len(), 10_000);
+    assert_eq!(by_instance[&3].len(), 10_001);
+}
+
 /// A key whose `Ord` ignores metadata: entry accessors return the STORED key.
 #[derive(Clone, Debug)]
 struct Tagged(u16, &'static str);

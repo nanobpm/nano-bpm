@@ -254,11 +254,10 @@ impl Engine {
     #[cfg(feature = "serde")]
     pub fn snapshot_control_only(&self) -> EngineSnapshot {
         let mut state = self.state.clone();
-        for instance in state.instances.values_mut() {
-            if !instance.variables.is_empty() {
-                instance.variables = Arc::new(BTreeMap::new());
-            }
-        }
+        state.instances.update_where(
+            |_, instance| !instance.variables.is_empty(),
+            |_, instance| instance.variables = Arc::new(BTreeMap::new()),
+        );
         EngineSnapshot {
             state,
             partition_id: self.partition_id,

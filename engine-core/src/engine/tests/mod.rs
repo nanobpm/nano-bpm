@@ -643,7 +643,10 @@ fn assert_job_index_consistent(engine: &Engine) {
     }
     assert_eq!(
         engine.state().jobs_by_instance,
-        expected_by_instance.into(),
+        expected_by_instance
+            .into_iter()
+            .map(|(k, v)| (k, v.into()))
+            .collect::<crate::shared_map::SharedMap<_, crate::shared_map::SharedSet<_>>>(),
         "jobs_by_instance index drifted from jobs"
     );
 }

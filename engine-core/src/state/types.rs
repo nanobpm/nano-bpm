@@ -3975,7 +3975,7 @@ pub struct State {
     /// eviction under sustained overload. Derived from `jobs`: a key is inserted
     /// when a job is created and the whole entry is removed when the instance is
     /// evicted.
-    pub jobs_by_instance: SharedMap<Key, std::collections::BTreeSet<Key>>,
+    pub jobs_by_instance: SharedMap<Key, SharedSet<Key>>,
     /// Reverse index of process instance key → the keys of its resident
     /// call-activity child instances (#1827). Ending an instance cascades a
     /// cancel to its children; with this index that is `O(its children)`
@@ -3986,7 +3986,7 @@ pub struct State {
     /// writers of `instances` in this crate. In-memory only: rebuilt by
     /// [`State::rebuild_children_index`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub children_by_parent: SharedMap<Key, std::collections::BTreeSet<Key>>,
+    pub children_by_parent: SharedMap<Key, SharedSet<Key>>,
     /// Reverse index of agent-instance key → the process instance whose
     /// [`ProcessInstance::agent_instances`] holds it (#3123). Lets
     /// `PATCH /v2/agent-instances/{key}` resolve its agent instance in

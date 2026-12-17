@@ -419,6 +419,32 @@ impl<K: Ord, V> SharedMap<K, V> {
         it
     }
 
+    /// Mutate, in ascending key order, only the values `pred` selects.
+    ///
+    /// Unlike a filtered `values_mut()` scan, this decides through shared
+    /// (read-only) iteration and copies a snapshot-shared value only when it is
+    /// actually selected, so a selective update on the engine actor never
+    /// deep-clones the unmatched backlog. Use it for every "scan, then change
+    /// the few that match" pass over a [`SharedMap`] (#3220).
+    pub fn update_where<P, F>(&mut self, mut pred: P, mut f: F)
+    where
+        K: Clone,
+        V: Clone,
+        P: FnMut(&K, &V) -> bool,
+        F: FnMut(&K, &mut V),
+    {
+        let keys: Vec<K> = self
+            .iter()
+            .filter(|(k, v)| pred(k, v))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &keys {
+            if let Some(v) = self.get_mut(k) {
+                f(k, v);
+            }
+        }
+    }
+
     /// Ascending iterator over mutable values.
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V>
     where
