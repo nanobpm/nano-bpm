@@ -118,27 +118,19 @@ impl Engine {
             state::TimerKind::InterruptingBoundary {
                 boundary_element_id,
             } => {
-                // A resting user task with `canceling` listeners runs that
-                // chain first; its drain takes the boundary (#3277).
-                if let Some(events) = self.defer_boundary_for_canceling_listeners(
+                let scope = self.scope_of(instance_key, element_instance_key);
+                self.interrupt_activity_via_boundary(
+                    log,
                     instance_key,
                     element_instance_key,
                     &element_id,
-                    &boundary_element_id,
-                ) {
-                    for event in events {
-                        self.emit(log, event);
-                    }
-                } else {
-                    self.take_interrupting_boundary(
-                        log,
-                        queue,
-                        instance_key,
-                        element_instance_key,
-                        &element_id,
-                        boundary_element_id,
-                    );
-                }
+                );
+                queue.push_back(Step::Activate {
+                    instance_key,
+                    element_id: boundary_element_id,
+                    scope,
+                    via: None,
+                });
             }
             // Non-interrupting boundary timer: leave the activity (and
             // its job) running and spawn a parallel token along the

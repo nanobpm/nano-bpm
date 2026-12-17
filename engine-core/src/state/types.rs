@@ -849,16 +849,6 @@ pub struct PendingUserTaskTransition {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub chain: Vec<crate::model::TaskListener>,
-    /// The interrupting timer boundary event whose firing on the task's
-    /// element started this `Canceling` chain (#3277): when the chain drains,
-    /// the boundary interrupts the element and takes its outgoing flow, like
-    /// every other cancellation path that runs `canceling` listeners first.
-    /// `None` for every other transition (and on older records).
-    #[cfg_attr(
-        feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
-    )]
-    pub interrupting_boundary: Option<String>,
 }
 
 /// The normalised update payload captured on a deferred `Updating` transition
