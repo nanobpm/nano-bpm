@@ -129,20 +129,10 @@
 # pre-rename names (notably c8ctl-plugin-nano on the running fleets), these
 # overlays re-add the OLD names as OPTIONAL, deprecated aliases for a transition
 # window. The server accepts either name on requests (both supplied and differing
-# => 400) and emits both on responses so old clients keep receiving their token.
+# => 400). The activateJobs `leaseToken` response alias was retired in #3230
+# (c8ctl-plugin-nano reads `jobLeaseToken` first); `jobLease` on agent-instance
+# history is still emitted.
 # Remove these overlays once every deployed worker has moved to jobLeaseToken.
-- file: jobs.yaml
-  target: components.schemas.ActivatedJobResult.properties
-  merge:
-    leaseToken:
-      type: string
-      nullable: true
-      deprecated: true
-      description: >
-        Deprecated legacy alias for `jobLeaseToken` (the pre-8.10 name). Emitted
-        alongside `jobLeaseToken` during the rename transition window so workers
-        that still read `leaseToken` keep functioning. Read `jobLeaseToken`
-        instead.
 - file: jobs.yaml
   target: components.schemas.JobCompletionRequest.properties
   merge:
