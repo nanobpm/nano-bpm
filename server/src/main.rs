@@ -43773,6 +43773,50 @@ mod definite_rejection_tests {
     }
 }
 
+#[cfg(test)]
+mod keyed_continuation_scope_tests {
+    use super::*;
+
+    /// #2828 review: only the first accepting target runs as the caller;
+    /// every later target continues an accepted publication, so it runs
+    /// unattributed and is never re-authorized (a policy flip between the
+    /// two applies cannot refuse a half-delivered publication). A target
+    /// that is not here or rejects does not count as acceptance.
+    #[tokio::test]
+    async fn later_targets_continue_unattributed_after_the_first_accepts() {
+        let caller = nanobpmn_engine_core::CallerClaims {
+            authorized_username: Some("alice".into()),
+            ..Default::default()
+        };
+        let seen = std::sync::Mutex::new(Vec::new());
+        let out = nano_server_storage::caller_scope::scope(
+            Some(caller),
+            apply_keyed_targets(vec![3, 1, 0, 2], Some(7), message_key_of, |target, _| {
+                let seen = &seen;
+                async move {
+                    let who = nano_server_storage::caller_scope::current()
+                        .and_then(|c| c.authorized_username);
+                    seen.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((target, who));
+                    if target == 3 {
+                        RoutedApply::NotHere
+                    } else {
+                        RoutedApply::Applied(Vec::new())
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(out.applied, vec![1, 0, 2]);
+        let alice = Some("alice".to_string());
+        assert_eq!(
+            seen.into_inner().unwrap_or_else(|e| e.into_inner()),
+            vec![(3, alice.clone()), (1, alice), (0, None), (2, None)],
+        );
+    }
+}
+
 /// The outcome of [`apply_keyed_targets`] (#2609).
 #[derive(Debug, Default)]
 pub(crate) struct KeyedApply {
@@ -43812,7 +43856,20 @@ where
         if !publish_fanout_may_send(key, !out.failed.is_empty()) {
             break;
         }
-        match apply(target, key).await {
+        // #2828 review: the caller is authorized on the first target that
+        // accepts the request. Every later target continues an
+        // already-accepted publication or broadcast, so it runs unattributed
+        // (internal, never re-checked): a policy or grant change between two
+        // applies must not refuse delivery after part of it committed. This
+        // rests on this request's own progress, never on a (possibly
+        // client-supplied) key.
+        let routed = apply(target, key);
+        let outcome = if out.applied.is_empty() {
+            routed.await
+        } else {
+            nano_server_storage::caller_scope::internal(routed).await
+        };
+        match outcome {
             RoutedApply::Applied(events) => {
                 if key.is_none() {
                     key = key_of(&events);
