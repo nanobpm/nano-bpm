@@ -213,3 +213,26 @@ export function settleMarketListing(
   }
   return "ignored";
 }
+
+/**
+ * Follow the shared listing from the Extensions view (#3261). A view listing
+ * `settleMarketListing` reports as "superseded" predates an invalidating
+ * action, so the view must not render it; instead it renders whatever the
+ * shared query settles on next — the badge's post-action refetch — so the
+ * list and the badge never disagree. Observes the cache only: never fetches.
+ * Returns the unsubscribe function.
+ */
+export function watchMarketplaceListing(
+  qc: QueryClient,
+  onListing: (data: GetMarketplaceResponse) => void,
+): () => void {
+  return qc.getQueryCache().subscribe((ev) => {
+    if (
+      ev.type === "updated" &&
+      ev.action.type === "success" &&
+      ev.query.queryKey[0] === MARKETPLACE_QUERY_KEY[0]
+    ) {
+      onListing(ev.action.data as GetMarketplaceResponse);
+    }
+  });
+}

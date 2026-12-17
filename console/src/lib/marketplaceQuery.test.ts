@@ -11,6 +11,7 @@ import {
   marketplaceBadgeQueryOptions,
   publishMarketplace,
   serialisedFetch,
+  watchMarketplaceListing,
 } from "./marketplaceQuery.ts";
 import { MARKETPLACE_POLL_MS } from "./marketplace.ts";
 
@@ -307,6 +308,8 @@ test("a view listing started before an invalidation never cancels the badge's po
   };
   const { qc, obs, unsub } = await badge(get);
   assert.equal(obs.getCurrentResult().data, 1);
+  let viewShown: unknown = null;
+  const unwatch = watchMarketplaceListing(qc, (d) => (viewShown = d));
   gated = true;
   const guard = createMountGuard();
   // The mounted view starts a listing (pre-update state) ...
@@ -329,6 +332,9 @@ test("a view listing started before an invalidation never cancels the badge's po
   await inv;
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(obs.getCurrentResult().data, 0);
+  // The view ends on the post-action listing, not the superseded one.
+  assert.deepEqual(viewShown, listing(0));
+  unwatch();
   unsub();
   qc.clear();
 });

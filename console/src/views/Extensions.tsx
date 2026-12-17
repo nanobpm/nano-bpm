@@ -36,6 +36,7 @@ import {
   marketplaceGeneration,
   serialisedFetch,
   settleMarketListing,
+  watchMarketplaceListing,
 } from "../lib/marketplaceQuery";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -274,8 +275,9 @@ export default function Extensions() {
         opts?.mutation ?? false,
         startGen,
       );
-      if (settled === "published" || settled === "superseded")
-        setMarket(listing.entries);
+      // A superseded listing predates an invalidating action: render the
+      // shared query's post-action refetch instead (watchMarketplaceListing).
+      if (settled === "published") setMarket(listing.entries);
     } catch (e) {
       // A failed post-mutation reload after unmount must still refresh the
       // badge: the mutation itself succeeded (#3261).
@@ -295,6 +297,11 @@ export default function Extensions() {
       }
     }
   };
+  useEffect(
+    () =>
+      watchMarketplaceListing(queryClient, (data) => setMarket(data.entries)),
+    [queryClient],
+  );
   useEffect(() => {
     const guard = createMountGuard();
     mounted.current = guard;
