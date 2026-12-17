@@ -184,22 +184,6 @@ async fn list_secrets_returns_camunda_references() {
     }
 }
 
-/// #3206 review: an operation Nano cannot back with Zeebe's semantics stays
-/// an unimplemented 501 rather than reporting success. Exporting pause/resume
-/// (no cluster-wide exporter control) has a follow-up issue. Global
-/// task-listener CRUD is served since #3277 (replicated registry wired into
-/// the listener chain) and usage metrics from the durable usage ledger since
-/// #3278.
-#[test]
-fn operations_without_real_semantics_stay_unimplemented() {
-    for op in ["pauseExporting", "resumeExporting"] {
-        assert!(
-            !response_contract::is_implemented(op),
-            "{op} must stay a 501 stub"
-        );
-    }
-}
-
 /// #3278: the usage-metrics response counts assignees distinctly across
 /// tenants, counts only tenants with usage, and lists tenants only on request.
 #[test]
@@ -278,6 +262,39 @@ async fn exporting_status_and_clock_reset_are_served() {
         server.reset_clock_impl().await,
         Ok(apis::clock::ResetClockResponse::Status204_TheClockWasSuccessfullyResetToTheSystemTime)
     ));
+}
+
+/// #3276: pause (hard and soft) and resume are served through the replicated
+/// exporting phase, and `GET /v2/exporting` reports the phase they set.
+#[tokio::test]
+async fn pause_and_resume_exporting_set_the_reported_phase() {
+    use apis::exporting::GetExportingStatusResponse as Status;
+    for op in ["pauseExporting", "resumeExporting"] {
+        assert!(response_contract::is_implemented(op), "{op} must be served");
+    }
+    let server = ServerImpl::default();
+    let status = || async {
+        match server.get_exporting_status_impl().await {
+            Ok(Status::Status200_TheCurrentExportingStatusOfThePhysicalTenant(r)) => r.status,
+            other => panic!("expected 200, got {other:?}"),
+        }
+    };
+    let pause = |soft| models::PauseExportingQueryParams { soft };
+    assert!(matches!(
+        server.pause_exporting_impl(&pause(None)).await,
+        Ok(apis::exporting::PauseExportingResponse::Status204_ExportingWasSuccessfullyPaused)
+    ));
+    assert_eq!(status().await, models::ExportingStatusCode::Paused);
+    assert!(matches!(
+        server.pause_exporting_impl(&pause(Some(true))).await,
+        Ok(apis::exporting::PauseExportingResponse::Status204_ExportingWasSuccessfullyPaused)
+    ));
+    assert_eq!(status().await, models::ExportingStatusCode::SoftPaused);
+    assert!(matches!(
+        server.resume_exporting_impl().await,
+        Ok(apis::exporting::ResumeExportingResponse::Status204_ExportingWasSuccessfullyResumed)
+    ));
+    assert_eq!(status().await, models::ExportingStatusCode::Exporting);
 }
 
 #[tokio::test]
