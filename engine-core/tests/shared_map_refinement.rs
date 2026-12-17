@@ -355,3 +355,74 @@ fn invalid_ranges_are_rejected() {
         assert_eq!(empty.range((lo, hi)).count(), 0);
     }
 }
+
+/// A bulk `retain` (most entries rejected) rebuilds the tree, which must stay
+/// a valid B+-tree: every later operation still refines `BTreeMap`, and a
+/// snapshot taken before the purge is untouched.
+#[test]
+fn bulk_retain_rebuild_stays_consistent() {
+    for n in [0u16, 1, 31, 32, 33, 64, 65, 1000, 5000] {
+        for m in [1u16, 2, 3, 7, 50] {
+            let mut s: SharedMap<u16, u32> = (0..n).map(|k| (k, u32::from(k))).collect();
+            let mut b: BTreeMap<u16, u32> = (0..n).map(|k| (k, u32::from(k))).collect();
+            let snap = s.clone();
+            s.retain(|k, _| k % m == 0 && *k % 3 != 1);
+            b.retain(|k, _| k % m == 0 && *k % 3 != 1);
+            assert_same(&s, &b);
+            for k in (0..n).step_by(3) {
+                assert_eq!(s.remove(&k), b.remove(&k));
+                assert_eq!(
+                    s.insert(k.wrapping_add(1), 1),
+                    b.insert(k.wrapping_add(1), 1)
+                );
+            }
+            assert_same(&s, &b);
+            assert_eq!(snap.len(), usize::from(n));
+            assert!(snap
+                .iter()
+                .map(|(k, v)| (*k, *v))
+                .eq((0..n).map(|k| (k, u32::from(k)))));
+        }
+    }
+}
+
+/// A bulk `retain` on a snapshot-shared map copies no value either.
+#[test]
+fn bulk_retain_does_not_clone_values() {
+    let (mut m, clones) = counted_map(1000);
+    let snap = m.clone();
+    m.retain(|k, _| k % 2 == 0);
+    assert_eq!(clones.get(), 0);
+    assert_eq!(m.len(), 500);
+    assert_eq!(snap.len(), 1000);
+}
+
+/// The owning iterator is lazy: consuming a prefix of a snapshot-shared map
+/// copies only (about) the leaves it reached, never the whole map.
+#[test]
+fn into_iter_is_lazy() {
+    let (m, clones) = counted_map(5000);
+    let snap = m.clone();
+    let mut it = m.into_iter();
+    assert_eq!(it.len(), 5000);
+    assert_eq!(it.next().unwrap().0, 0);
+    assert_eq!(it.next_back().unwrap().0, 4999);
+    assert_eq!(it.len(), 4998);
+    assert_eq!(clones.get(), 2, "only the yielded values are copied");
+    drop(it);
+    assert_eq!(snap.len(), 5000);
+    // Interleaved owning iteration agrees with BTreeMap.
+    let b: BTreeMap<u16, u32> = (0..777).map(|k| (k, u32::from(k))).collect();
+    let s: SharedMap<u16, u32> = b.clone().into_iter().collect();
+    let _keep = s.clone();
+    let (mut si, mut bi) = (s.into_iter(), b.into_iter());
+    loop {
+        let (x, y) = (si.next(), bi.next());
+        assert_eq!(x, y);
+        let (x2, y2) = (si.next_back(), bi.next_back());
+        assert_eq!(x2, y2);
+        if y.is_none() && y2.is_none() {
+            break;
+        }
+    }
+}

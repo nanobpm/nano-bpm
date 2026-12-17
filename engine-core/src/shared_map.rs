@@ -372,14 +372,11 @@ impl<K: Ord, V> SharedMap<K, V> {
         K: Clone,
         V: Clone,
     {
-        let drop_keys: Vec<K> = self
-            .iter()
-            .filter(|(k, v)| !f(k, v))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in drop_keys {
-            self.remove_shared(&k);
+        let mut keep = Vec::with_capacity(self.len);
+        for (k, v) in self.iter() {
+            keep.push(f(k, v));
         }
+        self.apply_keep(&keep);
     }
 
     /// `BTreeMap::retain`'s contract: keep the entries for which `f` returns
@@ -390,15 +387,53 @@ impl<K: Ord, V> SharedMap<K, V> {
         K: Clone,
         V: Clone,
     {
-        let mut drop_keys = Vec::new();
+        let mut keep = Vec::with_capacity(self.len);
         for (k, v) in self.iter_mut() {
-            if !f(k, v) {
-                drop_keys.push(k.clone());
+            keep.push(f(k, v));
+        }
+        self.apply_keep(&keep);
+    }
+
+    /// Drop the entries whose ascending-order position is `false` in `keep`.
+    ///
+    /// A few rejections are removed in place (O(k log n), unchanged subtrees
+    /// stay shared with any snapshot). A bulk purge instead rebuilds the tree
+    /// bottom-up from the survivors in one O(n) pass, so it never pays a root
+    /// lookup per rejected entry; values keep their `Arc`, so no value is
+    /// deep-cloned either way (#3220).
+    fn apply_keep(&mut self, keep: &[bool])
+    where
+        K: Clone,
+        V: Clone,
+    {
+        let rejected = keep.iter().filter(|k| !**k).count();
+        if rejected == 0 {
+            return;
+        }
+        if rejected.saturating_mul(BULK_RETAIN_RATIO) < self.len {
+            let drop_keys: Vec<K> = self
+                .iter()
+                .zip(keep)
+                .filter(|(_, k)| !**k)
+                .map(|((k, _), _)| k.clone())
+                .collect();
+            for k in drop_keys {
+                self.remove_shared(&k);
             }
+            return;
         }
-        for k in drop_keys {
-            self.remove_shared(&k);
+        let mut survivors = Vec::with_capacity(self.len - rejected);
+        if let Some(root) = &self.root {
+            collect_shared(root, &mut survivors);
         }
+        let survivors: Vec<(K, Arc<V>)> = survivors
+            .into_iter()
+            .zip(keep)
+            .filter(|(_, k)| **k)
+            .map(|(e, _)| e)
+            .collect();
+        self.len = survivors.len();
+        self.root = build_sorted(survivors);
     }
 
     /// Ascending iterator with mutable values (copies every shared node it
@@ -477,6 +512,68 @@ fn check_range_bounds<Q: Ord + ?Sized>(start: Bound<&Q>, end: Bound<&Q>) {
 #[allow(clippy::panic, reason = "mirrors BTreeMap::range's contract")]
 fn invalid_range(msg: &str) -> ! {
     panic!("{msg}")
+}
+
+/// `retain` rebuilds in bulk once at least one entry in this many is rejected.
+const BULK_RETAIN_RATIO: usize = 8;
+
+/// Append every entry of `node`, in ascending order, sharing the values.
+fn collect_shared<K: Clone, V>(node: &Node<K, V>, out: &mut Vec<(K, Arc<V>)>) {
+    match node {
+        Node::Leaf(e) => out.extend(e.iter().map(|(k, v)| (k.clone(), Arc::clone(v)))),
+        Node::Internal { children, .. } => {
+            for c in children {
+                collect_shared(c, out);
+            }
+        }
+    }
+}
+
+/// Split `n` items into the fewest groups of at most `MAX`, sized evenly (so
+/// every group of a multi-group level holds at least `MAX / 2 >= MIN`).
+fn group_sizes(n: usize) -> Vec<usize> {
+    let groups = n.div_ceil(MAX).max(1);
+    (0..groups)
+        .map(|i| n / groups + usize::from(i < n % groups))
+        .collect()
+}
+
+/// Build a balanced tree from entries in strictly ascending key order.
+fn build_sorted<K: Clone, V>(entries: Vec<(K, Arc<V>)>) -> Option<Arc<Node<K, V>>> {
+    if entries.is_empty() {
+        return None;
+    }
+    // Each level holds (smallest key of the subtree, subtree).
+    let mut level: Vec<(K, Arc<Node<K, V>>)> = Vec::new();
+    let mut it = entries.into_iter();
+    for size in group_sizes(it.len()) {
+        let leaf: Vec<(K, Arc<V>)> = it.by_ref().take(size).collect();
+        let Some((min, _)) = leaf.first() else {
+            continue;
+        };
+        level.push((min.clone(), Arc::new(Node::Leaf(leaf))));
+    }
+    while level.len() > 1 {
+        let mut next = Vec::new();
+        let mut it = level.into_iter();
+        for size in group_sizes(it.len()) {
+            let group: Vec<(K, Arc<Node<K, V>>)> = it.by_ref().take(size).collect();
+            let mut group = group.into_iter();
+            let Some((min, first)) = group.next() else {
+                continue;
+            };
+            let mut keys = Vec::with_capacity(size.saturating_sub(1));
+            let mut children = Vec::with_capacity(size);
+            children.push(first);
+            for (k, c) in group {
+                keys.push(k);
+                children.push(c);
+            }
+            next.push((min, Arc::new(Node::Internal { keys, children })));
+        }
+        level = next;
+    }
+    level.pop().map(|(_, n)| n)
 }
 
 /// Take a value out of its `Arc`, cloning only if another map still shares it.
@@ -915,54 +1012,98 @@ impl<'a, K: Clone, V: Clone> Iterator for IterMut<'a, K, V> {
 
 /// Owning iterator of a [`SharedMap`] (clones entries out of shared nodes).
 pub struct IntoIter<K, V> {
-    items: std::vec::IntoIter<(K, V)>,
+    /// Subtrees not yet expanded, in ascending order.
+    pending: std::collections::VecDeque<Arc<Node<K, V>>>,
+    front: std::collections::VecDeque<(K, Arc<V>)>,
+    back: std::collections::VecDeque<(K, Arc<V>)>,
+    remaining: usize,
 }
 
-impl<K, V> Iterator for IntoIter<K, V> {
-    type Item = (K, V);
-    fn next(&mut self) -> Option<(K, V)> {
-        self.items.next()
-    }
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.items.size_hint()
-    }
+/// Open a subtree: its entries (moved if unshared, else key-cloned with the
+/// value `Arc` shared) or its children.
+enum Opened<K, V> {
+    Leaf(Vec<(K, Arc<V>)>),
+    Children(Vec<Arc<Node<K, V>>>),
 }
 
-impl<K, V> DoubleEndedIterator for IntoIter<K, V> {
-    fn next_back(&mut self) -> Option<(K, V)> {
-        self.items.next_back()
-    }
-}
-
-fn drain_into<K: Clone, V: Clone>(node: Arc<Node<K, V>>, out: &mut Vec<(K, V)>) {
+fn open<K: Clone, V>(node: Arc<Node<K, V>>) -> Opened<K, V> {
     match Arc::try_unwrap(node) {
-        Ok(Node::Leaf(e)) => out.extend(e.into_iter().map(|(k, v)| (k, unwrap_value(v)))),
-        Ok(Node::Internal { children, .. }) => {
-            for c in children {
-                drain_into(c, out);
-            }
-        }
+        Ok(Node::Leaf(e)) => Opened::Leaf(e),
+        Ok(Node::Internal { children, .. }) => Opened::Children(children),
         Err(shared) => match &*shared {
-            Node::Leaf(e) => out.extend(e.iter().map(|(k, v)| (k.clone(), V::clone(v)))),
-            Node::Internal { children, .. } => {
-                for c in children {
-                    drain_into(c.clone(), out);
-                }
+            Node::Leaf(e) => {
+                Opened::Leaf(e.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect())
             }
+            Node::Internal { children, .. } => Opened::Children(children.clone()),
         },
     }
 }
 
+impl<K: Clone, V: Clone> Iterator for IntoIter<K, V> {
+    type Item = (K, V);
+    fn next(&mut self) -> Option<(K, V)> {
+        loop {
+            if let Some((k, v)) = self.front.pop_front() {
+                self.remaining -= 1;
+                return Some((k, unwrap_value(v)));
+            }
+            match self.pending.pop_front() {
+                Some(node) => match open(node) {
+                    Opened::Leaf(e) => self.front.extend(e),
+                    Opened::Children(c) => {
+                        for child in c.into_iter().rev() {
+                            self.pending.push_front(child);
+                        }
+                    }
+                },
+                None => {
+                    let (k, v) = self.back.pop_front()?;
+                    self.remaining -= 1;
+                    return Some((k, unwrap_value(v)));
+                }
+            }
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<K: Clone, V: Clone> DoubleEndedIterator for IntoIter<K, V> {
+    fn next_back(&mut self) -> Option<(K, V)> {
+        loop {
+            if let Some((k, v)) = self.back.pop_back() {
+                self.remaining -= 1;
+                return Some((k, unwrap_value(v)));
+            }
+            match self.pending.pop_back() {
+                Some(node) => match open(node) {
+                    Opened::Leaf(e) => self.back.extend(e),
+                    Opened::Children(c) => self.pending.extend(c),
+                },
+                None => {
+                    let (k, v) = self.front.pop_back()?;
+                    self.remaining -= 1;
+                    return Some((k, unwrap_value(v)));
+                }
+            }
+        }
+    }
+}
+
+impl<K: Clone, V: Clone> ExactSizeIterator for IntoIter<K, V> {}
+
 impl<K: Clone, V: Clone> IntoIterator for SharedMap<K, V> {
     type Item = (K, V);
     type IntoIter = IntoIter<K, V>;
+    /// Lazy: entries are moved (or, for snapshot-shared nodes, cloned) one
+    /// leaf at a time as the iterator advances, never buffered all at once.
     fn into_iter(self) -> IntoIter<K, V> {
-        let mut out = Vec::with_capacity(self.len);
-        if let Some(root) = self.root {
-            drain_into(root, &mut out);
-        }
         IntoIter {
-            items: out.into_iter(),
+            pending: self.root.into_iter().collect(),
+            front: std::collections::VecDeque::new(),
+            back: std::collections::VecDeque::new(),
+            remaining: self.len,
         }
     }
 }
