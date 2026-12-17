@@ -1754,6 +1754,167 @@ async fn non_raft_identity_change_is_redelivered_until_acknowledged() {
     );
 }
 
+/// #3166: without Raft the whole identity state rides ONE `IdentityChanged`
+/// record. Once it outgrows the cluster WebSocket frame cap, the receiver
+/// refused that frame on every redelivery and the peer never converged; it
+/// is now sliced and reassembled atomically, so the peer converges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_raft_identity_sync_above_the_frame_cap_converges() {
+    identity_sync_above_the_frame_cap_converges(64 * 1024, 0, 200).await;
+}
+
+/// #3166 review: the identity bootstrap repair (`broadcast_seed_acknowledged`)
+/// sent its batches unsliced, so an identity state above the frame cap was
+/// refused on every bootstrap retry. It now slices like every other install.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bootstrap_repair_above_the_frame_cap_is_acknowledged() {
+    let (n0, n1) = crate::subscription_placement_tests::two_node_cluster().await;
+    assert!(!n0.deploys_through_raft(), "precondition: no Raft");
+    let cap = 64 * 1024;
+    for node in [&n0, &n1] {
+        node.cluster_ws_cap_for_test
+            .store(cap, std::sync::atomic::Ordering::SeqCst);
+    }
+    let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
+    n0.apply_identity_command(init).await.expect("commits");
+    for i in 0..40 {
+        let command = nanobpmn_engine_core::identity::IdentityCommand::CreateUser {
+            username: format!("user-{i}"),
+            name: "n".repeat(4 * 1024),
+            email: format!("user-{i}@example.com"),
+            password_hash: "h".repeat(64),
+        };
+        n0.apply_identity_command(command).await.expect("commits");
+    }
+    let events = n0
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| Ok::<_, ()>(identity_sync_events(j.engine().state())))
+        .await
+        .expect("reads");
+    let bytes = serde_json::to_vec(&events).map(|v| v.len()).unwrap_or(0);
+    assert!(bytes > cap, "precondition: {bytes} B exceeds the frame cap");
+    n0.broadcast_seed_acknowledged(&std::sync::Arc::new(events))
+        .await
+        .expect("the oversized repair is sliced and acknowledged");
+}
+
+/// #3166 review: a healthy but slow multi-slice transfer whose TOTAL time
+/// exceeds `IDENTITY_SYNC_ATTEMPT_LIMIT` (each slice well inside it) must
+/// still converge. A whole-transfer deadline timed it out and restarted it
+/// forever; the deadline is now per slice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_multi_slice_identity_sync_converges() {
+    identity_sync_above_the_frame_cap_converges(8 * 1024, 300, 600).await;
+}
+
+async fn identity_sync_above_the_frame_cap_converges(
+    cap: usize,
+    slice_delay_ms: u64,
+    polls: usize,
+) {
+    let (n0, n1) = crate::subscription_placement_tests::two_node_cluster().await;
+    assert!(!n0.deploys_through_raft(), "precondition: no Raft");
+    for node in [&n0, &n1] {
+        node.cluster_ws_cap_for_test
+            .store(cap, std::sync::atomic::Ordering::SeqCst);
+    }
+    n1.install_slice_delay_ms_for_test
+        .store(slice_delay_ms, std::sync::atomic::Ordering::SeqCst);
+    // Every live copy to node 1 is lost, so only the whole-state sync can
+    // bring it up to date.
+    n0.peers
+        .seed_link_with_features(
+            1,
+            nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES,
+        )
+        .await;
+    let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
+    n0.apply_identity_command(init).await.expect("commits");
+    const USERS: usize = 40;
+    for i in 0..USERS {
+        let command = nanobpmn_engine_core::identity::IdentityCommand::CreateUser {
+            username: format!("user-{i}"),
+            name: "n".repeat(4 * 1024),
+            email: format!("user-{i}@example.com"),
+            password_hash: "h".repeat(64),
+        };
+        n0.apply_identity_command(command).await.expect("commits");
+    }
+    let sync_bytes = n0
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| {
+            Ok::<_, ()>(
+                serde_json::to_vec(&identity_sync_events(j.engine().state()))
+                    .map(|v| v.len())
+                    .unwrap_or(0),
+            )
+        })
+        .await
+        .expect("reads");
+    assert!(
+        sync_bytes > cap,
+        "precondition: the whole-state sync ({sync_bytes} B) exceeds the frame cap"
+    );
+    let min_slices = u64::try_from(sync_bytes / cap).unwrap_or(u64::MAX);
+    assert!(
+        slice_delay_ms == 0
+            || u128::from(min_slices.saturating_mul(slice_delay_ms))
+                > crate::IDENTITY_SYNC_ATTEMPT_LIMIT.as_millis(),
+        "precondition: the slow transfer ({min_slices}+ slices x {slice_delay_ms} ms) outlasts \
+         one whole-transfer attempt limit"
+    );
+    let users_on = |node: &ServerImpl, p: u64| {
+        let handle = node.engine_handle_for(p).expect("hosted");
+        async move {
+            handle
+                .with(|j| Ok::<_, ()>(j.engine().state().identity.users.len()))
+                .await
+                .unwrap_or(0)
+        }
+    };
+    assert_eq!(users_on(&n1, 1).await, 0, "precondition: node 1 missed it");
+    n0.peers.drop_link(1).await;
+    let mut converged = false;
+    for _ in 0..polls {
+        if users_on(&n1, 1).await == USERS && users_on(&n1, 3).await == USERS {
+            converged = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        converged,
+        "node 1 converges on an identity state larger than the frame cap"
+    );
+}
+
+/// #3166 (fail closed): an install larger than the frame cap is never sent
+/// to a peer that cannot reassemble slices (it would reject the frame, or
+/// misread the unknown slice tag); the sender answers 413 itself.
+#[tokio::test]
+async fn oversized_install_to_a_peer_without_transfer_support_is_refused_unsent() {
+    let (n0, _n1) = crate::subscription_placement_tests::two_node_cluster().await;
+    let without = nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != nano_falcon_protocol::cluster_join::FEATURE_INSTALL_DEPLOYMENT_TRANSFER)
+        .collect::<Vec<_>>();
+    n0.peers.seed_link_with_features(1, &without).await;
+    let link = n0.peers.link(1).await.expect("seeded link");
+    let record = nanobpmn_engine_core::identity::IdentityRecord::Initialized;
+    let events = vec![Event::IdentityChanged {
+        record,
+        revision: 0,
+    }];
+    let reply = link
+        .install_deployment_sized(events, None, 16, None)
+        .await
+        .expect("answered without sending");
+    assert_eq!(reply.status, 413, "{:?}", reply.body);
+}
+
 /// Applies `command` on this server's partition `p`.
 async fn apply_on_partition(server: &ServerImpl, p: u64, command: Command) {
     server
@@ -3498,7 +3659,12 @@ async fn falcon_install_deployment_into_fenced_peer_is_503() {
     let before = engine_fingerprint(&node1).await;
     let link = node0.peers.link(1).await.expect("link to the peer");
     let reply = link
-        .install_deployment(demo_deployment_events().await, None)
+        .install_deployment_sized(
+            demo_deployment_events().await,
+            None,
+            node0.cluster_ws_cap(),
+            None,
+        )
         .await
         .expect("the peer answers");
     assert_eq!(reply.status, 503, "{reply:?}");

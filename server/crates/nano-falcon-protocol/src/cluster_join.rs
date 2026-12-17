@@ -390,6 +390,12 @@ pub const FEATURE_IDENTITY_REVISION: &str = "identity-revision-v1";
 /// this probe; a leader that does not advertise it is never probed, so the
 /// follower fails closed (reports that partition as unconfirmed).
 pub const FEATURE_LEADER_QUORUM_PROBE: &str = "leader-quorum-probe-v1";
+/// Sliced deployment installs (#3166): this binary reassembles the
+/// intra-cluster `InstallDeploymentSlice` frames of an `InstallDeployment`
+/// too large for one cluster WebSocket frame (the identity whole-state
+/// sync). An oversized install is sliced only to a peer advertising this;
+/// to any other it fails closed (the sender retries), never truncated.
+pub const FEATURE_INSTALL_DEPLOYMENT_TRANSFER: &str = "install-deployment-transfer-v1";
 
 /// Receive tasks (#2751): this binary decodes `ElementKind::ReceiveTask` in a
 /// deployed process definition (deploy commands, `ProcessDeployed` install
@@ -444,6 +450,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_IDENTITY_REVISION,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
     FEATURE_LEADER_QUORUM_PROBE,
+    FEATURE_INSTALL_DEPLOYMENT_TRANSFER,
     FEATURE_ADHOC_SCRIPT_TOOLS,
     FEATURE_RECEIVE_TASK,
     FEATURE_FANOUT_BYTE_BOUNDS,
