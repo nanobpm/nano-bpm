@@ -132,9 +132,82 @@ fn rest_job_command_handlers_never_use_fail_open_wait() {
             !body.contains("spawn_routing_if_needed("),
             "{name} must gate routing with route_after_durable before its bounded wait (#3270)"
         );
+        // Post-durability effects (settlement accounting, long-poll wakes)
+        // must ride on the writer's ack, not on the request future, so a
+        // reply timeout cannot drop them (#3270).
+        for effect in [
+            concat!("self.signal_jobs", "_available"),
+            concat!("self.note_job", "_completion("),
+            concat!("self.job", "_statistics"),
+            concat!("self.observe_job", "_sojourn("),
+            concat!("self.record_adhoc", "_events("),
+        ] {
+            assert!(
+                !body.contains(effect),
+                "{name} runs {effect} on the request future; attach it with run_after_durable / on_durable"
+            );
+        }
         assert!(
             !body.contains(concat!(".propose_partition", "_command(")),
             "{name} must propose through propose_job_command_bounded (#3270)"
         );
     }
+}
+
+/// #3270: a write that turns durable AFTER the reply's bounded wait timed out
+/// still runs its post-durability effects (accounting, long-poll wake) —
+/// exactly once — because they ride on the writer's ack, not the request.
+#[tokio::test(start_paused = true)]
+async fn late_durable_write_runs_its_effects_exactly_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = oneshot::channel::<()>();
+    let counted = Arc::clone(&runs);
+    let reply = super::run_after_durable(Commit::from_ack(rx), move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    let problem = await_job_command_durable(reply).await.unwrap_err();
+    assert_eq!(problem.detail, crate::falcon::JOB_COMMAND_ACK_TIMED_OUT);
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "not durable yet");
+    tx.send(()).unwrap();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        1,
+        "effects must run exactly once"
+    );
+}
+
+/// The effects of a write that never becomes durable (writer gone) never run,
+/// and those of an already-durable write run once.
+#[tokio::test]
+async fn effects_follow_durability_only() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = oneshot::channel::<()>();
+    drop(tx);
+    for commit in [Commit::from_ack(rx), Commit::failed()] {
+        let counted = Arc::clone(&runs);
+        let reply = super::run_after_durable(commit, move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(await_job_command_durable(reply).await.is_err());
+    }
+    let counted = Arc::clone(&runs);
+    let reply = super::run_after_durable(Commit::ready(), move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    assert!(await_job_command_durable(reply).await.is_ok());
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
 }
