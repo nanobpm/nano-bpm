@@ -173,6 +173,7 @@ use nanobpmn_search::process_instance::{
 use nanobpmn_search::user_task::user_task_result;
 use nanobpmn_search::variable::{truncate_value, variable_result};
 use nanobpmn_search::{convert::epoch, incident::incident_result, query};
+use openraft::async_runtime::WatchReceiver;
 
 use crate::backpressure::{
     AdaptiveController, BacklogGovernor, Backpressure, BackpressureSetting, GlobalGuard,
@@ -6666,6 +6667,10 @@ fn leader_durable_recovery_grace_ticks() -> u32 {
 /// the shared disk — by ~4x while the state machine is large. Clamped to a floor of
 /// 1000 (the setter clamps too) so it can only stretch the cadence, never tighten
 /// it. `NANOBPMN_RAFT_RECOVERY_SNAPSHOT_MULT_PERMILLE`.
+#[expect(
+    dead_code,
+    reason = "P4 setter absent on the openraft-0.10 integration branch; #3403 restores its use"
+)]
 fn recovery_snapshot_logs_multiplier_permille() -> u64 {
     std::env::var("NANOBPMN_RAFT_RECOVERY_SNAPSHOT_MULT_PERMILLE")
         .ok()
@@ -12349,7 +12354,7 @@ impl ServerImpl {
                 None => (PartitionLeaderHealth::NotHosted, None),
                 Some(part) => (
                     PartitionLeaderHealth::Leaderless,
-                    live_current_leader(&part.raft.metrics().borrow()),
+                    live_current_leader(&part.raft.metrics().borrow_watched()),
                 ),
             };
             let targets = status_probe_targets(local_leader, &replicas, me);
@@ -12439,11 +12444,16 @@ impl ServerImpl {
             return false;
         };
         let me = u64::from(self.engine.topology().node_id);
-        if live_current_leader(&part.raft.metrics().borrow()) != Some(me) {
+        if live_current_leader(&part.raft.metrics().borrow_watched()) != Some(me) {
             return false;
         }
         matches!(
-            tokio::time::timeout(budget, part.raft.ensure_linearizable()).await,
+            tokio::time::timeout(
+                budget,
+                part.raft
+                    .ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex)
+            )
+            .await,
             Ok(Ok(_))
         )
     }
@@ -14728,7 +14738,7 @@ impl ServerImpl {
         let topology = self.engine.topology();
         self.raft
             .get(p)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
             .and_then(|leader| u32::try_from(leader).ok())
             .unwrap_or_else(|| topology.owner_of(p))
     }
@@ -14742,7 +14752,7 @@ impl ServerImpl {
         let leader = self
             .raft
             .get(p)
-            .map(|part| part.raft.metrics().borrow().current_leader);
+            .map(|part| part.raft.metrics().borrow_watched().current_leader);
         local_write_confirmed_decision(
             leader,
             self.raft_replicated(),
@@ -14912,7 +14922,7 @@ impl ServerImpl {
                 return RoutedApply::NotHere;
             };
             let node_id = self.engine.topology().node_id as u64;
-            if part.raft.metrics().borrow().current_leader != Some(node_id) {
+            if part.raft.metrics().borrow_watched().current_leader != Some(node_id) {
                 return RoutedApply::NotHere;
             }
             // Bound OBSERVATION of the local proposal (#1582): a node that still
@@ -15587,7 +15597,7 @@ impl ServerImpl {
             let p = partition_of(key);
             if let Some(part) = self.raft.get(p) {
                 let node_id = self.engine.topology().node_id as u64;
-                return match part.raft.metrics().borrow().current_leader {
+                return match part.raft.metrics().borrow_watched().current_leader {
                     Some(l) if l == node_id => None,
                     Some(l) => Some(l as u32),
                     // Leader momentarily unknown (an election in flight during a
@@ -16783,7 +16793,7 @@ impl ServerImpl {
         let leader = self
             .raft
             .get(p)
-            .and_then(|part| part.raft.metrics().borrow().current_leader);
+            .and_then(|part| part.raft.metrics().borrow_watched().current_leader);
         crate::placement::create_target(owner, leader, self.engine.topology().node_id as u64)
     }
 
@@ -21781,7 +21791,8 @@ impl ServerImpl {
             matches!(
                 tokio::time::timeout(
                     DEPLOYMENT_LOG_BARRIER_TIMEOUT,
-                    part.raft.ensure_linearizable()
+                    part.raft
+                        .ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex)
                 )
                 .await,
                 Ok(Ok(_))
@@ -21941,7 +21952,13 @@ impl ServerImpl {
                 }
                 continue;
             };
-            match tokio::time::timeout(timeout, part.raft.ensure_linearizable()).await {
+            match tokio::time::timeout(
+                timeout,
+                part.raft
+                    .ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex),
+            )
+            .await
+            {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => {
                     return Err((
@@ -23477,7 +23494,7 @@ impl ServerImpl {
             let me = self.engine.topology().node_id as u64;
             self.raft
                 .get(0)
-                .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(me))
+                .is_some_and(|part| part.raft.metrics().borrow_watched().current_leader == Some(me))
         } else {
             self.deploy_target_node() == self.engine.topology().node_id
         }
@@ -23977,7 +23994,7 @@ impl ServerImpl {
         let hosted_leader = self.raft.get(p).map(|part| {
             part.raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .current_leader
                 .and_then(|l| u32::try_from(l).ok())
         });
@@ -25491,7 +25508,7 @@ impl ServerImpl {
     fn deploy_target_node(&self) -> u32 {
         let topology = self.engine.topology();
         if let Some(part) = self.raft.get(0)
-            && let Some(leader) = part.raft.metrics().borrow().current_leader
+            && let Some(leader) = part.raft.metrics().borrow_watched().current_leader
             && let Ok(leader) = u32::try_from(leader)
         {
             return leader;
@@ -26307,7 +26324,7 @@ impl ServerImpl {
                 if leader_durable {
                     let mut established = false;
                     for _ in 0..RAFT_BOOTSTRAP_LEADER_POLL_ITERS {
-                        if part.raft.metrics().borrow().current_leader
+                        if part.raft.metrics().borrow_watched().current_leader
                             == Some(topology.node_id as u64)
                         {
                             established = true;
@@ -26580,25 +26597,11 @@ impl ServerImpl {
                 crate::raft_logstore::set_recovery_fsync_relief(
                     server.recovery_fsync_load_active(),
                 );
-                // Fix C: stretch the Raft snapshot cadence while this node's resident
-                // state machine is large (a returning owner draining a deep reclaim
-                // backlog / failover incumbent, see `snapshot_recovery_engaged`). Its
-                // co-hosted partitions apply a large reclaim backlog in lockstep and
-                // would otherwise cross `LogsSinceLast` together and build ~80
-                // snapshots during the window; a wider effective threshold cuts that
-                // build count (and the serialize + fsync IO it inflicts on the shared
-                // disk) while the state machine is large. Keyed on SM size rather than
-                // the displacement flag, which clears the instant leadership is
-                // reclaimed — long before the expensive build storm finishes draining
-                // the backlog. Reset to 1.0x (permille 1000) once the SM is back to its
-                // lean steady-state size, so the steady-state cadence is unchanged.
-                openraft::set_snapshot_logs_multiplier_permille(
-                    if crate::raft::snapshot_recovery_engaged() {
-                        recovery_snapshot_logs_multiplier_permille()
-                    } else {
-                        1000
-                    },
-                );
+                // Fix C (stretching the snapshot cadence while the state
+                // machine is large) used the vendored-openraft P4 setter, which
+                // crates.io openraft 0.10 does not carry. It is absent on the
+                // openraft-0.10 integration branch only (#3399); #3403 restores
+                // it app-side via `SnapshotPolicy::Never`.
             }
         });
     }
@@ -26623,7 +26626,7 @@ impl ServerImpl {
             let leader = self
                 .raft_registry()
                 .get(p)
-                .and_then(|part| part.raft.metrics().borrow().current_leader);
+                .and_then(|part| part.raft.metrics().borrow_watched().current_leader);
             match leader {
                 // We lead a partition we don't own: a failover incumbent.
                 Some(l) if l as u32 == me && owner != me => return true,
@@ -26669,7 +26672,7 @@ impl ServerImpl {
             // metrics borrow before touching the snapshot-progress map.
             let (last, targets): (u64, Vec<(u64, u64)>) = {
                 let metrics = part.raft.metrics();
-                let m = metrics.borrow();
+                let m = metrics.borrow_watched();
                 if m.state != openraft::ServerState::Leader {
                     continue;
                 }
@@ -26707,11 +26710,11 @@ impl ServerImpl {
         };
         let present: std::collections::BTreeSet<u64> = {
             let metrics = part.raft.metrics();
-            let m = metrics.borrow();
+            let m = metrics.borrow_watched();
             let membership = m.membership_config.membership();
             membership
                 .voter_ids()
-                .chain(membership.learner_ids())
+                .chain(membership.non_write_voter_ids())
                 .collect()
         };
         for n in topology.replicas_of(p) {
@@ -26758,7 +26761,7 @@ impl ServerImpl {
             let leader = self
                 .raft
                 .get(p)
-                .and_then(|part| part.raft.metrics().borrow().current_leader);
+                .and_then(|part| part.raft.metrics().borrow_watched().current_leader);
             // Any named leader (live or since-dead) proves the group was formed
             // once -> this partition is established and thus a failover candidate.
             if leader.is_some() {
@@ -26920,12 +26923,12 @@ impl ServerImpl {
                 && !part.is_shutdown()
                 && {
                     let metrics = part.raft.metrics();
-                    let m = metrics.borrow();
+                    let m = metrics.borrow_watched();
                     let voters: Vec<u64> = m.membership_config.membership().voter_ids().collect();
                     voters == [me]
                 }
             {
-                if let Err(e) = part.raft.trigger().elect().await {
+                if let Err(e) = part.raft.trigger().elect(false).await {
                     tracing::warn!(
                         partition = p,
                         "leader-durable: could not trigger election: {e}"
@@ -27190,7 +27193,7 @@ impl ServerImpl {
         self.raft
             .get(p)
             .map(|part| {
-                let m = part.raft.metrics().borrow().clone();
+                let m = part.raft.metrics().borrow_watched().clone();
                 m.state == openraft::ServerState::Leader && m.current_leader == Some(me)
             })
             .unwrap_or(false)
@@ -27483,7 +27486,7 @@ impl ServerImpl {
         // self-promote a FRESH single-voter group at a term that ties the
         // incumbent's (the two-lineage split this hand-off exists to avoid; #53).
         if let Some(part) = self.raft.get(partition)
-            && let Err(e) = part.raft.trigger().elect().await
+            && let Err(e) = part.raft.trigger().elect(false).await
         {
             tracing::warn!(partition, "hand-off: could not trigger election: {e}");
         }
@@ -28496,7 +28499,7 @@ impl ServerImpl {
         let peer_leads = self
             .raft
             .get(p)
-            .and_then(|old| old.raft.metrics().borrow().current_leader)
+            .and_then(|old| old.raft.metrics().borrow_watched().current_leader)
             .map(|l| l != me)
             .unwrap_or(false);
         let fresh_receiver = !i_own || peer_leads;
@@ -29148,7 +29151,7 @@ impl ServerImpl {
         (0..self.engine.topology().num_partitions)
             .filter(|&p| {
                 self.raft.get(p).is_some_and(|part| {
-                    part.raft.metrics().borrow().current_leader == Some(node_id)
+                    part.raft.metrics().borrow_watched().current_leader == Some(node_id)
                 })
             })
             .collect()
@@ -29931,7 +29934,7 @@ impl ServerImpl {
         let me = self.engine.topology().node_id as u64;
         self.raft.get(0).and_then(|part| {
             let metrics = part.raft.metrics();
-            let m = metrics.borrow();
+            let m = metrics.borrow_watched();
             (m.current_leader == Some(me)).then_some(m.current_term)
         })
     }
@@ -29952,7 +29955,8 @@ impl ServerImpl {
         matches!(
             tokio::time::timeout(
                 DEPLOYMENT_LOG_BARRIER_TIMEOUT,
-                part.raft.ensure_linearizable()
+                part.raft
+                    .ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex)
             )
             .await,
             Ok(Ok(_))
@@ -31098,7 +31102,7 @@ impl ServerImpl {
             return Vec::new();
         };
         let node_id = self.engine.topology().node_id as u64;
-        if part.raft.metrics().borrow().current_leader != Some(node_id) {
+        if part.raft.metrics().borrow_watched().current_leader != Some(node_id) {
             return Vec::new();
         }
         let Some(handle) = self.engine_handle_for(p) else {
@@ -31401,7 +31405,7 @@ impl ServerImpl {
             return (false, Vec::new());
         };
         let node_id = self.engine.topology().node_id as u64;
-        if part.raft.metrics().borrow().current_leader != Some(node_id) {
+        if part.raft.metrics().borrow_watched().current_leader != Some(node_id) {
             return (false, Vec::new());
         }
         let Some(handle) = self.engine_handle_for(p) else {
@@ -31983,7 +31987,7 @@ impl ServerImpl {
         let leader = self
             .raft
             .get(p)
-            .and_then(|part| part.raft.metrics().borrow().current_leader);
+            .and_then(|part| part.raft.metrics().borrow_watched().current_leader);
         // Same kernel as the REST path ([`Self::create_target_of`]). The stream path
         // deliberately passes no static-owner fallback: its forward needs a node
         // that leads, so an unknown leader (mid-election) creates locally among the
@@ -32498,7 +32502,7 @@ impl ServerImpl {
             .find_map(|p| {
                 self.raft
                     .get(p)
-                    .and_then(|part| part.raft.metrics().borrow().current_leader)
+                    .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
                     .filter(|l| *l != node_id)
             })
             .map(|l| l as u32)
@@ -32689,7 +32693,7 @@ impl ServerImpl {
             return Err((status, message, None));
         };
         let node_id = self.engine.topology().node_id as u64;
-        if part.raft.metrics().borrow().current_leader != Some(node_id) {
+        if part.raft.metrics().borrow_watched().current_leader != Some(node_id) {
             if record_stream_outcome {
                 crate::metrics::record_complete_outcome("leader_reject");
             }
@@ -37568,7 +37572,7 @@ pub(crate) use nanobpmn_read_model::value_to_json;
 /// its last `current_leader` (openraft's shutdown path updates only `state` and
 /// `running_state`), so reading `current_leader` alone would report a dead
 /// group as led (#2925 review).
-fn live_current_leader(m: &openraft::RaftMetrics<u64, openraft::BasicNode>) -> Option<u64> {
+fn live_current_leader(m: &openraft::RaftMetrics<crate::raft::RaftConfig>) -> Option<u64> {
     if m.state == openraft::ServerState::Shutdown || m.running_state.is_err() {
         return None;
     }
@@ -37968,7 +37972,7 @@ fn raft_debug_body(reg: &crate::raft::RaftRegistry) -> Response {
     use std::fmt::Write as _;
     let mut body = String::new();
     for part in reg.all() {
-        let m = part.raft.metrics().borrow().clone();
+        let m = part.raft.metrics().borrow_watched().clone();
         let last_log = m.last_log_index.map(|i| i as i128).unwrap_or(-1);
         let applied = m.last_applied.map(|l| l.index as i128).unwrap_or(-1);
         let snapshot = m.snapshot.map(|l| l.index as i128).unwrap_or(-1);
@@ -38060,10 +38064,9 @@ async fn instances_debug_body(server: &ServerImpl) -> Response {
 
     for p in 0..num_parts {
         let owned = server.engine.local_for_partition(p).is_some();
-        let led = server
-            .raft_registry()
-            .get(p)
-            .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(node_id));
+        let led = server.raft_registry().get(p).is_some_and(|part| {
+            part.raft.metrics().borrow_watched().current_leader == Some(node_id)
+        });
         let Some(handle) = server.engine_handle_for(p) else {
             continue;
         };
@@ -38198,7 +38201,7 @@ pub(crate) fn recovery_counts(server: &ServerImpl) -> RecoveryCounts {
         let part = server.raft_registry().get(p);
         let live_leader = part
             .as_ref()
-            .and_then(|part| part.raft.metrics().borrow().current_leader);
+            .and_then(|part| part.raft.metrics().borrow_watched().current_leader);
         if owner == me {
             c.owned += 1;
             match live_leader {
@@ -38259,7 +38262,7 @@ async fn raft_progress_rows(server: &ServerImpl) -> Vec<RaftProgressRow> {
         };
         let (last_applied, last_log, is_leader) = {
             let metrics = part.raft.metrics();
-            let m = metrics.borrow();
+            let m = metrics.borrow_watched();
             (
                 m.last_applied.map(|l| l.index).unwrap_or(0),
                 m.last_log_index.unwrap_or(0),
@@ -38274,7 +38277,7 @@ async fn raft_progress_rows(server: &ServerImpl) -> Vec<RaftProgressRow> {
             tokio::time::timeout_at(
                 deadline,
                 part.raft
-                    .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0)),
+                    .with_raft_state(|st| st.local_committed().map(|l| l.index).unwrap_or(0)),
             )
             .await
             .ok()
@@ -41269,7 +41272,7 @@ async fn main() {
                         // (otherwise one transient failure strands the partition
                         // until the next process restart — issue #53 review).
                         if alarmed.insert(pid) {
-                            let m = part.raft.metrics().borrow().clone();
+                            let m = part.raft.metrics().borrow_watched().clone();
                             let applied = m.last_applied.map(|l| l.index as i128).unwrap_or(-1);
                             let last_log = m.last_log_index.map(|i| i as i128).unwrap_or(-1);
                             tracing::error!(

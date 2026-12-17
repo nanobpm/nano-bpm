@@ -53,10 +53,9 @@ use std::time::Duration;
 
 use openraft::OptionalSend;
 use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
-
-use crate::oraft::{Entry, LogId, StorageError, Vote, err_source};
 use serde::{Deserialize, Serialize};
 
+use crate::oraft::{Entry, LogId, StorageError, Vote, err_source};
 use crate::raft::RaftConfig;
 
 /// Durability mode for the Raft log store, mirroring the engine journal
@@ -1210,12 +1209,7 @@ impl RaftLogStore {
 /// frame), and deserializes it. The bytes were written by `append`; on the same
 /// process they are visible via the page cache even before an fsync, so a demoted
 /// entry is always readable while live.
-fn read_entry_at(
-    dir: &Path,
-    seg_start: u64,
-    offset: usize,
-    len: usize,
-) -> io::Result<Entry> {
+fn read_entry_at(dir: &Path, seg_start: u64, offset: usize, len: usize) -> io::Result<Entry> {
     let path = seg_path(dir, seg_start);
     let mut f = File::open(&path)?;
     f.seek(SeekFrom::Start(offset as u64))?;
@@ -1436,10 +1430,7 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
         Ok(Self::persist_state(&inner)?)
     }
 
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId>,
-    ) -> Result<(), io::Error> {
+    async fn save_committed(&mut self, committed: Option<LogId>) -> Result<(), io::Error> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.committed = committed;
         // Defer the committed marker to the background flusher when either the store
@@ -1472,12 +1463,12 @@ impl RaftLogStorage<RaftConfig> for RaftLogStore {
 #[cfg(test)]
 mod tests {
     use openraft::storage::{RaftLogReader, RaftLogStorage};
-    use crate::oraft::{CommittedLeaderId, Entry, EntryPayload, LogId};
 
     use super::*;
+    use crate::oraft::{Entry, EntryPayload, LogId};
 
     fn log_id(index: u64) -> LogId {
-        LogId::new(CommittedLeaderId::new(1, 0), index)
+        LogId::new(crate::oraft::leader_id(1, 0), index)
     }
 
     fn entry(index: u64) -> Entry {
@@ -1653,7 +1644,7 @@ mod tests {
         let untouched_before = std::fs::read(seg_path(&dir, 0)).unwrap();
 
         // Conflict at index 4: everything >= 4 goes.
-        store.truncate(log_id(4)).await.unwrap();
+        store.truncate_after(Some(log_id(3))).await.unwrap();
 
         assert_eq!(indices_in(&mut store).await, vec![0, 1, 2, 3]);
         // Segment starting at/after the cut is unlinked; the earlier untouched
@@ -1736,7 +1727,7 @@ mod tests {
             inner.enforce_ram_budget();
         }
 
-        store.truncate(log_id(3)).await.unwrap();
+        store.truncate_after(Some(log_id(2))).await.unwrap();
         assert_eq!(indices_in(&mut store).await, vec![0, 1, 2]);
 
         // The surviving prefix is durable and byte-correct across a reopen.
@@ -2159,7 +2150,7 @@ mod tests {
         assert_eq!(flushed.committed, Some(log_id(6)));
 
         // Truncate + purge (the compaction mutations) recover the guard as well.
-        store.truncate(log_id(6)).await.unwrap();
+        store.truncate_after(Some(log_id(5))).await.unwrap();
         assert_eq!(indices_in(&mut store).await, vec![0, 1, 2, 3, 4, 5]);
         store.purge(log_id(2)).await.unwrap();
         assert_eq!(indices_in(&mut store).await, vec![3, 4, 5]);
@@ -2189,9 +2180,8 @@ mod tests {
 /// reopens its data directory.
 #[cfg(test)]
 mod format_compat_tests {
-    use crate::oraft::{Entry, StoredMembership, Vote};
-
     use super::*;
+    use crate::oraft::{Entry, StoredMembership, Vote};
 
     /// Decodes `golden` as `T`, re-encodes it, and asserts the bytes are
     /// unchanged (the format is stable both ways for what this build writes).

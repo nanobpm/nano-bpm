@@ -63,21 +63,20 @@ use std::task::{Context, Poll};
 
 use nano_server_storage::digest::{ChainDigest, EntryDigest, entry_digest_of};
 use nanobpmn_engine_core::{Command, Event};
+use openraft::async_runtime::WatchReceiver;
 use openraft::error::{ClientWriteError, RaftError};
 use openraft::storage::{
     EntryResponder, IOFlushed, LogState, RaftLogReader, RaftLogStorage, RaftStateMachine,
 };
-use openraft::async_runtime::WatchReceiver;
 use openraft::{BasicNode, Config, ErrorSubject, ErrorVerb, OptionalSend, RaftSnapshotBuilder};
-
-use crate::oraft::{
-    Entry, EntryPayload, LogId, Membership, SnapshotMeta, StorageError,
-    Snapshot, StoredMembership, Vote, err_source,
-};
 use serde::{Deserialize, Serialize};
 
 use crate::deepthi::{DeepthiHandle, LifecycleExclusive, LifecycleShared, SnapshotPublishGuard};
 use crate::journal::Journal;
+use crate::oraft::{
+    Entry, EntryPayload, LogId, Membership, Snapshot, SnapshotMeta, StorageError, StoredMembership,
+    Vote, err_source,
+};
 use crate::raft_net::{NullTransport, PartitionNetwork, RaftTransport, SnapshotSendProgress};
 
 /// Raft node id. We key the cluster by the topology's `node_id` (a `u32`),
@@ -1667,10 +1666,7 @@ impl RaftLogStorage<RaftConfig> for MemLogStore {
         Ok(())
     }
 
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId>,
-    ) -> Result<(), std::io::Error> {
+    async fn save_committed(&mut self, committed: Option<LogId>) -> Result<(), std::io::Error> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1794,11 +1790,15 @@ struct PersistedSnapshotPtr {
     snapshot_id: String,
 }
 
-/// The informational snapshot id recorded in the pointer: `<leader>-<index>`,
-/// or `--` for an empty snapshot (the pre-0.10 id minus its build counter).
+/// The informational snapshot id recorded in the pointer:
+/// `<term>-<node>-<index>`, or `--` for an empty snapshot (the pre-0.10 id
+/// minus its build counter).
 fn snapshot_id_of(meta: &SnapshotMeta) -> String {
-    match meta.last_log_id {
-        Some(last) => format!("{}-{}", last.leader_id, last.index),
+    match &meta.last_log_id {
+        Some(last) => format!(
+            "{}-{}-{}",
+            last.leader_id.term, last.leader_id.node_id, last.index
+        ),
         None => "--".to_string(),
     }
 }
@@ -3164,8 +3164,9 @@ impl PartitionStateMachine {
                     err_source(&std::io::Error::other(d.to_string())),
                 ));
             }
-            clear_divergence_marker(self.marker())
-                .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
+            clear_divergence_marker(self.marker()).map_err(|e| {
+                StorageError::write_snapshot(Some(meta.signature()), err_source(&e))
+            })?;
             // The authoritative state is adopted, checkpointed and the marker
             // durably cleared: a recovery-only member (#1701) now continues
             // as a normal replica and applies the leader's log from here on.
@@ -3433,11 +3434,15 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         })
         .await
         .map_err(|e| {
-            StorageError::write_snapshot(Some(meta.signature()), err_source(&std::io::Error::other(e)))
+            StorageError::write_snapshot(
+                Some(meta.signature()),
+                err_source(&std::io::Error::other(e)),
+            )
         })?;
         // Fail closed: an unreadable off-heap row aborts the build before the
         // durable pointer is written and before openraft purges the covered log.
-        write_result.map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
+        write_result
+            .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
 
         let file = std::fs::File::open(&path)
             .map_err(|e| StorageError::read_snapshot(Some(meta.signature()), err_source(&e)))?;
@@ -3495,9 +3500,9 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         let newer = published_snapshot_supersedes(&self.sm.current_snapshot, &meta);
         if let Some(newer) = newer {
             let _ = std::fs::remove_file(&path);
-            let tokio_file = tokio::fs::File::open(&newer.path)
-                .await
-                .map_err(|e| StorageError::read_snapshot(Some(newer.meta.signature()), err_source(&e)))?;
+            let tokio_file = tokio::fs::File::open(&newer.path).await.map_err(|e| {
+                StorageError::read_snapshot(Some(newer.meta.signature()), err_source(&e))
+            })?;
             return Ok(Snapshot {
                 meta: newer.meta,
                 snapshot: SnapshotFile {
@@ -3575,10 +3580,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
     type SnapshotBuilder = PartitionSnapshotBuilder;
     type SnapshotData = SnapshotFile;
 
-    async fn applied_state(
-        &mut self,
-    ) -> Result<(Option<LogId>, StoredMembership), std::io::Error>
-    {
+    async fn applied_state(&mut self) -> Result<(Option<LogId>, StoredMembership), std::io::Error> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok((inner.last_applied, inner.last_membership.clone()))
     }
@@ -3660,9 +3662,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
         Ok(self.install_snapshot_inner(meta, snapshot, true).await?)
     }
 
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<Snapshot>, std::io::Error> {
+    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot>, std::io::Error> {
         // Copy the small (meta, path) pair out from under the lock so the file
         // open can `.await` without holding the std mutex.
         let entry = {
@@ -3674,9 +3674,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
         };
         match entry {
             Some((meta, path)) => {
-                let file = tokio::fs::File::open(&path)
-                    .await
-                    ?;
+                let file = tokio::fs::File::open(&path).await?;
                 Ok(Some(Snapshot {
                     meta,
                     snapshot: SnapshotFile {
@@ -6949,11 +6947,18 @@ impl RaftPartition {
     /// Fails unless this member's Raft state is that of a fresh receiver: no log,
     /// a default vote, and nothing committed, applied or snapshotted.
     pub async fn ensure_fresh_receiver_state(&self) -> anyhow::Result<()> {
-        let committed = self.raft.with_raft_state(|s| s.local_committed().copied()).await?;
+        let committed = self
+            .raft
+            .with_raft_state(|s| s.local_committed().copied())
+            .await?;
         let m = self.raft.metrics().borrow_watched().clone();
         anyhow::ensure!(
             m.last_log_index.is_none()
-                && m.vote == crate::oraft::Vote::new(0, 0)
+                // openraft 0.10 seeds a fresh vote with this node's own id
+                // (`term 0, node <self>`), not 0.9's all-zero default: fresh
+                // means term 0 and uncommitted, whatever the node id.
+                && m.vote.leader_id.term == 0
+                && !m.vote.committed
                 && committed.is_none()
                 && m.last_applied.is_none()
                 && m.snapshot.is_none(),
@@ -9526,6 +9531,7 @@ mod tests {
             leader_node: Some(BasicNode {
                 addr: "127.0.0.1:9002".into(),
             }),
+            reason: Default::default(),
         }));
         assert!(
             matches!(ProposeError::from_client_write(fwd), ProposeError::Leader),
@@ -9533,12 +9539,13 @@ mod tests {
         );
 
         // A leadership hint with no known leader is still a leadership race.
-        let fwd_no_leader = RaftError::APIError(
-            ClientWriteError::<NodeId, BasicNode>::ForwardToLeader(ForwardToLeader {
+        let fwd_no_leader = RaftError::APIError(ClientWriteError::<RaftConfig>::ForwardToLeader(
+            ForwardToLeader {
                 leader_id: None,
                 leader_node: None,
-            }),
-        );
+                reason: Default::default(),
+            },
+        ));
         assert!(
             matches!(
                 ProposeError::from_client_write(fwd_no_leader),
@@ -9550,7 +9557,7 @@ mod tests {
         // A non-leader fatal error (a change-membership conflict) is NOT a
         // leadership race: it must fall to `Other`, not be mislabeled retryable.
         use openraft::error::{ChangeMembershipError, InProgress};
-        let fatal = RaftError::APIError(ClientWriteError::<NodeId, BasicNode>::from(
+        let fatal = RaftError::APIError(ClientWriteError::<RaftConfig>::from(
             ChangeMembershipError::InProgress(InProgress {
                 committed: None,
                 membership_log_id: None,
@@ -10040,9 +10047,8 @@ mod tests {
         }
         let leader_bytes = std::fs::read(&donor_body).expect("read leader snapshot body");
         let leader_meta = SnapshotMeta {
-            last_log_id: Some(LogId::new(crate::oraft::CommittedLeaderId::new(1, 1), 7)),
+            last_log_id: Some(LogId::new(crate::oraft::leader_id(1, 1), 7)),
             last_membership: StoredMembership::default(),
-            snapshot_id: "leader-7".to_string(),
         };
 
         // Phase 1: a DURABLE replica applies an entry, detects a divergence,
@@ -10387,7 +10393,11 @@ mod tests {
         members.insert(0, BasicNode::new("local-0"));
         leader.initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || leader.raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || leader
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await,
             "leader elected"
@@ -10396,6 +10406,16 @@ mod tests {
             .propose(deploy_command(), 1_000)
             .await
             .expect("deploy");
+        // openraft 0.10 answers `client_write` from inside the apply stream,
+        // before the applied-index metric moves: wait for it to settle.
+        assert!(
+            wait_until(5_000, || {
+                let m = leader.raft.metrics().borrow_watched().clone();
+                m.last_applied.map(|l| l.index) == m.last_log_index
+            })
+            .await,
+            "the deploy is applied"
+        );
         let applied = leader.compaction_indices().0;
         assert!(applied > 0);
         let compacted = leader.compact_to_applied(5_000).await.expect("compact");
@@ -10404,7 +10424,7 @@ mod tests {
             leader
                 .raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .purged
                 .is_some_and(|p| p.index >= applied),
             "the log is purged through the applied index"
@@ -10424,7 +10444,7 @@ mod tests {
             wait_until(10_000, || follower
                 .raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .snapshot
                 .is_some_and(|s| s.index >= applied))
             .await,
@@ -10455,7 +10475,11 @@ mod tests {
         members.insert(0, BasicNode::new("local-0"));
         leader.initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || leader.raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || leader
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await,
             "leader elected"
@@ -10464,6 +10488,16 @@ mod tests {
             .propose(deploy_command(), 1_000)
             .await
             .expect("deploy");
+        // openraft 0.10 answers `client_write` from inside the apply stream,
+        // before the applied-index metric moves: wait for it to settle.
+        assert!(
+            wait_until(5_000, || {
+                let m = leader.raft.metrics().borrow_watched().clone();
+                m.last_applied.map(|l| l.index) == m.last_log_index
+            })
+            .await,
+            "the deploy is applied"
+        );
         let applied = leader.compaction_indices().0;
         leader.raft.trigger().snapshot().await.expect("snapshot");
         assert!(
@@ -10505,7 +10539,11 @@ mod tests {
         members.insert(0, BasicNode::new("local-0"));
         leader.initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || leader.raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || leader
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await,
             "leader elected"
@@ -10533,7 +10571,7 @@ mod tests {
             !wait_until(1_000, || follower
                 .raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .last_log_index
                 .is_some())
             .await,
@@ -10545,7 +10583,7 @@ mod tests {
             wait_until(10_000, || follower
                 .raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .snapshot
                 .is_some_and(|s| s.index >= applied))
             .await,
@@ -10576,7 +10614,11 @@ mod tests {
         members.insert(0, BasicNode::new("local-0"));
         first.initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || first.raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || first
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await,
             "leader elected"
@@ -10585,7 +10627,12 @@ mod tests {
             .propose(deploy_command(), 1_000)
             .await
             .expect("deploy");
-        let last_log = first.raft.metrics().borrow_watched().last_log_index.unwrap_or(0);
+        let last_log = first
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_log_index
+            .unwrap_or(0);
         assert!(last_log > 0);
         first.raft.shutdown().await.ok();
         drop(first);
@@ -10610,7 +10657,7 @@ mod tests {
             rebooted
                 .raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .purged
                 .is_some_and(|p| p.index >= last_log),
             "the legacy log is purged, so no replica can replay it"
@@ -10641,7 +10688,11 @@ mod tests {
         members.insert(0, BasicNode::new("local-0"));
         first.initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || first.raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || first
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await,
             "leader elected"
@@ -10671,14 +10722,19 @@ mod tests {
             wait_until(3_000, || first
                 .raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .last_log_index
                 .unwrap_or(0)
                 > committed_before)
             .await,
             "an uncommitted suffix exists"
         );
-        let last_log = first.raft.metrics().borrow_watched().last_log_index.unwrap_or(0);
+        let last_log = first
+            .raft
+            .metrics()
+            .borrow_watched()
+            .last_log_index
+            .unwrap_or(0);
         change.abort();
         first.raft.shutdown().await.ok();
         drop(first);
@@ -10733,7 +10789,11 @@ mod tests {
         members.insert(0, BasicNode::new("local-0"));
         leader.initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || leader.raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || leader
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await,
             "leader elected"
@@ -10745,7 +10805,7 @@ mod tests {
         let applied = leader
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_applied
             .expect("leader applied");
         leader.raft.trigger().snapshot().await.expect("snapshot");
@@ -10753,7 +10813,7 @@ mod tests {
             wait_until(5_000, || leader
                 .raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .snapshot
                 .is_some_and(|s| s.index >= applied.index))
             .await,
@@ -10766,7 +10826,13 @@ mod tests {
             .await
             .expect("purge");
         assert!(
-            wait_until(5_000, || leader.raft.metrics().borrow_watched().purged.is_some()).await,
+            wait_until(5_000, || leader
+                .raft
+                .metrics()
+                .borrow_watched()
+                .purged
+                .is_some())
+            .await,
             "leader log purged"
         );
 
@@ -10844,7 +10910,7 @@ mod tests {
         let target = leader
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_applied
             .expect("applied")
             .index;
@@ -10852,7 +10918,7 @@ mod tests {
             wait_until(5_000, || recovering
                 .raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .last_applied
                 .is_some_and(|l| l.index >= target))
             .await,
@@ -11123,8 +11189,7 @@ mod tests {
         let mut newer_meta = donor_meta.clone();
         // The donor build captured no applied log id (None); any Some(..) is
         // strictly newer than both it and the racing build's capture.
-        newer_meta.last_log_id = Some(LogId::new(crate::oraft::CommittedLeaderId::new(1, 0), 100));
-        newer_meta.snapshot_id = format!("{}-newer", newer_meta.snapshot_id);
+        newer_meta.last_log_id = Some(LogId::new(crate::oraft::leader_id(1, 0), 100));
 
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let build_barrier = Arc::clone(&barrier);
@@ -12011,13 +12076,12 @@ mod tests {
     /// restored from it.
     #[tokio::test]
     async fn boot_restores_engine_from_the_durable_snapshot_instead_of_deleting_it() {
-        use crate::oraft::CommittedLeaderId;
         let snap_dir = unique_log_dir("snap-reboot").join("snapshots");
 
         // Boot 1: a state machine over an engine that has a deployed process.
         // Simulate an applied index (as openraft's `apply` would), then snapshot —
         // which writes the `.bin` AND the durable current-snapshot pointer.
-        let applied = LogId::new(CommittedLeaderId::new(1, 0), 42);
+        let applied = LogId::new(crate::oraft::leader_id(1, 0), 42);
         {
             let src = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
             src.with(|j| {
@@ -12108,11 +12172,10 @@ mod tests {
     /// the range, and an empty/uncommitted dir are all NOT holes.
     #[tokio::test]
     async fn durable_log_purge_hole_detection_pins_the_boundary() {
-        use crate::oraft::CommittedLeaderId;
         use openraft::storage::RaftLogStorage;
 
         fn lid(index: u64) -> LogId {
-            LogId::new(CommittedLeaderId::new(1, 0), index)
+            LogId::new(crate::oraft::leader_id(1, 0), index)
         }
 
         // Build a durable dir with the given committed/last_purged markers (via the
@@ -12147,7 +12210,6 @@ mod tests {
                     meta: SnapshotMeta {
                         last_log_id: Some(lid(s)),
                         last_membership: StoredMembership::default(),
-                        snapshot_id: "test-snap".to_string(),
                     },
                     path: bin,
                 };
@@ -12295,13 +12357,11 @@ mod tests {
         index: u64,
         commands: Vec<ReplicatedCommand>,
     ) -> Result<Vec<ReplicatedResponse>, StorageError> {
-        use crate::oraft::CommittedLeaderId;
-        let entry = Entry::<RaftConfig> {
-            log_id: LogId::new(CommittedLeaderId::new(1, 0), index),
+        let entry = crate::oraft::Entry {
+            log_id: LogId::new(crate::oraft::leader_id(1, 0), index),
             payload: EntryPayload::Normal(ReplicatedBatch::new(commands)),
         };
-        let mut sm = sm.clone();
-        RaftStateMachine::apply(&mut sm, vec![entry]).await
+        sm.apply_entries(vec![entry]).await
     }
 
     /// `parent` calls `child`, which runs a chain of `len` pass-through
@@ -14048,7 +14108,12 @@ mod tests {
         .await
         .expect("recover durable raft");
         assert!(
-            part.raft.metrics().borrow_watched().last_applied.map(|l| l.index) >= Some(journaled),
+            part.raft
+                .metrics()
+                .borrow_watched()
+                .last_applied
+                .map(|l| l.index)
+                >= Some(journaled),
             "last_applied seeded from the journal"
         );
         assert_eq!(
@@ -14066,8 +14131,7 @@ mod tests {
     /// to the exact log id the seed relies on (#1405).
     #[test]
     fn journaled_raft_state_round_trips() {
-        use crate::oraft::CommittedLeaderId;
-        let log_id = LogId::new(CommittedLeaderId::new(3, 1), 17);
+        let log_id = LogId::new(crate::oraft::leader_id(3, 1), 17);
         let json =
             journaled_raft_state(log_id, &StoredMembership::default(), None).expect("encode");
         let back: JournaledRaftState = serde_json::from_str(&json).expect("decode");
@@ -14079,8 +14143,7 @@ mod tests {
     /// record serializes exactly as before.
     #[test]
     fn journaled_raft_state_digest_is_additive() {
-        use crate::oraft::CommittedLeaderId;
-        let log_id = LogId::new(CommittedLeaderId::new(3, 1), 17);
+        let log_id = LogId::new(crate::oraft::leader_id(3, 1), 17);
         let legacy = journaled_raft_state(log_id, &StoredMembership::default(), None).expect("e");
         assert!(
             !legacy.contains("digest"),
@@ -14236,7 +14299,11 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || parts[0]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await,
             "node 0 should win the initial election"
@@ -14329,7 +14396,11 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || parts[0]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await,
             "node 0 should win the initial election"
@@ -14351,7 +14422,7 @@ mod tests {
         let target = parts[0]
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_applied
             .map(|l| l.index)
             .unwrap_or(0);
@@ -14363,7 +14434,7 @@ mod tests {
             let raft = &p.raft;
             let applied = wait_until(3_000, || {
                 raft.metrics()
-                    .borrow()
+                    .borrow_watched()
                     .last_applied
                     .map(|l| l.index)
                     .unwrap_or(0)
@@ -14510,7 +14581,11 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || parts[0]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await
         );
@@ -14591,7 +14666,11 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || parts[0]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await
         );
@@ -14713,7 +14792,11 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || parts[0]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await
         );
@@ -14847,7 +14930,11 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || parts[0]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await
         );
@@ -14996,7 +15083,11 @@ mod tests {
             }
             parts[0].initialize(members).await.expect("form group");
             assert!(
-                wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+                wait_until(3_000, || parts[0]
+                    .raft
+                    .metrics()
+                    .borrow_watched()
+                    .current_leader
                     == Some(0))
                 .await
             );
@@ -15178,7 +15269,11 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || parts[0]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await
         );
@@ -15307,7 +15402,11 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || parts[0]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await
         );
@@ -15377,7 +15476,11 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || parts[0]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await
         );
@@ -15485,7 +15588,7 @@ mod tests {
         let target = parts[0]
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_applied
             .map(|l| l.index)
             .unwrap_or(0);
@@ -15493,7 +15596,7 @@ mod tests {
             let raft = &p.raft;
             let applied = wait_until(3_000, || {
                 raft.metrics()
-                    .borrow()
+                    .borrow_watched()
                     .last_applied
                     .map(|l| l.index)
                     .unwrap_or(0)
@@ -15556,7 +15659,11 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || parts[0]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await,
             "node 0 wins the initial election"
@@ -15611,11 +15718,18 @@ mod tests {
                 })
                 .await;
         }
-        {
-            let store = nano_server_storage::varspill::VarSpillStore::open(Some(&store_paths[1]))
+        // The reopen blocks for ~1 s; run it off the (current-thread) test
+        // runtime so the leader keeps heartbeating. openraft 0.10 refuses
+        // writes once a leader's quorum ack is older than its lease
+        // (`LeaseExpired`), so a starved heartbeat fails the next propose.
+        let node1_store = store_paths[1].clone();
+        tokio::task::spawn_blocking(move || {
+            let store = nano_server_storage::varspill::VarSpillStore::open(Some(&node1_store))
                 .expect("reopen node 1 store");
             store.forget(&[instance_key]).expect("drop node 1's row");
-        }
+        })
+        .await
+        .expect("drop node 1's row off the runtime");
 
         // Replicated activation: node 1 discovers the orphan mid-apply and
         // hands it to the leader-propose channel; the command itself must
@@ -15650,11 +15764,15 @@ mod tests {
         parts[1]
             .raft
             .trigger()
-            .elect()
+            .elect(false)
             .await
             .expect("trigger node 1 election");
         assert!(
-            wait_until(3_000, || parts[1].raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || parts[1]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(1))
             .await,
             "node 1 wins the triggered election"
@@ -15805,7 +15923,11 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || parts[0]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await,
             "node 0 wins the initial election"
@@ -15903,9 +16025,7 @@ mod tests {
     /// with a `PoisonError`; with the recovery behaviour they pass.
     #[tokio::test]
     async fn state_machine_survives_poisoned_inner_and_snapshot_locks() {
-        use crate::oraft::CommittedLeaderId;
-
-        let lid = |index: u64| LogId::new(CommittedLeaderId::new(1, 0), index);
+        let lid = |index: u64| LogId::new(crate::oraft::leader_id(1, 0), index);
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
         engine
             .with(|j| {
@@ -15922,7 +16042,7 @@ mod tests {
         // Seed a membership so the applied-state tuple covers both fields.
         let membership = StoredMembership::new(
             Some(lid(2)),
-            crate::oraft::Membership::new(vec![BTreeSet::from([0u64])], None),
+            crate::oraft::Membership::new_with_defaults(vec![BTreeSet::from([0u64])], []),
         );
         sm.inner
             .lock()
@@ -16375,7 +16495,7 @@ mod tests {
         // A predecessor state machine on a DURABLE-style dir (survives retire).
         let dir = unique_log_dir("1473-recv");
         std::fs::create_dir_all(&dir).expect("recv dir");
-        let mut predecessor: Arc<PartitionStateMachine> = Arc::new(
+        let predecessor: Arc<PartitionStateMachine> = Arc::new(
             PartitionStateMachine::new(
                 engine.clone(),
                 0,
@@ -16398,7 +16518,7 @@ mod tests {
         let parked = {
             let sm = Arc::clone(&predecessor);
             tokio::spawn(async move {
-                let mut sm = sm;
+                let sm = sm;
                 // Hold the shared guard across the receive's sweep + file open,
                 // as the #1473 fix does, and keep it held past the open.
                 let _guard = sm.enter_lifecycle().await.expect("live epoch admitted");
@@ -16437,7 +16557,7 @@ mod tests {
 
         // A SUCCESSOR bound to the new epoch receives into the same dir without
         // any predecessor open still able to truncate its file.
-        let mut successor: Arc<PartitionStateMachine> = Arc::new(
+        let successor: Arc<PartitionStateMachine> = Arc::new(
             PartitionStateMachine::new(
                 engine.clone(),
                 0,
@@ -16511,7 +16631,11 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || parts[0]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await
         );
@@ -16651,7 +16775,12 @@ mod tests {
         // Force one more snapshot on every voter and wait (bounded) for its
         // publication at the final applied index, then check core health.
         for (id, p) in parts.iter().enumerate() {
-            let target = p.raft.metrics().borrow_watched().last_applied.map(|l| l.index);
+            let target = p
+                .raft
+                .metrics()
+                .borrow_watched()
+                .last_applied
+                .map(|l| l.index);
             // A trigger landing while a build is in flight is a no-op, so
             // re-trigger until the publication reaches the target.
             let mut published = false;
@@ -16751,7 +16880,7 @@ mod tests {
         wait_until(10_000, || {
             part.raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .last_applied
                 .is_some_and(|l| l.index >= index)
         })
@@ -16759,7 +16888,11 @@ mod tests {
     }
 
     fn last_log_index(part: &RaftPartition) -> u64 {
-        part.raft.metrics().borrow_watched().last_log_index.unwrap_or(0)
+        part.raft
+            .metrics()
+            .borrow_watched()
+            .last_log_index
+            .unwrap_or(0)
     }
 
     /// Boots `voters` in-process members of partition 0 over `cluster`
@@ -16792,7 +16925,11 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || parts[0]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await,
             "node 0 should win the initial election"
@@ -16856,7 +16993,7 @@ mod tests {
         let new_leader = parts[1]
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .current_leader
             .and_then(|id| usize::try_from(id).ok())
             .expect("new leader");
@@ -16994,7 +17131,7 @@ mod tests {
         let new_leader = parts[1]
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .current_leader
             .and_then(|id| usize::try_from(id).ok())
             .expect("new leader");
@@ -17136,7 +17273,11 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || parts[0]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await
         );
@@ -17355,7 +17496,11 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
+            wait_until(3_000, || parts[0]
+                .raft
+                .metrics()
+                .borrow_watched()
+                .current_leader
                 == Some(0))
             .await
         );
@@ -18062,7 +18207,7 @@ mod tests {
             parts[0]
                 .raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .purged
                 .is_some_and(|p| p.index >= applied),
             "the staged entries are purged: only the snapshot carries them"
@@ -18082,7 +18227,7 @@ mod tests {
             wait_until(10_000, || fresh
                 .raft
                 .metrics()
-                .borrow()
+                .borrow_watched()
                 .snapshot
                 .is_some_and(|s| s.index >= applied))
             .await,
@@ -18282,5 +18427,18 @@ mod snapshot_ptr_format_compat_tests {
                 .unwrap_or_else(|e| panic!("golden no longer decodes: {e}\n{golden}"));
             assert_eq!(serde_json::to_string(&decoded).unwrap(), golden);
         }
+    }
+
+    /// openraft 0.10 has no `SnapshotMeta::snapshot_id` (#3399): the id the
+    /// pointer still records keeps the pre-0.10 `<term>-<node>-<index>` shape.
+    #[test]
+    fn written_snapshot_id_keeps_the_pre_0_10_shape() {
+        let decoded: PersistedSnapshotPtr = serde_json::from_str(PTR).unwrap();
+        let meta = SnapshotMeta {
+            last_log_id: decoded.last_log_id,
+            last_membership: decoded.last_membership,
+        };
+        assert_eq!(snapshot_id_of(&meta), "3-2-77");
+        assert_eq!(snapshot_id_of(&SnapshotMeta::default()), "--");
     }
 }

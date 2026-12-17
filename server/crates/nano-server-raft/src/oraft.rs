@@ -37,3 +37,10 @@ pub fn err_source<E: std::error::Error + 'static>(e: &E) -> alias::ErrorSourceOf
 pub type Snapshot = alias::SnapshotOf<RaftConfig, crate::raft::SnapshotFile>;
 /// A partition Raft handle.
 pub type Raft = openraft::Raft<RaftConfig, std::sync::Arc<crate::raft::PartitionStateMachine>>;
+
+/// Builds a committed leader id (`{term, node_id}` on the wire). openraft 0.10
+/// moved the constructor onto the `RaftLeaderId` trait; this is the one call
+/// site that names it.
+pub fn leader_id(term: u64, node_id: crate::raft::NodeId) -> CommittedLeaderId {
+    <CommittedLeaderId as openraft::vote::RaftLeaderId>::new(term, node_id)
+}
