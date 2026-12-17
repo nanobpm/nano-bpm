@@ -60,6 +60,7 @@ function hashPassword(bin: string, password: string): string {
     input: password,
     encoding: "utf8",
   });
+  if (out.error) throw new Error(`security hash failed to spawn: ${out.error.message}`);
   if (out.status !== 0) {
     throw new Error(`security hash failed (${out.status}): ${out.stderr}`);
   }
@@ -85,6 +86,7 @@ function selfSignedCert(dir: string): { key: Buffer; cert: Buffer } {
     ],
     { encoding: "utf8" },
   );
+  if (out.error) throw new Error(`openssl failed to spawn: ${out.error.message}`);
   if (out.status !== 0) throw new Error(`openssl failed: ${out.stderr}`);
   return { key: readFileSync(key), cert: readFileSync(cert) };
 }
@@ -164,6 +166,12 @@ async function bootGateway(
     child.once("exit", (code) => {
       clearTimeout(timer);
       reject(new Error(`gateway exited early (${code})`));
+    });
+    // A spawn failure (ENOENT, EACCES, ...) is emitted as `error`, not `exit`;
+    // unhandled, it would crash the Playwright worker and skip teardown.
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      reject(new Error(`gateway failed to spawn: ${err.message}`));
     });
     createInterface({ input: child.stdout! }).on("line", (line) => {
       const m = /^LISTENING_PORT=(\d+)$/.exec(line.trim());
@@ -290,10 +298,13 @@ export async function startStack(
       // `https.Server` is not an `http.Server` subclass, so check both.
       if (s instanceof http.Server || s instanceof https.Server) s.closeAllConnections();
     }
-    await Promise.all(servers.map((s) => new Promise((r) => s.close(r))));
-    // Wait for the whole group to exit before removing its data directory.
-    if (child !== undefined) await killGroup(child, termGraceMs);
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await Promise.all(servers.map((s) => new Promise((r) => s.close(r))));
+      // Wait for the whole group to exit before removing its data directory.
+      if (child !== undefined) await killGroup(child, termGraceMs);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   };
   try {
     const usersFile = path.join(dir, "users.toml");
