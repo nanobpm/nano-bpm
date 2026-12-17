@@ -21667,9 +21667,11 @@ impl ServerImpl {
     /// instances at once and removes the definition when its last instance
     /// ends. With
     /// `deleteHistory: true` on a process definition, a
-    /// `DELETE_PROCESS_INSTANCE` batch then deletes the history of its ENDED
+    /// `DELETE_PROCESS_INSTANCE` batch deletes the history of its ENDED
     /// instances through the shared batch seam and
-    /// [`Self::delete_process_instance_history_core`], and is returned in
+    /// [`Self::delete_process_instance_history_core`]: deferred (#3407, no
+    /// `batchOperation`) until the drain finished on every partition when
+    /// the deletion is drain-stamped, else minted at once and returned in
     /// `batchOperation`. On a decision requirements definition a
     /// `DELETE_DECISION_INSTANCE` batch likewise deletes every decision
     /// instance evaluated from it (#2306), through the same
@@ -21687,7 +21689,8 @@ impl ServerImpl {
             .and_then(|b| b.delete_history)
             .unwrap_or(false);
         let fail = |(status, detail): (u16, String)| match status {
-            // #3209: a `deleteHistory` deletion never drains (its history
+            // #3209: an unstamped `deleteHistory` deletion (a peer cannot
+            // defer its history cleanup yet, #3407) never drains (its history
             // batch covers only ended instances), so say how to proceed.
             409 if delete_history => {
                 Resp::Status409_TheProcessDefinitionStillHasRunningInstances(rejection(
@@ -21729,9 +21732,10 @@ impl ServerImpl {
         // to every node, so every peer must decode it (and the forward frame),
         // and the cross-partition start fence (#2279) is proposed on every
         // partition, so every peer must decode that too.
-        if let Err(e) = self.resource_deletion_cluster_ready(delete_history).await {
-            return Ok(fail(e));
-        }
+        let drain = match self.resource_deletion_cluster_ready(delete_history).await {
+            Ok(drain) => drain,
+            Err(e) => return Ok(fail(e)),
+        };
         // #3209 (Camunda 8.10): live instances no longer reject (no 409
         // preflight) once the deletion is drain-stamped. The owner fences
         // every partition and the deciding command drains each partition
@@ -21805,7 +21809,35 @@ impl ServerImpl {
         // The kind comes from the deciding command on partition 0, so the
         // history batch is chosen by the authoritative classification, never
         // by a (possibly lagging) gateway view.
+        // #3407 (Camunda 8.10): a drain-stamped `deleteHistory` deletion of a
+        // process definition deferred its history cleanup on the deployment
+        // partition; the deployment-partition leader schedules the batch once
+        // every partition finalized the drain
+        // ([`Self::complete_deferred_history_cleanups`]), so no batch is
+        // returned here (spec/deployments.yaml). Re-checked after the
+        // deletion: should a peer that cannot defer have appeared meanwhile,
+        // the owner may have decided unstamped, so the batch is minted here
+        // (a duplicate of a deferred batch is harmless: deletion is
+        // idempotent).
+        let deferred = delete_history
+            && matches!(kind, nanobpmn_engine_core::DeletedResourceKind::Process)
+            && match self.deferred_history_cleanup_pending(resource_key).await {
+                // This node replicates partition 0: its state decides (a
+                // re-trigger after the deferral completed gets a batch).
+                Some(pending) => pending,
+                // A gateway without partition 0: the stamp it predicted.
+                None => {
+                    drain
+                        && matches!(
+                            self.resource_deletion_cluster_ready(delete_history).await,
+                            Ok(true)
+                        )
+                }
+            };
         let batch_operation = match (delete_history, kind) {
+            (true, nanobpmn_engine_core::DeletedResourceKind::Process) if deferred => {
+                types::Nullable::Null
+            }
             (true, nanobpmn_engine_core::DeletedResourceKind::Process) => {
                 // Re-enumerated after the deletion's cross-partition start
                 // fence, so an instance that ended between the preflight and
@@ -21884,6 +21916,25 @@ impl ServerImpl {
                 batch_operation,
             ),
         ))
+    }
+
+    /// Whether partition 0's replica on this node holds a pending deferred
+    /// `deleteHistory` cleanup of `resource_key` (#3407). `None` when this
+    /// node does not replicate partition 0 (or its engine is unreachable).
+    async fn deferred_history_cleanup_pending(&self, resource_key: Key) -> Option<bool> {
+        let handle = self.engine_handle_for(0)?;
+        tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(move |journal| {
+                journal
+                    .engine()
+                    .state()
+                    .has_deferred_history_cleanup(resource_key)
+            }),
+        )
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Whether `resource_key` names a deployed process definition, from
@@ -22571,17 +22622,21 @@ impl ServerImpl {
     /// drain never sees a stamped entry, and every replica (and a replay of
     /// the log) decides each entry as the version that wrote it did. An
     /// unstamped deletion keeps the legacy semantics: live instances reject
-    /// it (409). A `deleteHistory` deletion is never stamped: its history
-    /// batch covers only instances already ended, so it is refused while
-    /// instances are live rather than draining and leaving the history of
-    /// later-ended instances behind.
+    /// it (409). A `deleteHistory` deletion is stamped only while every peer
+    /// also advertises `FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY` (#3407):
+    /// the deployment partition then defers its history cleanup until every
+    /// partition finalized the drain
+    /// ([`Self::complete_deferred_history_cleanups`]); otherwise it is
+    /// refused while instances are live rather than draining and leaving the
+    /// history of later-ended instances behind.
     async fn resource_deletion_cluster_ready(
         &self,
         delete_history: bool,
     ) -> Result<bool, (u16, String)> {
         use nano_falcon_protocol::cluster_join::{
-            FEATURE_RESOURCE_DELETION, FEATURE_RESOURCE_DELETION_DRAIN,
-            FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+            FEATURE_RESOURCE_DELETION, FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY,
+            FEATURE_RESOURCE_DELETION_DRAIN, FEATURE_RESOURCE_DELETION_FENCE,
+            FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
         };
         if self
             .peers
@@ -22597,11 +22652,15 @@ impl ServerImpl {
                     .all_peers_support(FEATURE_RESOURCE_DELETION_HISTORY_INTENT)
                     .await)
         {
-            return Ok(!delete_history
-                && self
-                    .peers
-                    .all_peers_support(FEATURE_RESOURCE_DELETION_DRAIN)
-                    .await);
+            return Ok(self
+                .peers
+                .all_peers_support(FEATURE_RESOURCE_DELETION_DRAIN)
+                .await
+                && (!delete_history
+                    || self
+                        .peers
+                        .all_peers_support(FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY)
+                        .await));
         }
         Err((
             503,
@@ -22757,6 +22816,16 @@ impl ServerImpl {
                     .peers
                     .require_feature(
                         nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+                    )
+                    .await;
+            }
+            // #3407: a drain-stamped `deleteHistory` deletion records a
+            // deferred history cleanup an older peer cannot decode.
+            if drain && delete_history {
+                owner
+                    .peers
+                    .require_feature(
+                        nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY,
                     )
                     .await;
             }
@@ -28912,6 +28981,7 @@ impl ServerImpl {
             FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
             FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2, FEATURE_RECEIVE_TASK as RT,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
+            FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY as RDDH,
             FEATURE_RESOURCE_DELETION_DRAIN as RDD, FEATURE_RESOURCE_DELETION_FENCE as RDF,
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
             FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI, FEATURE_START_DISPATCH_ACK as SDA,
@@ -28923,9 +28993,9 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 20] = [
+        const FEATURES: [&str; 21] = [
             LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, IR, AST, RT,
-            RDD,
+            RDD, RDDH,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29014,6 +29084,8 @@ impl ServerImpl {
                         // pre-#3209 peer; sticky, so it survives the
                         // finalize, compaction and restart.
                         engine.resource_deletion_drain_ever_used(),
+                        // #3407: likewise a deferred history cleanup.
+                        engine.resource_deletion_deferred_history_ever_used(),
                     ];
                     (flags, engine.model_capabilities_required())
                 }),
@@ -30570,6 +30642,86 @@ impl ServerImpl {
         // #3209: finalize drained deletions (also the bootstrap/restore
         // reconcile of a draining definition with no local instance).
         self.finalize_drained_resource_deletions().await;
+        // #3407: schedule the deferred history cleanups whose drain is done.
+        self.complete_deferred_history_cleanups().await;
+    }
+
+    /// Schedules, on the deployment-partition leader, the history batch of
+    /// every deferred `deleteHistory` cleanup (#3273) whose drain every
+    /// partition has finalized (`State::deferred_history_cleanups_ready`),
+    /// then completes it with `Command::CompleteDeferredHistoryCleanup`
+    /// (#3407; Zeebe deletes the history once the definition is fully
+    /// deleted). The batch is scheduled BEFORE the completion is proposed,
+    /// so a crash, leader change or failed proposal in between re-drives
+    /// the batch on the next tick (deleting history is idempotent) instead
+    /// of losing it. The deferral is replicated state, so a new leader or a
+    /// restarted node picks it up. A failed enumeration is retried next
+    /// tick, never degraded into a partial batch. Returns the number of
+    /// cleanups completed.
+    async fn complete_deferred_history_cleanups(&self) -> usize {
+        let leads = if self.raft_replicated() {
+            self.i_lead_raft(0)
+        } else {
+            self.route_by_leader(nanobpmn_engine_core::compose_key(0, 0))
+                .is_none()
+        };
+        if !leads {
+            return 0;
+        }
+        let Some(handle) = self.engine_handle_for(0) else {
+            return 0;
+        };
+        if !handle.is_alive() {
+            return 0;
+        }
+        let ready: Vec<Key> = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(|journal| journal.engine().state().deferred_history_cleanups_ready()),
+        )
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+        let mut completed = 0;
+        for resource_key in ready {
+            let items = match self.definition_history_batch_items(resource_key).await {
+                Ok(items) => items,
+                Err((status, detail)) => {
+                    tracing::warn!(
+                        resource_key,
+                        status,
+                        "deferred history cleanup not yet scheduled; retrying: {detail}"
+                    );
+                    continue;
+                }
+            };
+            self.drive_process_instance_batch(
+                models::BatchOperationTypeEnum::DeleteProcessInstance,
+                items,
+                move |server, instance| async move {
+                    server.delete_history_batch_item(instance, None).await
+                },
+            );
+            let proposal = tokio::time::timeout(
+                self.resource_deletion_proposal_limit,
+                self.apply_partition_command_durable_ref(
+                    nanobpmn_engine_core::compose_key(0, 0),
+                    Command::CompleteDeferredHistoryCleanup { resource_key },
+                    None,
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| Err((504, "completion proposal timed out".to_string())));
+            match proposal {
+                Ok(_) => completed += 1,
+                Err((status, detail)) => tracing::warn!(
+                    resource_key,
+                    status,
+                    "deferred history cleanup not yet completed; retrying: {detail}"
+                ),
+            }
+        }
+        completed
     }
 
     /// The kind of `resource_key`'s deletion while it is still draining

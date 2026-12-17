@@ -589,55 +589,99 @@ async fn accepts_live_definition_and_deletes_it_once_drained() {
     );
 }
 
-/// #3209 review: a `deleteHistory` deletion never drains. Its history batch
-/// covers only instances already ended, so draining would leave the history
-/// of every instance that ends later behind. While an instance is live it
-/// is refused (409) with nothing changed; once none is, it deletes and mints
-/// the batch.
-#[tokio::test]
-async fn delete_history_is_refused_while_instances_are_live() {
+/// Reads partition 0's deferred history cleanups (#3407).
+async fn deferred_cleanups(server: &ServerImpl) -> (Vec<u64>, Vec<u64>) {
+    server
+        .engine_handle_for(0)
+        .expect("partition 0 is local")
+        .try_with(|journal| {
+            let state = journal.engine().state();
+            (
+                state.deferred_history_cleanups.iter().copied().collect(),
+                state.deferred_history_cleanups_ready(),
+            )
+        })
+        .await
+        .expect("engine alive")
+}
+
+/// Drives the release outbox and the reconciler (#3407) until partition 0
+/// holds no deferred history cleanup (the server loops do this in
+/// production; test servers do not run them).
+async fn run_deferred_cleanups(server: &ServerImpl) {
+    for _ in 0..500 {
+        server.drain_resource_deletion_release_outbox().await;
+        server.resource_deletion_reconcile_tick().await;
+        if deferred_cleanups(server).await.0.is_empty() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the deferred history cleanups never completed");
+}
+
+/// #3407 (Camunda 8.10 parity): a `deleteHistory` deletion of a process
+/// definition with a running instance is accepted (200) and drains, like a
+/// plain deletion; no batch is returned (spec/deployments.yaml), the
+/// deployment partition defers the history cleanup, and a repeat with
+/// `deleteHistory` while draining is 409. Once the last instance ends the
+/// reconciler finalizes the drain, schedules the history batch (which
+/// deletes the history of the instances that ended before AND during the
+/// drain) and completes the deferral.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_history_drains_and_cleans_up_once_the_drain_finishes() {
     let server = ServerImpl::default();
     deploy(&server, model("historic", true, "e")).await;
     let def = definition_key(&server, "historic", 1).await;
-    let key = create(&server, "historic").await;
-    eventually("instance projects", || {
-        server.store.process_instance(key).is_some()
+    let ended = create(&server, "historic").await;
+    let live = create(&server, "historic").await;
+    for key in [ended, live] {
+        eventually("instance projects", || {
+            server.store.process_instance(key).is_some()
+        })
+        .await;
+    }
+    assert!(matches!(
+        server.cancel_instance_core(ended, None).await,
+        CancelInstanceOutcome::Canceled
+    ));
+    eventually("instance terminates", || {
+        server
+            .store
+            .process_instance(ended)
+            .is_some_and(|r| r.state == ProcessInstanceState::Terminated)
     })
     .await;
 
     match delete(&server, &def.to_string(), true).await {
-        Resp::Status409_TheProcessDefinitionStillHasRunningInstances(p) => {
-            let detail = p.detail;
-            assert!(detail.contains("deleteHistory"), "{detail}");
-        }
-        other => panic!("deleteHistory with a live instance is 409, got {other:?}"),
+        Resp::Status200_TheResourceIsDeleted(r) => assert!(
+            matches!(r.batch_operation, types::Nullable::Null),
+            "a draining deleteHistory deletion returns no batch"
+        ),
+        other => panic!("deleteHistory with a live instance drains (200), got {other:?}"),
     }
-    // Nothing drains: the definition still starts instances.
-    assert!(server.store.process_definition_by_key(def).is_some());
-    let second = create(&server, "historic").await;
+    assert_eq!(deferred_cleanups(&server).await, (vec![def], vec![]));
+    // A repeat asking for history deletion conflicts while draining.
+    assert!(matches!(
+        delete(&server, &def.to_string(), true).await,
+        Resp::Status409_TheProcessDefinitionStillHasRunningInstances(_)
+    ));
+    // Nothing is cleaned up while the drain runs.
+    server.resource_deletion_reconcile_tick().await;
+    assert!(server.store.process_instance(ended).is_some());
+    assert_eq!(deferred_cleanups(&server).await.0, vec![def]);
 
-    for instance in [key, second] {
-        assert!(matches!(
-            server.cancel_instance_core(instance, None).await,
-            CancelInstanceOutcome::Canceled
-        ));
-        eventually("instance terminates", || {
-            server
-                .store
-                .process_instance(instance)
-                .is_some_and(|r| r.state == ProcessInstanceState::Terminated)
-        })
-        .await;
-    }
-    match delete(&server, &def.to_string(), true).await {
-        Resp::Status200_TheResourceIsDeleted(r) => {
-            assert!(
-                !matches!(r.batch_operation, types::Nullable::Null),
-                "deleteHistory mints a batch"
-            );
-        }
-        other => panic!("deleteHistory once nothing is live is 200, got {other:?}"),
-    }
+    assert!(matches!(
+        server.cancel_instance_core(live, None).await,
+        CancelInstanceOutcome::Canceled
+    ));
+    run_deferred_cleanups(&server).await;
+    assert_eq!(deferred_cleanups(&server).await, (vec![], vec![]));
+    eventually("the history of both instances is gone", || {
+        server.store.process_instance(ended).is_none()
+            && server.store.process_instance(live).is_none()
+    })
+    .await;
 }
 
 /// Deleting the latest version re-resolves `latest` to the previous one:
@@ -845,12 +889,15 @@ async fn delete_history_on_a_drd_mints_a_decision_instance_batch() {
     );
 }
 
-/// `deleteHistory` on a process definition mints a
+/// `deleteHistory` on a process definition still in the runtime state
+/// returns no batch (Camunda 8.10, #3407): the deployment partition defers
+/// the cleanup, and once the drain has finalized everywhere (immediately,
+/// with no live instance) the reconciler schedules the
 /// `DELETE_PROCESS_INSTANCE` batch that deletes every ended instance's
-/// history (#1948 seam) and returns it in `batchOperation`.
+/// history (#1948 seam). A later `deleteHistory` re-trigger of the fully
+/// deleted definition returns a batch at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn delete_history_mints_a_batch_deleting_ended_instances() {
-    use apis::batch_operation::GetBatchOperationResponse as GetResp;
+async fn delete_history_deletes_ended_instances_once_the_deferral_runs() {
     let server = ServerImpl::default();
     deploy(&server, model("straight", false, "e")).await;
     let def = definition_key(&server, "straight", 1).await;
@@ -865,40 +912,27 @@ async fn delete_history_mints_a_batch_deleting_ended_instances() {
         })
     })
     .await;
-    let batch = match delete(&server, &def.to_string(), true).await {
-        Resp::Status200_TheResourceIsDeleted(r) => match r.batch_operation {
-            types::Nullable::Present(b) => b,
-            types::Nullable::Null => panic!("deleteHistory must return a batch"),
-        },
+    match delete(&server, &def.to_string(), true).await {
+        Resp::Status200_TheResourceIsDeleted(r) => assert!(
+            matches!(r.batch_operation, types::Nullable::Null),
+            "the history of a definition in the runtime state is deleted later"
+        ),
         other => panic!("expected 200, got {other:?}"),
-    };
-    assert_eq!(
-        batch.batch_operation_type,
-        models::BatchOperationTypeEnum::DeleteProcessInstance
-    );
-    let path = models::GetBatchOperationPathParams {
-        batch_operation_key: batch.batch_operation_key,
-    };
-    let mut settled = None;
-    for _ in 0..2_000 {
-        let GetResp::Status200_TheBatchOperationWasFound(r) =
-            server.get_batch_operation_impl(&path).await.unwrap()
-        else {
-            panic!("batch must be found");
-        };
-        if r.state != models::BatchOperationStateEnum::Active {
-            settled = Some(r);
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    let settled = settled.expect("batch settles");
-    assert_eq!(settled.state, models::BatchOperationStateEnum::Completed);
-    assert_eq!(settled.operations_total_count, 2);
+    assert_eq!(deferred_cleanups(&server).await.0, vec![def]);
+    run_deferred_cleanups(&server).await;
+    assert_eq!(deferred_cleanups(&server).await, (vec![], vec![]));
     eventually("history is gone", || {
         server.store.process_instance(a).is_none() && server.store.process_instance(b).is_none()
     })
     .await;
+    match delete(&server, &def.to_string(), true).await {
+        Resp::Status200_TheResourceIsDeleted(r) => assert!(
+            matches!(r.batch_operation, types::Nullable::Present(_)),
+            "a re-trigger after full deletion returns a batch"
+        ),
+        other => panic!("re-trigger after full deletion is 200, got {other:?}"),
+    }
 }
 
 /// #2280 RED/GREEN: a `deleteHistory` deletion whose handler was cancelled
@@ -937,7 +971,22 @@ async fn delete_history_retry_after_a_lost_cleanup_redrives_the_batch() {
         delete(&server, &def.to_string(), false).await,
         Resp::Status404_TheResourceIsNotFound(_)
     ));
-    // The deleteHistory retry finds the durable intent.
+    // The deleteHistory retry finds the durable intent. #3407: the cleanup
+    // is still deferred on the deployment partition, so the reconciler (not
+    // the retry) schedules the batch, and the retry returns none.
+    match delete(&server, &def.to_string(), true).await {
+        Resp::Status200_TheResourceIsDeleted(r) => assert!(
+            matches!(r.batch_operation, types::Nullable::Null),
+            "the deferred cleanup is scheduled by the reconciler"
+        ),
+        other => panic!("retry must succeed, got {other:?}"),
+    }
+    run_deferred_cleanups(&server).await;
+    eventually("history is gone", || {
+        server.store.process_instance(a).is_none()
+    })
+    .await;
+    // Once the deferral completed, a retry mints the batch at once.
     match delete(&server, &def.to_string(), true).await {
         Resp::Status200_TheResourceIsDeleted(r) => assert!(
             matches!(r.batch_operation, types::Nullable::Present(_)),
@@ -945,10 +994,6 @@ async fn delete_history_retry_after_a_lost_cleanup_redrives_the_batch() {
         ),
         other => panic!("retry must re-drive the cleanup, got {other:?}"),
     }
-    eventually("history is gone", || {
-        server.store.process_instance(a).is_none()
-    })
-    .await;
     // A plain deletion records no intent: a deleteHistory retry is 404.
     assert_eq!(
         server.apply_resource_deletion(plain, None, false).await,
@@ -1106,7 +1151,6 @@ async fn resume_exporter(
 /// unrecoverable).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delete_history_waits_for_a_paused_exporter() {
-    use apis::batch_operation::GetBatchOperationResponse as GetResp;
     let server = ServerImpl::default();
     deploy(&server, model("lagging", false, "e")).await;
     let def = definition_key(&server, "lagging", 1).await;
@@ -1128,35 +1172,16 @@ async fn delete_history_waits_for_a_paused_exporter() {
     );
     resume_exporter(&server, held, original).await;
 
-    let batch = match deleting.await.expect("the deletion task") {
-        Resp::Status200_TheResourceIsDeleted(r) => match r.batch_operation {
-            types::Nullable::Present(b) => b,
-            types::Nullable::Null => panic!("deleteHistory must return a batch"),
-        },
+    match deleting.await.expect("the deletion task") {
+        Resp::Status200_TheResourceIsDeleted(r) => assert!(
+            matches!(r.batch_operation, types::Nullable::Null),
+            "#3407: the deferred cleanup is scheduled by the reconciler"
+        ),
         other => panic!("expected 200, got {other:?}"),
-    };
-    let path = models::GetBatchOperationPathParams {
-        batch_operation_key: batch.batch_operation_key,
-    };
-    let mut settled = None;
-    for _ in 0..2_000 {
-        let GetResp::Status200_TheBatchOperationWasFound(r) =
-            server.get_batch_operation_impl(&path).await.unwrap()
-        else {
-            panic!("batch must be found");
-        };
-        if r.state != models::BatchOperationStateEnum::Active {
-            settled = Some(r);
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    let settled = settled.expect("batch settles");
-    assert_eq!(settled.state, models::BatchOperationStateEnum::Completed);
-    assert_eq!(
-        settled.operations_total_count, 1,
-        "the ended-but-unprojected instance is in the batch"
-    );
+    // The deferred batch enumerates through the same barrier, so the
+    // ended-but-once-unprojected instance is covered.
+    run_deferred_cleanups(&server).await;
     eventually("history is gone", || {
         server.store.process_instance(ended).is_none()
     })
@@ -1220,6 +1245,7 @@ async fn explorer_deletes_one_version_with_history_and_keeps_the_other() {
         }
         other => panic!("expected 200, got {other:?}"),
     }
+    run_deferred_cleanups(&server).await;
     eventually("v1 and its finished instance are gone", || {
         server.store.process_definition_by_key(v1).is_none()
             && server.store.process_instance(finished).is_none()

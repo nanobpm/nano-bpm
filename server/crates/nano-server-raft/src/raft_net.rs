@@ -926,10 +926,11 @@ pub fn required_features_for_with(
         FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_RECEIVE_TASK, FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
-        FEATURE_RESOURCE_DELETION_DRAIN, FEATURE_RESOURCE_DELETION_FENCE,
-        FEATURE_RESOURCE_DELETION_HISTORY_INTENT, FEATURE_STAGED_DEPLOYMENT_INSTALL,
-        FEATURE_START_ADMISSION_SHED, FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS,
-        FEATURE_STORED_VALUE_BOUNDS_V2, FEATURE_TERMINAL_DEADLINES,
+        FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY, FEATURE_RESOURCE_DELETION_DRAIN,
+        FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
+        FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
+        FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -995,6 +996,20 @@ pub fn required_features_for_with(
             ) && !required.contains(&FEATURE_RESOURCE_DELETION_DRAIN)
             {
                 required.push(FEATURE_RESOURCE_DELETION_DRAIN);
+            }
+            // #3273/#3407: a drain-stamped `deleteHistory` deletion defers
+            // its history cleanup (`HistoryCleanupDeferral`), a record an
+            // older peer cannot decode.
+            if matches!(
+                item.command,
+                Command::DeleteResource {
+                    drain: true,
+                    delete_history: true,
+                    ..
+                }
+            ) && !required.contains(&FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY)
+            {
+                required.push(FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY);
             }
             if (item.message_correlation_ack_v2 || v2_ack)
                 && !required.contains(&FEATURE_MESSAGE_CORRELATION_ACK_V2)
@@ -1159,6 +1174,9 @@ pub fn required_features_for_with(
                 | Command::ReleaseResourceDeletionFenceThrough { .. }
                 | Command::AckResourceDeletionRelease { .. } => FEATURE_RESOURCE_DELETION_FENCE,
                 Command::FinalizeResourceDeletion { .. } => FEATURE_RESOURCE_DELETION_DRAIN,
+                Command::CompleteDeferredHistoryCleanup { .. } => {
+                    FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY
+                }
                 // The stranded-completion repair (#2087, #2145, #2118) ships
                 // inside the v0.16.0 upgrade boundary (quiesced all-nodes
                 // upgrade): no capability gate, so it requires nothing.
@@ -2003,6 +2021,29 @@ mod codec_tests {
                 resource_key: 1,
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN]
+        );
+        // #3407: a drain-stamped `deleteHistory` deletion defers its history
+        // cleanup, and its completion is likewise new to an older peer.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::DeleteResource {
+                resource_key: 1,
+                distributed: None,
+                attempt: 0,
+                delete_history: true,
+                drain: true,
+            })])),
+            vec![
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DRAIN,
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY,
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION,
+            ]
+        );
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::CompleteDeferredHistoryCleanup {
+                resource_key: 1
+            })])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY]
         );
         // #2387: a staged install batch never ships to a peer that cannot
         // stage it; an unstaged (`Publish`) install requires nothing new.

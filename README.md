@@ -275,12 +275,15 @@ engine, not settings, so every replica of a partition applies the same ones:
 **Resource deletion.** `POST /v2/resources/{resourceKey}/deletion` deletes a
 deployed process definition, decision requirements definition, form or
 generic resource. A process definition that still has running instances is
-rejected. With `{"deleteHistory": true}` the response carries a
-`batchOperation` that removes the definition's history: a
-`DELETE_PROCESS_INSTANCE` batch over a process definition's ended instances,
-or a `DELETE_DECISION_INSTANCE` batch over every decision instance evaluated
-from a decision requirements definition. `deleteHistory` is ignored for forms
-and generic resources.
+accepted and drains (Camunda 8.10): it refuses new instances and is removed
+once its last instance ends. With `{"deleteHistory": true}` on a decision
+requirements definition the response carries a `DELETE_DECISION_INSTANCE`
+`batchOperation` over every decision instance evaluated from it. On a process
+definition the history of its ended instances is deleted by a
+`DELETE_PROCESS_INSTANCE` batch once the drain has finished on every
+partition, so no batch is returned; re-triggering the deletion of a fully
+deleted definition with `deleteHistory` returns that batch at once.
+`deleteHistory` is ignored for forms and generic resources.
 
 ```bash
 curl -X POST http://127.0.0.1:8080/v2/resources/2251799813685249/deletion \
