@@ -259,6 +259,25 @@ fn in_flight_chain_is_pinned_against_concurrent_crud() {
     assert_eq!(types, ["late", "first", "model-job"]);
 }
 
+/// A model-only chain is unpinned (byte-identical records); a global created
+/// while it is in flight must not shift its indices (#3363 review): with a
+/// live re-read, index 1 would name `model-job` again and run it twice.
+#[test]
+fn unpinned_model_only_chain_ignores_globals_created_mid_chain() {
+    let mut engine = Engine::new();
+    deploy_user_task(&mut engine, true);
+    let created = engine.apply_command(Command::create_instance("p")).unwrap();
+    let (_, job_type, _) = listener_job(&created).unwrap();
+    assert_eq!(job_type, "model-job");
+    create(&mut engine, global("g", "late", &[G::Creating], 0, false));
+    let next = complete_one(&mut engine, "model-job");
+    let (types, _) = drain(&mut engine, next);
+    assert!(
+        types.is_empty(),
+        "in-flight chain re-read live globals: {types:?}"
+    );
+}
+
 #[cfg(feature = "serde")]
 #[test]
 fn global_listeners_survive_snapshot_restore() {

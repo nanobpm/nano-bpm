@@ -1,9 +1,10 @@
 //! #3277: the global task listener REST surface over the replicated engine
 //! registry — Zeebe validation, CRUD status codes, defaults, search, and the
 //! fan-out of every write to every partition.
+use models::GlobalTaskListenerEventTypeEnum as Ev;
+
 use super::*;
 use crate::{Journal, build_server_in_memory, cluster};
-use models::GlobalTaskListenerEventTypeEnum as Ev;
 
 fn create_body(id: &str, ty: &str, events: Vec<Ev>) -> models::CreateGlobalTaskListenerRequest {
     models::CreateGlobalTaskListenerRequest {

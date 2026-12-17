@@ -208,7 +208,36 @@ impl Engine {
                 return pending.chain.clone();
             }
         }
-        self.task_listeners_of(task.instance_key, &task.element_id, event_type)
+        // Unpinned means no global listener fired when the chain started (or
+        // the record predates #3277): the chain was the model's listeners
+        // alone. Never re-read live globals here — a global created mid-chain
+        // would shift every pending index (#3363 review).
+        self.model_task_listeners_of(task.instance_key, &task.element_id, event_type)
+    }
+
+    /// The deployed model's own `event_type` listeners on `element_id`
+    /// (user tasks only), without any global listener.
+    pub(crate) fn model_task_listeners_of(
+        &self,
+        instance_key: Key,
+        element_id: &str,
+        event_type: crate::model::TaskListenerEventType,
+    ) -> Vec<crate::model::TaskListener> {
+        let Some(element) = self
+            .process_of_instance(instance_key)
+            .and_then(|p| p.element(element_id))
+        else {
+            return Vec::new();
+        };
+        if !matches!(element.kind, crate::model::ElementKind::UserTask(_)) {
+            return Vec::new();
+        }
+        element
+            .task_listeners
+            .iter()
+            .filter(|l| l.event_type == event_type)
+            .cloned()
+            .collect()
     }
 
     /// The trusted secret-reference roots for an evaluation against `vars`
