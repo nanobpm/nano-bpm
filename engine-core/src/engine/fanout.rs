@@ -204,12 +204,20 @@ impl Engine {
             C::CreateAgentInstance {
                 element_instance_key,
                 ..
-            }
-            | C::UpdateAgentInstance {
-                element_instance_key,
-                ..
             } => self
                 .resolve_active_element_instance(*element_instance_key)
+                .filter(|(instance_key, _)| self.cancel_is_pending(*instance_key))
+                .map(|_| EngineError::AgentInstanceElementInstanceInactive {
+                    element_instance_key: *element_instance_key,
+                }),
+            // UPDATE asserts its process instance, so probe it first (#3123):
+            // one lookup instead of a scan of every resident instance.
+            C::UpdateAgentInstance {
+                element_instance_key,
+                process_instance_key,
+                ..
+            } => self
+                .resolve_active_element_instance_near(*process_instance_key, *element_instance_key)
                 .filter(|(instance_key, _)| self.cancel_is_pending(*instance_key))
                 .map(|_| EngineError::AgentInstanceElementInstanceInactive {
                     element_instance_key: *element_instance_key,
