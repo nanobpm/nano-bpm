@@ -30753,16 +30753,26 @@ impl ServerImpl {
         if !handle.is_alive() {
             return 0;
         }
-        let ready: Vec<Key> = tokio::time::timeout(
+        // #3480: each ready cleanup with the `operationReference` persisted
+        // with its deferral, so the batch and the completion carry it on
+        // whichever leader runs them, across a restart or leader change.
+        let ready: Vec<(Key, Option<i64>)> = tokio::time::timeout(
             ENGINE_HEALTH_PROBE_BOUND,
-            handle.try_with(|journal| journal.engine().state().deferred_history_cleanups_ready()),
+            handle.try_with(|journal| {
+                let state = journal.engine().state();
+                state
+                    .deferred_history_cleanups_ready()
+                    .into_iter()
+                    .map(|k| (k, state.deferred_history_cleanup_reference(k)))
+                    .collect()
+            }),
         )
         .await
         .ok()
         .flatten()
         .unwrap_or_default();
         let mut scheduled = 0;
-        for resource_key in ready {
+        for (resource_key, operation_reference) in ready {
             if !self
                 .deferred_history_cleanups_in_flight
                 .lock()
@@ -30793,7 +30803,9 @@ impl ServerImpl {
                 models::BatchOperationTypeEnum::DeleteProcessInstance,
                 items,
                 move |server, instance| async move {
-                    server.delete_history_batch_item(instance, None).await
+                    server
+                        .delete_history_batch_item(instance, operation_reference)
+                        .await
                 },
             );
             let server = self.clone();
@@ -30805,7 +30817,10 @@ impl ServerImpl {
                 let deleted_all = matches!(done.await, Ok(true));
                 let completed = deleted_all
                     && server
-                        .propose_deferred_history_cleanup_completion(resource_key)
+                        .propose_deferred_history_cleanup_completion(
+                            resource_key,
+                            operation_reference,
+                        )
                         .await;
                 server.record_deferred_history_cleanup_attempt(
                     resource_key,
@@ -30889,13 +30904,17 @@ impl ServerImpl {
     /// history batch deleted every item (#3407). Returns whether it committed;
     /// a failure leaves the deferral pending, so a later tick re-drives the
     /// (idempotent) batch and retries.
-    async fn propose_deferred_history_cleanup_completion(&self, resource_key: Key) -> bool {
+    async fn propose_deferred_history_cleanup_completion(
+        &self,
+        resource_key: Key,
+        operation_reference: Option<i64>,
+    ) -> bool {
         let proposal = tokio::time::timeout(
             self.resource_deletion_proposal_limit,
             self.apply_partition_command_durable_ref(
                 nanobpmn_engine_core::compose_key(0, 0),
                 Command::CompleteDeferredHistoryCleanup { resource_key },
-                None,
+                operation_reference,
             ),
         )
         .await
