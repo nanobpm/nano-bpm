@@ -9274,6 +9274,7 @@ mod session_bound_sse_tests {
             ("lib.rs", include_str!("lib.rs")),
             ("agent_brief.rs", include_str!("agent_brief.rs")),
             ("app_log.rs", include_str!("app_log.rs")),
+            ("cache_policy.rs", include_str!("cache_policy.rs")),
             ("config.rs", include_str!("config.rs")),
             ("connectors.rs", include_str!("connectors.rs")),
             ("extensions.rs", include_str!("extensions.rs")),
