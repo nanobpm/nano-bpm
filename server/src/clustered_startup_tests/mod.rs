@@ -20318,7 +20318,17 @@ async fn cross_partition_message_routing_replicates_through_raft_and_survives_fa
         replicated,
         "the routed subscription open must replicate to every partition-1 replica"
     );
-    let p1_after_open = leader_applied(&all, sub_partition).expect("partition 1 leader");
+    // The applied-index metric is published after the state machine applies
+    // the entry (openraft 0.10 streams `apply`), so the subscription can be
+    // visible in the engine a moment before the metric moves: poll it.
+    let mut p1_after_open = p1_before;
+    for _ in 0..250 {
+        p1_after_open = leader_applied(&all, sub_partition).expect("partition 1 leader");
+        if p1_after_open > p1_before {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert!(
         p1_after_open > p1_before,
         "the routed subscription open entered partition 1's Raft log ({p1_before} -> {p1_after_open})"
