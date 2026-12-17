@@ -64,6 +64,8 @@
   "Commit.unit",
   "CompleteAgentInstance",
   "CompleteAgentInstance.agent_instance_key",
+  "CompleteDeferredHistoryCleanup",
+  "CompleteDeferredHistoryCleanup.resource_key",
   "CompleteJob",
   "CompleteJob.job_key",
   "CompleteJob.variables",

@@ -736,6 +736,15 @@ impl Engine {
         self.state.resource_deletion_drain_used
     }
 
+    /// Whether this partition has EVER deferred a `deleteHistory` cleanup
+    /// until a drain finalizes (#3273). One-way and survives snapshot
+    /// recovery, so the server re-derives the
+    /// `resource-deletion-deferred-history-v1` peer requirement after a
+    /// restart.
+    pub fn resource_deletion_deferred_history_ever_used(&self) -> bool {
+        self.state.resource_deletion_deferred_history_used
+    }
+
     /// Whether this partition has EVER recorded a `deleteHistory` cleanup
     /// intent on a resource deletion (#2280). One-way (the intent set is
     /// sticky) and survives snapshot recovery, so the server re-derives the

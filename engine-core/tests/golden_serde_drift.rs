@@ -1838,6 +1838,17 @@ fn build_event_witnesses() -> Vec<Event> {
             kind: nanobpmn_engine_core::DeletedResourceKind::Process,
             delete_history: true,
         },
+        // #3273: a deferred `deleteHistory` cleanup and its completion.
+        Event::HistoryCleanupDeferral {
+            partition: 0,
+            resource_key: 28,
+            pending: true,
+        },
+        Event::HistoryCleanupDeferral {
+            partition: 0,
+            resource_key: 28,
+            pending: false,
+        },
     ];
     out.extend(identity_witnesses());
     out

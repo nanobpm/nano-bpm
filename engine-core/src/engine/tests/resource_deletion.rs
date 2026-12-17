@@ -1602,7 +1602,8 @@ fn delete_history_intent_is_recorded_with_the_deletion() {
             distributed: None,
             attempt: 0,
             delete_history: true,
-            drain: true,
+            // Unstamped: a stamped one defers its cleanup (#3273).
+            drain: false,
         })
         .unwrap();
     assert_eq!(
@@ -2057,10 +2058,14 @@ fn delete_history_intent_through_the_command_for_every_kind() {
             })
             .unwrap()
             .as_slice(),
-        [Event::ResourceDeletionDraining {
-            delete_history: true,
-            ..
-        }]
+        [
+            Event::ResourceDeletionDraining {
+                delete_history: true,
+                ..
+            },
+            // #3273: the history cleanup waits for the drain.
+            Event::HistoryCleanupDeferral { pending: true, .. }
+        ]
     ));
     assert!(!engine.state().has_history_cleanup_intent(process));
     assert!(engine.state().instances.contains_key(&live));
@@ -2465,4 +2470,138 @@ fn pre_upgrade_deletion_journal_replays_to_the_legacy_state() {
         engine.apply_command(legacy_delete).unwrap().as_slice(),
         [Event::ResourceDeleted { resource_key, .. }] if *resource_key == v1
     ));
+}
+
+/// #3273: a drain-stamped `deleteHistory` deletion of a process definition
+/// with running instances is accepted and DEFERS its history cleanup durably
+/// with the decision. The deferral completes only once the deployment
+/// partition has finalized its own drain AND every other partition's
+/// finalize has been acknowledged in the release outbox; it replays
+/// byte-identically, and an unstamped or history-less deletion never defers.
+#[test]
+fn deferred_history_cleanup_completes_only_after_every_partition_finalizes() {
+    let mut engine = Engine::new();
+    engine.set_num_partitions(2);
+    let mut journal = Vec::new();
+    let mut run = |engine: &mut Engine, c: Command| {
+        let evs = engine.apply_command(c).unwrap();
+        journal.extend(evs.clone());
+        evs
+    };
+    let v1 = {
+        let evs = run(&mut engine, Command::DeployProcess(orders("a")));
+        evs.iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let pi = instance_key(&run(
+        &mut engine,
+        Command::CreateInstance {
+            process_id: String::new(),
+            variables: Default::default(),
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: Some(v1),
+            version: None,
+        },
+    ));
+    let attempt = fenced_attempt(&run(
+        &mut engine,
+        Command::BeginResourceDeletion {
+            resource_key: v1,
+            drain: true,
+        },
+    ))
+    .unwrap();
+    let complete = Command::CompleteDeferredHistoryCleanup { resource_key: v1 };
+    let decided = run(
+        &mut engine,
+        Command::DeleteResource {
+            resource_key: v1,
+            distributed: None,
+            attempt,
+            delete_history: true,
+            drain: true,
+        },
+    );
+    assert!(decided.contains(&Event::HistoryCleanupDeferral {
+        partition: 0,
+        resource_key: v1,
+        pending: true,
+    }));
+    assert!(engine.state().has_deferred_history_cleanup(v1));
+    assert!(engine.resource_deletion_deferred_history_ever_used());
+    // Still draining here: nothing completes.
+    assert!(run(&mut engine, complete.clone()).is_empty());
+    let ended = run(
+        &mut engine,
+        Command::CancelInstance {
+            instance_key: pi,
+            terminate_suspended: false,
+        },
+    );
+    assert!(ended.contains(&Event::ResourceDeleted {
+        resource_key: v1,
+        kind: DeletedResourceKind::Process,
+        delete_history: true,
+    }));
+    assert!(engine.state().has_history_cleanup_intent(v1));
+    // Finalized here, but partition 1's finalize is still owed.
+    assert!(engine.state().deferred_history_cleanups_ready().is_empty());
+    assert!(run(&mut engine, complete.clone()).is_empty());
+    run(
+        &mut engine,
+        Command::AckResourceDeletionRelease {
+            resource_key: v1,
+            target: 1,
+            through: attempt,
+            tombstone: true,
+        },
+    );
+    assert_eq!(engine.state().deferred_history_cleanups_ready(), vec![v1]);
+    assert_eq!(
+        run(&mut engine, complete.clone()),
+        vec![Event::HistoryCleanupDeferral {
+            partition: 0,
+            resource_key: v1,
+            pending: false,
+        }]
+    );
+    assert!(!engine.state().has_deferred_history_cleanup(v1));
+    // Idempotent.
+    assert!(run(&mut engine, complete).is_empty());
+    let mut replica = Engine::replay(journal.clone());
+    replica.set_num_partitions(2);
+    assert_eq!(
+        serde_json::to_string(replica.state()).unwrap(),
+        serde_json::to_string(engine.state()).unwrap()
+    );
+    assert!(replica.resource_deletion_deferred_history_ever_used());
+
+    // Unstamped or without `deleteHistory`: never deferred.
+    for (delete_history, drain) in [(true, false), (false, true)] {
+        let mut engine = Engine::new();
+        let v = deploy(&mut engine, orders("a"));
+        let evs = engine
+            .apply_command(Command::DeleteResource {
+                resource_key: v,
+                distributed: None,
+                attempt: 0,
+                delete_history,
+                drain,
+            })
+            .unwrap();
+        assert!(
+            !evs.iter()
+                .any(|e| matches!(e, Event::HistoryCleanupDeferral { .. })),
+            "{delete_history} {drain}"
+        );
+        assert!(!engine.resource_deletion_deferred_history_ever_used());
+    }
 }

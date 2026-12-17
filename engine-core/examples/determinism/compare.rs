@@ -323,6 +323,8 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("resource_deletion_fence_used", FieldRule::Exact),
     ("draining_resource_deletions", FieldRule::EntityMap),
     ("resource_deletion_drain_used", FieldRule::Exact),
+    ("deferred_history_cleanups", FieldRule::KeySet),
+    ("resource_deletion_deferred_history_used", FieldRule::Exact),
     ("deleted_resource_archive", FieldRule::Exact),
     ("jobs_by_instance", FieldRule::KeyIndex),
     ("inflight_by_process", FieldRule::InflightCount),
