@@ -371,6 +371,30 @@ jobs:
           ENFORCE: ${{ vars.INTERMITTENT_GATE_ENFORCE }}
         run: node scripts/intermittent-tests.mjs gate --repo "$REPO" --pr "$PR" --event "$EVENT" --head-ref "$HEAD_REF" --max-age-days 3 --enforce "$ENFORCE"
 
+  merge-gates:
+    # REQUIRED merge gate (#3307): every job of every pull_request workflow
+    # must be in AGENTS.md's merge-protocol requiredChecks or optionalChecks,
+    # and .mergify.yml must match requiredChecks (scripts/merge-gates.test.mjs).
+    # Deliberately no `needs: changes` / `if:`: a guard behind a path filter
+    # skips on exactly the PR that adds an unclassified job (#3281).
+    name: merge-gates (CI job classification)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Install guard dependencies (locked)
+        working-directory: scripts
+        run: npm ci
+      - name: Every PR workflow job is required or explicitly optional
+        working-directory: scripts
+        run: node --test merge-gates.test.mjs
+
   fmt:
     name: rustfmt (pinned nightly)
     # linker: rustfmt only — never compiles or links Rust.
@@ -949,7 +973,7 @@ jobs:
   engine-wasm-read-model:
     # REQUIRED merge gate (#3086): the only run of the read-model search-parity
     # tests. Every ci.yml job must be in AGENTS.md's merge-protocol
-    # requiredChecks or optionalChecks (console/scripts/merge-gates.test.mjs).
+    # requiredChecks or optionalChecks (scripts/merge-gates.test.mjs).
     name: engine-wasm (read-model wasm32 type-check)
     runs-on: ubuntu-24.04
     needs: changes
@@ -1027,7 +1051,7 @@ jobs:
     # Deliberately NOT '@nanobpm/engine-testkit (build + test)': Mergify parses a
     # leading @scope/name as an app-qualified check from the wrong publisher and
     # never matches the GitHub Actions result (#1138), so a required check must
-    # not start with @ (guarded by console/scripts/merge-gates.test.mjs).
+    # not start with @ (guarded by scripts/merge-gates.test.mjs).
     name: 'engine-testkit (build + test)'
     runs-on: ubuntu-24.04
     needs: [changes]

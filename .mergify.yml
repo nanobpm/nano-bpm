@@ -69,8 +69,9 @@ queue_rules:
     checks_timeout: 90 min
 
 # The gate mirrors the canonical requiredChecks in AGENTS.md. The console
-# merge-gate tests enforce parity with that protocol and CI job names.
-# Use console/scripts/merge-gates.mjs to derive/check live branch protection;
+# merge-gate tests (scripts/merge-gates.test.mjs, run by the always-on
+# `merge-gates (CI job classification)` job, #3307) enforce parity with that
+# protocol and CI job names. Use scripts/merge-gates.mjs to derive/check live branch protection;
 # see AGENTS.md for the coordinated update procedure.
 # Every required job is change-gated by the
 # `changes` job's paths-filter in `.github/workflows/ci.yml`: the eight code checks
@@ -87,7 +88,7 @@ queue_rules:
 # PR skips all eight code checks; a Rust-only PR skips both console jobs). A skipped
 # check never reports `success`, so — matching the authoritative merge-protocol
 # in AGENTS.md ("required-when-run, skip-tolerant": acceptedConclusions
-# `["success", "skipped"]` for all seventeen) — each is accepted as success OR
+# `["success", "skipped"]` for all nineteen) — each is accepted as success OR
 # skipped. Required job names must not start with @: Mergify interprets
 # @scope/name as an app-qualified check, so an npm-scoped job name matches the
 # wrong publisher even when its actual GitHub Actions result is successful
@@ -114,6 +115,17 @@ merge_protections:
       - or:
           - check-success=engine-wasm (read-model wasm32 type-check)
           - check-skipped=engine-wasm (read-model wasm32 type-check)
+      # Promoted by #3307: Dependabot's #3291 merged with this job red (stale
+      # spec-app/dist) while it was optional, and main went red. Gated on its
+      # own `specapp` filter, so accept skipped too.
+      - or:
+          - check-success=spec-app (Urban App manifest)
+          - check-skipped=spec-app (Urban App manifest)
+      # Added by #3307: the guard that every pull-request workflow job is
+      # required or explicitly optional. It runs on every PR (no path filter).
+      - or:
+          - check-success=merge-gates (CI job classification)
+          - check-skipped=merge-gates (CI job classification)
       # Promoted to a required gate by #898 (deferred out of #895, which added
       # the job): this lane is the only gate on the published
       # @nanobpm/engine-testkit npm package (typecheck + build + test). The
@@ -207,7 +219,7 @@ merge_protections:
 # .github/workflows/dependabot-auto-queue.yml (#2483), NOT by a
 # `pull_request_rules` rule here: Mergify Workflow Automation
 # (`pull_request_rules`) is sunset and such a rule never fired (#2457). Do not
-# add `pull_request_rules` back; console/scripts/merge-gates.test.mjs fails if
+# add `pull_request_rules` back; scripts/merge-gates.test.mjs fails if
 # the key appears.
 
 # The queue command is restricted to senders with write permission (Mergify's

@@ -1678,6 +1678,9 @@ thread_local! {
     /// Test-only fault injection: fail a schema rebuild after the drop and
     /// re-create but before the outbox is re-enqueued (a crash mid-reset).
     static FAIL_SCHEMA_REBUILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test-only fault injection (#3116): fail the "after" Active-count read
+    /// of [`ReadStore::reconcile_from_engine_state`].
+    static FAIL_RECONCILE_AFTER_COUNT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The outbox's queued archive-retraction keys (see [`ARCHIVE_RETRACTION_PREFIX`]).
@@ -5821,8 +5824,18 @@ impl ReadStore {
             project_resource_deleted(&tx, *key, *kind)?;
         }
         insert_deletion_tombstones(&tx, state)?;
+        // #3116: read the "after" count INSIDE the transaction. Read after the
+        // commit, a failure there returned an error for a change that had
+        // already landed, and the retry (whose "before" then already saw the
+        // new rows) reported a zero delta, losing the in-flight gauge delta.
+        // In the transaction, a failed read rolls the whole change back, so
+        // the delta is reported exactly once, by the attempt that commits.
+        #[cfg(test)]
+        if FAIL_RECONCILE_AFTER_COUNT.with(|f| f.get()) {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        let after = count_active(&tx)?;
         tx.commit()?;
-        let after = count_active(&conn)?;
         // #2836: republish the scrape snapshot after the Active rows moved.
         self.count_active_on(&conn);
         Ok(after.saturating_sub(before))
@@ -15803,6 +15816,40 @@ mod definition_xml_tests {
         assert_eq!(
             store.process_definition_by_key(6).map(|d| d.version),
             Some(1)
+        );
+    }
+
+    /// #3116: a reconciliation whose "after" Active-count read fails must not
+    /// lose the in-flight gauge delta on retry: the failed attempt leaves the
+    /// shard untouched, and the retry reports the full delta.
+    #[test]
+    fn reconcile_retry_after_failed_active_count_keeps_the_gauge_delta() {
+        use nanobpmn_engine_core::{Command, Engine};
+
+        let mut engine = Engine::new();
+        let def: ProcessDefinition = ProcessBuilder::new("p")
+            .start_event("s")
+            .user_task("u")
+            .end_event("e")
+            .connect("s", "u")
+            .connect("u", "e")
+            .build()
+            .unwrap();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        engine.apply_command(Command::create_instance("p")).unwrap();
+        engine.apply_command(Command::create_instance("p")).unwrap();
+
+        let store = ReadStore::open(None).unwrap();
+        super::FAIL_RECONCILE_AFTER_COUNT.with(|f| f.set(true));
+        let failed = store.reconcile_from_engine_state(engine.state());
+        super::FAIL_RECONCILE_AFTER_COUNT.with(|f| f.set(false));
+        assert!(failed.is_err(), "the injected fault surfaces");
+        let delta = store.reconcile_from_engine_state(engine.state()).unwrap();
+        assert_eq!(delta, 2, "the retry reports the full in-flight delta");
+        assert_eq!(
+            store.reconcile_from_engine_state(engine.state()).unwrap(),
+            0,
+            "an already-reconciled shard reports no further delta"
         );
     }
 

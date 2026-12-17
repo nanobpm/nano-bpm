@@ -1336,6 +1336,18 @@ impl Engine {
             self.forget_stranded(key);
         }
         let instance = self.state.remove_instance(key)?;
+        // #3237: the lifted tokens leave state without an event, so drop any
+        // still-unattributed ones and keep pending work bounded by residency.
+        for token in timers
+            .iter()
+            .map(|t| t.key)
+            .chain(message_subscriptions.iter().map(|s| s.key))
+            .chain(signal_subscriptions.iter().map(|s| s.key))
+            .chain(conditional_subscriptions.iter().map(|s| s.key))
+        {
+            self.spill_index.forget_token(token);
+        }
+        self.spill_index.bound_pending(self.state.instances.len());
         Some(state::InstanceSnapshot {
             instance,
             jobs,
@@ -1368,6 +1380,8 @@ impl Engine {
         }
         let key = snapshot.instance.key;
         state::restore_instance_snapshot(&mut self.state, snapshot);
+        // #3237: rehydration records tokens without an event; bound them.
+        self.spill_index.bound_pending(self.state.instances.len());
         self.stranded_watch.touch(key, &self.state.instances);
     }
 

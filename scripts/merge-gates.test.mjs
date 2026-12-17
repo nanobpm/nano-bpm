@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
-import yaml from "js-yaml";
+import yaml from "yaml";
 import {
   assertBranchProtection,
   assertLocalGates,
@@ -157,6 +157,75 @@ test("guard rejects a CI job missing from both the required and optional lists (
   assert.throws(() => assertLocalGates(noReason), /must state why/);
 });
 
+test("spec-app Urban App manifest job is a required merge gate (#3307)", () => {
+  // Dependabot's #3291 merged with `spec-app (Urban App manifest)` red (stale
+  // dist/) because the job was only on the optional allowlist; main went red.
+  assert.ok(
+    protocol.requiredChecks.some(
+      ({ name }) => name === "spec-app (Urban App manifest)",
+    ),
+    "spec-app (Urban App manifest) must be a required check",
+  );
+});
+
+test("guard classifies jobs of every pull-request workflow, not only ci.yml (#3307)", () => {
+  const added = structuredClone(config);
+  added.workflows["brand-new.yml"] = {
+    on: { pull_request: { types: ["opened"] } },
+    jobs: { probe: { name: "brand new (other workflow)" } },
+  };
+  assert.throws(
+    () => assertLocalGates(added),
+    /brand-new\.yml: brand new \(other workflow\)/,
+  );
+  for (const on of [
+    "pull_request",
+    ["pull_request_target"],
+    { pull_request: null },
+  ]) {
+    const copy = structuredClone(config);
+    copy.workflows["x.yml"] = { on, jobs: { j: {} } };
+    assert.throws(() => assertLocalGates(copy), /x\.yml: j/);
+  }
+  // A workflow that never runs on pull requests posts no PR check.
+  const scheduled = structuredClone(config);
+  scheduled.workflows["cron.yml"] = {
+    on: { schedule: [{ cron: "0 0 * * *" }] },
+    jobs: { j: {} },
+  };
+  assertLocalGates(scheduled);
+  // An optional entry is scoped to its workflow: a ci.yml entry does not
+  // classify a same-named job elsewhere.
+  const sameName = structuredClone(config);
+  sameName.workflows["y.yml"] = {
+    on: "pull_request",
+    jobs: { j: { name: protocol.optionalChecks[0].name } },
+  };
+  assert.throws(() => assertLocalGates(sameName), /y\.yml: /);
+});
+
+test("the classification guard runs on every PR, behind no path filter (#3307)", () => {
+  // A guard behind a path filter skips on exactly the PRs that need it (#3281).
+  const name = "merge-gates (CI job classification)";
+  const entry = Object.entries(config.workflow.jobs).filter(
+    ([, job]) => job.name === name,
+  );
+  assert.equal(entry.length, 1, `ci.yml must have one ${name} job`);
+  const [, job] = entry[0];
+  assert.equal(job.needs, undefined, `${name} must not wait on a path filter`);
+  assert.equal(job.if, undefined, `${name} must run on every event`);
+  assert.ok(
+    job.steps.some((step) =>
+      /node --test merge-gates\.test\.mjs/.test(step.run ?? ""),
+    ),
+    `${name} must run scripts/merge-gates.test.mjs`,
+  );
+  assert.ok(
+    protocol.requiredChecks.some((check) => check.name === name),
+    `${name} must be a required check`,
+  );
+});
+
 test("auto-merge stays off and no sunset Mergify pull_request_rules return (#2483)", () => {
   assert.equal(
     config.mergify.merge_protections_settings?.auto_merge_conditions,
@@ -173,10 +242,10 @@ test("auto-merge stays off and no sunset Mergify pull_request_rules return (#248
 });
 
 test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
-  const wf = yaml.load(
+  const wf = yaml.parse(
     readFileSync(
       new URL(
-        "../../.github/workflows/dependabot-auto-queue.yml",
+        "../.github/workflows/dependabot-auto-queue.yml",
         import.meta.url,
       ),
       "utf8",
@@ -184,10 +253,10 @@ test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
   );
   // Derived: every workflow that runs on pull_request must re-trigger the
   // queue evaluation, or one finishing after CI leaves the PR unqueued.
-  const wfDir = new URL("../../.github/workflows/", import.meta.url);
+  const wfDir = new URL("../.github/workflows/", import.meta.url);
   const prWorkflows = readdirSync(wfDir)
     .filter((f) => /\.ya?ml$/.test(f))
-    .map((f) => yaml.load(readFileSync(new URL(f, wfDir), "utf8")))
+    .map((f) => yaml.parse(readFileSync(new URL(f, wfDir), "utf8")))
     .filter((w) => w?.on && typeof w.on === "object" && "pull_request" in w.on)
     // A closed-only workflow (cancel-closed-pr-runs.yml, #3146) never reports
     // a check on an open PR, so it cannot leave a PR unqueued.
@@ -197,7 +266,7 @@ test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
   assert.ok(prWorkflows.includes(config.workflow.name));
   const { queue, "rerun-ci": rerun } = wf.jobs;
   const queue_group = (w) => String(w.jobs.queue.concurrency?.group);
-  const push = yaml.load(
+  const push = yaml.parse(
     readFileSync(new URL("dependabot-push.yml", wfDir), "utf8"),
   );
   assert.deepEqual(
@@ -273,9 +342,9 @@ test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
 
 test("site (pages build) PR gate builds whatever pages.yml deploys (#2592)", () => {
   const load = (f) =>
-    yaml.load(
+    yaml.parse(
       readFileSync(
-        new URL(`../../.github/workflows/${f}`, import.meta.url),
+        new URL(`../.github/workflows/${f}`, import.meta.url),
         "utf8",
       ),
     );
@@ -296,7 +365,7 @@ test("site (pages build) PR gate builds whatever pages.yml deploys (#2592)", () 
   );
   // The PR filter is exactly the deploy trigger paths (plus ci.yml itself).
   const step = ci.jobs.changes.steps.find((s) => s.id === "filter");
-  const filter = yaml.load(step.with.filters).site;
+  const filter = yaml.parse(step.with.filters).site;
   const trigger = pages.on.push.paths;
   assert.deepEqual(
     [...filter].sort(),
@@ -325,8 +394,8 @@ test("site (pages build) PR gate builds whatever pages.yml deploys (#2592)", () 
   const walk = (dir) => {
     if (seen.has(dir)) return;
     seen.add(dir);
-    const def = yaml.load(
-      readFileSync(new URL(`../../${dir}/action.yml`, import.meta.url), "utf8"),
+    const def = yaml.parse(
+      readFileSync(new URL(`../${dir}/action.yml`, import.meta.url), "utf8"),
     );
     for (const s of def.runs?.steps ?? []) {
       const u = String(s.uses ?? "");
@@ -358,7 +427,7 @@ test("site (pages build) PR gate builds whatever pages.yml deploys (#2592)", () 
   // Transitive class: every `file:` dep of console/package.json is
   // installed into the build, so its whole directory is an input.
   const consolePkg = JSON.parse(
-    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+    readFileSync(new URL("../console/package.json", import.meta.url), "utf8"),
   );
   for (const deps of [
     consolePkg.dependencies,
@@ -383,7 +452,7 @@ test("site (pages build) PR gate builds whatever pages.yml deploys (#2592)", () 
   const crates = new Set();
   const walkCrate = (dir) => {
     if (crates.has(dir)) return;
-    const manifest = new URL(`../../${dir}/Cargo.toml`, import.meta.url);
+    const manifest = new URL(`../${dir}/Cargo.toml`, import.meta.url);
     // `generated*/` is gitignored codegen output; its inputs (spec/**,
     // spec-patches/**, openapi-generator-config.yaml, scripts/**) are
     // asserted above.

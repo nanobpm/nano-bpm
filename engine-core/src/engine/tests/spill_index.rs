@@ -225,3 +225,54 @@ fn spill_index_stays_bounded_under_churn_without_refresh() {
         engine.resident_spillable_count()
     );
 }
+
+#[cfg(feature = "serde")]
+#[test]
+fn new_tokens_stay_bounded_across_snapshot_restore_and_cold_lift() {
+    // #3237: snapshot restore and cold lift/rehydrate mutate state without
+    // events, so they must bound the spill index's pending token set too.
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(process_with_timer_boundary()))
+        .unwrap();
+    let mut keys = Vec::new();
+    for k in 0..600 {
+        let mut v = BTreeMap::new();
+        v.insert("k".to_string(), Value::Int(k));
+        keys.push(
+            engine
+                .apply_command(Command::create_instance_with("ship", v))
+                .unwrap()
+                .iter()
+                .find_map(|e| e.instance_key())
+                .unwrap(),
+        );
+    }
+    // Restore a large snapshot, then index it once.
+    let mut engine = Engine::from_snapshot(engine.snapshot());
+    let _ = engine.spill_candidate_count();
+    // Cold-lift most of the backlog, keeping a small resident set.
+    let mut cold: Vec<_> = keys[40..]
+        .iter()
+        .map(|&k| engine.snapshot_instance(k).expect("lift"))
+        .collect();
+    let bound = |e: &Engine| 4 * e.resident_instance_count() + 64;
+    assert!(engine.spill_index_pending() <= bound(&engine));
+    // Rehydrate and re-lift every cold instance with no refresh in between:
+    // each rehydration records the instance's timer token.
+    for snapshot in cold.drain(..) {
+        let key = snapshot.instance.key;
+        engine.rehydrate_instance(snapshot);
+        assert!(engine.snapshot_instance(key).is_some(), "re-lift");
+        assert!(
+            engine.spill_index_pending() <= bound(&engine),
+            "pending {} resident {}",
+            engine.spill_index_pending(),
+            engine.resident_instance_count()
+        );
+    }
+    assert_eq!(
+        engine.spill_candidate_count(),
+        engine.resident_spillable_count()
+    );
+}

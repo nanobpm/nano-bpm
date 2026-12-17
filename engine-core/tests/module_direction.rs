@@ -6,7 +6,7 @@
 //! `model` from importing `engine`, or `event` from importing `state::apply`
 //! again. The layering is therefore held by a checked-in table plus this test,
 //! exactly like the repo's other structural guards (golden serde-drift,
-//! `console/scripts/merge-gates.test.mjs`, the `processos` spec-parity test):
+//! `scripts/merge-gates.test.mjs`, the `processos` spec-parity test):
 //! the table below is the **single source of truth**, and CI fails on any edge
 //! that does not respect it.
 //!

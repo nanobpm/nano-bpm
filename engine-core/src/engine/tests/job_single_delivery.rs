@@ -164,3 +164,82 @@ fn a_redelivery_is_always_preceded_by_a_lock_expiry() {
         first
     );
 }
+
+/// Deploys, creates one instance and returns the engine (#3205).
+fn one_payment_job() -> Engine {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(linear_with_task()))
+        .unwrap();
+    engine
+        .apply_command(Command::create_instance("order"))
+        .unwrap();
+    engine
+}
+
+fn completions(events: &[Event], key: Key) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::JobCompleted { job_key, .. } if *job_key == key))
+        .count()
+}
+
+/// Zeebe parity (#3205), lease-less: Zeebe's `JobCompleteProcessor` checks only
+/// that the job exists and is ACTIVATED, never which worker holds it. So after
+/// expiry and redelivery to B, A's late completion is accepted and settles the
+/// job; B's completion then targets a consumed job and is rejected NOT_FOUND.
+/// Exactly one `JobCompleted` is emitted.
+#[test]
+fn late_completion_without_lease_settles_once_and_rejects_the_redelivery() {
+    let mut engine = one_payment_job();
+    let key = engine.activate_jobs("payment", "a", 1, 30_000, 0)[0].key;
+    engine.expire_jobs(30_000);
+    assert_eq!(
+        engine.activate_jobs("payment", "b", 1, 30_000, 30_001)[0].key,
+        key
+    );
+    let late_a = engine.apply_command(Command::complete_job(key)).unwrap();
+    assert_eq!(completions(&late_a, key), 1);
+    let b = engine.apply_command(Command::complete_job(key));
+    assert!(
+        matches!(b, Err(EngineError::JobNotFound { job_key }) if job_key == key),
+        "{b:?}"
+    );
+}
+
+/// With a lease (#3205): the redelivery issues a fresh token, so A's late
+/// completion under its stale token is rejected (Camunda's job-lease fence) and
+/// leaves the job activated for B, whose completion settles it. Exactly one
+/// `JobCompleted` is emitted.
+#[test]
+fn late_completion_with_stale_lease_is_rejected_and_the_redelivery_settles() {
+    let mut engine = one_payment_job();
+    let lease = |engine: &mut Engine, worker: &str, now: u64| {
+        let jobs = engine.activate_jobs_with_options(
+            "payment",
+            worker,
+            1,
+            30_000,
+            now,
+            crate::JobActivationOptions {
+                fetch_variables: Vec::new(),
+                with_lease: true,
+            },
+        );
+        (jobs[0].key, jobs[0].lease_token.clone())
+    };
+    let (key, token_a) = lease(&mut engine, "a", 0);
+    engine.expire_jobs(30_000);
+    let (key_b, token_b) = lease(&mut engine, "b", 30_001);
+    assert_eq!(key_b, key);
+    assert_ne!(token_a, token_b);
+    let late_a = engine.apply_command(Command::complete_job(key).with_lease_token(token_a));
+    assert!(
+        matches!(late_a, Err(EngineError::JobLeaseMismatch { job_key }) if job_key == key),
+        "{late_a:?}"
+    );
+    let b = engine
+        .apply_command(Command::complete_job(key).with_lease_token(token_b))
+        .unwrap();
+    assert_eq!(completions(&b, key), 1);
+}
