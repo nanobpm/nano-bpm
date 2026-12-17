@@ -43,6 +43,12 @@ export interface Stack {
   origin: string;
   /** `https://127.0.0.1:Q` — a different site serving the attack pages. */
   evilOrigin: string;
+  /**
+   * `https://localhost:Q` — the same attack pages, same-site but cross-origin
+   * to the gateway (cookies ignore ports, so a `SameSite=Lax` session cookie
+   * IS sent from here: only the gateway's provenance check refuses it).
+   */
+  sameSiteOrigin: string;
   seen: Seen[];
   /** Replaces the users file (write-then-rename, as an operator would). */
   setUsers(users: Record<string, string>): void;
@@ -287,11 +293,14 @@ export async function startStack(users: Record<string, string>): Promise<Stack> 
     }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(body);
   });
-  const evilOrigin = `https://127.0.0.1:${await listen(evil)}`;
+  const evilPort = await listen(evil);
+  const evilOrigin = `https://127.0.0.1:${evilPort}`;
+  const sameSiteOrigin = `https://localhost:${evilPort}`;
 
   return {
     origin,
     evilOrigin,
+    sameSiteOrigin,
     seen,
     setUsers,
     async stop() {

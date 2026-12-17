@@ -153,29 +153,47 @@ test("same-origin console sign-in works, cross-site use of the session does not,
   expect(ws).toBe("open");
 
   // Another site cannot ride the session: form POST and WebSocket are refused.
-  const before = stack.seen.length;
-  const evil = await ctx.newPage();
-  await evil.goto(`${stack.evilOrigin}/form`);
-  const post = await seenRequest(
-    (s) => stack.seen.indexOf(s) >= before && s.method === "POST" && s.path === "/v2/process-instances",
-  );
-  expect(post.status).toBeGreaterThanOrEqual(401);
-  expect(post.status).toBeLessThanOrEqual(403);
-  await evil.goto(`${stack.evilOrigin}/ws`);
-  await expect(evil).toHaveTitle("ws-error");
-  // `ws-error` alone could be a transport fault: require the gateway's refusal.
-  const wsHit = await seenRequest(
-    (s) => stack.seen.indexOf(s) >= before && s.upgrade && s.origin === stack.evilOrigin,
-  );
-  expect(wsHit.status).toBeGreaterThanOrEqual(401);
-  expect(wsHit.status).toBeLessThanOrEqual(403);
-  await evil.close();
+  // Cross-site (127.0.0.1): SameSite=Lax already keeps the cookie off these.
+  // Same-site, cross-origin (localhost on another port): the browser DOES send
+  // the session cookie, so only the gateway's provenance check refuses it.
+  for (const attacker of [stack.evilOrigin, stack.sameSiteOrigin]) {
+    const sameSite = attacker === stack.sameSiteOrigin;
+    const before = stack.seen.length;
+    const evil = await ctx.newPage();
+    await evil.goto(`${attacker}/form`);
+    const post = await seenRequest(
+      (s) => stack.seen.indexOf(s) >= before && s.method === "POST" && s.path === "/v2/process-instances",
+    );
+    if (sameSite) {
+      // Non-vacuous: a real session credential reached the gateway.
+      expect(post.hasSession).toBe(true);
+      expect(post.secFetchSite).toBe("same-site");
+    }
+    expect(post.status).toBeGreaterThanOrEqual(401);
+    expect(post.status).toBeLessThanOrEqual(403);
+    await evil.goto(`${attacker}/ws`);
+    await expect(evil).toHaveTitle("ws-error");
+    // `ws-error` alone could be a transport fault: require the gateway's refusal.
+    const wsHit = await seenRequest(
+      (s) => stack.seen.indexOf(s) >= before && s.upgrade && s.origin === attacker,
+    );
+    if (sameSite) expect(wsHit.hasSession).toBe(true);
+    expect(wsHit.status).toBeGreaterThanOrEqual(401);
+    expect(wsHit.status).toBeLessThanOrEqual(403);
+    await evil.close();
+  }
 
-  // Logout (same-origin POST) ends the session.
+  // Logout (same-origin POST) ends the session server-side, not just in the
+  // browser: capture the cookie, log out, then replay it.
+  const session = (await ctx.cookies(stack.origin)).find((c) => c.name === "__Host-nano_session");
+  expect(session).toBeDefined();
   const out = await page.evaluate(
     async () => (await fetch("/console/auth/logout", { method: "POST" })).status,
   );
   expect(out).toBeLessThan(400);
+  expect(await page.evaluate(async () => (await fetch("/v2/topology")).status)).toBe(401);
+  await ctx.addCookies([session!]);
+  expect((await ctx.cookies(stack.origin)).some((c) => c.name === "__Host-nano_session")).toBe(true);
   expect(await page.evaluate(async () => (await fetch("/v2/topology")).status)).toBe(401);
   await page.goto(`${stack.origin}/console/`);
   await expect(page).toHaveURL(/\/console\/auth\/login/);
