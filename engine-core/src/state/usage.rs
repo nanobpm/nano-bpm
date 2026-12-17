@@ -23,8 +23,9 @@
 //! be counted: it was folded by a pre-#3278 release (an older snapshot carries
 //! no ledger, and recovery replays only the journal suffix after it), or it is
 //! an assignment journalled without a timestamp (`assigned_at` `0`, a legacy
-//! record or one written during a rolling upgrade; its instant is unbounded,
-//! so coverage then stays unknown). A window starting before
+//! record or one written during a rolling upgrade). Logical time may roll
+//! back, so the instant of such missing usage is unbounded and coverage then
+//! stays unknown for good. A window starting before
 //! the coverage start is still answered, but flagged
 //! [`UsageTotals::incomplete`]; there is no journal backfill.
 //!
@@ -99,8 +100,8 @@ pub enum UsageRecord {
 
 impl UsageLedger {
     /// The ledger a snapshot without one restores (a pre-#3278 snapshot):
-    /// the history it summarises was never recorded, so coverage is unknown
-    /// until the next recorded usage.
+    /// the history it summarises was never recorded and nothing bounds its
+    /// instants, so coverage stays unknown for good (see [`Self::record`]).
     pub fn unknown_coverage() -> Self {
         Self {
             buckets: BTreeMap::new(),
@@ -118,24 +119,20 @@ impl UsageLedger {
     ///
     /// `at == 0` is an **untimed** record (an assignment journalled without
     /// `assigned_at`): it cannot be placed in a bucket, so it is not counted
-    /// and coverage becomes [`COVERAGE_UNKNOWN`] **for good** (#3357 review).
-    /// Nothing bounds when an untimed assignment happened: logical time may
-    /// roll back (`plan_command_at` permits decreasing timestamps), so neither
-    /// a later timed record nor the latest bucket held proves the missing
-    /// assignee falls before any instant. Only a ledger restored without
-    /// history ([`Self::unknown_coverage`]) re-establishes coverage, after
-    /// the later of its first timed record and the latest bucket held.
+    /// and coverage becomes [`COVERAGE_UNKNOWN`].
+    ///
+    /// [`COVERAGE_UNKNOWN`] is **permanent** (#3357 review): logical time may
+    /// roll back (`plan_command_at` permits decreasing timestamps), so no
+    /// later timed record bounds the instant of usage the ledger is missing,
+    /// whether that is an untimed assignment or the unrecorded history of a
+    /// pre-ledger snapshot ([`Self::unknown_coverage`]). A minute-2 start
+    /// after a missing minute-100 start must not make minute 100 look
+    /// complete. New usage is still counted; only the complete flag is lost.
     pub fn record(&mut self, at: u64, tenant: &str, record: UsageRecord) {
         if at == 0 {
             self.coverage_starts_at = COVERAGE_UNKNOWN;
             self.untimed_gap = true;
             return;
-        }
-        if self.coverage_starts_at == COVERAGE_UNKNOWN && !self.untimed_gap {
-            let latest = self.buckets.keys().next_back().copied().unwrap_or(0);
-            self.coverage_starts_at = Self::bucket_of(at)
-                .max(latest)
-                .saturating_add(USAGE_BUCKET_MS);
         }
         let bucket = self
             .buckets
@@ -405,28 +402,21 @@ pub fn json_str_len(s: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    /// #3357 review: an untimed record must not erase the coverage floor; a
-    /// later timed record with a rolled-back clock may not re-establish
-    /// coverage before history the ledger already held (and lost).
+    /// #3357 review: a pre-ledger snapshot's missing history (say a root
+    /// start at minute 100) is unbounded under clock rollback, so a new start
+    /// at minute 2 must not make a minute-100 window look complete.
     #[test]
-    fn untimed_record_preserves_the_coverage_floor_across_clock_rollback() {
+    fn legacy_snapshot_then_rollback_never_reports_complete() {
         use super::*;
         let mut ledger = UsageLedger::unknown_coverage();
         ledger.record(2 * USAGE_BUCKET_MS + 5, "t", UsageRecord::ProcessInstance);
-        let floor = ledger.coverage_starts_at;
-        assert_eq!(floor, 3 * USAGE_BUCKET_MS);
-        ledger.record(0, "t", UsageRecord::Assignee("ann".into()));
+        let minute_100 = ledger.totals(100 * USAGE_BUCKET_MS, 101 * USAGE_BUCKET_MS);
+        assert!(minute_100.incomplete, "zero starts reported as complete");
         assert_eq!(ledger.coverage_starts_at, COVERAGE_UNKNOWN);
-        ledger.record(USAGE_BUCKET_MS - 1, "t", UsageRecord::ProcessInstance);
-        assert!(
-            ledger.coverage_starts_at >= floor,
-            "coverage regressed to {} below the floor {floor}",
-            ledger.coverage_starts_at
-        );
-        assert!(
-            ledger
-                .totals(USAGE_BUCKET_MS, 4 * USAGE_BUCKET_MS)
-                .incomplete
+        assert_eq!(
+            ledger.totals(0, u64::MAX - 1).overall().process_instances,
+            1,
+            "new usage is still counted"
         );
     }
 
@@ -659,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn restored_pre_ledger_snapshot_is_incomplete_until_new_usage() {
+    fn restored_pre_ledger_snapshot_stays_incomplete_after_new_usage() {
         let mut ledger = UsageLedger::unknown_coverage();
         assert!(ledger.totals(0, u64::MAX - 1).incomplete);
         ledger.record(
@@ -667,11 +657,10 @@ mod tests {
             "<default>",
             UsageRecord::ProcessInstance,
         );
-        assert_eq!(ledger.coverage_starts_at, 6 * USAGE_BUCKET_MS);
-        assert!(ledger.totals(5 * USAGE_BUCKET_MS, u64::MAX).incomplete);
-        let after = ledger.totals(6 * USAGE_BUCKET_MS, u64::MAX);
-        assert!(!after.incomplete);
-        assert_eq!(after.coverage_starts_at, 6 * USAGE_BUCKET_MS);
+        assert_eq!(ledger.coverage_starts_at, COVERAGE_UNKNOWN);
+        let after = ledger.totals(6 * USAGE_BUCKET_MS, u64::MAX - 1);
+        assert!(after.incomplete);
+        assert_eq!(after.coverage_starts_at, COVERAGE_UNKNOWN);
     }
 
     #[test]
@@ -699,14 +688,17 @@ mod tests {
     #[test]
     fn merge_is_incomplete_if_any_part_is_and_takes_the_latest_coverage() {
         let fresh = UsageLedger::default().totals(0, 10);
-        let mut restored = UsageLedger::unknown_coverage();
-        restored.record(USAGE_BUCKET_MS, "<default>", UsageRecord::ProcessInstance);
+        let mut later = UsageLedger {
+            coverage_starts_at: 2 * USAGE_BUCKET_MS,
+            ..UsageLedger::default()
+        };
+        later.record(USAGE_BUCKET_MS, "<default>", UsageRecord::ProcessInstance);
         let mut merged = fresh.clone();
-        merged.merge(&restored.totals(0, 10));
+        merged.merge(&later.totals(0, 10));
         assert!(merged.incomplete);
         assert_eq!(merged.coverage_starts_at, 2 * USAGE_BUCKET_MS);
         let mut complete = fresh.clone();
-        complete.merge(&restored.totals(2 * USAGE_BUCKET_MS, 3 * USAGE_BUCKET_MS));
+        complete.merge(&later.totals(2 * USAGE_BUCKET_MS, 3 * USAGE_BUCKET_MS));
         assert!(!complete.incomplete);
     }
 

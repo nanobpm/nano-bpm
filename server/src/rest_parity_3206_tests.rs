@@ -253,11 +253,11 @@ fn usage_metrics_response_flags_windows_before_coverage() {
     assert_eq!(restored.coverage_starts_at, COVERAGE_UNKNOWN);
 
     restored.record(USAGE_BUCKET_MS + 3, "a", UsageRecord::ProcessInstance);
-    let partial = usage_metrics_response(&restored.totals(0, u64::MAX), false);
-    assert_eq!(partial.incomplete, Some(true));
+    let partial = usage_metrics_response(&restored.totals(0, u64::MAX - 1), false);
     assert_eq!(
-        partial.coverage_start_time.map(|t| t.timestamp_millis()),
-        Some(2 * USAGE_BUCKET_MS as i64)
+        (partial.incomplete, partial.coverage_start_time),
+        (Some(true), None),
+        "rollback leaves the missing history unbounded (#3357 review)"
     );
     assert_eq!(
         partial.process_instances, 1,
