@@ -919,6 +919,15 @@ pub enum Event {
         instance_key: Key,
         from: ElementId,
         to: ElementId,
+        /// The taken flow's BPMN `sequenceFlow` id (#3241), so flows sharing
+        /// endpoints stay distinct and the id is the one in force when the
+        /// flow was taken. Additive: `None` in a journal written before the
+        /// field, or for a flow defined without an id.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        flow_id: Option<ElementId>,
     },
 
     /// A parallel- or inclusive-gateway join was opened on the first arriving

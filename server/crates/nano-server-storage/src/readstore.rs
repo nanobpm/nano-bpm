@@ -498,8 +498,17 @@ impl ReadModel {
             .unwrap_or_default()
     }
 
+    /// The BPMN ids of the sequence flows one process instance took (#3241),
+    /// routed to its owning shard.
+    pub fn sequence_flow_ids_taken(&self, instance_key: Key) -> Vec<String> {
+        self.shard_for(instance_key)
+            .map(|s| s.sequence_flow_ids_taken(instance_key))
+            .unwrap_or_default()
+    }
+
     /// The distinct `(source, target)` element-id pairs of the sequence flows
-    /// one process instance took (#3206), routed to its owning shard.
+    /// one process instance took by a legacy event without a flow id (#3206),
+    /// routed to its owning shard.
     pub fn sequence_flows_taken(&self, instance_key: Key) -> Vec<(String, String)> {
         self.shard_for(instance_key)
             .map(|s| s.sequence_flows_taken(instance_key))

@@ -278,6 +278,16 @@ pub struct SequenceFlow {
     /// false — regardless of its document order among the outgoing flows.
     #[cfg_attr(feature = "serde", serde(default))]
     pub is_default: bool,
+    /// The BPMN `sequenceFlow` id (#3241), carried onto
+    /// [`crate::Event::SequenceFlowTaken`] so a taken flow is identified
+    /// exactly, even when two flows share endpoints. `None` for a
+    /// programmatically built flow without an id, or a definition persisted
+    /// before the field existed.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, rename = "flow_id", skip_serializing_if = "Option::is_none")
+    )]
+    pub id: Option<ElementId>,
 }
 
 /// A single `zeebe:input` / `zeebe:output` variable mapping: a FEEL `source`
@@ -1734,6 +1744,13 @@ pub struct AdHocInnerFlow {
     /// tool's completed scope. `None` is an unconditional flow.
     #[cfg_attr(feature = "serde", serde(default))]
     pub condition: Option<Condition>,
+    /// The BPMN `sequenceFlow` id (#3241); `None` for a definition persisted
+    /// before the field existed.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, rename = "flow_id", skip_serializing_if = "Option::is_none")
+    )]
+    pub id: Option<ElementId>,
 }
 
 /// A single activatable inner element ("tool") of an ad-hoc sub-process.
@@ -2252,6 +2269,7 @@ fn splice_call_activities(
                 to: pfx(&f.to),
                 condition: f.condition.clone(),
                 is_default: f.is_default,
+                id: f.id.as_deref().map(pfx),
             })
             .collect();
         if let ElementKind::CallActivity {
@@ -3396,6 +3414,7 @@ impl ProcessBuilder {
                 to: to.into(),
                 condition: None,
                 is_default: false,
+                id: None,
             },
         ));
         self
@@ -3412,6 +3431,7 @@ impl ProcessBuilder {
                 to: to.into(),
                 condition: None,
                 is_default: true,
+                id: None,
             },
         ));
         self
@@ -3432,8 +3452,18 @@ impl ProcessBuilder {
                 to: to.into(),
                 condition: Some(Condition::new(expression)),
                 is_default: false,
+                id: None,
             },
         ));
+        self
+    }
+
+    /// Names the most recently added sequence flow with its BPMN `id`
+    /// (#3241), so a taken flow reports it. A no-op before any flow is added.
+    pub fn flow_id(mut self, id: impl Into<String>) -> Self {
+        if let Some((_, flow)) = self.edges.last_mut() {
+            flow.id = Some(id.into());
+        }
         self
     }
 
