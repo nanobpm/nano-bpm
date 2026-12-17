@@ -2333,15 +2333,19 @@ fn adhoc_script_tools_survive_a_real_rolling_upgrade() {
             // the script as a plain service-task tool instead of fencing it.
             // Pin the probe to an upgraded partition-0 leader.
             ensure_partition0_led_by_new(&mut c);
-            // A definite (non-5xx) answer from the upgraded member: the
-            // script-tool deployment must be refused, naming the capability.
+            // A definite answer from the upgraded member: the script-tool
+            // deployment must be refused, naming the capability. The fence
+            // answers 503 (DEPLOY_MODEL_CAPABILITY_UNAVAILABLE), so a 5xx that
+            // names the capability is definite; other 5xx are retried.
             let mut answer = None;
             wait_for(
                 &format!("a definite answer to a mixed-cluster script-tool deploy via node {id}"),
                 Duration::from_secs(90),
                 || {
                     answer = deploy_attempt(&c, id, "script-tools.bpmn", &script_tools_bpmn())
-                        .filter(|(status, _)| *status < 500);
+                        .filter(|(status, raw)| {
+                            *status < 500 || raw.contains("adhoc-script-tools-v1")
+                        });
                     answer.is_some()
                 },
                 &c,
