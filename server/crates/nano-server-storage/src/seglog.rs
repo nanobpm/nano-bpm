@@ -3920,6 +3920,9 @@ pub fn catch_up_shard_legacy(
     if shard.backfill_retained_definition_versions(state)? {
         log_definition_versions_backfill();
     }
+    if shard.backfill_sequence_flows(events)? {
+        log_sequence_flows_backfill();
+    }
     let backfilled = shard.backfill_pending_event_waits(state)?;
     if backfilled {
         tracing::info!(
@@ -3938,6 +3941,14 @@ pub fn catch_up_shard_legacy(
         backfilled,
         redeliver,
     })
+}
+
+/// Logs the one-time taken-flow backfill of an upgraded read model (#3241).
+fn log_sequence_flows_backfill() {
+    tracing::info!(
+        "backfilled taken sequence flows from the surviving journal after the \
+         read-model schema upgrade (flows below the compaction floor stay unknown)"
+    );
 }
 
 /// Where boot catch-up sends the unexported journal tail (#2634).
@@ -4025,6 +4036,12 @@ pub fn catch_up_shard(
                     "backfilled open timer/signal/conditional waits from the engine snapshot \
                      after the read-model schema upgrade"
                 );
+            }
+            // #3241: a store upgraded from before `sequence_flows_taken`
+            // backfills its taken flows from the surviving journal (the tail
+            // replay below then retracts any instance it deletes).
+            if shard.backfill_sequence_flows(surviving.iter().copied())? {
+                log_sequence_flows_backfill();
             }
             if skip < surviving.len() {
                 redeliver = route_tail(shard, &surviving[skip..], route)?;
@@ -7460,6 +7477,77 @@ mod tests {
     /// snapshot, so an older version the engine retains is visible again and
     /// deleting the latest restores it — WITHOUT resetting any other projected
     /// history (a standalone decision evaluation lives only in the read model).
+    /// #3241: a read model written before `sequence_flows_taken` (v38) is
+    /// warm-resumed with its cursor past every `SequenceFlowTaken`; the boot
+    /// catch-up backfills the taken flows from the surviving journal.
+    #[test]
+    fn v38_read_model_backfills_taken_flows_on_resume() {
+        let dir = temp_dir("readmodel-schema38-flows");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store_path = dir.join("read-model.sqlite");
+        let mut engine = crate::journal::Journal::in_memory_partition(0);
+        let def = nanobpmn_engine_core::ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .flow_id("f1")
+            .build()
+            .unwrap();
+        let mut events = Vec::new();
+        events.extend(
+            engine
+                .apply_synced(Command::DeployProcess(def))
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
+        events.extend(
+            engine
+                .apply_synced(Command::create_instance("p"))
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
+        let instance = events
+            .iter()
+            .find_map(|e| match e {
+                Event::SequenceFlowTaken { instance_key, .. } => Some(*instance_key),
+                _ => None,
+            })
+            .expect("a flow is taken");
+        {
+            let store = crate::readstore::ReadStore::open(Some(&store_path)).expect("read store");
+            let refs: Vec<&Event> = events.iter().collect();
+            store.export(&refs).expect("export");
+        }
+        {
+            // Rewind to v38: no taken-flow tables, cursor kept.
+            let conn = rusqlite::Connection::open(&store_path).expect("raw open");
+            conn.execute_batch(
+                "DROP TABLE sequence_flows_taken; DROP TABLE sequence_flow_ids_taken; \
+                 UPDATE meta SET v = 38 WHERE k = 'schema_version';",
+            )
+            .expect("rewind to v38");
+        }
+        let store = crate::readstore::ReadStore::open(Some(&store_path)).expect("migrated store");
+        assert!(store.sequence_flow_ids_taken(instance).is_empty());
+        let refs: Vec<&Event> = events.iter().collect();
+        catch_up_shard(
+            &store,
+            0,
+            &refs,
+            Some(engine.engine_state()),
+            TailRoute::Local,
+        )
+        .expect("catch up");
+        assert_eq!(store.exported_position(), events.len());
+        assert_eq!(
+            store.sequence_flow_ids_taken(instance),
+            vec!["f1".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn schema_28_upgrade_backfills_older_retained_drg_versions() {
         use crate::readstore::ReadStore;

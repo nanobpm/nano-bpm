@@ -1402,6 +1402,7 @@ impl ProcessAcc {
                                         .condition
                                         .clone()
                                         .map(crate::model::Condition::new),
+                                    id: f.id.clone(),
                                 });
                         }
                     }
@@ -2563,6 +2564,9 @@ impl ProcessAcc {
                 (false, Some(expression)) => builder.connect_when(source, target, expression),
                 (false, None) => builder.connect(source, target),
             };
+            if let Some(id) = flow.id {
+                builder = builder.flow_id(id);
+            }
         }
         let mut def = builder.build().map_err(|e| ParseError::InvalidProcess {
             process_id: self.id,
