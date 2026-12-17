@@ -2097,9 +2097,25 @@ fn resolve_decision_deletion(
     let mut keys = Vec::new();
     let mut seen: std::collections::HashSet<Key> = std::collections::HashSet::new();
     let matched = !rows.is_empty();
+    // Reconcile positional evidence across copies first (#3165 review): the
+    // retraction is positionless and removes EVERY copy of a key, so if any
+    // copy of an evaluation (live, archived, or legacy alias) is known to be
+    // evaluated after the deletion, no copy of it may be queued — else a
+    // migrated archive copy at position 0 would retract the protected live one.
+    let mut protected: std::collections::HashSet<Key> = std::collections::HashSet::new();
+    for &(k, e, _, row_position) in &rows {
+        if evaluated_after(row_position, deletion_position) {
+            protected.insert(k);
+            if instance_key != 0 && e != 0 {
+                protected.insert(e);
+            }
+        }
+    }
     for (k, e, legacy, row_position) in rows {
         let identity = instance_key != 0 && e != 0;
         if evaluated_after(row_position, deletion_position)
+            || protected.contains(&k)
+            || (identity && protected.contains(&e))
             || later.key_after(instance_key, k, pos)
             || (identity && later.key_after(instance_key, e, pos))
             || (legacy && identity && later.activation_after(instance_key, e, pos))
@@ -20586,6 +20602,51 @@ mod decision_deletion_tests {
                 .map(|r| r.decision_evaluation_key)
                 .collect();
             assert_eq!(keys, vec![101], "split re-export lost the later evaluation");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3165 review: after a v39→v40 migration the archived copy of 101 is
+    /// positionless (0) while the live copy carries its real position. A
+    /// split replay of the deletion must reconcile positional evidence
+    /// across copies: the archive copy may not queue a positionless
+    /// retraction that also removes the protected live copy.
+    #[test]
+    fn split_replay_after_migration_keeps_protected_live_copy() {
+        let dir = temp_dir("re-export-split-migrated-archive");
+        let path = dir.join("read-model.sqlite");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let [created, completed] = instance(5);
+            let deleted = Event::DecisionInstanceDeleted {
+                instance_key: 5,
+                decision_evaluation_key: ROOT_DECISION_KEY,
+            };
+            let e100 = evaluated_in(5, 100, 60);
+            let e101 = evaluated_in(5, 101, 80);
+            store
+                .export(&[&created, &e100, &deleted, &e101, &completed])
+                .unwrap();
+            let n = mutate_archive(
+                &store,
+                "UPDATE terminal_archive.decision_instances SET event_position = 0 \
+                 WHERE instance_key = 5 AND ?1 IS NOT NULL",
+            );
+            assert!(n >= 1, "the evaluation must have been archived");
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute("UPDATE meta SET v = 0 WHERE k = 'exported_position'", [])
+                .unwrap();
+            store.export(&[&created, &e100, &deleted]).unwrap();
+            assert!(
+                store
+                    .decision_instances()
+                    .iter()
+                    .any(|r| r.instance_key == 5 && r.decision_evaluation_key == 101),
+                "a positionless archive copy retracted the protected live evaluation"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
