@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::Engine;
 use crate::state::{Key, ProcessInstanceState};
+use crate::Event;
 
 /// Resident instances one sweep re-classifies regardless of dirty marks, as
 /// a bounded rotating audit (defence in depth for the dirty tracking).
@@ -37,6 +38,12 @@ pub(super) struct StrandedWatch {
     dirty: BTreeSet<Key>,
     /// Instances whose local shape could be stranded.
     suspects: BTreeSet<Key>,
+    /// Completed call-activity children whose parent's call token is held by
+    /// a pending job or an open incident, keyed by parent (#3244). They are not
+    /// repairable, so they are not suspects; the parent changing (an incident
+    /// resolved, a job settled) is an event on the parent, whose
+    /// re-classification re-classifies exactly these children.
+    held_children: BTreeMap<Key, BTreeSet<Key>>,
     /// Resume point of the rotating audit.
     audit_cursor: Option<Key>,
     /// Parents holding a retained call release (#2118) that could be
@@ -59,6 +66,26 @@ pub(super) struct StrandedWatch {
     /// Release checks the last suspect refresh made (folded into
     /// `last_decided`).
     last_release_checks: usize,
+    /// Refresh-local memo: per resident parent, the element instances owning
+    /// a pending job or open incident. State does not change during one
+    /// refresh, so each parent's work is scanned at most once per refresh,
+    /// however many held children share it (#3244 review). Cleared at the
+    /// start and end of every refresh.
+    busy_elements: BTreeMap<Key, BTreeSet<Key>>,
+    /// Parent pending-work scans the last refresh made (cost probe).
+    last_work_scans: usize,
+}
+
+/// The stranded shape of one instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// Not repairable, and nothing to watch.
+    None,
+    /// Could be stranded: re-decided every sweep.
+    Suspect,
+    /// A completed child whose parent (the key) holds the call token with
+    /// pending work; revisited only when the parent changes.
+    Held(Key),
 }
 
 /// Progress of one parent's cyclic scan over its retained releases.
@@ -94,6 +121,10 @@ impl StrandedWatch {
             self.dirty.retain(|k| resident.contains_key(k));
             self.suspects.retain(|k| resident.contains_key(k));
             self.release_parents.retain(|k, _| resident.contains_key(k));
+            self.held_children.retain(|k, children| {
+                children.retain(|c| resident.contains_key(c));
+                resident.contains_key(k) && !children.is_empty()
+            });
         }
     }
 
@@ -109,10 +140,29 @@ impl StrandedWatch {
     /// Drops every mark for `key`, so a removed instance holds no index
     /// memory. Removal paths call [`Engine::forget_stranded`] instead, which
     /// first carries `key`'s release-parent mark over to its parent.
-    fn forget(&mut self, key: Key) {
+    fn forget(&mut self, key: Key, parent: Option<Key>) {
         self.dirty.remove(&key);
         self.suspects.remove(&key);
         self.release_parents.remove(&key);
+        // A forgotten (spilled or evicted) parent's held children may stay
+        // resident; re-queue them as dirty so they are re-classified rather
+        // than left in no index until the rotating audit reaches them.
+        if let Some(children) = self.held_children.remove(&key) {
+            self.dirty.extend(children);
+        }
+        if let Some(parent) = parent {
+            self.unhold(parent, key);
+        }
+    }
+
+    /// Drops `child` from `parent`'s held set.
+    fn unhold(&mut self, parent: Key, child: Key) {
+        if let Some(children) = self.held_children.get_mut(&parent) {
+            children.remove(&child);
+            if children.is_empty() {
+                self.held_children.remove(&parent);
+            }
+        }
     }
 
     /// Number of pending dirty marks — a probe for the leak tests.
@@ -122,6 +172,30 @@ impl StrandedWatch {
 }
 
 impl Engine {
+    /// Pre-apply hook shared by the runtime and replay apply paths, so both
+    /// keep an identical index (replay determinism). A history deletion
+    /// purges the resident call-activity tree under its root, naming only the
+    /// root; every purged instance is forgotten here, while it is still in
+    /// state, so a deleted held child leaves `held_children` even when its
+    /// parent is unchanged (#3244 review).
+    pub(super) fn stranded_before_apply(&mut self, event: &Event) {
+        if let Event::ProcessInstanceHistoryDeleted { instance_key } = event {
+            for key in self.state.resident_instance_tree(*instance_key) {
+                if self.state.instances.contains_key(&key) {
+                    self.forget_stranded(key);
+                }
+            }
+        }
+    }
+
+    /// Post-apply hook shared by the runtime and replay apply paths.
+    pub(super) fn stranded_after_apply(&mut self, event: &Event) {
+        if let Some(instance_key) = event.instance_key() {
+            self.stranded_watch
+                .touch(instance_key, &self.state.instances);
+        }
+    }
+
     /// Removal-path hook (eviction, cold spill): called while `key` is still
     /// in state. A pending dirty mark on `key` may be the only signal that
     /// re-queues the parent of a retained call release it holds, so that
@@ -130,7 +204,12 @@ impl Engine {
         if self.stranded_watch.primed {
             self.mark_release_parent_of(key);
         }
-        self.stranded_watch.forget(key);
+        let parent = self
+            .state
+            .instances
+            .get(&key)
+            .and_then(|i| i.parent_process_instance_key);
+        self.stranded_watch.forget(key, parent);
     }
 
     /// Whether `key`'s instance-local shape admits a stranded-completion
@@ -142,50 +221,135 @@ impl Engine {
     /// resume dirties only the parent — or while the parent is not resident
     /// (cold — its state is unknown here, so fail towards suspicion). Once
     /// the parent leaves the call, the child is pruned at the next sweep.
-    fn stranded_suspect(&self, key: Key) -> bool {
+    ///
+    /// Also tells apart a completed child held by pending work on its
+    /// parent's call token (#3244).
+    fn stranded_shape(&self, key: Key) -> Shape {
         let Some(instance) = self.state.instances.get(&key) else {
-            return false;
+            return Shape::None;
         };
+        let suspect = |b: bool| if b { Shape::Suspect } else { Shape::None };
         match instance.state {
             // An instance holding a pending job or an open incident (e.g. a
             // failed end-event output mapping) is never repaired; the job or
             // incident changing is an event on the instance, which dirties it.
-            ProcessInstanceState::Active => {
+            ProcessInstanceState::Active => suspect(
                 instance
                     .active
                     .values()
                     .all(|element_id| self.is_plain_end_event(key, element_id))
-                    && !self.instance_owns_pending_work(instance)
-            }
+                    && !self.instance_owns_pending_work(instance),
+            ),
             ProcessInstanceState::Completed => {
                 let (Some(parent), Some(call_eik)) = (
                     instance.parent_process_instance_key,
                     instance.parent_element_instance_key,
                 ) else {
-                    return false;
+                    return Shape::None;
                 };
                 match self.state.instances.get(&parent) {
-                    None => true,
+                    None => Shape::Suspect,
                     Some(p) => {
-                        matches!(
+                        if !(matches!(
                             p.state,
                             ProcessInstanceState::Active | ProcessInstanceState::Suspended
-                        ) && p.active.contains_key(&call_eik)
+                        ) && p.active.contains_key(&call_eik))
+                        {
+                            Shape::None
+                        } else if self.stranded_watch.busy_elements.get(&parent).map_or_else(
+                            || self.element_owns_pending_work(parent, call_eik),
+                            |busy| busy.contains(&call_eik),
+                        ) {
+                            // An output-mapping incident or an end listener
+                            // job holds the call token: not repairable until
+                            // the parent changes (#3244).
+                            Shape::Held(parent)
+                        } else {
+                            Shape::Suspect
+                        }
                     }
                 }
             }
-            _ => false,
+            _ => Shape::None,
         }
     }
 
+    /// Re-classifies a dirty (changed) instance.
     fn classify_stranded(&mut self, key: Key) {
-        if self.stranded_suspect(key) {
-            self.stranded_watch.suspects.insert(key);
-        } else {
-            self.stranded_watch.suspects.remove(&key);
+        self.classify_one(key);
+        // `key` changed, so the children its call tokens held may now be
+        // repairable (#3244): re-classify exactly those.
+        if let Some(children) = self.stranded_watch.held_children.remove(&key) {
+            for child in children {
+                self.classify_one(child);
+            }
+        }
+    }
+
+    fn classify_one(&mut self, key: Key) {
+        self.memo_parent_work(key);
+        let shape = self.stranded_shape(key);
+        if let Some(parent) = self
+            .state
+            .instances
+            .get(&key)
+            .and_then(|i| i.parent_process_instance_key)
+        {
+            self.stranded_watch.unhold(parent, key);
+        }
+        match shape {
+            Shape::Suspect => {
+                self.stranded_watch.suspects.insert(key);
+            }
+            Shape::Held(parent) => {
+                self.stranded_watch.suspects.remove(&key);
+                self.stranded_watch
+                    .held_children
+                    .entry(parent)
+                    .or_default()
+                    .insert(key);
+            }
+            Shape::None => {
+                self.stranded_watch.suspects.remove(&key);
+            }
         }
         self.stranded_watch.last_classified = self.stranded_watch.last_classified.saturating_add(1);
         self.mark_release_parent_of(key);
+    }
+
+    /// Fills the refresh-local pending-work memo for `key`'s parent, so
+    /// classifying many children of one parent scans its jobs and incidents
+    /// once per refresh rather than once per child.
+    fn memo_parent_work(&mut self, key: Key) {
+        let Some((parent, call_eik)) = self
+            .state
+            .instances
+            .get(&key)
+            .filter(|i| i.state == ProcessInstanceState::Completed)
+            .and_then(|i| {
+                i.parent_process_instance_key
+                    .zip(i.parent_element_instance_key)
+            })
+        else {
+            return;
+        };
+        if self.stranded_watch.busy_elements.contains_key(&parent) {
+            return;
+        }
+        // Only a parent still parked on this child's call token is checked
+        // for pending work by `shape`; any other parent needs no scan.
+        let parked = self.state.instances.get(&parent).is_some_and(|p| {
+            matches!(
+                p.state,
+                ProcessInstanceState::Active | ProcessInstanceState::Suspended
+            ) && p.active.contains_key(&call_eik)
+        });
+        if !parked {
+            return;
+        }
+        let busy = self.pending_work_elements(parent);
+        self.stranded_watch.busy_elements.insert(parent, busy);
+        self.stranded_watch.last_work_scans = self.stranded_watch.last_work_scans.saturating_add(1);
     }
 
     /// Queues the parent whose retained call releases `key`'s change could
@@ -309,6 +473,8 @@ impl Engine {
     /// only the dirty instances plus one bounded audit window.
     pub fn stranded_suspects(&mut self) -> Vec<Key> {
         self.stranded_watch.last_classified = 0;
+        self.stranded_watch.last_work_scans = 0;
+        self.stranded_watch.busy_elements.clear();
         if self.stranded_watch.primed {
             let dirty = std::mem::take(&mut self.stranded_watch.dirty);
             for key in dirty {
@@ -320,11 +486,25 @@ impl Engine {
             // Re-check every suspect, so one whose shape lapsed without a dirty
             // mark of its own (a completed child whose parent left the call)
             // drops out: the set tracks live candidates, not history.
+            // A suspect that became held (a parent-only event) is re-indexed
+            // under its parent, so the parent's work clearing wakes it.
             let suspects = std::mem::take(&mut self.stranded_watch.suspects);
-            self.stranded_watch.suspects = suspects
-                .into_iter()
-                .filter(|key| self.stranded_suspect(*key))
-                .collect();
+            for key in suspects {
+                self.memo_parent_work(key);
+                match self.stranded_shape(key) {
+                    Shape::Suspect => {
+                        self.stranded_watch.suspects.insert(key);
+                    }
+                    Shape::Held(parent) => {
+                        self.stranded_watch
+                            .held_children
+                            .entry(parent)
+                            .or_default()
+                            .insert(key);
+                    }
+                    Shape::None => {}
+                }
+            }
             let start = self.stranded_watch.audit_cursor;
             let window: Vec<Key> = match start {
                 Some(after) => self
@@ -347,12 +527,15 @@ impl Engine {
             } else {
                 window.last().copied()
             };
+            // The audit re-classifies only the window itself: a held child is
+            // audited on its own turn, so its parent's turn need not revisit it.
             for key in window {
-                self.classify_stranded(key);
+                self.classify_one(key);
             }
         } else {
             let keys: Vec<Key> = self.state.instances.keys().copied().collect();
             self.stranded_watch.suspects.clear();
+            self.stranded_watch.held_children.clear();
             self.stranded_watch.release_parents = self
                 .state
                 .pending_call_releases_by_parent
@@ -361,11 +544,12 @@ impl Engine {
                 .collect();
             self.stranded_watch.release_cursor = None;
             for key in keys {
-                self.classify_stranded(key);
+                self.classify_one(key);
             }
             self.stranded_watch.dirty.clear();
             self.stranded_watch.primed = true;
         }
+        self.stranded_watch.busy_elements.clear();
         self.stranded_watch.last_release_checks = self.scan_release_parents();
         self.stranded_watch.suspects.iter().copied().collect()
     }
@@ -397,10 +581,28 @@ impl Engine {
         self.stranded_watch.last_classified
     }
 
+    /// Parent pending-work scans the last [`Engine::stranded_suspects`]
+    /// refresh made — a cost probe for the shared-parent tests.
+    #[doc(hidden)]
+    pub fn stranded_last_work_scans(&self) -> usize {
+        self.stranded_watch.last_work_scans
+    }
+
     /// Number of pending dirty marks — a probe for the leak tests.
     #[doc(hidden)]
     pub fn stranded_dirty_count(&self) -> usize {
         self.stranded_watch.dirty_len()
+    }
+
+    /// Completed children currently held by pending work on their parent's
+    /// call token (#3244) — a probe for the cost tests.
+    #[doc(hidden)]
+    pub fn stranded_held_count(&self) -> usize {
+        self.stranded_watch
+            .held_children
+            .values()
+            .map(|c| c.len())
+            .sum()
     }
 
     /// Size of the current suspect set — a probe for the leak tests.
@@ -462,5 +664,101 @@ mod tests {
             engine.stranded_watch.release_candidates.is_empty(),
             "decision drains them"
         );
+    }
+
+    /// #3352 review: forgetting a parent (cold spill / eviction) must not
+    /// drop its held children into no index; they are re-queued as dirty so
+    /// the next sweep re-classifies them without waiting for the audit.
+    #[test]
+    fn forgetting_a_parent_requeues_its_held_children_as_dirty() {
+        let mut watch = StrandedWatch::default();
+        let (parent, a, b): (Key, Key, Key) = (1, 2, 3);
+        watch
+            .held_children
+            .insert(parent, [a, b].into_iter().collect());
+        watch.forget(parent, None);
+        assert!(!watch.held_children.contains_key(&parent));
+        assert!(watch.dirty.contains(&a) && watch.dirty.contains(&b));
+    }
+
+    /// #3352 review: the watch's per-refresh memo and the repair path's
+    /// direct check must answer "owns pending work" identically for every
+    /// job state and incident state — both derive from
+    /// `pending_work_elements`, and this pins that.
+    #[test]
+    fn memo_and_direct_pending_work_agree_for_every_job_state() {
+        use crate::command::Command;
+        use crate::model::ProcessBuilder;
+        use crate::state::JobState;
+        let mut engine = Engine::new();
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .service_task("t", "w")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .unwrap();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let parent = engine
+            .apply_command(Command::CreateInstance {
+                process_id: "p".to_string(),
+                variables: Default::default(),
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: None,
+                version: None,
+            })
+            .unwrap()
+            .iter()
+            .find_map(|e| match e {
+                crate::event::Event::ProcessInstanceCreated { instance_key, .. } => {
+                    Some(*instance_key)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let job_key = *engine.state.jobs_by_instance[&parent]
+            .iter()
+            .next()
+            .unwrap();
+        let eik = engine.state.jobs[&job_key].element_instance_key;
+        // A completed "child" of `parent`, so the memo is filled for it.
+        let child: Key = 9_999_999;
+        let mut c = engine.state.instances[&parent].clone();
+        c.key = child;
+        c.state = ProcessInstanceState::Completed;
+        c.parent_process_instance_key = Some(parent);
+        c.parent_element_instance_key = Some(eik);
+        engine.state.instances.insert(child, c);
+        for (state, pending) in [
+            (JobState::Created, true),
+            (JobState::Activated, true),
+            (JobState::Failed, true),
+            (JobState::Completed, false),
+        ] {
+            engine.state.jobs.get_mut(&job_key).unwrap().state = state;
+            engine.stranded_watch.busy_elements.clear();
+            engine.memo_parent_work(child);
+            let memo = engine.stranded_watch.busy_elements[&parent].contains(&eik);
+            let direct = engine.element_owns_pending_work(parent, eik);
+            assert_eq!(memo, direct, "{state:?}");
+            assert_eq!(direct, pending, "{state:?}");
+            let whole = engine.instance_owns_pending_work(&engine.state.instances[&parent]);
+            assert_eq!(whole, pending, "{state:?}");
+        }
+        // A parent that no longer holds the child's call token is not
+        // scanned at all (#3352 review).
+        engine.stranded_watch.busy_elements.clear();
+        engine.stranded_watch.last_work_scans = 0;
+        engine
+            .state
+            .instances
+            .get_mut(&child)
+            .unwrap()
+            .parent_element_instance_key = Some(eik + 424_242);
+        engine.memo_parent_work(child);
+        assert!(!engine.stranded_watch.busy_elements.contains_key(&parent));
+        assert_eq!(engine.stranded_watch.last_work_scans, 0);
     }
 }
