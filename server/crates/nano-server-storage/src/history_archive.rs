@@ -674,6 +674,8 @@ impl ExporterArchive {
             .status();
         if status.is_success() {
             Ok(())
+        } else if status == reqwest::StatusCode::CONFLICT {
+            Err(io::Error::other(ArchiveTimeSuperseded))
         } else {
             Err(io::Error::other(format!(
                 "nano-exporter archive POST returned {status}; batch not acknowledged"
@@ -692,12 +694,36 @@ pub const DEFAULT_APPEND_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// A boxed blocking append, run on the [`BoundedArchive`] worker thread.
 type AppendFn = Box<dyn FnMut(&[String]) -> io::Result<()> + Send>;
 
+/// nano-exporter definitely rejected a batch's node time as older than one
+/// it already holds (HTTP 409: a superseded request or a node clock
+/// rollback). Nothing was written; a retry needs a fresh stamp.
+#[derive(Debug)]
+pub struct ArchiveTimeSuperseded;
+
+impl std::fmt::Display for ArchiveTimeSuperseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "nano-exporter rejected the batch's archive time as superseded; batch not acknowledged",
+        )
+    }
+}
+
+impl std::error::Error for ArchiveTimeSuperseded {}
+
+fn is_time_superseded(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|inner| inner.is::<ArchiveTimeSuperseded>())
+}
+
 /// Stamps each batch with `now_ms()`, except that a retry of the batch whose
 /// last append failed reuses that attempt's stamp. The pruner retries the same
 /// batch after a failure, and nano-exporter only dedupes against a stored copy
 /// at a node time >= the incoming one, so a fresh stamp per retry would append
 /// one more copy of an unchanged batch on every sweep of an outage. Only the
-/// last failed batch is remembered (one batch of memory); success forgets it.
+/// last failed batch is remembered (one batch of memory); success forgets it,
+/// and so does a definite rejection of the stamp itself
+/// ([`ArchiveTimeSuperseded`]), so after a clock rollback the batch is retried
+/// at the recovered clock rather than at the rejected time forever.
 fn retry_stamped(
     mut append: impl FnMut(&[String], u64) -> io::Result<()> + Send + 'static,
     now_ms: fn() -> u64,
@@ -709,8 +735,9 @@ fn retry_stamped(
             _ => now_ms(),
         };
         let res = append(lines, at);
-        failed = match res {
+        failed = match &res {
             Ok(()) => None,
+            Err(e) if is_time_superseded(e) => None,
             Err(_) => Some((lines.to_vec(), at)),
         };
         res
@@ -1393,6 +1420,40 @@ pub fn utc_day(now_ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retry_stamped_takes_a_fresh_stamp_after_a_superseded_rejection() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+        // A rolled-back clock: the first stamp is below the exporter's
+        // watermark (5_000), later reads have caught up.
+        static CLOCK: AtomicU64 = AtomicU64::new(1_000);
+        fn now() -> u64 {
+            CLOCK.fetch_add(3_000, Ordering::SeqCst)
+        }
+        let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let s = seen.clone();
+        let mut archive = BoundedArchive::spawn(
+            retry_stamped(
+                move |_: &[String], at: u64| {
+                    s.lock().unwrap().push(at);
+                    if at < 5_000 {
+                        Err(io::Error::other(ArchiveTimeSuperseded))
+                    } else {
+                        Ok(())
+                    }
+                },
+                now,
+            ),
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        let a = vec!["a".to_string()];
+        archive.append(&a).unwrap_err();
+        archive.append(&a).unwrap_err();
+        archive.append(&a).unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![1_000, 4_000, 7_000]);
+    }
+
     #[test]
     fn retry_stamped_keeps_the_failed_batch_stamp_under_an_advancing_clock() {
         use std::sync::atomic::{AtomicU64, Ordering};

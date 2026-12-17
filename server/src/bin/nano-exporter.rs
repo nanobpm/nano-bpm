@@ -478,7 +478,7 @@ async fn archive(
                 tracing::warn!(
                     "nano-exporter: partition {partition} archive directory write failed: {e}"
                 );
-                return StatusCode::SERVICE_UNAVAILABLE;
+                return append_error_status(&e);
             }
             Err(e) => {
                 tracing::warn!("nano-exporter: partition {partition} archive write task: {e}");
@@ -502,6 +502,17 @@ async fn archive(
     }
 }
 
+/// The status for a failed directory append. A supersession is a definite
+/// rejection of the batch's node time (409, still not an acknowledgement), so
+/// the node retries with a fresh stamp instead of re-sending the rejected one;
+/// every other failure is a retryable 503.
+fn append_error_status(e: &AppendError) -> StatusCode {
+    match e {
+        AppendError::Superseded { .. } => StatusCode::CONFLICT,
+        AppendError::Busy | AppendError::Io(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
 /// The readable archive directory (#2678): one [`DirArchive`] writer per
 /// partition, opened on its first batch and kept (it holds the partition's
 /// writer lock, so two exporters cannot share a directory).
@@ -515,7 +526,7 @@ async fn archive(
 /// Each writer also records the newest node archive time it appended. A
 /// batch stamped older than that ([`AppendError::Superseded`]) is not
 /// written, so it can never land after and shadow the newer snapshot; but it
-/// is never acknowledged either (also a retryable 503), so a node whose clock
+/// is never acknowledged either (a 409, see [`append_error_status`]), so a node whose clock
 /// went backwards cannot be told its unwritten records are durable and prune
 /// them.
 struct ArchiveDir {
@@ -2001,6 +2012,20 @@ mod tests {
     /// the archive, and it is an error, never an acknowledgement, so the
     /// node does not prune records nobody stored.
     #[test]
+    fn a_superseded_append_is_a_conflict_not_a_retryable_outage() {
+        let sup = AppendError::Superseded { at: 1, seen: 2 };
+        assert_eq!(append_error_status(&sup), StatusCode::CONFLICT);
+        assert_eq!(
+            append_error_status(&AppendError::Busy),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            append_error_status(&AppendError::Io(std::io::Error::other("x"))),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
     fn a_superseded_older_append_never_lands_after_a_newer_one() {
         let dir = tempfile::tempdir().unwrap();
         let ad = ArchiveDir::new(dir.path().to_path_buf());
@@ -2146,7 +2171,7 @@ mod tests {
     }
 
     /// #2678: after a node clock rollback, an older-stamped batch is answered
-    /// 503 (retry), never 204, so the node keeps records the exporter did not
+    /// 409 (rejected stamp: retry with a fresh one), never 204, so the node keeps records the exporter did not
     /// store.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_clock_rolled_back_batch_is_not_acknowledged() {
@@ -2160,7 +2185,7 @@ mod tests {
         );
         assert_eq!(
             send(st.clone(), archive_post(Some(&earlier))).await.0,
-            StatusCode::SERVICE_UNAVAILABLE
+            StatusCode::CONFLICT
         );
         assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10]);
     }
