@@ -18,7 +18,12 @@ import {
 } from "@nanobpm/process-explorer/ui";
 import { cssVar, TOKEN_KEYS } from "../theme/themes";
 import { loadConsoleSession } from "../lib/consoleSession";
-import { appFrameOrigin, appFrameSrc } from "../lib/appViewOrigin";
+import {
+  appEmbedPlaceholder,
+  appEmbedState,
+  appFrameOrigin,
+  appFrameSrc,
+} from "../lib/appViewOrigin";
 import { decideAppViewMessage, isOnAppRoute } from "../lib/appViewMessage";
 
 // The console-integrated control surface for a supervised app (ADR 0057, issue
@@ -491,7 +496,12 @@ export default function AppView({
     status === "running" || status === "starting" || status === "stopping";
   const headless = !appUi?.enabled || appUi?.port == null;
   // The embedded UI can only be served while the app's own server is up.
-  const canEmbed = !headless && status === "running" && appOrigin !== undefined;
+  const embedState = appEmbedState(
+    !headless && status === "running",
+    appOrigin,
+  );
+  const canEmbed = embedState === "embed";
+  const placeholder = appEmbedPlaceholder(embedState);
   // Headless apps have no App tab; coerce the active tab to logs for them.
   const activeTab: "app" | "logs" = headless ? "logs" : tab;
   // The app's declared landing path is resolved *within* its own app-view
@@ -600,9 +610,9 @@ export default function AppView({
       ) : (
         <div className="flex min-h-0 flex-1 items-center justify-center bg-inset px-6 text-center text-sm text-fg-muted">
           <p>
-            Start the app to view its UI.
+            {placeholder.title}
             <br />
-            The embedded view loads once the app is running.
+            {placeholder.detail}
           </p>
         </div>
       )
@@ -639,9 +649,7 @@ export default function AppView({
           {
             key: "app" as const,
             label: "App UI",
-            description: canEmbed
-              ? "Open the embedded app"
-              : "Start the app to view its UI",
+            description: canEmbed ? "Open the embedded app" : placeholder.card,
           },
         ]),
     {

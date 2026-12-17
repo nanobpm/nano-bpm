@@ -33,3 +33,40 @@ export function appFrameSrc(
   if (!appOrigin) return appSrc;
   return `${APP_HANDOFF_PREFIX}${encodeURIComponent(name)}?next=${encodeURIComponent(appSrc)}`;
 }
+
+/** What the app view's UI pane shows. */
+export type AppEmbedState = "embed" | "loading" | "stopped";
+
+/**
+ * The single rule for the UI pane: a running app whose frame origin is still
+ * being read (`appOrigin === undefined`, retrying on a transient failure) is
+ * `loading`, never `stopped` — telling the operator to start a running app is
+ * wrong. The frame mounts only once the origin is known.
+ */
+export function appEmbedState(
+  running: boolean,
+  appOrigin: string | null | undefined,
+): AppEmbedState {
+  if (!running) return "stopped";
+  return appOrigin === undefined ? "loading" : "embed";
+}
+
+/** The pane's placeholder text for a non-`embed` state. */
+export function appEmbedPlaceholder(state: AppEmbedState): {
+  title: string;
+  detail: string;
+  card: string;
+} {
+  return state === "loading"
+    ? {
+        title: "Connecting to the app…",
+        detail:
+          "The embedded view loads once the console configuration is read.",
+        card: "Connecting to the app…",
+      }
+    : {
+        title: "Start the app to view its UI.",
+        detail: "The embedded view loads once the app is running.",
+        card: "Start the app to view its UI",
+      };
+}

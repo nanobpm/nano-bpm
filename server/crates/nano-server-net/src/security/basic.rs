@@ -426,7 +426,22 @@ pub(crate) fn same_origin_as_request(req: &RequestParts<'_>, origin: &str) -> bo
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .or(req.uri_authority);
-    host.is_some_and(|h| h.trim().eq_ignore_ascii_case(origin_authority))
+    host.is_some_and(|h| {
+        without_default_port(h.trim(), scheme)
+            .eq_ignore_ascii_case(without_default_port(origin_authority, scheme))
+    })
+}
+
+/// `authority` without `scheme`'s own default port (`:443` for https, `:80`
+/// for http): browsers omit it from `Origin` and `Referer`, while a proxy may
+/// spell it in `Host`. Any other port is kept, so it still has to match.
+fn without_default_port<'a>(authority: &'a str, scheme: &str) -> &'a str {
+    let default = if scheme.eq_ignore_ascii_case("https") {
+        ":443"
+    } else {
+        ":80"
+    };
+    authority.strip_suffix(default).unwrap_or(authority)
 }
 
 /// THE PLUG-IN SEAM for `basic`. No `file` = `Ok(None)`; a file is loaded

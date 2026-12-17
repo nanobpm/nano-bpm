@@ -177,6 +177,15 @@ pub fn app_cookie(id: &str, name: &str) -> String {
     format!("{APP_COOKIE}={id}; Path={APP_VIEW_PREFIX}{name}/; HttpOnly; Secure; SameSite=Lax")
 }
 
+/// The request's one distinct [`APP_COOKIE`] value, or `None` when it has
+/// none or several distinct ones (ambiguous: see
+/// [`AppSessions::lookup_request`]).
+pub fn single_app_cookie(headers: &HeaderMap) -> Option<&str> {
+    let mut values = cookie_values(headers, APP_COOKIE);
+    let first = values.next()?;
+    values.all(|v| v == first).then_some(first)
+}
+
 fn digest(id: &str) -> [u8; 32] {
     Sha256::digest(id.as_bytes()).into()
 }
@@ -348,7 +357,24 @@ impl AppSessions {
             h.remove(&oldest);
         }
         if h.by_token.len() >= MAX_HANDOFFS {
-            return None;
+            // Only reachable under heavy session churn: reclaim the pending
+            // handoffs of ended console sessions (one liveness check per
+            // session, as `redeem_at` does for app sessions).
+            let console = &self.console;
+            let dead: Vec<SessionKey> = h
+                .by_session
+                .keys()
+                .filter(|k| console.lookup_key_at(k, now).is_none())
+                .copied()
+                .collect();
+            for k in &dead {
+                for t in h.by_session.get(k).cloned().unwrap_or_default() {
+                    h.remove(&t);
+                }
+            }
+            if h.by_token.len() >= MAX_HANDOFFS {
+                return None;
+            }
         }
         let t = digest(&token);
         let expires_at = now.saturating_add(HANDOFF_TTL_SECS);
@@ -435,30 +461,20 @@ impl AppSessions {
         }
     }
 
-    /// The app session behind the request's [`APP_COOKIE`] values for `app`.
+    /// The app session behind the request's [`APP_COOKIE`] for `app`.
     /// `nano_app` is not `__Host-` (it is path-scoped), so a sibling host can
-    /// plant a parent-domain cookie of the same name: every value is checked,
-    /// a stray one cannot shadow the real session, and when more than one
-    /// distinct value is live for this app the request is ambiguous and none
-    /// is used (fail closed: a planted live session never wins).
+    /// plant a parent-domain cookie of the same name. A request carrying more
+    /// than one distinct value is therefore ambiguous and none is used — live
+    /// or not: if only liveness decided, revoking the browser's own session
+    /// would let a planted one take over and switch its identity. Fail closed;
+    /// the single credential chosen here is also the one every other reader
+    /// (the gate and the revocation handle) resolves, so they cannot disagree.
     pub fn lookup_request(
         &self,
         headers: &HeaderMap,
         app: &str,
     ) -> Option<(Principal, SessionKey)> {
-        let mut found: Option<(&str, (Principal, SessionKey))> = None;
-        for id in cookie_values(headers, APP_COOKIE) {
-            if found.as_ref().is_some_and(|(f, _)| *f == id) {
-                continue;
-            }
-            if let Some(hit) = self.lookup(id, app) {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some((id, hit));
-            }
-        }
-        found.map(|(_, hit)| hit)
+        self.lookup(single_app_cookie(headers)?, app)
     }
 
     /// [`Self::lookup_at`] now.
@@ -640,19 +656,10 @@ async fn handoff_start(
             super::console_login::query_encode(&next)
         ));
     }
-    let Some(sid) = cookie_value(&headers, SESSION_COOKIE) else {
-        return see_other(&format!(
-            "{}?return={}",
-            super::console_login::LOGIN_PATH,
-            super::console_login::query_encode(super::console_login::DEFAULT_RETURN)
-        ));
-    };
-    let Some(token) = apps.mint_at(sid, &name, now_secs()) else {
-        return see_other(&format!(
-            "{}?return={}",
-            super::console_login::LOGIN_PATH,
-            super::console_login::query_encode(super::console_login::DEFAULT_RETURN)
-        ));
+    let Some(token) =
+        cookie_value(&headers, SESSION_COOKIE).and_then(|sid| apps.mint_at(sid, &name, now_secs()))
+    else {
+        return sign_in_page(&name);
     };
     see_other(&format!(
         "{}{HANDOFF_PREFIX}{name}/redeem?token={}&next={}",
@@ -783,6 +790,44 @@ fn confirm_page(to: &str) -> Response {
     no_store(resp)
 }
 
+/// The handoff's answer without a live console session. It runs inside the
+/// console's app frame, and the login page refuses framing, so instead of a
+/// redirect there it is a console-origin page (frameable by the console only)
+/// whose link signs in at the top level and returns to the console's app
+/// view of `name` (`/console/apps/{name}`).
+fn sign_in_page(name: &str) -> Response {
+    let login = format!(
+        "{}?return={}",
+        super::console_login::LOGIN_PATH,
+        super::console_login::query_encode(&super::console_login::sanitize_return(Some(&format!(
+            "/console/apps/{name}"
+        ))))
+    );
+    let esc = html_escape(&login);
+    let body = format!(
+        "<!doctype html><meta charset=\"utf-8\">\
+         <p>Sign in to the console to open this app.</p>\
+         <a href=\"{esc}\" target=\"_top\">Sign in</a>"
+    );
+    let mut resp = (StatusCode::UNAUTHORIZED, body).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
+        ),
+    );
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    no_store(resp)
+}
+
 /// A frameable app-origin page that navigates to `to` (an app-origin path).
 /// Not a redirect: the redirect chain began on the console origin, so its
 /// final request would be `Sec-Fetch-Site: same-site` and refused by
@@ -895,9 +940,35 @@ pub async fn origin_guard(
     if path.starts_with(HANDOFF_PREFIX) && !(guard.serves_app_view && is_handoff_route(&path)) {
         return refused(StatusCode::NOT_FOUND, "not found");
     }
+    // The handoff routes are `GET` only: axum would answer `HEAD` with the
+    // `GET` handler, so a link checker's `HEAD` would consume the single-use
+    // token before the browser follows it.
+    if path.starts_with(HANDOFF_PREFIX) && req.method() != axum::http::Method::GET {
+        let mut resp = refused(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        resp.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET"));
+        return resp;
+    }
     if apps.origin.matches(req.headers(), authority.as_deref()) {
         if !(guard.serves_app_view && is_app_origin_route(&path)) {
             return refused(StatusCode::NOT_FOUND, "not found");
+        }
+        // The bare `/console/app-view/{name}`: the app cookie's `Path` ends in
+        // `/`, so the browser never sends it here and the session gate would
+        // refuse it. Canonicalise before the gate.
+        if let Some(rest) = path.strip_prefix(APP_VIEW_PREFIX)
+            && !rest.contains('/')
+        {
+            let query = req
+                .uri()
+                .query()
+                .map(|q| format!("?{q}"))
+                .unwrap_or_default();
+            let mut resp = no_store(StatusCode::PERMANENT_REDIRECT.into_response());
+            if let Ok(v) = HeaderValue::from_str(&format!("{path}/{query}")) {
+                resp.headers_mut().insert(header::LOCATION, v);
+            }
+            return resp;
         }
         // Canonical `Host` (the configured authority), so authentication's
         // same-origin check sees exactly what routing matched.

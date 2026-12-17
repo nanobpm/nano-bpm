@@ -70,6 +70,7 @@ fn gated(login: &Arc<ConsoleLogin>, spa: bool) -> axum::Router {
         .route("/console/api/x", get(who))
         .route("/console/", get(who))
         .route("/console/app-view/{name}/handle", get(ws_session))
+        .route("/console/app-view/{name}/", any(who))
         .route("/console/app-view/{name}/{*rest}", any(who))
         .merge(console_login::router(Arc::clone(login)));
     let app = if spa {
@@ -298,14 +299,13 @@ async fn config_reports_the_app_origin() {
 async fn handoff_needs_a_live_session_and_the_right_origin() {
     let login = login(Some("https://apps.example.com"));
     let app = gateway(&login);
-    // Signed out: to the login page, nothing minted.
+    // Signed out: a top-level sign-in page, nothing minted.
     let r = send(
         &app,
         get(CONSOLE_HOST, "/console/auth/app-handoff/acme", None),
     )
     .await;
-    assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    assert!(location(&r).starts_with(console_login::LOGIN_PATH));
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     let forged = format!("{}=forged", session::SESSION_COOKIE);
     let r = send(
         &app,
@@ -316,7 +316,7 @@ async fn handoff_needs_a_live_session_and_the_right_origin() {
         ),
     )
     .await;
-    assert!(location(&r).starts_with(console_login::LOGIN_PATH));
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     // Bad app names are refused.
     let n = login.sessions().create(alice(), None).unwrap();
     let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
@@ -1013,6 +1013,37 @@ async fn session_and_logout_handlers_apply_isolation_provenance() {
     }
 }
 
+/// Review #3371: the gate-exempt session/logout handlers judge the
+/// `Referer` against the request's authority exactly as the gate does: an
+/// HTTP/2 `:authority` without `Host` is used, and a `Host` carrying the
+/// scheme's default port equals the browser's port-less `Referer` (a
+/// non-default port never does).
+#[tokio::test]
+async fn session_handlers_use_the_request_authority_and_default_port() {
+    let login = login(Some("https://apps.example.com"));
+    let app = console_login::router(login.clone());
+    let id = login.sessions().create(alice(), None).unwrap().id;
+    let cookie = format!("{}={id}", session::SESSION_COOKIE);
+    let referer = "https://console.example.com/console/";
+    let req = |uri: &str, host: Option<&str>| {
+        let mut b = Request::get(uri)
+            .header(header::COOKIE, &cookie)
+            .header(header::REFERER, referer);
+        if let Some(h) = host {
+            b = b.header(header::HOST, h);
+        }
+        b.body(Body::empty()).unwrap()
+    };
+    let path = console_login::SESSION_PATH;
+    let h2 = format!("https://{CONSOLE_HOST}{path}");
+    let r = send(&app, req(&h2, None)).await;
+    assert_eq!(r.status(), StatusCode::OK, "HTTP/2 :authority");
+    let r = send(&app, req(path, Some("console.example.com:443"))).await;
+    assert_eq!(r.status(), StatusCode::OK, "default port");
+    let r = send(&app, req(path, Some("console.example.com:8443"))).await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN, "other port");
+}
+
 fn hdrs(pairs: &[(&'static str, &str)]) -> HeaderMap {
     let mut h = HeaderMap::new();
     for (k, v) in pairs {
@@ -1119,26 +1150,192 @@ fn a_parent_domain_app_cookie_cannot_shadow_or_replace_the_session() {
         AppOrigin::parse("https://apps.example.com").unwrap(),
         Arc::clone(&console),
     );
-    let mint = |app: &str| {
-        let t = apps.mint_at(&n.id, app, now).unwrap();
+    let mint = |sid: &str, app: &str| {
+        let t = apps.mint_at(sid, app, now).unwrap();
         apps.redeem_at(&t, app, now).unwrap()
     };
-    let real = mint("acme");
+    let real = mint(&n.id, "acme");
     let cookie = |v: &str| hdrs(&[("cookie", v)]);
 
-    let shadowed = cookie(&format!("{APP_COOKIE}=stray; {APP_COOKIE}={real}"));
-    assert_eq!(apps.lookup_request(&shadowed, "acme").unwrap().0, alice());
-    let other = mint("other");
-    let cross = cookie(&format!("{APP_COOKIE}={other}; {APP_COOKIE}={real}"));
-    assert_eq!(apps.lookup_request(&cross, "acme").unwrap().0, alice());
+    let only = cookie(&format!("{APP_COOKIE}={real}"));
+    assert_eq!(apps.lookup_request(&only, "acme").unwrap().0, alice());
     let dup = cookie(&format!("{APP_COOKIE}={real}; {APP_COOKIE}={real}"));
     assert!(apps.lookup_request(&dup, "acme").is_some());
+    // Any second distinct value is ambiguous, live or not: fail closed.
+    let other = mint(&n.id, "other");
+    for second in ["stray", other.as_str()] {
+        let two = cookie(&format!("{APP_COOKIE}={second}; {APP_COOKIE}={real}"));
+        assert!(apps.lookup_request(&two, "acme").is_none(), "{second}");
+    }
 
-    let planted = mint("acme");
-    let two = cookie(&format!("{APP_COOKIE}={planted}; {APP_COOKIE}={real}"));
+    // Review #3371: revoking the browser's own session never switches it to
+    // a planted one (another identity's live app session).
+    let mallory = console
+        .create_at(
+            Principal::new("mallory", PrincipalKind::User, "basic").with_namespace("basic"),
+            None,
+            now,
+        )
+        .unwrap();
+    let planted = mint(&mallory.id, "acme");
+    let both = cookie(&format!("{APP_COOKIE}={planted}; {APP_COOKIE}={real}"));
+    assert!(apps.lookup_request(&both, "acme").is_none());
+    console.remove(&n.id);
     assert!(
-        apps.lookup_request(&two, "acme").is_none(),
-        "two live sessions are ambiguous"
+        apps.lookup_request(&both, "acme").is_none(),
+        "revocation must not switch the browser to the planted identity"
+    );
+}
+
+/// Review #3371: a `HEAD` (a link checker) never consumes a handoff token,
+/// so the browser's `GET` still redeems it.
+#[tokio::test]
+async fn head_requests_never_consume_a_handoff_token() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let head = |host: &str, path: &str| {
+        Request::head(path)
+            .header(header::HOST, host)
+            .header("sec-fetch-site", "same-origin")
+            .header(header::COOKIE, cookie.as_str())
+            .body(Body::empty())
+            .unwrap()
+    };
+    let r = send(&app, head(CONSOLE_HOST, "/console/auth/app-handoff/acme")).await;
+    assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(login.app_sessions().unwrap().sizes().0, 0, "nothing minted");
+
+    let r = send(
+        &app,
+        get(
+            CONSOLE_HOST,
+            "/console/auth/app-handoff/acme",
+            Some(&cookie),
+        ),
+    )
+    .await;
+    let to = location(&r);
+    let path = to.strip_prefix(&format!("https://{APP_HOST}")).unwrap();
+    let r = send(&app, head(APP_HOST, path)).await;
+    assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let r = send(&app, get(APP_HOST, path, None)).await;
+    assert_eq!(r.status(), StatusCode::OK, "the token is still usable");
+}
+
+/// Review #3371: pending handoffs of ended console sessions never lock a
+/// live session out of minting.
+#[test]
+fn stale_handoffs_are_reclaimed_at_capacity() {
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(1_000)));
+    let apps = AppSessions::new(
+        AppOrigin::parse("https://apps.example.com").unwrap(),
+        Arc::clone(&console),
+    );
+    let mut ended = Vec::new();
+    while apps.sizes().0 < MAX_HANDOFFS {
+        let s = console.create_at(alice(), None, 1_000).unwrap();
+        for _ in 0..MAX_HANDOFFS_PER_SESSION {
+            if apps.sizes().0 < MAX_HANDOFFS {
+                apps.mint_at(&s.id, "acme", 1_000).unwrap();
+            }
+        }
+        ended.push(s.id);
+    }
+    for id in &ended {
+        console.remove(id);
+    }
+    let live = console.create_at(alice(), None, 1_000).unwrap();
+    assert!(apps.mint_at(&live.id, "acme", 1_000).is_some());
+    assert_eq!(apps.sizes().0, 1, "every stale handoff was reclaimed");
+}
+
+/// Review #3371: the bare `/console/app-view/{name}` never carries the
+/// path-scoped app cookie, so the app origin canonicalises it to the slash
+/// form before the gate, which then authenticates.
+#[tokio::test]
+async fn bare_app_view_paths_are_canonicalised_before_the_gate() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let console_cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let app_cookie = hand_off(&app, &console_cookie, "acme").await;
+    let r = send(&app, get(APP_HOST, "/console/app-view/acme?q=1", None)).await;
+    assert_eq!(r.status(), StatusCode::PERMANENT_REDIRECT);
+    let to = location(&r);
+    assert_eq!(to, "/console/app-view/acme/?q=1");
+    let r = send(&app, get(APP_HOST, &to, Some(&app_cookie))).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body(r).await, alice().qualified_id());
+}
+
+/// Review #3371: without a console session the handoff (inside the app
+/// frame) answers a console-frameable page that signs in at the top level
+/// and returns to the app view, not a redirect to the unframeable login.
+#[tokio::test]
+async fn signed_out_handoff_offers_top_level_sign_in() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let r = send(
+        &app,
+        get(CONSOLE_HOST, "/console/auth/app-handoff/acme", None),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(r.headers().get(header::LOCATION).is_none());
+    assert_eq!(r.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+    let csp = r.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(csp.contains("frame-ancestors 'self'"), "{csp}");
+    let page = body(r).await;
+    let href = format!(
+        "{}?return=/console/apps/acme\" target=\"_top\"",
+        console_login::LOGIN_PATH
+    );
+    assert!(page.contains(&href), "{page}");
+}
+
+/// Review #3371: signing in again (another account) revokes the session the
+/// browser held, so app sessions minted from it stop working at once.
+#[tokio::test]
+async fn signing_in_again_revokes_the_previous_session() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let console_cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let app_cookie = hand_off(&app, &console_cookie, "acme").await;
+    let r = send(
+        &app,
+        get(APP_HOST, "/console/app-view/acme/x", Some(&app_cookie)),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let form = Request::post(console_login::LOGIN_PATH)
+        .header(header::HOST, CONSOLE_HOST)
+        .header(header::ORIGIN, format!("https://{CONSOLE_HOST}"))
+        .header("sec-fetch-site", "same-origin")
+        .header(header::COOKIE, console_cookie.as_str())
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("username=alice&password=pw-pw-pw-pw"))
+        .unwrap();
+    let r = send(&app, form).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert!(
+        login.sessions().lookup(&n.id).is_none(),
+        "previous session revoked"
+    );
+    let r = send(
+        &app,
+        get(APP_HOST, "/console/app-view/acme/x", Some(&app_cookie)),
+    )
+    .await;
+    assert_ne!(
+        r.status(),
+        StatusCode::OK,
+        "its app session no longer works"
     );
 }
 

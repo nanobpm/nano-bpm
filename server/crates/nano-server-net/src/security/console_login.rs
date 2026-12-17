@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Form, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -550,17 +550,28 @@ fn live_session(login: &ConsoleLogin, headers: &HeaderMap) -> bool {
     cookie_value(headers, SESSION_COOKIE).is_some_and(|id| login.sessions.lookup(id).is_some())
 }
 
+/// The request as the gate sees it: path and the URI authority (an HTTP/2
+/// request may carry `:authority` and no `Host`).
+fn request_parts<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> RequestParts<'a> {
+    RequestParts::new(
+        headers,
+        None,
+        uri.path(),
+        uri.authority().map(|a| a.as_str()),
+    )
+}
+
 /// Same-origin (or operator-allowed) browser provenance, as for Basic.
-fn provenance_ok(login: &ConsoleLogin, headers: &HeaderMap, path: &str) -> bool {
-    let parts = RequestParts::new(headers, None, path, None);
+fn provenance_ok(login: &ConsoleLogin, headers: &HeaderMap, uri: &Uri) -> bool {
+    let parts = request_parts(headers, uri);
     super::basic::browser_origin_permitted(&parts, &login.allowed_origins)
 }
 
 /// Provenance for the gate-exempt handlers that act on the session cookie
 /// (`/console/auth/session`, `/console/auth/logout`): the same rule as
 /// [`super::session::SessionProvider`], so app UI isolation applies (#2854).
-fn session_provenance_ok(login: &ConsoleLogin, headers: &HeaderMap, path: &str) -> bool {
-    let parts = RequestParts::new(headers, None, path, None);
+fn session_provenance_ok(login: &ConsoleLogin, headers: &HeaderMap, uri: &Uri) -> bool {
+    let parts = request_parts(headers, uri);
     super::session::session_provenance_permitted(
         &parts,
         &login.allowed_origins,
@@ -622,6 +633,7 @@ fn unavailable_page(login: &ConsoleLogin, return_to: &str) -> Response {
 async fn login_form(
     State(login): State<Arc<ConsoleLogin>>,
     headers: HeaderMap,
+    uri: Uri,
     Form(form): Form<LoginForm>,
 ) -> Response {
     let return_to = sanitize_return(form.return_to.as_deref());
@@ -631,7 +643,7 @@ async fn login_form(
             login_page_html(&login, &return_to, Some("Password sign-in is not enabled.")),
         );
     };
-    if !provenance_ok(&login, &headers, LOGIN_PATH) {
+    if !provenance_ok(&login, &headers, &uri) {
         return html(
             StatusCode::FORBIDDEN,
             login_page_html(
@@ -662,14 +674,18 @@ async fn login_form(
         }
         Err(_) => return unavailable_page(&login, &return_to),
     };
-    start_session(&login, principal, None, |cookie| {
+    start_session(&login, &headers, principal, None, |cookie| {
         with_cookie(see_other(&return_to), cookie)
     })
 }
 
-/// Creates the session and answers with `respond(Set-Cookie value)`.
+/// Creates the session and answers with `respond(Set-Cookie value)`. The
+/// session the browser held before (its incoming cookie) is revoked: the new
+/// cookie replaces it, and left live it would keep authenticating the app
+/// sessions minted from it (#2854) as the previous account.
 fn start_session(
     login: &ConsoleLogin,
+    headers: &HeaderMap,
     principal: super::Principal,
     token_exp: Option<u64>,
     respond: impl FnOnce(&str) -> Response,
@@ -678,6 +694,11 @@ fn start_session(
     let now = now_secs();
     match login.sessions.create_at(principal, token_exp, now) {
         Some(s) => {
+            if let Some(prev) = cookie_value(headers, SESSION_COOKIE)
+                && login.sessions.remove(prev)
+            {
+                tracing::info!("console session ended (replaced by a new sign-in)");
+            }
             tracing::info!(principal = %who, expires_at = s.expires_at, "console session started");
             respond(&session_cookie(&s.id, s.expires_at, now))
         }
@@ -692,8 +713,8 @@ fn start_session(
     }
 }
 
-async fn logout(State(login): State<Arc<ConsoleLogin>>, headers: HeaderMap) -> Response {
-    if !session_provenance_ok(&login, &headers, "/console/auth/logout") {
+async fn logout(State(login): State<Arc<ConsoleLogin>>, headers: HeaderMap, uri: Uri) -> Response {
+    if !session_provenance_ok(&login, &headers, &uri) {
         return StatusCode::FORBIDDEN.into_response();
     }
     if let Some(id) = cookie_value(&headers, SESSION_COOKIE)
@@ -716,10 +737,14 @@ async fn logout(State(login): State<Arc<ConsoleLogin>>, headers: HeaderMap) -> R
 /// The current console session's user, in the shape of Camunda's
 /// `/v2/authentication/me` subset the console reads; `401` without a live
 /// session.
-async fn current_session(State(login): State<Arc<ConsoleLogin>>, headers: HeaderMap) -> Response {
+async fn current_session(
+    State(login): State<Arc<ConsoleLogin>>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
     // Gate-exempt, so it applies the session provider's provenance rule
     // itself: a cross-site request never learns who is signed in.
-    if !session_provenance_ok(&login, &headers, "/console/auth/session") {
+    if !session_provenance_ok(&login, &headers, &uri) {
         let mut resp = StatusCode::FORBIDDEN.into_response();
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1092,6 +1117,7 @@ async fn oidc_callback(
     let return_to = pending.return_to;
     start_session(
         &login,
+        &headers,
         identity.principal,
         Some(identity.expires_at),
         |cookie| {
