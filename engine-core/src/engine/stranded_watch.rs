@@ -135,7 +135,12 @@ impl StrandedWatch {
         self.dirty.remove(&key);
         self.suspects.remove(&key);
         self.release_parents.remove(&key);
-        self.held_children.remove(&key);
+        // A forgotten (spilled or evicted) parent's held children may stay
+        // resident; re-queue them as dirty so they are re-classified rather
+        // than left in no index until the rotating audit reaches them.
+        if let Some(children) = self.held_children.remove(&key) {
+            self.dirty.extend(children);
+        }
         if let Some(parent) = parent {
             self.unhold(parent, key);
         }
@@ -566,5 +571,20 @@ mod tests {
             engine.stranded_watch.release_candidates.is_empty(),
             "decision drains them"
         );
+    }
+
+    /// #3352 review: forgetting a parent (cold spill / eviction) must not
+    /// drop its held children into no index; they are re-queued as dirty so
+    /// the next sweep re-classifies them without waiting for the audit.
+    #[test]
+    fn forgetting_a_parent_requeues_its_held_children_as_dirty() {
+        let mut watch = StrandedWatch::default();
+        let (parent, a, b): (Key, Key, Key) = (1, 2, 3);
+        watch
+            .held_children
+            .insert(parent, [a, b].into_iter().collect());
+        watch.forget(parent, None);
+        assert!(!watch.held_children.contains_key(&parent));
+        assert!(watch.dirty.contains(&a) && watch.dirty.contains(&b));
     }
 }
