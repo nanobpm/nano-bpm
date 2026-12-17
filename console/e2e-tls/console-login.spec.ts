@@ -160,7 +160,7 @@ test.describe("console login behind a TLS-terminating proxy", () => {
   });
 
   test("an expired session sends the browser back to the login page, keeping where it was", async ({ page }) => {
-    stack.idp.idTokenTtl = 2;
+    stack.idp.idTokenTtl = 10;
     try {
       await signIn(page, stack);
     } finally {
@@ -169,7 +169,7 @@ test.describe("console login behind a TLS-terminating proxy", () => {
     expect((await pageFetch(page, "/v2/authentication/me")).status).toBe(200);
     // The session ends with the ID token.
     await expect
-      .poll(async () => (await pageFetch(page, "/v2/authentication/me")).status, { timeout: 10_000 })
+      .poll(async () => (await pageFetch(page, "/v2/authentication/me")).status, { timeout: 25_000 })
       .toBe(401);
     await page.goto(`${stack.proxy.origin}/console/instances?x=1`);
     await expect(page).toHaveURL(`${stack.proxy.origin}/console/auth/login?return=/console/instances%3Fx%3D1`);
@@ -200,10 +200,22 @@ test.describe("trusted-proxy headers", () => {
       expect((await direct.json()).local).toBe(true);
       // ...but a forged forwarding header from that untrusted peer only ever
       // makes it less privileged: the exemption no longer applies.
-      const forged = await request.get(`${stack.gateway.direct}/console/api/config/terminal`, {
-        headers: { "x-forwarded-for": "127.0.0.1" },
-      });
-      expect(forged.status()).toBe(401);
+      // Each header alone must strip it (mirrors FORWARDING_HEADERS in
+      // server/crates/nano-server-net/src/remote_auth.rs).
+      for (const [name, value] of [
+        ["forwarded", "for=127.0.0.1"],
+        ["x-forwarded-for", "127.0.0.1"],
+        ["x-forwarded-host", "localhost"],
+        ["x-forwarded-proto", "https"],
+        ["x-forwarded-port", "443"],
+        ["x-forwarded-server", "localhost"],
+        ["x-real-ip", "127.0.0.1"],
+      ]) {
+        const forged = await request.get(`${stack.gateway.direct}/console/api/config/terminal`, {
+          headers: { [name]: value },
+        });
+        expect(forged.status(), `forged ${name}`).toBe(401);
+      }
     } finally {
       await stack.stop();
     }

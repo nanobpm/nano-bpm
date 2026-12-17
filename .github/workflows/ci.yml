@@ -330,6 +330,9 @@ jobs:
             consoletls:
               - 'console/e2e-tls/**'
               - 'console/playwright.tls.config.ts'
+              # The suite's Playwright runner is installed from these.
+              - 'console/package.json'
+              - 'console/package-lock.json'
       - name: Guard landing.html removal while still referenced by include_str!
         run: |
           set -euo pipefail

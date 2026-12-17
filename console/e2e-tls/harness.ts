@@ -238,7 +238,8 @@ export class MockIdp {
 
 function kill(child: ChildProcess): Promise<void> {
   return new Promise((resolve) => {
-    if (child.exitCode !== null || child.signalCode !== null) return resolve();
+    // A child that never spawned (ENOENT/EACCES: no pid) never emits `exit`.
+    if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return resolve();
     child.once("exit", () => resolve());
     child.kill("SIGKILL");
   });
@@ -268,7 +269,7 @@ export class Gateway {
       const config = join(dir, "security.toml");
       writeFileSync(config, toml);
       const childEnv: Record<string, string | undefined> = { ...process.env };
-      for (const v of ["NANOBPM_API_TOKEN", "NANOBPM_CONFIG", "NANOBPMN_CLUSTER_SECRET", "NANOBPM_LISTEN", NANOBPM_TRUSTED_PROXIES]) {
+      for (const v of ["NANOBPM_API_TOKEN", "NANOBPM_CONFIG", "NANOBPMN_CLUSTER_SECRET", "NANOBPM_LISTEN", "NANOBPM_CONSOLE_REMOTE", NANOBPM_TRUSTED_PROXIES]) {
         delete childEnv[v];
       }
       const proc = spawn(bin, [], {
@@ -297,6 +298,11 @@ export class Gateway {
         proc.once("exit", (code) => {
           clearTimeout(timer);
           reject(new Error(`gateway exited (${code}) before listening`));
+        });
+        // A missing/non-executable binary emits `error`, not `exit`.
+        proc.once("error", (err) => {
+          clearTimeout(timer);
+          reject(new Error(`gateway failed to start: ${err.message}`));
         });
       });
       // Keep draining stdout so the pipe never fills and blocks the gateway.
@@ -367,9 +373,11 @@ export class Proxy {
         env: { ...process.env, HOME: dir, XDG_DATA_HOME: join(dir, "xdg-data"), XDG_CONFIG_HOME: join(dir, "xdg-config") },
       });
       child = proc;
-      const exited = new Promise<never>((_, reject) =>
-        proc.once("exit", (code) => reject(new Error(`caddy exited (${code}) before listening`))),
-      );
+      const exited = new Promise<never>((_, reject) => {
+        proc.once("exit", (code) => reject(new Error(`caddy exited (${code}) before listening`)));
+        // A missing/non-executable binary emits `error`, not `exit`.
+        proc.once("error", (err) => reject(new Error(`caddy failed to start: ${err.message}`)));
+      });
       await Promise.race([waitForPort(listen, "caddy"), exited]);
       return new Proxy(proc, listen, dir);
     } catch (e) {
