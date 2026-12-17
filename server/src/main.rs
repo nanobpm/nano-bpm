@@ -30244,9 +30244,41 @@ impl ServerImpl {
         delete_history: bool,
         caller: Option<&nanobpmn_engine_core::CallerClaims>,
     ) -> Result<(), (u16, String)> {
+        // #2703 review: a newly elected partition-0 leader may not yet have
+        // applied its predecessor's committed grant changes (a revocation),
+        // so the grants are read only after partition 0's read barrier proves
+        // every entry committed before this term is applied. Only a genuinely
+        // non-Raft deployment (whose actor applies synchronously) skips it.
+        let barrier =
+            async { !self.deploys_through_raft() || self.partition0_read_barrier().await };
+        self.preflight_deletion_authorization_with(
+            resource_key,
+            drain,
+            delete_history,
+            caller,
+            barrier,
+        )
+        .await
+    }
+
+    /// [`Self::preflight_deletion_authorization`] with partition 0's read
+    /// barrier injected. The barrier completes BEFORE the grants are read; a
+    /// failed or timed-out barrier fails closed (503), so the check never
+    /// decides on authorization state older than the current term.
+    async fn preflight_deletion_authorization_with(
+        &self,
+        resource_key: Key,
+        drain: bool,
+        delete_history: bool,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+        barrier: impl std::future::Future<Output = bool>,
+    ) -> Result<(), (u16, String)> {
         let Some(caller) = caller.cloned() else {
             return Ok(());
         };
+        if !barrier.await {
+            return deletion_preflight_outcome(None);
+        }
         let handle = if self.deploys_through_raft() {
             match self.engine_handle_for(0) {
                 Some(h) => h,

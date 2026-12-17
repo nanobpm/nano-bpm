@@ -637,3 +637,101 @@ async fn deletion_denied_by_the_authorization_preflight_is_a_fail_entry() {
         "one attributed FAIL DELETE RESOURCE: {ops:?}"
     );
 }
+
+/// #2703 review: the deletion preflight reads grants only AFTER partition
+/// 0's read barrier. A newly elected leader that has not yet applied its
+/// predecessor's committed revocation catches up inside the barrier (here
+/// the revocation applies in it), so a revoked caller is denied; a failed
+/// barrier fails closed (503) instead of deciding on stale grants.
+#[tokio::test]
+async fn deletion_preflight_rechecks_grants_after_the_read_barrier() {
+    use nanobpmn_engine_core::Event;
+    use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+    use nanobpmn_engine_core::identity::{
+        AuthorizationResourceType, AuthorizationSpec, IdentityCommand, IdentityRecord, OwnerType,
+        PermissionType, ResourceMatcher,
+    };
+    let server = ServerImpl::default();
+    server
+        .deploy_centralized(
+            vec![("audit-review.bpmn".into(), USER_TASK_BPMN.into())],
+            "<default>".into(),
+        )
+        .await
+        .expect("deploy");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let def = loop {
+        if let Some(d) = server
+            .store
+            .process_definitions()
+            .into_iter()
+            .find(|d| d.process_id == "audit-review")
+        {
+            break d.key;
+        }
+        assert!(std::time::Instant::now() < deadline, "definition projects");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    server
+        .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }))
+        .await
+        .expect("policy applies");
+    let events = server
+        .apply_identity_command(IdentityCommand::CreateAuthorization(AuthorizationSpec {
+            owner_type: OwnerType::User,
+            owner_id: "alice".into(),
+            resource_type: AuthorizationResourceType::Resource,
+            resource: ResourceMatcher::Id("audit-review".into()),
+            permissions: [PermissionType::DeleteProcess].into_iter().collect(),
+        }))
+        .await
+        .expect("grant applies");
+    let authorization_key = events
+        .iter()
+        .find_map(|e| match e {
+            Event::IdentityChanged {
+                record: IdentityRecord::AuthorizationCreated(a),
+                ..
+            } => Some(a.key),
+            _ => None,
+        })
+        .expect("authorization created");
+    let caller = alice();
+    // Granted: the preflight allows.
+    assert_eq!(
+        server
+            .preflight_deletion_authorization_with(def, false, false, caller.as_ref(), async {
+                true
+            })
+            .await,
+        Ok(())
+    );
+    // A failed barrier fails closed, even for a granted caller.
+    assert_eq!(
+        server
+            .preflight_deletion_authorization_with(def, false, false, caller.as_ref(), async {
+                false
+            })
+            .await
+            .map_err(|(code, _)| code),
+        Err(503)
+    );
+    // Revoked, then a new leader: its barrier applies the predecessor's
+    // committed revocation before the grants are read, so the delete is denied.
+    let denied = server
+        .preflight_deletion_authorization_with(def, false, false, caller.as_ref(), async {
+            server
+                .apply_identity_command(IdentityCommand::DeleteAuthorization { authorization_key })
+                .await
+                .expect("revocation applies");
+            true
+        })
+        .await;
+    assert!(
+        matches!(&denied, Err((403, m)) if m.contains("DELETE_PROCESS")),
+        "revoked caller denied: {denied:?}"
+    );
+}
