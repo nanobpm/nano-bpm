@@ -55,10 +55,8 @@ export interface Stack {
   stop(): Promise<void>;
 }
 
-const BIN = process.env.NANOBPM_GATEWAY_BIN;
-
-function hashPassword(password: string): string {
-  const out = spawnSync(BIN!, ["security", "hash", "--kind", "password"], {
+function hashPassword(bin: string, password: string): string {
+  const out = spawnSync(bin, ["security", "hash", "--kind", "password"], {
     input: password,
     encoding: "utf8",
   });
@@ -68,9 +66,9 @@ function hashPassword(password: string): string {
   return out.stdout.trim();
 }
 
-function usersToml(users: Record<string, string>): string {
+function usersToml(bin: string, users: Record<string, string>): string {
   return Object.entries(users)
-    .map(([u, pw]) => `[[user]]\nusername = ${JSON.stringify(u)}\nhash = ${JSON.stringify(hashPassword(pw))}\n`)
+    .map(([u, pw]) => `[[user]]\nusername = ${JSON.stringify(u)}\nhash = ${JSON.stringify(hashPassword(bin, pw))}\n`)
     .join("\n");
 }
 
@@ -98,8 +96,26 @@ function listen(server: net.Server): Promise<number> {
   });
 }
 
-async function bootGateway(dir: string): Promise<{ child: ChildProcess; port: number }> {
-  const child = spawn(BIN!, [], {
+/**
+ * Kills the gateway's whole process group (it is spawned `detached`, so it
+ * leads its own group), so nothing it started outlives the stack.
+ */
+function killGroup(child: ChildProcess): void {
+  if (child.pid === undefined) return;
+  try {
+    process.kill(-child.pid, "SIGTERM");
+  } catch {
+    // The group is already gone.
+  }
+}
+
+async function bootGateway(
+  bin: string,
+  dir: string,
+  onSpawn: (child: ChildProcess) => void,
+): Promise<{ child: ChildProcess; port: number }> {
+  const child = spawn(bin, [], {
+    detached: true,
     env: {
       PATH: process.env.PATH ?? "",
       HOME: process.env.HOME ?? dir,
@@ -110,9 +126,13 @@ async function bootGateway(dir: string): Promise<{ child: ChildProcess; port: nu
     },
     stdio: ["ignore", "pipe", "inherit"],
   });
+  onSpawn(child);
   const port = await new Promise<number>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error("gateway never reported LISTENING_PORT")), 60_000);
-    child.once("exit", (code) => reject(new Error(`gateway exited early (${code})`)));
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`gateway exited early (${code})`));
+    });
     createInterface({ input: child.stdout! }).on("line", (line) => {
       const m = /^LISTENING_PORT=(\d+)$/.exec(line.trim());
       if (m) {
@@ -208,112 +228,131 @@ export function statusLineReader(): { push(chunk: Buffer): { status: number; buf
   };
 }
 
-export async function startStack(users: Record<string, string>): Promise<Stack> {
-  if (!BIN) {
+/**
+ * Boots the stack. If any step fails, everything started so far (the
+ * gateway's process group, the listening servers, the temp dir) is torn down
+ * before the error propagates, exactly as `stop()` does on success.
+ */
+export async function startStack(
+  users: Record<string, string>,
+  bin: string | undefined = process.env.NANOBPM_GATEWAY_BIN,
+): Promise<Stack> {
+  if (!bin) {
     throw new Error(
       "NANOBPM_GATEWAY_BIN is not set: point it at a gateway binary " +
         "(cd server && cargo build --features console --bin nanobpm-gateway-rest-server)",
     );
   }
+  const gatewayBin = bin;
   const dir = mkdtempSync(path.join(process.env.TMPDIR ?? tmpdir(), "nano-basic-e2e-"));
-  const usersFile = path.join(dir, "users.toml");
-  const setUsers = (u: Record<string, string>) => {
-    const tmp = `${usersFile}.tmp`;
-    writeFileSync(tmp, usersToml(u));
-    renameSync(tmp, usersFile);
-  };
-  setUsers(users);
-  writeFileSync(
-    path.join(dir, "security.toml"),
-    `[security]\nproviders = ["loopback", "basic"]\n\n[security.basic]\nfile = ${JSON.stringify(usersFile)}\n`,
-  );
-  const tls = selfSignedCert(dir);
-  const gw = await bootGateway(dir);
-  const seen: Seen[] = [];
+  let child: ChildProcess | undefined;
+  const servers: net.Server[] = [];
   // Upgraded (WebSocket) sockets: `closeAllConnections()` does not see them,
-  // so `stop()` destroys them itself or `proxy.close()` would never resolve.
+  // so teardown destroys them itself or `proxy.close()` would never resolve.
   const upgraded = new Set<net.Socket>();
-
-  const proxy = https.createServer(tls, (req, res) => {
-    const up = http.request(
-      { host: "127.0.0.1", port: gw.port, method: req.method, path: req.url, headers: forwardedHeaders(req) },
-      (upRes) => {
-        seen.push(record(req, false, upRes.statusCode ?? 0));
-        res.writeHead(upRes.statusCode ?? 502, upRes.headers);
-        upRes.pipe(res);
-      },
-    );
-    up.on("error", () => {
-      res.writeHead(502).end();
-    });
-    req.pipe(up);
-  });
-  proxy.on("upgrade", (req, client: net.Socket, head: Buffer) => {
-    const upstream = net.connect(gw.port, "127.0.0.1", () => {
-      const lines = [`${req.method} ${req.url} HTTP/1.1`];
-      for (const [k, v] of Object.entries(forwardedHeaders(req))) {
-        if (v === undefined) continue;
-        for (const one of Array.isArray(v) ? v : [String(v)]) lines.push(`${k}: ${one}`);
-      }
-      upstream.write(`${lines.join("\r\n")}\r\n\r\n`);
-      if (head.length) upstream.write(head);
-      // A TCP chunk need not hold the whole status line: buffer through the
-      // first CRLF before parsing, so a split line never records status 0.
-      const reader = statusLineReader();
-      const onData = (chunk: Buffer) => {
-        const got = reader.push(chunk);
-        if (got === undefined) return;
-        upstream.off("data", onData);
-        seen.push(record(req, true, got.status));
-        client.write(got.buffered);
-        upstream.pipe(client);
-        client.pipe(upstream);
-      };
-      upstream.on("data", onData);
-    });
-    upgraded.add(client);
-    upgraded.add(upstream);
-    client.once("close", () => upgraded.delete(client));
-    upstream.once("close", () => upgraded.delete(upstream));
-    const close = () => {
-      upstream.destroy();
-      client.destroy();
-    };
-    upstream.on("error", close);
-    client.on("error", close);
-  });
-  const proxyPort = await listen(proxy);
-  const origin = `https://localhost:${proxyPort}`;
-
-  const evil = https.createServer(tls, (req, res) => {
-    const body = evilPage(new URL(req.url ?? "/", "https://x").pathname, origin);
-    if (body === undefined) {
-      res.writeHead(404).end();
-      return;
+  const teardown = async () => {
+    for (const s of upgraded) s.destroy();
+    upgraded.clear();
+    for (const s of servers) {
+      if (s instanceof http.Server) s.closeAllConnections();
     }
-    res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(body);
-  });
-  const evilPort = await listen(evil);
-  const evilOrigin = `https://127.0.0.1:${evilPort}`;
-  const sameSiteOrigin = `https://localhost:${evilPort}`;
-
-  return {
-    origin,
-    evilOrigin,
-    sameSiteOrigin,
-    seen,
-    setUsers,
-    async stop() {
-      for (const s of upgraded) s.destroy();
-      upgraded.clear();
-      proxy.closeAllConnections();
-      evil.closeAllConnections();
-      await Promise.all([
-        new Promise((r) => proxy.close(r)),
-        new Promise((r) => evil.close(r)),
-      ]);
-      gw.child.kill("SIGTERM");
-      rmSync(dir, { recursive: true, force: true });
-    },
+    await Promise.all(servers.map((s) => new Promise((r) => s.close(r))));
+    if (child !== undefined) killGroup(child);
+    rmSync(dir, { recursive: true, force: true });
   };
+  try {
+    const usersFile = path.join(dir, "users.toml");
+    const setUsers = (u: Record<string, string>) => {
+      const tmp = `${usersFile}.tmp`;
+      writeFileSync(tmp, usersToml(gatewayBin, u));
+      renameSync(tmp, usersFile);
+    };
+    setUsers(users);
+    writeFileSync(
+      path.join(dir, "security.toml"),
+      `[security]\nproviders = ["loopback", "basic"]\n\n[security.basic]\nfile = ${JSON.stringify(usersFile)}\n`,
+    );
+    const tls = selfSignedCert(dir);
+    const gw = await bootGateway(gatewayBin, dir, (c) => {
+      child = c;
+    });
+    const seen: Seen[] = [];
+
+    const proxy = https.createServer(tls, (req, res) => {
+      const up = http.request(
+        { host: "127.0.0.1", port: gw.port, method: req.method, path: req.url, headers: forwardedHeaders(req) },
+        (upRes) => {
+          seen.push(record(req, false, upRes.statusCode ?? 0));
+          res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+          upRes.pipe(res);
+        },
+      );
+      up.on("error", () => {
+        res.writeHead(502).end();
+      });
+      req.pipe(up);
+    });
+    proxy.on("upgrade", (req, client: net.Socket, head: Buffer) => {
+      const upstream = net.connect(gw.port, "127.0.0.1", () => {
+        const lines = [`${req.method} ${req.url} HTTP/1.1`];
+        for (const [k, v] of Object.entries(forwardedHeaders(req))) {
+          if (v === undefined) continue;
+          for (const one of Array.isArray(v) ? v : [String(v)]) lines.push(`${k}: ${one}`);
+        }
+        upstream.write(`${lines.join("\r\n")}\r\n\r\n`);
+        if (head.length) upstream.write(head);
+        // A TCP chunk need not hold the whole status line: buffer through the
+        // first CRLF before parsing, so a split line never records status 0.
+        const reader = statusLineReader();
+        const onData = (chunk: Buffer) => {
+          const got = reader.push(chunk);
+          if (got === undefined) return;
+          upstream.off("data", onData);
+          seen.push(record(req, true, got.status));
+          client.write(got.buffered);
+          upstream.pipe(client);
+          client.pipe(upstream);
+        };
+        upstream.on("data", onData);
+      });
+      upgraded.add(client);
+      upgraded.add(upstream);
+      client.once("close", () => upgraded.delete(client));
+      upstream.once("close", () => upgraded.delete(upstream));
+      const close = () => {
+        upstream.destroy();
+        client.destroy();
+      };
+      upstream.on("error", close);
+      client.on("error", close);
+    });
+    servers.push(proxy);
+    const proxyPort = await listen(proxy);
+    const origin = `https://localhost:${proxyPort}`;
+
+    const evil = https.createServer(tls, (req, res) => {
+      const body = evilPage(new URL(req.url ?? "/", "https://x").pathname, origin);
+      if (body === undefined) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(body);
+    });
+    servers.push(evil);
+    const evilPort = await listen(evil);
+    const evilOrigin = `https://127.0.0.1:${evilPort}`;
+    const sameSiteOrigin = `https://localhost:${evilPort}`;
+
+    return {
+      origin,
+      evilOrigin,
+      sameSiteOrigin,
+      seen,
+      setUsers,
+      stop: teardown,
+    };
+  } catch (err) {
+    await teardown();
+    throw err;
+  }
 }
