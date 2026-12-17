@@ -1090,7 +1090,10 @@ async fn delete_history_retry_after_a_lost_cleanup_redrives_the_batch() {
     // cleanup batch is gone (cancelled / lost reply).
     assert_eq!(
         server.apply_resource_deletion(def, None, true).await,
-        Ok(nanobpmn_engine_core::DeletedResourceKind::Process)
+        Ok((
+            nanobpmn_engine_core::DeletedResourceKind::Process,
+            Some(true)
+        ))
     );
     assert!(
         server.store.process_instance(a).is_some(),
@@ -1127,7 +1130,10 @@ async fn delete_history_retry_after_a_lost_cleanup_redrives_the_batch() {
     // A plain deletion records no intent: a deleteHistory retry is 404.
     assert_eq!(
         server.apply_resource_deletion(plain, None, false).await,
-        Ok(nanobpmn_engine_core::DeletedResourceKind::Process)
+        Ok((
+            nanobpmn_engine_core::DeletedResourceKind::Process,
+            Some(false)
+        ))
     );
     assert!(matches!(
         delete(&server, &plain.to_string(), true).await,
@@ -1204,7 +1210,10 @@ async fn delete_history_retry_on_a_drd_redrives_the_decision_batch() {
     // The deletion commits, but its cleanup batch is never scheduled.
     assert_eq!(
         server.apply_resource_deletion(drd, None, true).await,
-        Ok(nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements)
+        Ok((
+            nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements,
+            Some(false)
+        ))
     );
     assert_eq!(instances(), 1, "no cleanup was scheduled yet");
     match delete(&server, &drd.to_string(), true).await {
