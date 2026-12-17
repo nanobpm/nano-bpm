@@ -116,3 +116,22 @@ fn agent_instance_owner_index_matches_instances() {
     engine.state.remove_instance(pi);
     assert!(!engine.state.agent_instance_owners.contains_key(&aik));
 }
+
+/// Overwriting an instance with a copy holding fewer agent instances (the
+/// snapshot-restore path) must drop the removed agents from the owner index,
+/// so a later eviction leaves no stale owner behind.
+#[test]
+fn overwriting_instance_drops_stale_agent_owners() {
+    let (mut engine, _) = loaded_engine();
+    let (&aik, &pi) = engine.state.agent_instance_owners.iter().next().unwrap();
+    let mut replacement = engine.state.instances[&pi].clone();
+    replacement.agent_instances.remove(&aik);
+    engine.state.insert_instance(replacement);
+    assert!(!engine.state.agent_instance_owners.contains_key(&aik));
+    engine.state.remove_instance(pi);
+    assert!(engine
+        .state
+        .agent_instance_owners
+        .values()
+        .all(|o| *o != pi));
+}

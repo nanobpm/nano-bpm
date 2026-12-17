@@ -4886,6 +4886,16 @@ impl State {
                 .or_default()
                 .insert(key);
         }
+        // Drop the overwritten instance's owner entries first: a replacement
+        // with fewer agents (e.g. a snapshot restore) must not leave stale
+        // owners that a later `remove_instance` can no longer see (#3123).
+        if let Some(previous) = self.instances.get(&key) {
+            for agent_instance_key in previous.agent_instances.keys() {
+                if self.agent_instance_owners.get(agent_instance_key) == Some(&key) {
+                    self.agent_instance_owners.remove(agent_instance_key);
+                }
+            }
+        }
         for agent_instance_key in instance.agent_instances.keys() {
             self.agent_instance_owners.insert(*agent_instance_key, key);
         }
