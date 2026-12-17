@@ -18,6 +18,8 @@ import {
   useCallback,
   useContext,
   useMemo,
+  useEffect,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -483,6 +485,16 @@ export function DefinitionDeletionHost({ children }: { children: ReactNode }) {
     [],
   );
   const value = useMemo(() => openDeletion, [openDeletion]);
+  // After a successful delete the opener (the delete button) is gone with the
+  // deleted version, and the controls that opened the dialog may have been
+  // replaced across a breakpoint switch, so the host (which outlives both)
+  // moves focus to whichever selector is mounted now (nano-bpm#2897).
+  const box = useRef<HTMLDivElement>(null);
+  const [focusAfterDelete, setFocusAfterDelete] = useState(0);
+  useEffect(() => {
+    if (focusAfterDelete === 0) return;
+    focusAfterDeletion(box.current);
+  }, [focusAfterDelete]);
   return (
     <DeletionHostContext.Provider value={value}>
       {open && (
@@ -490,11 +502,26 @@ export function DefinitionDeletionHost({ children }: { children: ReactNode }) {
           target={open.target}
           onClose={(deleted) => {
             setOpen(undefined);
-            if (deleted) open.onDeleted(open.target);
+            if (deleted) {
+              open.onDeleted(open.target);
+              setFocusAfterDelete((n) => n + 1);
+            }
           }}
         />
       )}
-      {children}
+      <div ref={box} className="contents">
+        {children}
+      </div>
     </DeletionHostContext.Provider>
   );
+}
+
+/** Where keyboard focus goes after a successful delete: the version selector
+ *  (now "All versions"), or the process selector when the deleted version was
+ *  the process's last and the version selector left with it. */
+export function focusAfterDeletion(container: Element | null): void {
+  const target =
+    container?.querySelector<HTMLElement>('select[aria-label="Version"]') ??
+    container?.querySelector<HTMLElement>('select[aria-label="Process"]');
+  target?.focus();
 }

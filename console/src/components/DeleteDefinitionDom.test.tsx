@@ -591,6 +591,7 @@ test("delete of an unchanged target is sent for its definition key", async () =>
 
 async function deleteThroughControls(
   versions: { key: string; version: number; name?: string }[],
+  { switchBreakpoint = false } = {},
 ) {
   const deleted: string[] = [];
   const src = dialogSource(() => versions, deleted);
@@ -600,19 +601,31 @@ async function deleteThroughControls(
     processDefinitionVersion: 2,
   };
   let rerender: () => void = () => {};
+  let setNarrow!: (n: boolean) => void;
   function Controls() {
     const [, tick] = useState(0);
+    const [narrow, set] = useState(false);
+    setNarrow = set;
     rerender = () => tick((n) => n + 1);
-    return createElement(filtersMod.ProcessFilterControls, {
-      filters: filters as never,
-      onChange: (c: { kind: string; processDefinitionId?: string }) => {
-        filters =
-          c.kind === "process"
-            ? { hasIncident: false, processDefinitionId: c.processDefinitionId }
-            : { hasIncident: false, processDefinitionId: "order" };
-        rerender();
-      },
-    });
+    // Like Explorer: one host above controls rendered once per breakpoint.
+    return createElement(
+      del.DefinitionDeletionHost,
+      null,
+      createElement(filtersMod.ProcessFilterControls, {
+        key: narrow ? "narrow" : "wide",
+        filters: filters as never,
+        onChange: (c: { kind: string; processDefinitionId?: string }) => {
+          filters =
+            c.kind === "process"
+              ? {
+                  hasIncident: false,
+                  processDefinitionId: c.processDefinitionId,
+                }
+              : { hasIncident: false, processDefinitionId: "order" };
+          rerender();
+        },
+      }),
+    );
   }
   const m = mount();
   await m.render(
@@ -642,6 +655,7 @@ async function deleteThroughControls(
   );
   await act(async () => byText(root, "button", "Delete").click());
   await flush();
+  if (switchBreakpoint) await act(async () => setNarrow(true));
   await act(async () => byText(root, "button", "Close").click());
   await flush();
   assert.deepEqual(deleted, [version.key]);
@@ -662,6 +676,29 @@ test("after a successful delete, focus lands on the version selector", async () 
 
 test("after deleting a process's last version, focus lands on the process selector", async () => {
   const { m, root } = await deleteThroughControls([version]);
+  assert.equal(
+    document.activeElement,
+    root.querySelector('select[aria-label="Process"]'),
+  );
+  await m.unmount();
+});
+
+test("after a delete across a breakpoint switch, focus lands on the mounted selector", async () => {
+  const { m, root } = await deleteThroughControls(
+    [version, { key: "4243", version: 3, name: "Order" }],
+    { switchBreakpoint: true },
+  );
+  assert.equal(
+    document.activeElement,
+    root.querySelector('select[aria-label="Version"]'),
+  );
+  await m.unmount();
+});
+
+test("after deleting a last version across a breakpoint switch, focus lands on the process selector", async () => {
+  const { m, root } = await deleteThroughControls([version], {
+    switchBreakpoint: true,
+  });
   assert.equal(
     document.activeElement,
     root.querySelector('select[aria-label="Process"]'),
