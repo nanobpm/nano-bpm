@@ -5927,6 +5927,13 @@ impl ReadStore {
                     )?;
                 }
             }
+            if archived {
+                // #3241 review: with the main db in WAL, a commit spanning
+                // the attached archive is not crash-atomic, so the pending
+                // marker is cleared in a separate main-only transaction after
+                // the idempotent flow inserts have committed.
+                return Ok(());
+            }
             conn.execute(
                 "DELETE FROM meta WHERE k = ?1",
                 params![SEQUENCE_FLOWS_BACKFILL_KEY],
@@ -5941,7 +5948,23 @@ impl ReadStore {
             )?;
             Ok(())
         })();
-        commit_or_rollback(conn, body)
+        commit_or_rollback(conn, body)?;
+        if archived {
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let clear = (|| -> rusqlite::Result<()> {
+                conn.execute(
+                    "DELETE FROM main.meta WHERE k = ?1",
+                    params![SEQUENCE_FLOWS_BACKFILL_KEY],
+                )?;
+                conn.execute(
+                    "DELETE FROM main.meta WHERE k = 'terminal_archive_backfilled'",
+                    [],
+                )?;
+                Ok(())
+            })();
+            commit_or_rollback(conn, clear)?;
+        }
+        Ok(())
     }
 
     /// Replays the durable terminal-audit archive (issue #831) into this shard,
