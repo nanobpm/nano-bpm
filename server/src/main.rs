@@ -22570,6 +22570,18 @@ impl ServerImpl {
             {
                 return Ok(kind);
             }
+            // #2828 review: authorize the caller BEFORE opening the attempt,
+            // so a caller lacking `DELETE_PROCESS`/`DELETE_RESOURCE` cannot
+            // fence a process (blocking new instances) by a deletion it is
+            // then refused. The deciding `DeleteResource` is re-checked below.
+            owner
+                .preflight_deletion_authorization(
+                    resource_key,
+                    drain,
+                    delete_history,
+                    caller.as_ref(),
+                )
+                .await?;
             // Open the attempt on the deployment partition first (#2447): it
             // mints the attempt number every fence carries and fences
             // partition 0 itself. Every way out of the attempt from here on is
@@ -30177,6 +30189,53 @@ impl ServerImpl {
     /// `Ok(None)` on an unreachable engine, so the caller falls through to
     /// the logged begin, which refuses retryably; 503 when not durable, or
     /// (Raft) when a local hit cannot be confirmed by a quorum read.
+    /// Read-only authorization preflight of the deciding `DeleteResource`
+    /// on partition 0's engine (#2828 review), run before the deletion
+    /// attempt and its fences are committed. A refusal maps exactly as the
+    /// deciding command's would (403). An unreadable partition passes: the
+    /// deciding command's own check still fails closed.
+    async fn preflight_deletion_authorization(
+        &self,
+        resource_key: Key,
+        drain: bool,
+        delete_history: bool,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<(), (u16, String)> {
+        let Some(caller) = caller.cloned() else {
+            return Ok(());
+        };
+        let handle = if self.deploys_through_raft() {
+            match self.engine_handle_for(0) {
+                Some(h) => h,
+                None => return Ok(()),
+            }
+        } else {
+            self.engine.deploy_partition().clone()
+        };
+        let command = Command::DeleteResource {
+            resource_key,
+            distributed: None,
+            attempt: 0,
+            delete_history,
+            drain,
+        };
+        let verdict = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(move |journal| {
+                journal
+                    .engine()
+                    .preflight_authorization(&command, Some(&caller))
+            }),
+        )
+        .await
+        .ok()
+        .flatten();
+        match verdict {
+            Some(Err(e)) => Err((e.problem_kind().status(), e.to_string())),
+            _ => Ok(()),
+        }
+    }
+
     async fn draining_deletion_kind_on_deploy_partition(
         &self,
         resource_key: Key,

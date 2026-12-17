@@ -728,3 +728,49 @@ fn conditional_evaluation_authorizes_random_draws_across_multiple_starts() {
         "allowed={allowed} denied={denied}"
     );
 }
+
+/// The read-only authorization preflight a host runs BEFORE committing a
+/// resource deletion's attempt and fences (#3409 review): it refuses a
+/// caller lacking `DELETE_PROCESS` without changing state, agrees with the
+/// deciding command's verdict, and is a no-op for internal commands.
+#[test]
+fn deletion_preflight_refuses_before_any_fence_and_changes_nothing() {
+    let (engine, _) = engine_with(ENABLED);
+    let process_key = engine
+        .state()
+        .processes
+        .values()
+        .next()
+        .expect("process")
+        .key;
+    let del = Command::DeleteResource {
+        resource_key: process_key,
+        distributed: None,
+        attempt: 0,
+        delete_history: false,
+        drain: false,
+    };
+    let before = engine.state().clone();
+    let alice = CallerClaims::user("alice");
+    let msg = forbidden(
+        engine
+            .preflight_authorization(&del, Some(&alice))
+            .map(|()| Vec::new()),
+    );
+    assert!(msg.contains("'DELETE_PROCESS'"), "{msg}");
+    assert_eq!(engine.state(), &before, "preflight must not change state");
+    engine
+        .preflight_authorization(&del, None)
+        .expect("internal commands are not checked");
+    let mut engine = engine;
+    grant(
+        &mut engine,
+        "alice",
+        R::Resource,
+        ResourceMatcher::Id("order".into()),
+        &[P::DeleteProcess],
+    );
+    engine
+        .preflight_authorization(&del, Some(&alice))
+        .expect("granted");
+}

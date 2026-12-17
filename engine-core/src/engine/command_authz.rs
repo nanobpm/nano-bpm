@@ -318,6 +318,20 @@ impl Engine {
         }
     }
 
+    /// Read-only preflight of the per-command authorization check, for a
+    /// host that must refuse an unauthorized caller BEFORE it commits any
+    /// preparatory command on the caller's behalf (#2828 review: a resource
+    /// deletion opens an attempt and fences every partition before the
+    /// deciding `DeleteResource`). Changes nothing; the deciding command is
+    /// still re-checked when applied, so this only fails fast.
+    pub fn preflight_authorization(
+        &self,
+        command: &Command,
+        caller: Option<&crate::CallerClaims>,
+    ) -> Result<(), EngineError> {
+        self.authorize_command(command, caller, self.now)
+    }
+
     /// Runs the per-command authorization check for a client command
     /// (#2828). `Ok(())` when the replicated policy is off, the command
     /// needs no check, or the caller holds the permission.
