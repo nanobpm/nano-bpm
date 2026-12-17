@@ -44374,16 +44374,17 @@ fn group_incident_errors_by_hash(errors: Vec<(String, u64)>) -> Vec<(i32, String
         .collect()
 }
 
-/// Join active incidents `(errorMessage, processInstanceKey)` to their owning
-/// process instances (#3286), keeping only incidents whose instance is
-/// `Active`. The instances are fetched in one batch by the caller; this is the
-/// in-memory join, so no per-incident query is issued.
 /// Split `keys` into slices no longer than the read model's keyed-pushdown
 /// limit, so every batched read keeps its exact `IN` predicate (#3286).
 fn pushdown_key_chunks(keys: &[u64]) -> std::slice::Chunks<'_, u64> {
     keys.chunks(nanobpmn_read_model::PUSHDOWN_MAX_IN)
 }
 
+/// Join active incidents `(errorMessage, processInstanceKey)` to their owning
+/// process instances (#3286), keeping only incidents whose instance is
+/// `Active`. The caller fetches the instances in batches of at most
+/// `PUSHDOWN_MAX_IN` keys; this is the in-memory join, so no per-incident
+/// query is issued.
 fn join_active_incident_errors(
     incidents: Vec<(String, u64)>,
     instances: Vec<readstore::ProcessInstanceRow>,
