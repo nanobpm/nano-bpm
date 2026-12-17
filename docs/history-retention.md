@@ -255,15 +255,18 @@ target instead of a directory. If both are set, the directory wins.
   retries, so a delayed older request never lands after a newer snapshot,
   and a new partition owner with a lower epoch catches up after one rejected
   attempt. A batch without the header (an older node) is written unordered.
-- Cross-owner fencing: before its first request, and again after every
-  `409`, the node reserves a writer epoch with `POST /archive/epoch` (same
+- Cross-owner fencing: before its first request, and again after a `409`
+  once it has re-confirmed that it still leads the partition, the node reserves a writer epoch with `POST /archive/epoch` (same
   secret and partition header; its newest local generation in
   `x-nano-archive-generation` as a floor). The exporter answers an epoch newer
   than every epoch it reserved or accepted and than the floor, records it
   durably (`.archive-epoch-p<N>`), and from then on answers `409` to every
   batch of an older epoch, even one newer than the watermark. So a request
   still in flight from an earlier owner of the partition cannot land after
-  the new owner reserved its epoch. An exporter without a readable directory
+  the new owner reserved its epoch. After a `409` the archive pauses (no
+  epoch reservation, no write) until the node re-confirms partition
+  leadership, so a deposed owner cannot out-fence the new one by reserving
+  a newer epoch. An exporter without a readable directory
   answers `501` (an older one `404`), and the node keeps its local epoch.
 - Bounded growth during an Elasticsearch outage: when the directory append
   succeeds but Elasticsearch fails, the node retries at a fresh generation.

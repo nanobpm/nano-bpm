@@ -5205,7 +5205,19 @@ fn build_server(
         // thread so eviction does not compete for CPU with projection inside the
         // saturated exporter thread. `Off`/`Fixed` need no such thread.
         if let ShardRetention::Adaptive { high_bytes } = shard_retention {
-            spawn_adaptive_pruner(shard.clone(), pid, high_bytes, archive_target.as_ref());
+            // #3507: after a 409 the archive re-confirms that this node still
+            // leads the partition before it reserves another writer epoch.
+            let raft = server.raft.clone();
+            let me = server.engine.topology().node_id as u64;
+            let owner_check: nano_server_storage::history_archive::OwnerCheck =
+                Box::new(move || !raft_enabled() || raft_leads(&raft, me, pid));
+            spawn_adaptive_pruner(
+                shard.clone(),
+                pid,
+                high_bytes,
+                archive_target.as_ref(),
+                owner_check,
+            );
         }
         let boot_tail = boot_tails.remove(&pid).unwrap_or_default();
         let active_seed = active_seeds.remove(&pid).unwrap_or_default();
@@ -5958,6 +5970,18 @@ fn archive_epoch_path(shard: Option<&std::path::Path>) -> std::io::Result<std::p
     Ok(p.into())
 }
 
+/// Whether node `me` is the current raft leader of partition `p` in
+/// `registry` (see [`ServerImpl::i_lead_raft`]).
+fn raft_leads(registry: &crate::raft::RaftRegistry, me: u64, p: u64) -> bool {
+    registry
+        .get(p)
+        .map(|part| {
+            let m = part.raft.metrics().borrow().clone();
+            m.state == openraft::ServerState::Leader && m.current_leader == Some(me)
+        })
+        .unwrap_or(false)
+}
+
 /// Spawns the decoupled adaptive-retention pruner for one shard. Disk-pressure
 /// pruning is expensive relative to a single insert (it must find and delete the
 /// oldest terminal instances), and the exporter thread is already saturated
@@ -5980,6 +6004,7 @@ fn spawn_adaptive_pruner(
     partition: u64,
     high_bytes: u64,
     archive_target: Option<&ArchiveTarget>,
+    owner_check: nano_server_storage::history_archive::OwnerCheck,
 ) {
     use nano_server_storage::history_archive::{
         BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive, ExporterArchive, GenerationSource,
@@ -6018,7 +6043,10 @@ fn spawn_adaptive_pruner(
                         generations,
                     )
                 })
-                .map(|a| a.with_max_body(history_archive_max_body()))
+                .map(|a| {
+                    a.with_max_body(history_archive_max_body())
+                        .with_owner_check(owner_check)
+                })
                 .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
         } {
             Ok(a) => Some(a),
@@ -27478,14 +27506,7 @@ impl ServerImpl {
     /// MUST gate on this so a demoted learner never claims to lead — a stale claim
     /// can make the real leader step back down and undo a completed hand-off.
     fn i_lead_raft(&self, p: u64) -> bool {
-        let me = self.engine.topology().node_id as u64;
-        self.raft
-            .get(p)
-            .map(|part| {
-                let m = part.raft.metrics().borrow().clone();
-                m.state == openraft::ServerState::Leader && m.current_leader == Some(me)
-            })
-            .unwrap_or(false)
+        raft_leads(&self.raft, self.engine.topology().node_id as u64, p)
     }
 
     /// Answer a peer's [`ClientFrame::SolicitPromotions`]: re-announce to `from_node`
