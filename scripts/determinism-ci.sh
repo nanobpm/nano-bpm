@@ -318,7 +318,13 @@ mixed_binary_split() {
   # read-model snapshot adoption (an empty log falls back to the legacy
   # re-home), so it is erased from instance state only; the migration
   # events themselves stay compared strictly.
-  local inert='(if .state.state.user_tasks then
+  # Likewise a pre-#3278 binary never records the usage ledger (`usage`):
+  # the upgraded replica restores it with unknown coverage and only the
+  # usage folded after the handoff, so it legitimately differs from a
+  # HEAD-only replica's. It is erased from state only; the usage-creating
+  # events stay compared strictly.
+  local inert='del(.state.state.usage)
+    | (if .state.state.user_tasks then
       .state.state.user_tasks |= map_values(del(.terminal_at))
     else . end)
     | if .state.state.instances then
