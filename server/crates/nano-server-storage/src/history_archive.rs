@@ -546,6 +546,156 @@ fn unsealed_segments(dir: &Path, manifest: &Path) -> Vec<(PathBuf, Option<u64>)>
 /// Request header naming the shard on `POST /archive` (same as `/ingest`).
 pub const PARTITION_HEADER: &str = "x-nano-partition";
 
+/// Request header on `POST /archive`: the node's archive time for the batch
+/// (unix ms, #2678). The node is the source of truth for it: its read paths
+/// compare it with node-local times (the deletion-coverage start), so
+/// nano-exporter stores it rather than stamping its own clock.
+pub const ARCHIVED_AT_HEADER: &str = "x-nano-archived-at-ms";
+
+/// Request header on `POST /archive` (#2678): the batch's archive
+/// [`ArchiveGeneration`] (`<epoch>.<seq>`). nano-exporter orders a
+/// partition's batches by it, never by a clock: it rejects (409) a batch whose
+/// generation is not newer than the newest it holds, unless the request is an
+/// exact retry of that newest batch (same generation and content). The 409
+/// answer carries the exporter's watermark in this same header, so the node
+/// moves its epoch past it before its next attempt.
+pub const ARCHIVE_GENERATION_HEADER: &str = "x-nano-archive-generation";
+
+/// A durable, strictly increasing per-partition archive generation (#2678).
+/// Ordered lexicographically by `(epoch, seq)`. The node takes a fresh one
+/// before **every** archive request ([`GenerationSource::issue`]) and never
+/// reuses one: `epoch` is bumped and `fsync`ed before a process sends
+/// anything, and `seq` counts the requests within that epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ArchiveGeneration {
+    pub epoch: u64,
+    pub seq: u64,
+}
+
+impl std::fmt::Display for ArchiveGeneration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.epoch, self.seq)
+    }
+}
+
+impl std::str::FromStr for ArchiveGeneration {
+    type Err = ();
+
+    /// Parses `<epoch>.<seq>` (two decimal `u64`s, nothing else).
+    fn from_str(s: &str) -> Result<Self, ()> {
+        let (e, q) = s.split_once('.').ok_or(())?;
+        let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+        if !digits(e) || !digits(q) {
+            return Err(());
+        }
+        Ok(Self {
+            epoch: e.parse().map_err(|_| ())?,
+            seq: q.parse().map_err(|_| ())?,
+        })
+    }
+}
+
+/// Issues a partition's [`ArchiveGeneration`]s, backed by a durable epoch
+/// file (#2678). Opening it durably advances the stored epoch, so a restarted
+/// node never reissues a generation of an earlier run; [`Self::advance_past`]
+/// durably moves the epoch past a generation the exporter reports (an older
+/// owner of the partition, or a lost epoch file), so the next attempt is newer
+/// than anything the exporter holds. Every epoch change is persisted (temp
+/// file, `fsync`, rename, directory `fsync`) **before** a generation of it is
+/// issued; a failed persist fails the attempt (nothing is sent).
+#[derive(Debug)]
+pub struct GenerationSource {
+    path: PathBuf,
+    epoch: u64,
+    /// The last `seq` issued in `epoch` (0: none yet).
+    seq: u64,
+}
+
+impl GenerationSource {
+    /// Opens (or creates) the epoch file at `path` and durably bumps it.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let stored = match std::fs::read_to_string(path) {
+            Ok(t) => t.trim().parse::<u64>().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{}: malformed archive epoch", path.display()),
+                )
+            })?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+            Err(e) => return Err(e),
+        };
+        let mut src = Self {
+            path: path.to_path_buf(),
+            epoch: stored,
+            seq: 0,
+        };
+        src.set_epoch(next_epoch(stored)?)?;
+        Ok(src)
+    }
+
+    /// The next generation; never one issued before.
+    pub fn issue(&mut self) -> io::Result<ArchiveGeneration> {
+        match self.seq.checked_add(1) {
+            Some(seq) => self.seq = seq,
+            None => {
+                self.set_epoch(next_epoch(self.epoch)?)?;
+                self.seq = 1;
+            }
+        }
+        Ok(ArchiveGeneration {
+            epoch: self.epoch,
+            seq: self.seq,
+        })
+    }
+
+    /// Durably moves the epoch past `seen` (when it is not already), so every
+    /// later [`Self::issue`] is newer than `seen`.
+    pub fn advance_past(&mut self, seen: ArchiveGeneration) -> io::Result<()> {
+        if seen.epoch >= self.epoch {
+            self.set_epoch(next_epoch(seen.epoch)?)?;
+        }
+        Ok(())
+    }
+
+    fn set_epoch(&mut self, epoch: u64) -> io::Result<()> {
+        persist_epoch(&self.path, epoch)?;
+        self.epoch = epoch;
+        self.seq = 0;
+        Ok(())
+    }
+}
+
+fn next_epoch(epoch: u64) -> io::Result<u64> {
+    epoch
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("archive epoch exhausted"))
+}
+
+/// Writes `epoch` to `path` durably (temp file, `fsync`, rename, directory
+/// `fsync` on unix).
+fn persist_epoch(path: &Path, epoch: u64) -> io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(epoch.to_string().as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
 /// An archive target that ships each eviction batch to `nano-exporter`'s
 /// `POST /archive` endpoint (#2271) and is acknowledged only by a 2xx, which
 /// the exporter returns once its downstream target has accepted the batch. Any
@@ -562,9 +712,16 @@ pub struct ExporterArchive {
     partition: u64,
     timeout: std::time::Duration,
     max_body: usize,
+    generations: GenerationSource,
     client: reqwest::Client,
     rt: tokio::runtime::Runtime,
 }
+
+/// Most records one node eviction pass archives (the pruner's batch). Each
+/// archive request carries at least one record, so one eviction never sends
+/// more than this many requests, nor more than this many instance keys in
+/// total.
+pub const MAX_EVICTION_RECORDS: usize = 4_096;
 
 /// Default byte budget for one archive POST: well under nano-exporter's
 /// default `NANO_EXPORTER_MAX_BODY_BYTES` (64 MiB), so a batch of large
@@ -593,12 +750,13 @@ fn ndjson_chunks(lines: &[String], budget: usize) -> Vec<String> {
 impl ExporterArchive {
     /// `endpoint` is the full archive URL (e.g. `https://exporter:9700/archive`);
     /// `secret` is the shared `x-nano-exporter-secret`. Each POST is bounded by
-    /// `timeout`.
+    /// `timeout` and carries a fresh generation from `generations`.
     pub fn new(
         endpoint: String,
         secret: Option<String>,
         partition: u64,
         timeout: std::time::Duration,
+        generations: GenerationSource,
     ) -> io::Result<Self> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -614,6 +772,7 @@ impl ExporterArchive {
             partition,
             timeout,
             max_body: DEFAULT_EXPORTER_ARCHIVE_MAX_BODY,
+            generations,
             client,
             rt,
         })
@@ -632,32 +791,51 @@ impl ExporterArchive {
     /// a failed chunk fails the whole batch, so the eviction rolls back and
     /// the already-acked chunks are re-sent later (duplicates, never a loss:
     /// archive ids are idempotent).
-    pub fn append(&mut self, lines: &[String]) -> io::Result<()> {
+    ///
+    /// `now_ms` is the node's archive time for the batch, sent as
+    /// [`ARCHIVED_AT_HEADER`] on every chunk.
+    pub fn append(&mut self, lines: &[String], now_ms: u64) -> io::Result<()> {
         for body in ndjson_chunks(lines, self.max_body) {
-            self.post(body)?;
+            self.post(body, now_ms)?;
         }
         Ok(())
     }
 
-    fn post(&mut self, body: String) -> io::Result<()> {
+    fn post(&mut self, body: String, now_ms: u64) -> io::Result<()> {
+        // A fresh generation per attempt, durable before it is sent.
+        let generation = self.generations.issue()?;
         let mut req = self
             .client
             .post(&self.endpoint)
             .timeout(self.timeout)
             .header(PARTITION_HEADER, self.partition)
+            .header(ARCHIVED_AT_HEADER, now_ms)
+            .header(ARCHIVE_GENERATION_HEADER, generation.to_string())
             .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson");
         if let Some(secret) = &self.secret {
             req = req.header(crate::remote_sink::EXPORTER_SECRET_HEADER, secret.as_str());
         }
-        let status = self
+        let resp = self
             .rt
             // Built inside the runtime: the request timeout arms a tokio timer.
             .block_on(async move { req.body(body).send().await })
             // Strip the URL: it may carry query credentials, and callers log this error.
-            .map_err(|e| io::Error::other(e.without_url()))?
-            .status();
+            .map_err(|e| io::Error::other(e.without_url()))?;
+        let status = resp.status();
         if status.is_success() {
             Ok(())
+        } else if status == reqwest::StatusCode::CONFLICT {
+            // The exporter holds a newer generation (an earlier owner of the
+            // partition, or a lost epoch file): move past it before the retry.
+            let seen = resp
+                .headers()
+                .get(ARCHIVE_GENERATION_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<ArchiveGeneration>().ok());
+            if let Some(seen) = seen {
+                self.generations.advance_past(seen)?;
+            }
+            Err(io::Error::other(ArchiveGenerationSuperseded))
         } else {
             Err(io::Error::other(format!(
                 "nano-exporter archive POST returned {status}; batch not acknowledged"
@@ -675,6 +853,23 @@ pub const DEFAULT_APPEND_TIMEOUT: std::time::Duration = std::time::Duration::fro
 
 /// A boxed blocking append, run on the [`BoundedArchive`] worker thread.
 type AppendFn = Box<dyn FnMut(&[String]) -> io::Result<()> + Send>;
+
+/// nano-exporter definitely rejected a batch's [`ArchiveGeneration`] as not
+/// newer than one it already holds (HTTP 409: a delayed request, or an older
+/// owner of the partition). Nothing was written; the retry carries a fresh,
+/// newer generation.
+#[derive(Debug)]
+pub struct ArchiveGenerationSuperseded;
+
+impl std::fmt::Display for ArchiveGenerationSuperseded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "nano-exporter rejected the batch's archive generation as superseded; batch not acknowledged",
+        )
+    }
+}
+
+impl std::error::Error for ArchiveGenerationSuperseded {}
 
 /// Runs a blocking archive append on its own thread with a timeout and
 /// backpressure (#2304).
@@ -849,13 +1044,17 @@ impl BoundedArchive {
         )
     }
 
-    /// Wraps an [`ExporterArchive`] (nano-exporter as the archive target, #2271).
+    /// Wraps an [`ExporterArchive`] (nano-exporter as the archive target,
+    /// #2271); each batch is stamped with `now_ms()` (sent to the exporter as
+    /// data) and each request with a fresh [`ArchiveGeneration`], which alone
+    /// orders the partition's batches at the exporter.
     pub fn exporter(
         mut archive: ExporterArchive,
         timeout: std::time::Duration,
+        now_ms: fn() -> u64,
     ) -> io::Result<Self> {
         Self::spawn(
-            Box::new(move |lines: &[String]| archive.append(lines)),
+            Box::new(move |lines: &[String]| archive.append(lines, now_ms())),
             timeout,
         )
     }
@@ -1060,7 +1259,7 @@ fn next_seq(last: Option<u32>) -> io::Result<u32> {
 /// `create_dir_all` that also fsyncs the parent of every directory it
 /// created, so a power loss cannot drop the new directory entries (and with
 /// them the acknowledged archive files beneath) after eviction committed.
-fn create_dir_all_synced(dir: &Path) -> io::Result<()> {
+pub fn create_dir_all_synced(dir: &Path) -> io::Result<()> {
     let mut missing = Vec::new();
     let mut cur = Some(dir);
     while let Some(d) = cur {
@@ -1975,6 +2174,73 @@ mod tests {
         (addr, rx)
     }
 
+    fn gens(tag: &str) -> GenerationSource {
+        GenerationSource::open(&tmp(tag).join("epoch")).unwrap()
+    }
+
+    /// #2678: generations strictly increase within a run, across a reopen
+    /// (the epoch is durable and bumped before use), and past one the
+    /// exporter reports; a malformed epoch file fails closed.
+    #[test]
+    fn generation_source_never_reissues_a_generation() {
+        let path = tmp("gen").join("epoch");
+        let mut g = GenerationSource::open(&path).unwrap();
+        let a = g.issue().unwrap();
+        let b = g.issue().unwrap();
+        assert!(b > a);
+        drop(g);
+        let mut g = GenerationSource::open(&path).unwrap();
+        let c = g.issue().unwrap();
+        assert!(c > b && c.epoch > b.epoch, "{c} after {b}");
+        let seen = ArchiveGeneration { epoch: 40, seq: 7 };
+        g.advance_past(seen).unwrap();
+        let d = g.issue().unwrap();
+        assert!(d > seen, "{d}");
+        // An older report never moves the epoch back.
+        g.advance_past(a).unwrap();
+        assert!(g.issue().unwrap() > d);
+        drop(g);
+        assert!(GenerationSource::open(&path).unwrap().issue().unwrap() > d);
+        std::fs::write(&path, "garbage").unwrap();
+        assert!(GenerationSource::open(&path).is_err());
+    }
+
+    #[test]
+    fn archive_generation_round_trips_and_rejects_malformed() {
+        let g = ArchiveGeneration { epoch: 3, seq: 9 };
+        assert_eq!(g.to_string().parse::<ArchiveGeneration>(), Ok(g));
+        for bad in ["", "3", "3.", ".9", "3.9.1", "-3.9", "+3.9", "3. 9", "a.b"] {
+            assert!(bad.parse::<ArchiveGeneration>().is_err(), "{bad:?}");
+        }
+        assert!(ArchiveGeneration { epoch: 2, seq: 99 } < ArchiveGeneration { epoch: 3, seq: 1 });
+    }
+
+    /// #2678: a 409 is not an ack, and the node moves past the exporter's
+    /// reported watermark, so its next attempt is newer than it.
+    #[test]
+    fn exporter_archive_conflict_advances_past_the_reported_generation() {
+        let (addr, rx) = one_shot_http("HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: 50.4");
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            0,
+            std::time::Duration::from_secs(5),
+            gens("conflict"),
+        )
+        .unwrap();
+        let err = a
+            .append(&[r#"{"instanceKey":1}"#.to_string()], 0)
+            .unwrap_err();
+        assert!(
+            err.get_ref()
+                .is_some_and(|e| e.is::<ArchiveGenerationSuperseded>()),
+            "{err}"
+        );
+        let req = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(req.contains("x-nano-archive-generation: 1.1"), "{req}");
+        assert!(a.generations.issue().unwrap() > ArchiveGeneration { epoch: 50, seq: 4 });
+    }
+
     #[test]
     fn exporter_archive_acks_on_2xx_with_ndjson_body_and_secret() {
         let (addr, rx) = one_shot_http("HTTP/1.1 204 No Content");
@@ -1983,18 +2249,29 @@ mod tests {
             Some("s3cret".into()),
             7,
             std::time::Duration::from_secs(5),
+            gens("x1"),
         )
         .unwrap();
-        a.append(&[
-            r#"{"instanceKey":1}"#.to_string(),
-            r#"{"instanceKey":2}"#.to_string(),
-        ])
+        a.append(
+            &[
+                r#"{"instanceKey":1}"#.to_string(),
+                r#"{"instanceKey":2}"#.to_string(),
+            ],
+            1_795_262_400_123,
+        )
         .unwrap();
         let req = rx.recv().unwrap();
         let lower = req.to_ascii_lowercase();
         assert!(lower.starts_with("post /archive"), "{req}");
         assert!(lower.contains("x-nano-partition: 7"), "{req}");
+        // The node's archive time travels with the batch (#2678).
+        assert!(
+            lower.contains("x-nano-archived-at-ms: 1795262400123"),
+            "{req}"
+        );
         assert!(lower.contains("x-nano-exporter-secret: s3cret"), "{req}");
+        // Each request carries a fresh generation (#2678).
+        assert!(lower.contains("x-nano-archive-generation: 1.1"), "{req}");
         assert!(
             req.ends_with("{\"instanceKey\":1}\n{\"instanceKey\":2}\n"),
             "{req}"
@@ -2009,9 +2286,10 @@ mod tests {
             None,
             0,
             std::time::Duration::from_secs(5),
+            gens("x2"),
         )
         .unwrap();
-        assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()]).is_err());
+        assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()], 0).is_err());
     }
 
     #[test]
@@ -2026,9 +2304,10 @@ mod tests {
             None,
             0,
             std::time::Duration::from_secs(5),
+            gens("x3"),
         )
         .unwrap();
-        assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()]).is_err());
+        assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()], 0).is_err());
     }
 
     #[test]
@@ -2062,10 +2341,11 @@ mod tests {
             None,
             0,
             std::time::Duration::from_secs(5),
+            gens("x4"),
         )
         .unwrap()
         .with_max_body(20);
-        assert!(a.append(&lines).is_err());
+        assert!(a.append(&lines, 0).is_err());
         let req = r1.recv().unwrap();
         assert!(req.ends_with("{\"instanceKey\":1}\n"), "{req}");
     }

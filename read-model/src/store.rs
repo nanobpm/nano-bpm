@@ -6469,6 +6469,11 @@ impl ReadStore {
             .fold(0u64, u64::saturating_add)
     }
 
+    /// The shard's database file (`None` for an in-memory store).
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
     /// Opens a second connection to this shard's database file for the decoupled
     /// adaptive pruner (see [`prune_oldest_terminal`]). Returns `Ok(None)` for an
     /// in-memory store (a second connection would be a distinct empty database),

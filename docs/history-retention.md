@@ -94,6 +94,18 @@ At most `NANOBPMN_HISTORY_COLD_READS_MAX` archive reads run at once (default
 limit is answered without archive rows and marked `busy` in its archive
 completeness, so concurrent archive reads cannot saturate the blocking pool.
 
+Cold reads work for a directory archive and for a nano-exporter archive whose
+exporter keeps a readable copy (`NANO_EXPORTER_ARCHIVE_DIR`, see
+[below](#archive-to-nano-exporter)). For nano-exporter, the node fetches the
+manifests and the segments it needs from `GET <archive endpoint>/files` and
+`GET <archive endpoint>/files/<name>` with the shared exporter secret, under
+the same per-read limits (segments, bytes, records, wall time); a fetched file
+is staged in a temporary directory removed when the read ends. If the exporter
+keeps no readable copy (`501`), refuses the secret or cannot be reached, the
+archive is reported unavailable in the completeness notice and a hot miss on
+get-by-key answers `503`, never a definitive `404`. An S3 archive is not
+readable yet and is reported the same way.
+
 ## Archive format (local or mounted directory)
 
 Set `NANOBPMN_HISTORY_ARCHIVE_DIR` to a local or mounted (for example NAS)
@@ -215,6 +227,44 @@ target instead of a directory. If both are set, the directory wins.
   history is never pruned (it is kept, not lost; the failures are counted in
   `nanobpm_history_archive_failures_total`). A single record larger than the
   exporter limit can never be archived; raise the exporter limit.
+- With `NANO_EXPORTER_ARCHIVE_DIR` set, nano-exporter also writes every batch
+  to that directory in the directory archive format above (one writer per
+  partition; give each exporter its own directory) and answers `204` only once
+  it is `fsync`ed there and, with Elasticsearch, indexed too. Without
+  Elasticsearch the directory alone is the durable target. The directory is
+  served read-only behind the secret: `GET /archive/files` lists its manifest
+  and segment files as `[{"name","bytes"}]`, and `GET /archive/files/<name>`
+  returns one. Nodes use these for cold reads. Without the directory both
+  answer `501`.
+- Each `POST /archive` also carries the node's archive time for the batch in
+  `x-nano-archived-at-ms`. The node is the source of truth for that time (it
+  compares it with its own deletion coverage), so the directory stores it, not
+  the exporter's clock. A batch from an older node without the header is
+  stamped with the exporter's clock, and the exporter logs a warning.
+- The archive time is data, never an order. Each `POST /archive` also carries
+  a per-partition generation in `x-nano-archive-generation` (`<epoch>.<seq>`).
+  The node takes a fresh one before every request and never reuses one: the
+  epoch is kept in `<read-model shard file>.archive-epoch` and is bumped and
+  `fsync`ed at startup, before anything is sent. The exporter keeps, per
+  partition, the newest generation it accepted (`.archive-generation-p<N>`,
+  `fsync`ed before the batch's content). A batch whose generation is not newer
+  is answered `409` with that watermark in the same header, and nothing is
+  written or acknowledged. The only exception is an exact retry (same
+  generation and content) of the newest batch this exporter process made
+  durable. On a `409` the node moves its epoch past the watermark and
+  retries, so a delayed older request never lands after a newer snapshot,
+  and a new partition owner with a lower epoch catches up after one rejected
+  attempt. A batch without the header (an older node) is written unordered.
+- If the directory is created empty while Elasticsearch is configured,
+  Elasticsearch may already hold history the directory never received. The
+  exporter then writes `coverage-start.json` (`{"coverageStartMs": …}`) into
+  the directory and reports it in the listing's
+  `x-nano-archive-coverage-start-ms` header. Cold-read hits are served as
+  usual, but a get-by-key miss answers `503` (the instance may have been
+  archived before the directory existed), never a definitive `404`. A
+  directory that already holds archive files is left without a marker.
+  Optional later step: backfill the directory from Elasticsearch (not yet
+  automated), then delete `coverage-start.json` to declare it complete.
 - The timeout and stall behaviour below applies unchanged.
 
 The remote read-model exporter (`NANOBPMN_READ_EXPORTER=remote`) is

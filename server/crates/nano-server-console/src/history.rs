@@ -17,7 +17,7 @@
 use std::ops::ControlFlow;
 
 use nano_server_storage::history_cold::{
-    self, ArchivedAt, ColdBudget, ColdSource, Coverage, Truncation,
+    self, ArchivedAt, ColdArchive, ColdBudget, ColdSource, Coverage, Truncation,
 };
 use nano_server_storage::readstore::ProcessInstanceRow;
 use serde::Serialize;
@@ -81,6 +81,11 @@ pub(crate) struct ArchiveCompletenessDto {
     partitions: Vec<ArchivePartitionDto>,
     unavailable: Vec<ArchiveUnavailableDto>,
     corrupt_records: u64,
+    /// When the archive only starts recording at a known point (an exporter
+    /// archive dir created after history was already being written), the
+    /// start of that coverage; anything archived earlier is missing, so the
+    /// notice is never `complete` while this is set.
+    coverage_starts_at: Option<String>,
 }
 
 impl ArchiveCompletenessDto {
@@ -95,14 +100,20 @@ impl ArchiveCompletenessDto {
             partitions: Vec::new(),
             unavailable: Vec::new(),
             corrupt_records: 0,
+            coverage_starts_at: None,
         }
     }
 
     fn from_coverage(c: &Coverage) -> Self {
         Self {
-            complete: c.complete(),
-            available: true,
-            reason: None,
+            // Same rule as the point lookup: a coverage start means earlier
+            // history may be absent, so the result is not definitive.
+            complete: c.definitive_miss(),
+            coverage_starts_at: c.coverage_starts_at_ms.map(ms_to_rfc3339),
+            // An archive that could not be opened or listed at all is not
+            // available (a partially readable one is, with gaps listed).
+            available: c.archive_unreadable.is_none(),
+            reason: c.archive_unreadable.clone(),
             truncated: c.truncated.is_some(),
             truncated_by: c.truncated.map(|t| t.as_str().to_string()),
             partitions: c
@@ -285,7 +296,7 @@ pub(crate) async fn archived_instance_detail(
     server: &dyn ConsoleServer,
     key: u64,
 ) -> Result<Option<InstanceDetailDto>, ArchiveLookupIncomplete> {
-    let Some(dir) = lookup_dir(server.history_cold())? else {
+    let Some(archive) = lookup_archive(server.history_cold())? else {
         return Ok(None);
     };
     // A tombstoned key is authoritatively deleted (404) whatever the archive
@@ -309,7 +320,7 @@ pub(crate) async fn archived_instance_detail(
     // after it (#2734).
     let (found, coverage) = run_cold(ColdBudget::default(), move |b| {
         let (found, coverage) =
-            history_cold::find_instance(&dir, &|p| store.owns_partition(p), key, b);
+            history_cold::find_instance_in(&archive, &|p| store.owns_partition(p), key, b);
         (
             found.map(|(rec, at)| (decode_archived(key, &rec, &at), at)),
             coverage,
@@ -427,12 +438,12 @@ fn instance_history_deleted(
 /// Where a get-by-key fallback reads: `Ok(None)` when no archive is
 /// configured (a definitive 404); `Err` when an archive exists but this node
 /// cannot read it — a hot miss then says nothing about the archive. Pure.
-fn lookup_dir(source: ColdSource) -> Result<Option<std::path::PathBuf>, ArchiveLookupIncomplete> {
+fn lookup_archive(source: ColdSource) -> Result<Option<ColdArchive>, ArchiveLookupIncomplete> {
     match source {
         // Disabled: hot-only, exactly as with no archive (#1783).
         ColdSource::Off | ColdSource::Disabled => Ok(None),
         ColdSource::Unreadable(reason) => Err(ArchiveLookupIncomplete(reason)),
-        ColdSource::Dir(dir) => Ok(Some(dir)),
+        readable @ (ColdSource::Dir(_) | ColdSource::Exporter(_)) => Ok(readable.archive()),
     }
 }
 
@@ -443,10 +454,17 @@ fn lookup_verdict<T>(
     found: Option<T>,
     coverage: &Coverage,
 ) -> Result<Option<T>, ArchiveLookupIncomplete> {
-    if coverage.complete() {
-        Ok(found)
-    } else {
-        Err(ArchiveLookupIncomplete(incomplete_reason(coverage)))
+    if !coverage.complete() {
+        return Err(ArchiveLookupIncomplete(incomplete_reason(coverage)));
+    }
+    match (found, coverage.coverage_starts_at_ms) {
+        // The archive covers only records from `from` on (#2678): a miss
+        // may be an instance archived earlier, held only downstream.
+        (None, Some(from)) if !coverage.definitive_miss() => Err(ArchiveLookupIncomplete(format!(
+            "the readable history archive covers only records archived from {from} (unix ms); \
+             the instance may have been archived before that, outside it"
+        ))),
+        (found, _) => Ok(found),
     }
 }
 
@@ -637,58 +655,75 @@ pub async fn instances_with_archive(
             ArchiveCompletenessDto::not_available(reason),
             None,
         ),
-        ColdSource::Dir(dir) => {
-            let store = server.store().clone();
-            let gen_dir = dir.clone();
-            let read = run_cold(ColdBudget::default(), move |b| {
-                // Taken before the scan: compared after the hot fetch below.
-                let generation = history_cold::archive_generation(&dir);
-                let mut rows = Vec::new();
-                let mut deferred = Vec::new();
-                let mut undecodable = 0u64;
-                let owned = |p| store.owns_partition(p);
-                let mut coverage = history_cold::scan(&dir, &owned, b, |rec, at| {
-                    match rec.process_instance_row() {
-                        Some(row) => {
-                            match instance_history_deleted(&store, row.key, at.archived_at_ms) {
-                                // Deleted history (#1948) is not archive history.
-                                Ok(true) => {}
-                                // Unknown: never show it; count it as unreadable so
-                                // the notice reports the page as incomplete.
-                                Err(_) => undecodable += 1,
-                                Ok(false) => {
-                                    if cold_row_matches(&row, state.as_deref(), has_incident)
-                                        && definition(&row)
-                                    {
-                                        // Hot wins: the two overlap until pruning commits.
-                                        // A hot-held row is deferred, not dropped: pruning
-                                        // can delete it before the hot fetch below.
-                                        if store.process_instance(row.key).is_none() {
-                                            rows.push((row, at));
-                                        } else {
-                                            deferred.push((row, at));
+        readable @ (ColdSource::Dir(_) | ColdSource::Exporter(_)) => match readable.archive() {
+            None => (
+                Vec::new(),
+                Vec::new(),
+                ArchiveCompletenessDto::not_available("no readable history archive".to_string()),
+                None,
+            ),
+            Some(dir) => {
+                let store = server.store().clone();
+                let gen_dir = dir.clone();
+                let read = run_cold(ColdBudget::default(), move |b| {
+                    let mut rows = Vec::new();
+                    let mut deferred = Vec::new();
+                    let mut undecodable = 0u64;
+                    let owned = |p| store.owns_partition(p);
+                    // The generation is taken before the scan, under the scan's
+                    // own deadline (one listing for an exporter): compared after
+                    // the hot fetch below.
+                    let (mut coverage, generation) =
+                        history_cold::scan_in_with_generation(&dir, &owned, b, |rec, at| {
+                            match rec.process_instance_row() {
+                                Some(row) => {
+                                    match instance_history_deleted(
+                                        &store,
+                                        row.key,
+                                        at.archived_at_ms,
+                                    ) {
+                                        // Deleted history (#1948) is not archive history.
+                                        Ok(true) => {}
+                                        // Unknown: never show it; count it as unreadable so
+                                        // the notice reports the page as incomplete.
+                                        Err(_) => undecodable += 1,
+                                        Ok(false) => {
+                                            if cold_row_matches(
+                                                &row,
+                                                state.as_deref(),
+                                                has_incident,
+                                            ) && definition(&row)
+                                            {
+                                                // Hot wins: the two overlap until pruning commits.
+                                                // A hot-held row is deferred, not dropped: pruning
+                                                // can delete it before the hot fetch below.
+                                                if store.process_instance(row.key).is_none() {
+                                                    rows.push((row, at));
+                                                } else {
+                                                    deferred.push((row, at));
+                                                }
+                                            }
                                         }
                                     }
                                 }
+                                None => undecodable += 1,
                             }
-                        }
-                        None => undecodable += 1,
-                    }
-                    ControlFlow::Continue(())
-                });
-                coverage.corrupt_records = coverage.corrupt_records.saturating_add(undecodable);
-                (rows, deferred, coverage, generation)
-            })
-            .await;
-            let (rows, deferred, coverage, generation) =
-                read.unwrap_or_else(|f| (Vec::new(), Vec::new(), f.coverage(), None));
-            (
-                rows,
-                deferred,
-                ArchiveCompletenessDto::from_coverage(&coverage),
-                Some((gen_dir, generation)),
-            )
-        }
+                            ControlFlow::Continue(())
+                        });
+                    coverage.corrupt_records = coverage.corrupt_records.saturating_add(undecodable);
+                    (rows, deferred, coverage, generation)
+                })
+                .await;
+                let (rows, deferred, coverage, generation) =
+                    read.unwrap_or_else(|f| (Vec::new(), Vec::new(), f.coverage(), None));
+                (
+                    rows,
+                    deferred,
+                    ArchiveCompletenessDto::from_coverage(&coverage),
+                    Some((gen_dir, generation)),
+                )
+            }
+        },
     };
     let (mut cold, deferred, notice, handoff) = cold;
     // The window is sized for every cold row that may join the page (deferred
@@ -735,8 +770,8 @@ pub async fn instances_with_archive(
     if let Some((dir, before)) = handoff {
         // Same admitted, timed path as the scan: a wedged mount must not hang
         // the request. A failed snapshot reads as a move (incomplete).
-        let after = run_cold(ColdBudget::default(), move |_| {
-            history_cold::archive_generation(&dir)
+        let after = run_cold(ColdBudget::default(), move |b| {
+            history_cold::archive_generation_in(&dir, b.timeout)
         })
         .await
         .ok()
@@ -854,10 +889,19 @@ mod tests {
 
     #[test]
     fn an_unreadable_archive_makes_a_hot_miss_inconclusive_not_404() {
-        assert_eq!(lookup_dir(ColdSource::Off), Ok(None));
+        assert_eq!(lookup_archive(ColdSource::Off), Ok(None));
         assert_eq!(
-            lookup_dir(ColdSource::Unreadable("held by exporter".into())),
+            lookup_archive(ColdSource::Unreadable("held by exporter".into())),
             Err(ArchiveLookupIncomplete("held by exporter".into()))
+        );
+        // An exporter-held archive is read, not reported unreadable (#2678).
+        let source = history_cold::ExporterSource {
+            endpoint: "http://exporter:9700/archive".into(),
+            secret: None,
+        };
+        assert_eq!(
+            lookup_archive(ColdSource::Exporter(source.clone())),
+            Ok(Some(ColdArchive::Exporter(source)))
         );
     }
 
@@ -881,6 +925,21 @@ mod tests {
             assert!(lookup_verdict(Some(1), c).is_err());
             assert!(lookup_verdict::<u8>(None, c).is_err());
         }
+    }
+
+    /// #2678: an archive whose coverage starts late (an exporter archive dir
+    /// enabled after history already reached Elasticsearch) still serves a
+    /// hit, but a miss is unavailable (503), never a definitive 404.
+    #[test]
+    fn a_miss_before_the_archive_coverage_start_is_inconclusive() {
+        let late = Coverage {
+            coverage_starts_at_ms: Some(1_700_000_000_000),
+            ..Coverage::default()
+        };
+        assert!(!late.definitive_miss());
+        assert_eq!(lookup_verdict(Some(1), &late), Ok(Some(1)));
+        let miss = lookup_verdict::<u8>(None, &late).unwrap_err();
+        assert!(miss.0.contains("1700000000000"), "{}", miss.0);
     }
 
     #[test]
@@ -957,6 +1016,8 @@ mod tests {
             }],
             truncated: Some(Truncation::Bytes),
             corrupt_records: 0,
+            archive_unreadable: None,
+            coverage_starts_at_ms: None,
         };
         let json = serde_json::to_value(ArchiveCompletenessDto::from_coverage(&c)).unwrap();
         assert_eq!(json["complete"], false);
@@ -967,10 +1028,35 @@ mod tests {
         assert_eq!(json["partitions"][0]["from"], "2023-11-14T22:13:20+00:00");
         assert_eq!(json["unavailable"][0]["reason"], "gone");
 
+        // An archive that could not be listed at all (e.g. an exporter
+        // answering 501/401, or unreachable) is not available.
+        let unlisted = Coverage {
+            archive_unreadable: Some("archive listing unavailable: 501".into()),
+            ..Coverage::default()
+        };
+        let json = serde_json::to_value(ArchiveCompletenessDto::from_coverage(&unlisted)).unwrap();
+        assert_eq!(json["available"], false);
+        assert_eq!(json["reason"], "archive listing unavailable: 501");
+
         let off = serde_json::to_value(ArchiveCompletenessDto::not_available("x".into())).unwrap();
         assert_eq!(off["available"], false);
         assert_eq!(off["complete"], false);
         assert!(off["truncatedBy"].is_null());
+
+        // A late-created archive (coverage starts at a marker) is not
+        // complete even when every segment read cleanly.
+        let late = Coverage {
+            coverage_starts_at_ms: Some(1_700_000_000_000),
+            ..Coverage::default()
+        };
+        let json = serde_json::to_value(ArchiveCompletenessDto::from_coverage(&late)).unwrap();
+        assert_eq!(json["complete"], false);
+        assert_eq!(json["coverageStartsAt"], "2023-11-14T22:13:20+00:00");
+        let clean =
+            serde_json::to_value(ArchiveCompletenessDto::from_coverage(&Coverage::default()))
+                .unwrap();
+        assert_eq!(clean["complete"], true);
+        assert!(clean["coverageStartsAt"].is_null());
     }
 
     #[test]

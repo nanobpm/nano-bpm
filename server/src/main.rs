@@ -5138,7 +5138,13 @@ fn build_server(
     // pruner below must keep (with `RETENTION=drop` it is `None` even when an
     // archive is configured), so it must not be shadowed here.
     let cold_target = archive_target_from_env();
-    server.history_cold = cold_source(cold_target.as_ref(), cold_reads_from_env());
+    server.history_cold = cold_source(cold_target.as_ref(), cold_reads_from_env(), |endpoint| {
+        ReadExporterCfg::transport_secret(
+            endpoint,
+            "history cold reads",
+            "NANOBPMN_HISTORY_ARCHIVE_ENDPOINT",
+        )
+    });
     // How many archive reads may run at once on the blocking pool (#2734).
     #[cfg(feature = "console")]
     nano_server_console::set_max_cold_reads(nano_server_console::parse_max_cold_reads(
@@ -5939,6 +5945,19 @@ fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The durable archive-epoch file of a shard's exporter archive target
+/// (#2678): next to the shard's database, so it is per partition and survives
+/// a restart. An in-memory shard has no durable place for it, so the archive
+/// fails closed (no archive, no pruning; an in-memory shard is not pruned).
+fn archive_epoch_path(shard: Option<&std::path::Path>) -> std::io::Result<std::path::PathBuf> {
+    let shard = shard.ok_or_else(|| {
+        std::io::Error::other("an in-memory read model has no durable archive epoch")
+    })?;
+    let mut p = shard.as_os_str().to_owned();
+    p.push(".archive-epoch");
+    Ok(p.into())
+}
+
 /// Spawns the decoupled adaptive-retention pruner for one shard. Disk-pressure
 /// pruning is expensive relative to a single insert (it must find and delete the
 /// oldest terminal instances), and the exporter thread is already saturated
@@ -5963,14 +5982,14 @@ fn spawn_adaptive_pruner(
     archive_target: Option<&ArchiveTarget>,
 ) {
     use nano_server_storage::history_archive::{
-        BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive, ExporterArchive,
+        BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive, ExporterArchive, GenerationSource,
     };
     // Hold live data between `low_bytes` and `high_bytes` (7/8 hysteresis, matching
     // the former keep-target). Small per-batch/per-wake bounds keep each write-lock
     // acquisition short so the exporter is never starved; the wake cadence lets the
     // pruner run many small batches per second while remaining idle-cheap.
     let low_bytes = high_bytes / 8 * 7;
-    const BATCH: usize = 4_096;
+    const BATCH: usize = nano_server_storage::history_archive::MAX_EVICTION_RECORDS;
     const MAX_DELETES_PER_WAKE: usize = 65_536;
     let interval = std::time::Duration::from_millis(200);
     let mut archive = match archive_target {
@@ -5984,18 +6003,23 @@ fn spawn_adaptive_pruner(
                 history_archive_timeout(),
             )
             .and_then(|a| BoundedArchive::s3(a, history_archive_timeout(), unix_now_ms)),
-            ArchiveTarget::Exporter(endpoint) => ExporterArchive::new(
-                endpoint.clone(),
-                ReadExporterCfg::transport_secret(
-                    endpoint,
-                    "history archive",
-                    "NANOBPMN_HISTORY_ARCHIVE_ENDPOINT",
-                ),
-                partition,
-                history_archive_timeout(),
-            )
-            .map(|a| a.with_max_body(history_archive_max_body()))
-            .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout())),
+            ArchiveTarget::Exporter(endpoint) => archive_epoch_path(store.path())
+                .and_then(|p| GenerationSource::open(&p))
+                .and_then(|generations| {
+                    ExporterArchive::new(
+                        endpoint.clone(),
+                        ReadExporterCfg::transport_secret(
+                            endpoint,
+                            "history archive",
+                            "NANOBPMN_HISTORY_ARCHIVE_ENDPOINT",
+                        ),
+                        partition,
+                        history_archive_timeout(),
+                        generations,
+                    )
+                })
+                .map(|a| a.with_max_body(history_archive_max_body()))
+                .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
         } {
             Ok(a) => Some(a),
             Err(e) => {
@@ -8354,19 +8378,23 @@ fn parse_cold_reads(v: Option<&str>) -> bool {
 
 /// Where this node reads archived history (#1783): derived from the archive
 /// target and the experimental cold-read flag, never from the retention mode.
+/// An exporter-held archive is read through nano-exporter's read endpoints
+/// (#2678) with the secret `exporter_secret` resolves for its endpoint.
 fn cold_source(
     target: Option<&ArchiveTarget>,
     cold_reads: bool,
+    exporter_secret: impl FnOnce(&str) -> Option<String>,
 ) -> nano_server_storage::history_cold::ColdSource {
-    use nano_server_storage::history_cold::ColdSource;
+    use nano_server_storage::history_cold::{ColdSource, ExporterSource};
     match target {
         None => ColdSource::Off,
         // Off: hot-only for every target, so a hot miss is a plain 404.
         Some(_) if !cold_reads => ColdSource::Disabled,
         Some(ArchiveTarget::Dir(dir)) => ColdSource::Dir(dir.clone()),
-        Some(target @ ArchiveTarget::Exporter(_)) => ColdSource::Unreadable(format!(
-            "the history archive is held by nano-exporter ({target}); this node cannot read it"
-        )),
+        Some(ArchiveTarget::Exporter(endpoint)) => ColdSource::Exporter(ExporterSource {
+            endpoint: endpoint.clone(),
+            secret: exporter_secret(endpoint),
+        }),
         Some(target @ ArchiveTarget::S3(_)) => ColdSource::Unreadable(format!(
             "the history archive is in S3 object storage ({target}); this node cannot read it"
         )),
