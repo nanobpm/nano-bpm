@@ -1,0 +1,190 @@
+//! Element-instance resource index (#3349): the per-completion boundary and
+//! event sub-process disarm, and the parked-job lookup, read the records
+//! resting on ONE element instance through
+//! [`State::element_resources`](crate::state::State::element_resources)
+//! instead of scanning every job, timer and subscription ever created — the
+//! scans that made an N-recipient broadcast cost `O(N²)`. Every write path
+//! keeps the index equal to its derivation from the resource maps.
+use super::*;
+
+/// start -> work (service task, signal + timer boundaries) -> done.
+fn guarded() -> ProcessDefinition {
+    ProcessBuilder::new("guarded")
+        .start_event("start")
+        .service_task("work", "do-work")
+        .signal_boundary_event("abort", "work", "kill-switch")
+        .timer_boundary_event("deadline", "work", 60_000)
+        .end_event("done")
+        .end_event("aborted")
+        .end_event("expired")
+        .connect("start", "work")
+        .connect("work", "done")
+        .connect("abort", "aborted")
+        .connect("deadline", "expired")
+        .build()
+        .unwrap()
+}
+
+fn start(engine: &mut Engine, n: usize) -> Vec<Key> {
+    (0..n)
+        .map(|_| {
+            engine
+                .apply_command_at(Command::create_instance("guarded"), 0)
+                .unwrap()
+                .iter()
+                .find_map(|e| e.instance_key())
+                .unwrap()
+        })
+        .collect()
+}
+
+/// The disarm and job lookups answer from the element index, never from the
+/// global maps: a record planted in a global map WITHOUT going through the
+/// index writers (an "unindexed decoy" on the very same element instance) is
+/// invisible to them. A regression back to a global scan would find — and
+/// cancel — the decoys, so this fails red on the pre-#3349 code.
+#[test]
+fn boundary_and_esp_disarm_read_the_element_index_not_the_global_maps() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(guarded()))
+        .unwrap();
+    start(&mut engine, 3);
+    let job = engine.pending_jobs()[0].clone();
+    let eik = job.element_instance_key;
+    let real_sub = engine
+        .state()
+        .signal_subscriptions
+        .values()
+        .find(|s| s.element_instance_key == eik)
+        .unwrap()
+        .key;
+    let real_timer = engine
+        .state()
+        .timers
+        .values()
+        .find(|t| t.element_instance_key == eik)
+        .unwrap()
+        .key;
+
+    // The index answers exactly what the old global scan answered.
+    assert_eq!(engine.active_job_on(eik), Some(job.key));
+    let disarm = engine.disarm_boundaries_on(eik);
+    let keys: Vec<Key> = disarm
+        .iter()
+        .filter_map(|e| match e {
+            Event::TimerCanceled { timer_key, .. } => Some(*timer_key),
+            Event::SignalSubscriptionCanceled {
+                subscription_key, ..
+            } => Some(*subscription_key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, vec![real_timer, real_sub]);
+
+    // Plant unindexed decoys on the same element instance, keyed below the
+    // real records so a key-ordered scan would meet them first.
+    let st = &mut engine.state;
+    let mut decoy_job = job.clone();
+    decoy_job.key = 1;
+    st.jobs.insert(1, decoy_job);
+    let mut decoy_sub = st.signal_subscriptions[&real_sub].clone();
+    decoy_sub.key = 2;
+    st.signal_subscriptions.insert(2, decoy_sub);
+    let mut decoy_timer = st.timers[&real_timer].clone();
+    decoy_timer.key = 3;
+    st.timers.insert(3, decoy_timer);
+
+    assert_eq!(engine.active_job_on(eik), Some(job.key));
+    assert_eq!(engine.disarm_boundaries_on(eik), disarm);
+    let all_signals = engine.cancel_all_signal_subscriptions_on(eik);
+    assert_eq!(all_signals.len(), 1, "{all_signals:?}");
+    assert_eq!(engine.cancel_all_timers_on(eik).len(), 1);
+    // The per-completion disarm performs no counted global resource scan.
+    let scans = engine.resource_scan_count.get();
+    engine.disarm_boundaries_on(eik);
+    engine.active_job_on(eik);
+    engine.disarm_event_subprocess_events(job.instance_key, eik);
+    assert_eq!(engine.resource_scan_count.get(), scans);
+}
+
+/// Drift (#3349): the index tracks every write path — create, complete,
+/// interrupt, cancel, cold lift and rehydrate, eviction, snapshot restore and
+/// the streaming decompose round trip. (Every command additionally re-checks
+/// it in test builds, in `Engine::apply_command`'s post-command assertions.)
+#[cfg(feature = "serde")]
+#[test]
+fn element_resource_index_survives_every_write_path() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(guarded()))
+        .unwrap();
+    let keys = start(&mut engine, 6);
+    engine.state().assert_element_resource_index_consistent();
+    assert_eq!(engine.state().element_resources.jobs.len(), 6);
+
+    // Complete one job (boundaries disarmed), interrupt via the signal,
+    // cancel another.
+    let (job, completed) = engine
+        .apply_command(Command::activate_jobs("do-work", "w", 1, 30_000, 0))
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            Event::JobActivated {
+                job_key,
+                instance_key,
+                ..
+            } => Some((*job_key, *instance_key)),
+            _ => None,
+        })
+        .unwrap();
+    engine.apply_command(Command::complete_job(job)).unwrap();
+    assert!(engine.is_completed(completed));
+    let canceled = *keys.iter().find(|k| **k != completed).unwrap();
+    let lifted = *keys
+        .iter()
+        .find(|k| **k != completed && **k != canceled)
+        .unwrap();
+    engine
+        .apply_command(Command::CancelInstance {
+            instance_key: canceled,
+            terminate_suspended: false,
+        })
+        .unwrap();
+    engine.state().assert_element_resource_index_consistent();
+
+    // Cold lift and rehydrate.
+    let snap = engine.snapshot_instance(lifted).expect("lifted");
+    engine.state().assert_element_resource_index_consistent();
+    engine.rehydrate_instance(snap);
+    engine.state().assert_element_resource_index_consistent();
+
+    // Eviction of terminal instances drops their records from the index.
+    let before = engine.state().element_resources.jobs.len();
+    assert_eq!(engine.evict_instances(&[completed, canceled]), 2);
+    engine.state().assert_element_resource_index_consistent();
+    assert_eq!(engine.state().element_resources.jobs.len(), before - 2);
+
+    // Full snapshot restore re-derives the serde-skipped index (round-trip
+    // through serde so the decoded snapshot carries an EMPTY index).
+    let json = serde_json::to_string(&engine.snapshot()).unwrap();
+    let decoded: crate::EngineSnapshot = serde_json::from_str(&json).unwrap();
+    assert!(decoded.state.element_resources.jobs.is_empty());
+    let restored = Engine::from_snapshot(decoded);
+    restored.state().assert_element_resource_index_consistent();
+    assert_eq!(restored.state(), engine.state());
+
+    // Streaming decompose + per-instance restore.
+    let (mut control, instances) = Engine::decompose_state_for_streaming(engine.state().clone());
+    control.assert_element_resource_index_consistent();
+    assert!(control.element_resources.timers.is_empty());
+    for snap in instances {
+        crate::state::restore_instance_snapshot(&mut control, snap);
+    }
+    control.assert_element_resource_index_consistent();
+    assert_eq!(control.element_resources, engine.state().element_resources);
+
+    // A broadcast interrupting every remaining recipient keeps it in lockstep.
+    engine.broadcast_signal("kill-switch", BTreeMap::new(), 0);
+    engine.state().assert_element_resource_index_consistent();
+}

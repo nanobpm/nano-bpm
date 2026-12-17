@@ -267,8 +267,8 @@ impl Engine {
             key: impl Fn(&T) -> Key,
             scope_eik: Key,
         ) -> Vec<&'a T> {
-            // Filter before collecting: the fallback must not allocate a
-            // vector proportional to the whole global map (#1767).
+            // The fallback reads the element-instance index (#3349): only the
+            // records resting on `scope_eik`, never the whole global map.
             let mut v: Vec<&'a T> = match index {
                 Some(ix) => ix
                     .get(&scope_eik)
@@ -291,10 +291,7 @@ impl Engine {
 
         let timers = pick(
             index.map(|i| &i.timers),
-            || {
-                self.count_resource_scan();
-                st.timers.values()
-            },
+            || st.timers_on(scope_eik),
             |t| {
                 on_scope(t.instance_key, t.element_instance_key)
                     && t.state == state::TimerState::Created
@@ -312,10 +309,7 @@ impl Engine {
 
         let messages = pick(
             index.map(|i| &i.message_subscriptions),
-            || {
-                self.count_resource_scan();
-                st.message_subscriptions.values()
-            },
+            || st.message_subscriptions_on(scope_eik),
             |s| {
                 on_scope(s.instance_key, s.element_instance_key)
                     && matches!(
@@ -332,10 +326,7 @@ impl Engine {
 
         let signals = pick(
             index.map(|i| &i.signal_subscriptions),
-            || {
-                self.count_resource_scan();
-                st.signal_subscriptions.values()
-            },
+            || st.signal_subscriptions_on(scope_eik),
             |s| {
                 on_scope(s.instance_key, s.element_instance_key)
                     && s.state == state::MessageSubscriptionState::Open
@@ -357,10 +348,7 @@ impl Engine {
 
         let conditionals = pick(
             index.map(|i| &i.conditional_subscriptions),
-            || {
-                self.count_resource_scan();
-                st.conditional_subscriptions.values()
-            },
+            || st.conditional_subscriptions_on(scope_eik),
             |s| {
                 on_scope(s.instance_key, s.element_instance_key)
                     && s.state == state::MessageSubscriptionState::Open

@@ -118,6 +118,8 @@ impl Engine {
         snapshot.state.rebuild_message_expiry_indexes();
         // And the armed-timer due index (#3215).
         snapshot.state.rebuild_armed_timer_index();
+        // And the element-instance resource index (#3349).
+        snapshot.state.rebuild_element_resource_index();
         Self {
             state: snapshot.state,
             spill_index: Default::default(),
@@ -1331,6 +1333,14 @@ impl Engine {
         let conditional_subscriptions = drain_owned(&mut self.state.conditional_subscriptions, key);
         let user_tasks = drain_owned(&mut self.state.user_tasks, key);
         let incidents = drain_owned(&mut self.state.incidents, key);
+        self.state
+            .forget_element_resources(crate::state::element_index::RemovedResources {
+                jobs: &jobs,
+                timers: &timers,
+                message_subscriptions: &message_subscriptions,
+                signal_subscriptions: &signal_subscriptions,
+                conditional_subscriptions: &conditional_subscriptions,
+            });
 
         if self.state.instances.contains_key(&key) {
             self.forget_stranded(key);
@@ -1458,6 +1468,13 @@ impl Engine {
             let conditional_subscriptions = cond_by.remove(&key).unwrap_or_default();
             let user_tasks = ut_by.remove(&key).unwrap_or_default();
             let incidents = inc_by.remove(&key).unwrap_or_default();
+            state.forget_element_resources(crate::state::element_index::RemovedResources {
+                jobs: &jobs,
+                timers: &timers,
+                message_subscriptions: &message_subscriptions,
+                signal_subscriptions: &signal_subscriptions,
+                conditional_subscriptions: &conditional_subscriptions,
+            });
             if let Some(parent) = instance.parent_process_instance_key {
                 state.unlink_child(parent, key);
             }
