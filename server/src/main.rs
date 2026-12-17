@@ -10,9 +10,9 @@
 //! `ServerImpl` type, authentication/error glue, and the server bootstrap.
 
 mod config_file;
-mod exporting_gate;
 #[cfg(feature = "console")]
 mod console_api;
+mod exporting_gate;
 mod identity_api;
 mod identity_forward;
 mod identity_init;
@@ -36125,9 +36125,11 @@ impl ServerImpl {
             A::SoftPaused => models::ExportingStatusCode::SoftPaused,
             A::Mixed => models::ExportingStatusCode::Mixed,
         };
-        Ok(Resp::Status200_TheCurrentExportingStatusOfThePhysicalTenant(
-            models::ExportingStatusResponse::new(code),
-        ))
+        Ok(
+            Resp::Status200_TheCurrentExportingStatusOfThePhysicalTenant(
+                models::ExportingStatusResponse::new(code),
+            ),
+        )
     }
 
     /// `POST /v2/exporting/pause[?soft=true]` (#3276).
@@ -36164,7 +36166,9 @@ impl ServerImpl {
                 Ok(()) => Resp::Status204_ExportingWasSuccessfullyResumed,
                 Err((500, detail)) => {
                     Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Internal error", 500, detail,
+                        "Internal error",
+                        500,
+                        detail,
                     ))
                 }
                 Err((_, detail)) => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
@@ -36243,7 +36247,11 @@ impl ServerImpl {
         let key = nanobpmn_engine_core::compose_key(p, 0);
         if let Some(phase) = phase {
             let (_events, commit) = self
-                .apply_partition_command_durable_ref(key, Command::SetExportingPhase { phase }, None)
+                .apply_partition_command_durable_ref(
+                    key,
+                    Command::SetExportingPhase { phase },
+                    None,
+                )
                 .await?;
             commit.wait().await;
             return Ok(phase);
