@@ -1689,6 +1689,26 @@ async fn identity_gates_on_peer_capability() {
         .await
         .expect_err("identity-only peers must refuse the policy");
     assert_eq!(err.0, 503, "{err:?}");
+    // #2828 review: a released peer decodes the policy (`-v1`) but runs no
+    // per-command check, so enabling enforcement beside it would diverge.
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    for node in [1, 2] {
+        server
+            .peers
+            .seed_link_with_features(
+                node,
+                &[
+                    F,
+                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+                ],
+            )
+            .await;
+    }
+    let err = server
+        .identity_cluster_ready(&policy)
+        .await
+        .expect_err("decode-only (pre-enforcement) peers must refuse the policy");
+    assert_eq!(err.0, 503, "{err:?}");
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
         server
@@ -11105,7 +11125,9 @@ async fn operator_fix_and_retry_loop_via_shared_core() {
                 assert!(reason.contains("already resolved"), "{reason}");
             }
             ResolveIncidentOutcome::Resolved => panic!("a cleared incident re-resolved"),
-            ResolveIncidentOutcome::Unavailable(d) | ResolveIncidentOutcome::Internal(d) => {
+            ResolveIncidentOutcome::Unavailable(d)
+            | ResolveIncidentOutcome::Forbidden(d)
+            | ResolveIncidentOutcome::Internal(d) => {
                 panic!("unexpected resolve failure: {d}")
             }
         }
@@ -19876,6 +19898,7 @@ async fn history_deletion_follows_leadership_to_a_non_owning_replica() {
         TransitionInstanceOutcome::Conflict(d) => Some(format!("409 {d}")),
         TransitionInstanceOutcome::NotFound(d) => Some(format!("404 {d}")),
         TransitionInstanceOutcome::Unavailable(d) => Some(format!("503 {d}")),
+        TransitionInstanceOutcome::Forbidden(d) => Some(format!("403 {d}")),
         TransitionInstanceOutcome::Internal(d) => Some(format!("500 {d}")),
     };
     assert_eq!(

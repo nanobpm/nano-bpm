@@ -1347,8 +1347,7 @@ async fn create_via_rest_path(
         .create_process_instance_impl_placed(&instruction, placement, "stream")
         .await
         .map_err(|()| (500, "process instance creation failed".to_string()))?;
-    let problem =
-        |status: u16, p: crate::models::ProblemDetail| -> (u16, String) { (status, p.detail) };
+    let problem = rest_create_problem;
     match resp {
         Resp::Status200_TheProcessInstanceWasCreated(r) => r
             .process_instance_key
@@ -1366,6 +1365,17 @@ async fn create_via_rest_path(
             Err(problem(504, p))
         }
     }
+}
+
+/// The stream outcome for a REST create problem answered under
+/// `variant_status`. A FORBIDDEN problem rides the 500 variant (the create
+/// response declares no 403), so its 403 is kept here as the HTTP layer
+/// does (#2828).
+fn rest_create_problem(variant_status: u16, p: crate::models::ProblemDetail) -> (u16, String) {
+    (
+        crate::engine_forbidden::problem_status(variant_status, p.status, &p.title),
+        p.detail,
+    )
 }
 
 /// Placement for a `CreateInstance` carrying REST-only fields (#2619): an
@@ -7619,6 +7629,22 @@ mod reject_frame_tests {
     use nano_falcon_protocol::ReadKind;
 
     use super::*;
+
+    /// A denied REST-backed create keeps its 403 over Falcon (#2828); a
+    /// genuine internal error stays 500.
+    #[test]
+    fn rest_create_problem_keeps_forbidden() {
+        let p = |status: u16, title: &str| crate::models::ProblemDetail {
+            r_type: "about:blank".into(),
+            title: title.into(),
+            status,
+            detail: "d".into(),
+            instance: String::new(),
+        };
+        assert_eq!(rest_create_problem(500, p(403, "FORBIDDEN")).0, 403);
+        assert_eq!(rest_create_problem(500, p(500, "INTERNAL")).0, 500);
+        assert_eq!(rest_create_problem(400, p(400, "INVALID_ARGUMENT")).0, 400);
+    }
 
     /// A denied, correlated frame keeps its correlation id on the 403; only an
     /// uncorrelated frame gets `0`.
