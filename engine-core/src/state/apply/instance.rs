@@ -569,33 +569,39 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             } else {
                 Vec::new()
             };
-            // #3391: migration provenance — the dependent rows this migration
-            // carries (live now), so a snapshot-adopting read model re-homes
-            // only rows settled AFTER it. Gathered before borrowing mutably.
-            let carried: Vec<Key> = state
+            // #3391: migration provenance — the rows this migration re-homes,
+            // with their mapped element ids, exactly as the event projection
+            // re-homes them: active element instances, and every job, user
+            // task and incident of the instance (any state) on a mapped
+            // element. Gathered before the remap and the mutable borrow.
+            let mapped = |id: &str| remap.get(id).map(|t| (*t).to_string());
+            let carried: Vec<(Key, ElementId)> = state
                 .instances
                 .get(instance_key)
                 .map(|i| {
-                    let mut keys: Vec<Key> = i.active.keys().copied().collect();
-                    keys.extend(i.incidents.iter().copied());
-                    keys.extend(
-                        state
-                            .jobs
-                            .values()
-                            .filter(|j| j.instance_key == *instance_key && j.state.is_live())
-                            .map(|j| j.key),
-                    );
-                    keys.extend(
-                        state
-                            .user_tasks
-                            .values()
-                            .filter(|t| {
-                                t.instance_key == *instance_key
-                                    && t.state == crate::state::UserTaskState::Created
-                            })
-                            .map(|t| t.key),
-                    );
-                    keys
+                    let mut rows: Vec<(Key, ElementId)> = i
+                        .active
+                        .iter()
+                        .map(|(k, id)| (*k, mapped(id).unwrap_or_else(|| id.clone())))
+                        .collect();
+                    let owned =
+                        |ik: Key, id: &str| (ik == *instance_key).then(|| mapped(id)).flatten();
+                    for j in state.jobs.values() {
+                        if let Some(t) = owned(j.instance_key, &j.element_id) {
+                            rows.push((j.key, t));
+                        }
+                    }
+                    for t in state.user_tasks.values() {
+                        if let Some(m) = owned(t.instance_key, &t.element_id) {
+                            rows.push((t.key, m));
+                        }
+                    }
+                    for inc in state.incidents.values() {
+                        if let Some(m) = owned(inc.instance_key, &inc.element_id) {
+                            rows.push((inc.key, m));
+                        }
+                    }
+                    rows
                 })
                 .unwrap_or_default();
             if let Some(instance) = state.instances.get_mut(instance_key) {

@@ -83,16 +83,92 @@ fn migration_log_is_bounded_and_resolves_latest_carrier() {
     let mut inst: ProcessInstance = engine.state().instances.values().next().unwrap().clone();
     inst.migrations.clear();
 
-    inst.record_migration("pb", 2, vec![10, 11, 12]);
-    inst.record_migration("pc", 3, vec![12, 13]);
+    let rows = |ks: &[u64], e: &str| -> Vec<(u64, String)> {
+        ks.iter().map(|k| (*k, e.to_string())).collect()
+    };
+    let ident = |i: &ProcessInstance, k: u64| {
+        i.migrated_identity_of(k).map(|m| {
+            (
+                m.process_id.to_string(),
+                m.definition_key,
+                m.element_id.to_string(),
+            )
+        })
+    };
+    inst.record_migration("pb", 2, rows(&[12, 10, 11], "t2"));
+    inst.record_migration("pc", 3, rows(&[12, 13], "t3"));
     assert_eq!(inst.migrations.len(), 2);
-    assert_eq!(inst.migrations[0].carried_keys, vec![10, 11]);
-    assert_eq!(inst.migrated_identity_of(10), Some(("pb", 2)));
-    assert_eq!(inst.migrated_identity_of(12), Some(("pc", 3)));
-    assert_eq!(inst.migrated_identity_of(9), None);
+    let kept: Vec<u64> = inst.migrations[0].carried.iter().map(|r| r.key).collect();
+    assert_eq!(kept, vec![10, 11], "sorted, and pruned of re-carried keys");
+    assert_eq!(ident(&inst, 10), Some(("pb".into(), 2, "t2".into())));
+    assert_eq!(ident(&inst, 12), Some(("pc".into(), 3, "t3".into())));
+    assert_eq!(ident(&inst, 9), None);
 
-    // Every earlier key still live: the earlier entry empties and is dropped.
-    inst.record_migration("pd", 4, vec![10, 11, 12, 13]);
+    // Every earlier key re-carried: the earlier entry empties and is dropped.
+    inst.record_migration("pd", 4, rows(&[10, 11, 12, 13], "t4"));
     assert_eq!(inst.migrations.len(), 1);
-    assert_eq!(inst.migrated_identity_of(11), Some(("pd", 4)));
+    assert_eq!(ident(&inst, 11), Some(("pd".into(), 4, "t4".into())));
+}
+
+/// #3391 review: a completed job on a MAPPED element is re-homed by the event
+/// projection, so the log carries it too (with its mapped element id), while
+/// a completed element instance (no longer active) is not carried.
+#[test]
+fn migration_log_carries_mapped_settled_jobs_with_their_mapped_ids() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(def("pa")))
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(
+            ProcessBuilder::new("pb")
+                .start_event("s")
+                .service_task("t2", "worker")
+                .service_task("u", "worker")
+                .end_event("e")
+                .connect("s", "t2")
+                .connect("t2", "u")
+                .connect("u", "e")
+                .build()
+                .unwrap(),
+        ))
+        .unwrap();
+    engine
+        .apply_command(Command::create_instance("pa"))
+        .unwrap();
+    let inst = *engine.state().instances.keys().next().unwrap();
+    let job_t = *engine.state().jobs.keys().next().unwrap();
+    engine
+        .apply_command(Command::activate_jobs("worker", "w", 1, 60_000, 1))
+        .unwrap();
+    engine.apply_command(Command::complete_job(job_t)).unwrap();
+    let target = engine.state().processes.get("pb").unwrap().key;
+    engine
+        .apply_command(Command::migrate_instance(
+            inst,
+            target,
+            vec![
+                ("t".to_string(), "t2".to_string()),
+                ("u".to_string(), "u".to_string()),
+            ],
+        ))
+        .unwrap();
+    let i = &engine.state().instances[&inst];
+    assert!(
+        engine.state().jobs.contains_key(&job_t),
+        "the engine retains the completed job"
+    );
+    let m = i
+        .migrated_identity_of(job_t)
+        .expect("mapped settled job carried");
+    assert_eq!(
+        (m.process_id, m.definition_key, m.element_id),
+        ("pb", target, "t2")
+    );
+    for (k, id) in &i.active {
+        assert_eq!(
+            i.migrated_identity_of(*k).map(|m| m.element_id),
+            Some(id.as_str())
+        );
+    }
 }

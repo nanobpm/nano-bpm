@@ -9349,7 +9349,19 @@ fn reconcile_mapped_element_ids(
             )?;
         }
     }
+    // #3391: a row the instance's migration log names is re-homed (identity
+    // AND element id) by `rehome_rows_by_provenance`; pairing it with the
+    // instance's CURRENT identity here would undo that.
+    let logged = |instance_key: Key, row: Key| {
+        state
+            .instances
+            .get(&instance_key)
+            .is_some_and(|i| i.migrated_identity_of(row).is_some())
+    };
     for job in state.jobs.values() {
+        if logged(job.instance_key, job.key) {
+            continue;
+        }
         tx.cexecute(
             "UPDATE jobs SET element_id = ?2, process_definition_id = COALESCE((SELECT p.process_definition_id FROM process_instances p \
                  WHERE p.key = jobs.instance_key), process_definition_id), \
@@ -9360,6 +9372,9 @@ fn reconcile_mapped_element_ids(
         )?;
     }
     for task in state.user_tasks.values() {
+        if logged(task.instance_key, task.key) {
+            continue;
+        }
         tx.cexecute(
             "UPDATE user_tasks SET element_id = ?2, process_definition_id = COALESCE((SELECT p.process_definition_id FROM process_instances p \
                  WHERE p.key = user_tasks.instance_key), process_definition_id), \
@@ -9370,6 +9385,9 @@ fn reconcile_mapped_element_ids(
         )?;
     }
     for incident in state.incidents.values() {
+        if logged(incident.instance_key, incident.key) {
+            continue;
+        }
         tx.cexecute(
             "UPDATE incidents SET element_id = ?2, process_definition_id = COALESCE((SELECT p.process_definition_id FROM process_instances p \
                  WHERE p.key = incidents.instance_key), process_definition_id), \
@@ -9512,12 +9530,19 @@ fn reconcile_instance_fields(
     Ok(())
 }
 
-/// Re-homes the read model's LIVE dependent rows of a migrated instance by
-/// its migration log (#3391). A row still live in `state` takes the instance's
-/// current identity; a row `state` has settled takes the target of the latest
-/// logged migration that carried it (it settled after that migration); a row
-/// no logged migration carried settled before them and keeps its identity.
-/// Settled read-model rows are never touched.
+/// Re-homes the dependent rows of a migrated instance by its migration log
+/// (#3391), exactly where replaying the migration events would:
+///
+/// - a row the log names (any read-model state — the follower may have seen
+///   it settle, or the seed may have just inserted it settled) takes the
+///   identity AND mapped element id of the latest logged migration that
+///   re-homed it; an element instance also re-resolves its name and type
+///   against that definition, a user task its definition version;
+/// - a row the log does not name that is still live both here and in
+///   `state` was created after the last logged migration and takes the
+///   instance's current identity;
+/// - any other row (settled before every logged migration re-homed it, or
+///   never mapped) keeps the identity it ran under.
 fn rehome_rows_by_provenance(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
@@ -9573,40 +9598,71 @@ fn rehome_rows_by_provenance(
         ),
     ];
     for (table, key_col, live_pred, versioned, live_in_state) in tables {
-        let rows: Vec<i64> = {
+        let rows: Vec<(i64, bool)> = {
             let mut stmt = tx.prepare(&format!(
-                "SELECT {key_col} FROM {table} WHERE instance_key = ?1 AND {live_pred}"
+                "SELECT {key_col}, ({live_pred}) FROM {table} WHERE instance_key = ?1"
             ))?;
-            let rows = stmt.query_map(params![key], |r| r.get::<_, i64>(0))?;
-            rows.collect::<rusqlite::Result<Vec<i64>>>()?
+            let rows = stmt.query_map(params![key], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?))
+            })?;
+            rows.collect::<rusqlite::Result<Vec<(i64, bool)>>>()?
         };
-        for row in rows {
+        for (row, live_here) in rows {
             let row_key = row as Key;
-            let (pid, dkey, ver) = if live_in_state(row_key) {
-                (inst.process_id.clone(), def_key.to_string(), version)
-            } else if let Some((pid, dkey)) = inst.migrated_identity_of(row_key) {
-                let ver = definition_version(tx, state, dkey)?;
-                (pid.to_string(), dkey.to_string(), ver)
-            } else {
-                continue;
-            };
-            if versioned {
-                tx.cexecute(
-                    &format!(
-                        "UPDATE {table} SET process_definition_id = ?2, \
-                         process_definition_key = ?3, process_definition_version = ?4 \
-                         WHERE {key_col} = ?1"
-                    ),
-                    params![row, pid, dkey, ver],
-                )?;
-            } else {
-                tx.cexecute(
-                    &format!(
-                        "UPDATE {table} SET process_definition_id = ?2, \
-                         process_definition_key = ?3 WHERE {key_col} = ?1"
-                    ),
-                    params![row, pid, dkey],
-                )?;
+            if let Some(m) = inst.migrated_identity_of(row_key) {
+                let dkey = m.definition_key.to_string();
+                if table == "element_instances" {
+                    tx.cexecute(
+                        "UPDATE element_instances SET element_id = ?2, \
+                         process_definition_id = ?3, process_definition_key = ?4, \
+                         element_type = COALESCE((SELECT d.element_type FROM definition_elements d \
+                             WHERE d.process_definition_key = ?5 AND d.element_id = ?2), element_type), \
+                         element_name = CASE WHEN EXISTS (SELECT 1 FROM definition_elements d \
+                             WHERE d.process_definition_key = ?5 AND d.element_id = ?2) \
+                             THEN (SELECT d.element_name FROM definition_elements d \
+                             WHERE d.process_definition_key = ?5 AND d.element_id = ?2) \
+                             ELSE element_name END \
+                         WHERE element_instance_key = ?1",
+                        params![row, m.element_id, m.process_id, dkey, m.definition_key as i64],
+                    )?;
+                } else if versioned {
+                    let ver = definition_version(tx, state, m.definition_key)?;
+                    tx.cexecute(
+                        &format!(
+                            "UPDATE {table} SET element_id = ?2, process_definition_id = ?3, \
+                             process_definition_key = ?4, process_definition_version = ?5 \
+                             WHERE {key_col} = ?1"
+                        ),
+                        params![row, m.element_id, m.process_id, dkey, ver],
+                    )?;
+                } else {
+                    tx.cexecute(
+                        &format!(
+                            "UPDATE {table} SET element_id = ?2, process_definition_id = ?3, \
+                             process_definition_key = ?4 WHERE {key_col} = ?1"
+                        ),
+                        params![row, m.element_id, m.process_id, dkey],
+                    )?;
+                }
+            } else if live_here && live_in_state(row_key) {
+                if versioned {
+                    tx.cexecute(
+                        &format!(
+                            "UPDATE {table} SET process_definition_id = ?2, \
+                             process_definition_key = ?3, process_definition_version = ?4 \
+                             WHERE {key_col} = ?1"
+                        ),
+                        params![row, inst.process_id, def_key, version],
+                    )?;
+                } else {
+                    tx.cexecute(
+                        &format!(
+                            "UPDATE {table} SET process_definition_id = ?2, \
+                             process_definition_key = ?3 WHERE {key_col} = ?1"
+                        ),
+                        params![row, inst.process_id, def_key],
+                    )?;
+                }
             }
         }
     }
@@ -16303,92 +16359,307 @@ mod definition_xml_tests {
         assert_eq!(pi.process_definition_key, target.to_string());
     }
 
-    /// #3391: "complete `t`, THEN migrate to B" seen only in a snapshot must
-    /// leave the completed `t` (job and element instance) on A, where event
-    /// projection leaves it, while `u` (live at the migration) moves to B.
-    /// The same snapshot with its migration log stripped (a pre-#3391
-    /// snapshot) keeps the legacy rehome-all behaviour.
-    #[test]
-    fn snapshot_only_migration_after_completion_keeps_settled_row_on_source() {
+    /// A two-task definition with task ids `t` and `u` (#3391).
+    fn ids_definition(process_id: &str, t: &str, u: &str) -> ProcessDefinition {
+        ProcessBuilder::new(process_id)
+            .start_event("s")
+            .service_task(t, "worker")
+            .service_task(u, "worker")
+            .end_event("e")
+            .connect("s", t)
+            .connect(t, u)
+            .connect(u, "e")
+            .build()
+            .unwrap()
+    }
+
+    /// The definition identity (and element id / name / type) of every job
+    /// and element-instance row, for comparing snapshot adoption with event
+    /// replay (#3391). Lifecycle states are excluded: a snapshot cannot tell
+    /// a completion from an interruption.
+    fn identity_rows(store: &ReadStore) -> Vec<String> {
+        let mut out: Vec<String> = store
+            .jobs()
+            .into_iter()
+            .map(|j| {
+                format!(
+                    "job {} {} {} {}",
+                    j.key, j.element_id, j.process_definition_id, j.process_definition_key
+                )
+            })
+            .chain(store.element_instances().into_iter().map(|e| {
+                format!(
+                    "elem {} {} {:?} {} {} {}",
+                    e.element_instance_key,
+                    e.element_id,
+                    e.element_name,
+                    e.element_type,
+                    e.process_definition_id,
+                    e.process_definition_key
+                )
+            }))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// #3391: runs `script` (which returns the events its commands emitted)
+    /// on a leader, projects a prefix of the events to a follower that then
+    /// adopts the leader's snapshot, and asserts the follower's row
+    /// identities equal a full event replay's. The follower has seen the
+    /// instance's creation iff `seen_create`, else only the deployments.
+    /// With `legacy`, the snapshot's migration log is stripped first.
+    /// Returns the follower store for case-specific assertions.
+    fn snapshot_vs_replay(
+        defs: &[ProcessDefinition],
+        seen_create: bool,
+        legacy: bool,
+        script: impl FnOnce(
+            &mut nanobpmn_engine_core::Engine,
+            nanobpmn_engine_core::Key,
+        ) -> Vec<nanobpmn_engine_core::Event>,
+    ) -> (ReadStore, Vec<String>) {
         use nanobpmn_engine_core::{Command, Engine, Event};
 
-        for legacy in [false, true] {
-            let mut engine = Engine::new();
-            let mut events: Vec<Event> = Vec::new();
-            for id in ["pa", "pb"] {
-                events.extend(
-                    engine
-                        .apply_command(Command::DeployProcess(same_ids_definition(id)))
-                        .unwrap(),
-                );
-            }
+        let mut engine = Engine::new();
+        let mut events: Vec<Event> = Vec::new();
+        for d in defs {
             events.extend(
                 engine
-                    .apply_command(Command::create_instance("pa"))
+                    .apply_command(Command::DeployProcess(d.clone()))
                     .unwrap(),
             );
-            let inst = *engine.state().instances.keys().next().unwrap();
-            let source = engine.state().processes.get("pa").unwrap().key;
-            let target = engine.state().processes.get("pb").unwrap().key;
-            let job_t = *engine.state().jobs.keys().next().unwrap();
-
-            let store = ReadStore::open(None).unwrap();
-            let refs: Vec<&Event> = events.iter().collect();
-            store.export(&refs).unwrap();
-
-            // Leader only: complete `t`, then migrate (identity mapping).
+        }
+        let deployed = events.len();
+        events.extend(
             engine
-                .apply_command(Command::activate_jobs("worker", "w", 1, 60_000, 1))
-                .unwrap();
-            engine.apply_command(Command::complete_job(job_t)).unwrap();
-            engine
-                .apply_command(Command::migrate_instance(
-                    inst,
-                    target,
-                    vec![
-                        ("t".to_string(), "t".to_string()),
-                        ("u".to_string(), "u".to_string()),
-                    ],
-                ))
-                .unwrap();
-            let mut state = engine.state().clone();
-            assert_eq!(state.instances[&inst].migrations.len(), 1);
-            if legacy {
-                state.instances.get_mut(&inst).unwrap().migrations.clear();
+                .apply_command(Command::create_instance(defs[0].id.as_str()))
+                .unwrap(),
+        );
+        let seen = if seen_create { events.len() } else { deployed };
+        let inst = *engine.state().instances.keys().next().unwrap();
+        events.extend(script(&mut engine, inst));
+
+        let follower = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events[..seen].iter().collect();
+        follower.export(&refs).unwrap();
+        let mut state = engine.state().clone();
+        if legacy {
+            state.instances.get_mut(&inst).unwrap().migrations.clear();
+        }
+        follower.reconcile_from_engine_state(&state).unwrap();
+
+        let replay = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events.iter().collect();
+        replay.export(&refs).unwrap();
+        let expected = identity_rows(&replay);
+        if !legacy {
+            // Every job is in the snapshot; element history the follower
+            // never saw is not (a snapshot holds only active elements), so
+            // its element rows must be a subset of replay's.
+            let got = identity_rows(&follower);
+            let jobs = |v: &[String]| -> Vec<String> {
+                v.iter()
+                    .filter(|r| r.starts_with("job "))
+                    .cloned()
+                    .collect()
+            };
+            assert_eq!(jobs(&got), jobs(&expected));
+            for row in &got {
+                assert!(expected.contains(row), "{row} not in replay: {expected:?}");
             }
-            store.reconcile_from_engine_state(&state).unwrap();
+        }
+        (follower, expected)
+    }
 
-            let expect_t = if legacy { target } else { source };
-            let jobs = store.jobs();
-            assert!(jobs.len() >= 2, "both jobs are projected: {}", jobs.len());
-            for job in &jobs {
-                let want = if job.key == job_t { expect_t } else { target };
+    /// Applies `cmd` to `engine`, appending its events to `out`.
+    fn run_cmd(
+        engine: &mut nanobpmn_engine_core::Engine,
+        out: &mut Vec<nanobpmn_engine_core::Event>,
+        cmd: nanobpmn_engine_core::Command,
+    ) {
+        out.extend(engine.apply_command(cmd).unwrap());
+    }
+
+    fn def_key_of(engine: &nanobpmn_engine_core::Engine, id: &str) -> nanobpmn_engine_core::Key {
+        engine.state().processes.get(id).unwrap().key
+    }
+
+    fn mapping(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+            .collect()
+    }
+
+    /// Activates and completes the instance's one live job.
+    fn complete_live_job(
+        engine: &mut nanobpmn_engine_core::Engine,
+        out: &mut Vec<nanobpmn_engine_core::Event>,
+    ) {
+        use nanobpmn_engine_core::Command;
+        let job = engine
+            .state()
+            .jobs
+            .values()
+            .find(|j| j.state.is_live())
+            .unwrap()
+            .key;
+        run_cmd(
+            engine,
+            out,
+            Command::activate_jobs("worker", "w", 1, 60_000, 1),
+        );
+        run_cmd(engine, out, Command::complete_job(job));
+    }
+
+    /// #3391: "complete `t`, THEN migrate to B" (only `u` mapped), seen only
+    /// in a snapshot, leaves the completed `t` (job and element instance) on
+    /// A exactly as event replay does, while `u` moves to B. The same
+    /// snapshot with its log stripped (pre-#3391) keeps the legacy
+    /// rehome-all behaviour.
+    #[test]
+    fn snapshot_only_migration_after_completion_keeps_settled_row_on_source() {
+        use nanobpmn_engine_core::Command;
+        let defs = [same_ids_definition("pa"), same_ids_definition("pb")];
+        for legacy in [false, true] {
+            let mut job_t = 0;
+            let (follower, _) = snapshot_vs_replay(&defs, true, legacy, |engine, inst| {
+                let mut ev = Vec::new();
+                job_t = *engine.state().jobs.keys().next().unwrap();
+                complete_live_job(engine, &mut ev);
+                let target = def_key_of(engine, "pb");
+                run_cmd(
+                    engine,
+                    &mut ev,
+                    Command::migrate_instance(inst, target, mapping(&[("u", "u")])),
+                );
+                ev
+            });
+            let jobs = follower.jobs();
+            assert!(jobs.len() >= 2);
+            for job in jobs {
+                let want = if job.key == job_t && !legacy {
+                    "pa"
+                } else {
+                    "pb"
+                };
                 assert_eq!(
-                    job.process_definition_key,
-                    want.to_string(),
-                    "legacy={legacy}: job {} (state {:?})",
-                    job.key,
-                    job.state
+                    job.process_definition_id, want,
+                    "legacy={legacy}: job {}",
+                    job.key
                 );
             }
-            if !legacy {
-                let t_elems: Vec<_> = store
-                    .element_instances()
-                    .into_iter()
-                    .filter(|e| e.element_id == "t")
-                    .collect();
-                assert!(!t_elems.is_empty());
-                for e in t_elems {
-                    assert_eq!(e.process_definition_key, source.to_string());
-                }
-            }
-            let pi = store
-                .process_instances()
-                .into_iter()
-                .find(|p| p.key == inst)
-                .unwrap();
-            assert_eq!(pi.process_definition_key, target.to_string());
         }
+    }
+
+    /// #3391 review: an EXPLICITLY mapped completed job (`t → t`) is moved to
+    /// B by event replay; snapshot adoption must agree.
+    #[test]
+    fn snapshot_only_migration_moves_mapped_completed_job_like_replay() {
+        use nanobpmn_engine_core::Command;
+        let defs = [same_ids_definition("pa"), same_ids_definition("pb")];
+        let (follower, _) = snapshot_vs_replay(&defs, true, false, |engine, inst| {
+            let mut ev = Vec::new();
+            complete_live_job(engine, &mut ev);
+            let target = def_key_of(engine, "pb");
+            run_cmd(
+                engine,
+                &mut ev,
+                Command::migrate_instance(inst, target, mapping(&[("t", "t"), ("u", "u")])),
+            );
+            ev
+        });
+        for job in follower.jobs() {
+            assert_eq!(job.process_definition_id, "pb", "job {}", job.key);
+        }
+    }
+
+    /// #3391 review: A→B renames `t` to `t2`, `t2` settles on B, then B→C
+    /// moves only `u`. The settled job and element instance stay on B under
+    /// `t2` (with B's element metadata), as replay leaves them — whether the
+    /// follower saw the instance's creation or first sees every row in the
+    /// snapshot.
+    #[test]
+    fn snapshot_only_rename_then_settle_between_migrations_matches_replay() {
+        use nanobpmn_engine_core::Command;
+        let defs = [
+            ids_definition("pa", "t", "u"),
+            ids_definition("pb", "t2", "u"),
+            ids_definition("pc", "t2", "u"),
+        ];
+        for seen_create in [true, false] {
+            let (follower, _) = snapshot_vs_replay(&defs, seen_create, false, |engine, inst| {
+                let mut ev = Vec::new();
+                let b = def_key_of(engine, "pb");
+                let c = def_key_of(engine, "pc");
+                run_cmd(
+                    engine,
+                    &mut ev,
+                    Command::migrate_instance(inst, b, mapping(&[("t", "t2"), ("u", "u")])),
+                );
+                complete_live_job(engine, &mut ev);
+                run_cmd(
+                    engine,
+                    &mut ev,
+                    Command::migrate_instance(inst, c, mapping(&[("u", "u")])),
+                );
+                ev
+            });
+            let t2_job: Vec<_> = follower
+                .jobs()
+                .into_iter()
+                .filter(|j| j.element_id == "t2")
+                .collect();
+            assert_eq!(t2_job.len(), 1, "seen_create={seen_create}");
+            assert_eq!(t2_job[0].process_definition_id, "pb");
+            let t2_elem: Vec<_> = follower
+                .element_instances()
+                .into_iter()
+                .filter(|e| e.element_id == "t2")
+                .collect();
+            if seen_create {
+                assert_eq!(t2_elem.len(), 1);
+                assert_eq!(t2_elem[0].process_definition_id, "pb");
+            }
+        }
+    }
+
+    /// #3391 review: the follower missed the job's creation — the job moved
+    /// to B, completed, and the instance moved on to C — so the seed inserts
+    /// it already settled; it must land on B, as replay places it.
+    #[test]
+    fn snapshot_inserted_settled_job_takes_its_logged_identity() {
+        use nanobpmn_engine_core::Command;
+        let defs = [
+            same_ids_definition("pa"),
+            same_ids_definition("pb"),
+            same_ids_definition("pc"),
+        ];
+        let (follower, _) = snapshot_vs_replay(&defs, false, false, |engine, inst| {
+            let mut ev = Vec::new();
+            let b = def_key_of(engine, "pb");
+            let c = def_key_of(engine, "pc");
+            run_cmd(
+                engine,
+                &mut ev,
+                Command::migrate_instance(inst, b, mapping(&[("t", "t"), ("u", "u")])),
+            );
+            complete_live_job(engine, &mut ev);
+            run_cmd(
+                engine,
+                &mut ev,
+                Command::migrate_instance(inst, c, mapping(&[("u", "u")])),
+            );
+            ev
+        });
+        let t_job: Vec<_> = follower
+            .jobs()
+            .into_iter()
+            .filter(|j| j.element_id == "t")
+            .collect();
+        assert_eq!(t_job.len(), 1);
+        assert_eq!(t_job[0].process_definition_id, "pb");
     }
 
     /// #3104 review: a legacy UNPINNED instance migrated (snapshot only) to a

@@ -239,6 +239,11 @@ pub enum FieldRule {
     /// and its value projected field by field with the given (drift-guarded)
     /// rules for `S`.
     StructMap(&'static [(&'static str, FieldRule)]),
+    /// `ProcessInstance.migrations` (#3391): a chronological list of records,
+    /// projected like [`FieldRule::Exact`] (record order kept), with each
+    /// record's `carried` rows re-sorted by their canonical key (raw-key
+    /// order is permuted by a remint).
+    MigrationLog,
 }
 
 /// Every serialized field of `EngineSnapshot` (`src/engine/memory.rs`).
@@ -391,9 +396,9 @@ pub const INSTANCE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ),
     ("agent_instances", FieldRule::KeyedMap),
     ("agent_history", FieldRule::KeyedMap),
-    // #3391 migration provenance: definition keys and `carried_keys` are
-    // canonicalized as nested key references.
-    ("migrations", FieldRule::Exact),
+    // #3391 migration provenance: chronological records, each `carried` list
+    // re-sorted by its canonical row key.
+    ("migrations", FieldRule::MigrationLog),
 ];
 
 /// Every serialized field of `MultiInstanceState` (`src/state/types.rs`).
@@ -856,6 +861,10 @@ fn project_fields(
             FieldRule::StructMap(rules) => {
                 project_keyed_map(v, side, &format!("{path}.{k}"), KeyedValues::Struct(rules))?
             }
+            FieldRule::MigrationLog => match project_value(v, side) {
+                Some(p) => sort_carried_rows(p),
+                None => continue,
+            },
             FieldRule::JoinMap => project_join_map(v, side, false),
             FieldRule::JoinKeyMap => project_join_map(v, side, true),
         };
@@ -1104,6 +1113,19 @@ fn project_join_map(v: &Json, side: &ProjectionSide<'_>, keyed_values: bool) -> 
         .collect();
     out.sort_by_key(ToString::to_string);
     Json::Array(out)
+}
+
+/// [`FieldRule::MigrationLog`]: each (already projected) record's `carried`
+/// rows re-sorted by their canonical form; record order is kept.
+fn sort_carried_rows(mut log: Json) -> Json {
+    if let Json::Array(records) = &mut log {
+        for record in records {
+            if let Some(Json::Array(rows)) = record.get_mut("carried") {
+                rows.sort_by_key(ToString::to_string);
+            }
+        }
+    }
+    log
 }
 
 /// A SET of keys: canonicalized, ratified-owned keys dropped, and re-sorted
@@ -3695,5 +3717,46 @@ mod event_pattern_tests {
             serde_json::from_value(serde_json::json!({"variant": "ProcessInstanceCreated"}))
                 .unwrap();
         assert!(unscoped.matches(&created("parent")));
+    }
+}
+
+#[cfg(test)]
+mod migration_log_tests {
+    use super::{sort_carried_rows, Json};
+
+    fn log(rows: &[(&str, &str)], second_target: &str) -> Json {
+        let carried: Vec<Json> = rows
+            .iter()
+            .map(|(k, e)| serde_json::json!({"key": k, "element_id": e}))
+            .collect();
+        serde_json::json!([
+            {"target_process_id": "pb", "target_process_definition_key": "def#1", "carried": carried},
+            {"target_process_id": second_target, "target_process_definition_key": "def#2", "carried": []},
+        ])
+    }
+
+    /// #3391 review: two releases that mint the carried rows' keys in
+    /// opposite orders store them in opposite raw-key order; once the keys
+    /// are resolved the records must compare equal.
+    #[test]
+    fn carried_rows_compare_equal_whatever_the_raw_key_order() {
+        let a = log(&[("job#1", "t"), ("job#2", "u")], "pc");
+        let b = log(&[("job#2", "u"), ("job#1", "t")], "pc");
+        assert_ne!(a, b, "precondition: raw order differs");
+        assert_eq!(sort_carried_rows(a), sort_carried_rows(b));
+    }
+
+    /// Record order is chronological and stays significant.
+    #[test]
+    fn record_order_is_kept() {
+        let a = sort_carried_rows(log(&[("job#1", "t")], "pc"));
+        let b = sort_carried_rows(log(&[("job#1", "t")], "pd"));
+        assert_ne!(a, b);
+        let first = a
+            .as_array()
+            .and_then(|r| r.first())
+            .and_then(|r| r.get("target_process_id"))
+            .cloned();
+        assert_eq!(first, Some(Json::from("pb")));
     }
 }

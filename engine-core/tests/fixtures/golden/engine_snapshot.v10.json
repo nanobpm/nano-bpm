@@ -1529,9 +1529,15 @@
         "key": 90,
         "migrations": [
           {
-            "carried_keys": [
-              92,
-              93
+            "carried": [
+              {
+                "element_id": "charge2",
+                "key": 92
+              },
+              {
+                "element_id": "charge2",
+                "key": 93
+              }
             ],
             "target_process_definition_key": 95,
             "target_process_id": "order-v2"
