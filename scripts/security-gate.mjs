@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // FORKED FROM camunda/sdk-infra — .github/scripts/security-gate.mjs
-//   upstream: https://github.com/camunda/sdk-infra/blob/1a4d2e5be00d9abddff565b73c64ce954b60e246/.github/scripts/security-gate.mjs
-//   commit:   1a4d2e5be00d9abddff565b73c64ce954b60e246
+//   upstream: https://github.com/camunda/sdk-infra/blob/be7dff4a340a41241f960f028d469fa03b21c358/.github/scripts/security-gate.mjs
+//   commit:   be7dff4a340a41241f960f028d469fa03b21c358
 // The pinned commit is recorded once, in scripts/security-gate-upstream.json;
 // scripts/security-gate-upstream.test.mjs fails if this header drifts from it,
 // and .github/workflows/security-gate-upstream-drift.yml reports upstream
@@ -24,6 +24,14 @@
 //      read that category's results from the commit's own analysis (SARIF of
 //      GET /code-scanning/analyses/{id}) and add them to the ref's alerts, so
 //      nothing new in the commit is missed (a superset; it can only block more).
+//   5. Superseded runs (upstream be7dff4): movedPast's `others` excludes
+//      ancestors, so `resolveMoved` handles only a ref that moved on to a
+//      non-ancestor (superseded when it is a descendant on a push run). Upstream's
+//      fallback for "every newest analysis is of an ancestor" (pass on the
+//      ancestor's alerts with a warning, findings new in the commit unchecked)
+//      is declined: change 4 already reads the commit's own results there.
+//      A superseded resolution is checked before change 4's SARIF reads, since
+//      a superseded run gates nothing.
 //
 // Decision logic for .github/workflows/security-gate.yml.
 //
@@ -235,8 +243,8 @@ export function windowIsSufficient(analyses, sha, notBefore, ancestors) {
  * For each of `keys`, the newest successful analysis in `analyses`. Alerts
  * listed by ref reflect exactly these. Returns the first key whose newest
  * analysis is for a commit other than `sha` and not one of its `ancestors`
- * (`moved`), the keys with no successful analysis in the window
- * (`unresolved`), and `behind`: keys whose newest analysis is for an ancestor
+ * (`moved`), every such commit (`others`), the keys with no successful
+ * analysis in the window (`unresolved`), and `behind`: keys whose newest analysis is for an ancestor
  * of `sha` (analyses finished out of order), each with `sha`'s own newest
  * successful analysis of that key (`own`, null when there is none).
  */
@@ -249,8 +257,8 @@ export function movedPast(analyses, sha, keys, ancestors = []) {
   }
   const unresolved = keys.filter((k) => !newest.has(k));
   const history = new Set(ancestors.filter((c) => c !== sha));
-  const moved = keys.map((k) => newest.get(k))
-    .find((a) => a && a.commit_sha !== sha && !history.has(a.commit_sha))?.commit_sha ?? null;
+  const others = [...new Set(keys.map((k) => newest.get(k)?.commit_sha)
+    .filter((c) => c && c !== sha && !history.has(c)))];
   const behind = [];
   for (const key of keys) {
     const a = newest.get(key);
@@ -261,7 +269,7 @@ export function movedPast(analyses, sha, keys, ancestors = []) {
     }
     behind.push({ key, own });
   }
-  return { moved, unresolved, behind };
+  return { moved: others[0] ?? null, others, unresolved, behind };
 }
 
 /** GitHub's mapping of a numeric `security-severity` to a level. */
@@ -374,8 +382,23 @@ export function classifyAlerts(type, alerts, threshold) {
   return { blocking, below, unrated };
 }
 
+const MAX_FINDING_LENGTH = 200;
+
 function describeAlert(type, alert) {
-  if (type === "code-scanning") return [alert.rule, alert.path].filter(Boolean).join(" in ");
+  if (type === "code-scanning") {
+    // Results collected before these fields existed keep the short form.
+    if (!alert.description && !alert.line && !alert.message) return [alert.rule, alert.path].filter(Boolean).join(" in ");
+    const rule = alert.description ? `${alert.rule} (${alert.description})` : alert.rule;
+    const where = alert.path ? ` at ${alert.path}${alert.line ? `:${alert.line}` : ""}` : "";
+    let text = `${rule}${where}.`;
+    if (alert.message) {
+      const finding = alert.message.length > MAX_FINDING_LENGTH ? `${alert.message.slice(0, MAX_FINDING_LENGTH - 1)}…` : alert.message;
+      text += ` ${finding}`;
+    }
+    const seen = Date.parse(alert.firstSeen);
+    if (Number.isFinite(seen)) text += ` First seen ${new Date(seen).toISOString().slice(0, 16).replace("T", " ")} UTC.`;
+    return text;
+  }
   if (type === "dependabot") {
     const pkg = [alert.ecosystem, alert.package].filter(Boolean).join(":");
     return [pkg, alert.ghsa, alert.manifest && `(${alert.manifest})`].filter(Boolean).join(" ");
@@ -396,6 +419,8 @@ export function evaluate(config, results) {
   const rows = [];
   const blocking = [];
   const unchecked = [];
+  const notes = [];
+  let superseded = false;
 
   const mode = (config.mode ?? "").trim().toLowerCase();
   if (!MODES.includes(mode)) errors.push(`Unknown mode '${config.mode}'; expected one of ${MODES.join(", ")}.`);
@@ -442,6 +467,12 @@ export function evaluate(config, results) {
       rows.push([label, "skipped"]);
       continue;
     }
+    if (result.status === "superseded") {
+      superseded = true;
+      notes.push(`${label}: ${result.message ?? "superseded by a newer push"}`);
+      rows.push([label, `superseded by ${(result.supersededBy ?? "a newer commit").slice(0, 12)} (not checked here)`]);
+      continue;
+    }
     if (result.status === "missing") {
       const msg = `${label}: ${result.message ?? "no data for this ref"}`;
       if (type === "code-scanning" && onMissing === "pass") rows.push([label, "not enabled (allowed)"]);
@@ -479,7 +510,7 @@ export function evaluate(config, results) {
   const problems = blocking.length > 0 || errors.length > 0;
   let outcome;
   let blocked = false;
-  if (!problems) outcome = "passed";
+  if (!problems) outcome = superseded ? "superseded" : "passed";
   else if (override.active) outcome = "passed under override";
   else if (mode === "report") outcome = "passed in report mode";
   else {
@@ -505,6 +536,11 @@ export function evaluate(config, results) {
     lines.push(`> This release is blocked. Fix or dismiss the alerts below, or set the \`SECURITY_GATE_OVERRIDE_REASON\` and \`SECURITY_GATE_OVERRIDE_EXPIRES\` repo variables for a hotfix.`);
     lines.push("");
   }
+  if (superseded) {
+    lines.push(`> [!NOTE]`);
+    lines.push(`> A newer push to this branch supersedes this run: its release run gates and publishes the newer commit.`);
+    lines.push("");
+  }
   if (unchecked.length) {
     lines.push(`> [!WARNING]`);
     lines.push(`> Not every alert type could be checked because of a GitHub outage, so those alerts did not block. Check them by hand before relying on this release.`);
@@ -527,11 +563,14 @@ export function evaluate(config, results) {
   if (unchecked.length) {
     lines.push("### Not checked (GitHub outage)", "", ...unchecked.map((u) => `- ${u}`), "");
   }
+  if (notes.length) {
+    lines.push("### Notes", "", ...notes.map((n) => `- ${n}`), "");
+  }
   if (warnings.length) {
     lines.push("### Warnings", "", ...warnings.map((w) => `- ${w}`), "");
   }
 
-  return { blocked, outcome, errors, warnings, unchecked, blocking, summary: lines.join("\n") };
+  return { blocked, superseded, outcome, errors, warnings, notes, unchecked, blocking, summary: lines.join("\n") };
 }
 
 // --- gh API helpers -------------------------------------------------------
@@ -608,7 +647,7 @@ function fetchAnalyses(api, repo, query, enough, overBudget = () => false) {
   return { ok: true, data: all, truncated: true };
 }
 
-export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSeconds, api = gh, wait = sleep, now = Date.now }) {
+export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSeconds, runEvent, runRef, api = gh, wait = sleep, now = Date.now }) {
   const tagHint = ref.startsWith("refs/tags/")
     ? " Code scanning does not analyse tags; set the gate's `ref` input to the branch the tag was cut from."
     : "";
@@ -676,13 +715,24 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     if (isMissing(res)) return { status: "missing", message: `no code scanning alerts for ${ref} (${res.message}).${tagHint}`, alerts: [] };
     return apiError(res, `listing alerts failed: ${res.message}`);
   }
-  const alerts = (res.data ?? []).flat().map((a) => ({
-    number: a.number,
-    severity: a.rule?.security_severity_level ?? null,
-    rule: a.rule?.id ?? a.rule?.name,
-    path: a.most_recent_instance?.location?.path,
-    url: a.html_url,
-  }));
+  const alerts = (res.data ?? []).flat().map((a) => {
+    const instance = a.most_recent_instance ?? {};
+    // CodeQL repeats the finding once per flow path; one copy says it all.
+    const message = [...new Set((instance.message?.text ?? "").split("\n").map((l) => l.trim()).filter(Boolean))].join(" ");
+    const alert = {
+      number: a.number,
+      severity: a.rule?.security_severity_level ?? null,
+      rule: a.rule?.id ?? a.rule?.name,
+      url: a.html_url,
+      description: a.rule?.description,
+      path: instance.location?.path,
+      line: instance.location?.start_line,
+      message,
+      firstSeen: a.created_at,
+    };
+    for (const k of Object.keys(alert)) if (alert[k] === undefined || alert[k] === "") delete alert[k];
+    return alert;
+  });
 
   // Re-read the analyses after listing alerts, over a window that provably
   // holds every analysis of the commit (as the wait does), so that:
@@ -746,6 +796,40 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     return null;
   };
   const movedText = (moved) => `${ref} has moved on to ${moved.slice(0, 12)}, so its open alerts describe that commit rather than ${sha.slice(0, 12)}.`;
+  // The ref moved on to a commit that is neither this one nor an ancestor
+  // (ancestors are handled above: out of order, #2684). If it is a descendant
+  // and this run is a push to that ref, the newer push's release run gates and
+  // publishes it (and semantic-release does not publish from a commit behind
+  // its branch), so this run is superseded. Anything else still fails closed.
+  // Resolved over every expected category, not just those that analysed the
+  // commit: after a timeout, a category that never did could have moved
+  // anywhere. Any unresolved category fails closed.
+  const resolveMoved = (data) => {
+    const keys = [...new Set([...coverage.expected, ...analysisCoverage(data, sha, ancestorShas).expected])];
+    const { others, unresolved } = movedPast(data, sha, keys, ancestorShas);
+    if (unresolved.length || !others.length) return null;
+    if (runEvent !== "push" || runRef !== ref || !ref.startsWith("refs/heads/")) return null;
+    const newer = others;
+    const descends = (c) => {
+      const cmp = overBudget() ? budgetExhausted() : api([`repos/${repo}/compare/${sha}...${c}`]);
+      return cmp.ok && cmp.data?.status === "ahead";
+    };
+    if (!newer.every(descends)) return null;
+    // Retained analyses prove ancestry, not that the branch is still ahead (it
+    // may have been reset). Only a branch head that descends from this commit
+    // has a push of its own to gate and publish it.
+    const head = overBudget() ? budgetExhausted() : api([`repos/${repo}/git/ref/${ref.slice("refs/".length)}`]);
+    const headSha = head.ok ? head.data?.object?.sha : null;
+    if (!headSha || headSha === sha || !descends(headSha)) return null;
+    return {
+      superseded: {
+        status: "superseded",
+        supersededBy: newer[0],
+        message: `${ref} has moved on to ${newer[0].slice(0, 12)}, which descends from ${sha.slice(0, 12)}; the release run for that push gates and publishes it, so this run does not.`,
+        alerts: [],
+      },
+    };
+  };
   if (!after.ok) {
     // What the pages read before the error prove still counts.
     const seen = failedIn(after.data);
@@ -760,7 +844,17 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     const merged = [...page, ...collected.filter((a) => !a?.error && !(a?.id !== undefined && pageIds.has(a.id)))];
     const partial = analysisCoverage(merged, sha, ancestorShas);
     const { moved, behind } = movedPast(merged, sha, [...new Set([...coverage.present, ...partial.present])], ancestorShas);
-    if (moved && waitMinutes > 0) return fail(`${movedText(moved)} Re-run the release from the latest commit, or use the override.`);
+    // Resolved over the recheck's own pages only: a category they did not
+    // reach is unresolved, so it fails closed rather than supersede. Tried
+    // even when no analysed category moved: after a timeout, a category that
+    // never analysed the commit may have moved to a descendant.
+    if (waitMinutes > 0) {
+      const resolved = resolveMoved(after.data ?? []);
+      if (resolved) return resolved.superseded;
+    }
+    if (moved && waitMinutes > 0) {
+      return fail(`${movedText(moved)} Re-run the release from the latest commit, or use the override.`);
+    }
     const stale = staleAlerts(after.data);
     if (stale) return stale;
     const ownResults = readBehind(behind);
@@ -781,11 +875,18 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
   // Categories that analysed the commit only after the wait count too: if one
   // has since moved on, its alerts describe another commit.
   const analysed = [...new Set([...coverage.present, ...late.present])];
-  if (analysed.length) {
-    const { moved, unresolved, behind } = movedPast(after.data, sha, analysed, ancestorShas);
-    if (unresolved.length) {
-      return fail(`could not establish the latest analysis of ${ref} for ${unresolved.join(", ")}, so its alerts may describe another commit.`);
-    }
+  const past = analysed.length ? movedPast(after.data, sha, analysed, ancestorShas) : null;
+  if (past?.unresolved.length) {
+    return fail(`could not establish the latest analysis of ${ref} for ${past.unresolved.join(", ")}, so its alerts may describe another commit.`);
+  }
+  // Resolved over every expected category, whether or not one that analysed
+  // the commit moved: after a timeout, a category that never analysed it may
+  // be the one that moved to a descendant. A superseded run gates nothing, so
+  // it need not read the commit's own results for the categories behind.
+  const resolved = waitMinutes > 0 ? resolveMoved(after.data) : null;
+  if (resolved) return resolved.superseded;
+  if (past) {
+    const { moved, behind } = past;
     // Out of order (#2684): an ancestor's analysis finished after the commit's,
     // so the ref's alerts for these categories describe the ancestor. Add the
     // commit's own results for them, read from its analysis.
@@ -793,8 +894,11 @@ export async function collectCodeScanning({ repo, ref, sha, waitMinutes, pollSec
     if (own) return own;
     if (moved) {
       const text = movedText(moved);
-      if (waitMinutes > 0) return fail(`${text} Re-run the release from the latest commit, or use the override.`);
-      message = message ? `${message} ${text}` : text;
+      if (waitMinutes > 0) {
+        return fail(`${text} Re-run the release from the latest commit, or use the override.`);
+      } else {
+        message = message ? `${message} ${text}` : text;
+      }
     }
   }
   const stale = staleAlerts(after.data);
@@ -828,6 +932,9 @@ async function main(command) {
       sha: env.SHA,
       waitMinutes: Math.min(requested, MAX_WAIT_MINUTES),
       pollSeconds: Number(env.POLL_SECONDS ?? 30),
+      // The caller's event and ref: a reusable workflow sees the caller's context.
+      runEvent: env.GITHUB_EVENT_NAME,
+      runRef: env.GITHUB_REF,
     });
     writeFileSync(env.OUTPUT, JSON.stringify(result));
     console.log(`Code scanning: ${result.status}${result.message ? ` - ${result.message}` : ""} (${result.alerts.length} open alerts)`);
@@ -873,6 +980,8 @@ async function main(command) {
     for (const a of verdict.blocking) console.log(`::${level}::${TYPE_LABELS[a.type]} alert #${a.number} (${a.severity ?? "secret"}): ${describeAlert(a.type, a)} ${a.url ?? ""}`);
     for (const u of verdict.unchecked) console.log(`::warning::Not checked (GitHub outage): ${u}`);
     for (const w of verdict.warnings) console.log(`::warning::${w}`);
+    for (const n of verdict.notes) console.log(`::notice::${n}`);
+    if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `superseded=${verdict.superseded}\n`);
     console.log(`Security gate ${verdict.outcome}.`);
     return verdict.blocked ? 1 : 0;
   }
