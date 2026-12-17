@@ -5847,17 +5847,30 @@ fn serve_cluster_node(server: ServerImpl, listener: tokio::net::TcpListener) {
 /// Two real in-process nodes (4 partitions, RF1) serving each other's
 /// intra-cluster falcon endpoint.
 pub(super) async fn two_node_cluster() -> (ServerImpl, ServerImpl) {
-    let l0 = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind node 0");
-    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind node 1");
-    let urls: Vec<String> = [&l0, &l1]
+    let mut nodes = n_node_cluster(2).await.into_iter();
+    match (nodes.next(), nodes.next()) {
+        (Some(n0), Some(n1)) => (n0, n1),
+        _ => panic!("n_node_cluster(2) builds two nodes"),
+    }
+}
+
+/// `count` real in-process nodes (4 partitions, RF1) serving each other's
+/// intra-cluster falcon endpoint.
+pub(super) async fn n_node_cluster(count: u32) -> Vec<ServerImpl> {
+    let mut listeners = Vec::new();
+    for i in 0..count {
+        listeners.push(
+            tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap_or_else(|e| panic!("bind node {i}: {e}")),
+        );
+    }
+    let urls: Vec<String> = listeners
         .iter()
         .map(|l| crate::test_peer_url::peer_url(l.local_addr().expect("addr").port()))
         .collect();
-    let node = |node_id: u32| {
+    let mut nodes = Vec::new();
+    for (node_id, listener) in (0..count).zip(listeners) {
         let topology = cluster::Topology {
             node_id,
             peers: urls.clone(),
@@ -5869,12 +5882,11 @@ pub(super) async fn two_node_cluster() -> (ServerImpl, ServerImpl) {
             .iter()
             .map(|p| Journal::in_memory_partition(*p))
             .collect();
-        build_server_in_memory(journals, topology)
-    };
-    let (n0, n1) = (node(0), node(1));
-    serve_cluster_node(n0.clone(), l0);
-    serve_cluster_node(n1.clone(), l1);
-    (n0, n1)
+        let server = build_server_in_memory(journals, topology);
+        serve_cluster_node(server.clone(), listener);
+        nodes.push(server);
+    }
+    nodes
 }
 
 pub(super) const STRAIGHT_THROUGH_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -6992,6 +7004,56 @@ async fn rowless_gateway_deletes_a_legacy_archived_evaluation_on_its_holder() {
             .expect_err("an evaluation no node holds is not found");
         assert_eq!(err.0, 404, "{err:?}");
     }
+}
+
+/// #3140 review: a legacy definition-keyed evaluation key can be held by
+/// SEVERAL nodes. A rowless gateway whose routed forward succeeds on one
+/// holder must keep discovering, else another holder's history survives a
+/// 204 (retractions are scoped to each owning instance).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rowless_gateway_deletes_a_legacy_key_on_every_holder_after_routed_success() {
+    let nodes = n_node_cluster(3).await;
+    let (n0, n1, n2) = (&nodes[0], &nodes[1], &nodes[2]);
+    let p1 = n1.engine.topology().local_partitions()[0];
+    let p2 = n2.engine.topology().local_partitions()[0];
+    // Minted on n1's partition, so the gateway routes it to n1 ...
+    let legacy = nanobpmn_engine_core::compose_key(p1, 4_800);
+    assert!(
+        n0.read_route(legacy).is_some(),
+        "precondition: routed to a peer"
+    );
+    // ... which holds one evaluation, while n2 holds another under the key.
+    for (node, partition, local) in [(n1, p1, 4_801), (n2, p2, 4_802)] {
+        let instance = nanobpmn_engine_core::compose_key(partition, local);
+        node.store
+            .shard_for_partition(partition)
+            .expect("holder shard")
+            .export(&[&legacy_evaluation_row(legacy, instance)])
+            .expect("holder rows");
+    }
+    n0.delete_decision_instance_core(legacy, None)
+        .await
+        .expect("the legacy key is deleted");
+    let mut deleted = false;
+    for _ in 0..2_000 {
+        if n1
+            .store
+            .decision_instances_by_evaluation_key(legacy)
+            .is_empty()
+            && n2
+                .store
+                .decision_instances_by_evaluation_key(legacy)
+                .is_empty()
+        {
+            deleted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        deleted,
+        "a second holder's history survived a routed success"
+    );
 }
 
 /// #2478 review: legacy archived evaluations on two nodes can share one

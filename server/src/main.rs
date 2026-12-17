@@ -18063,6 +18063,7 @@ impl ServerImpl {
             // evaluation key is minted on it) has none. Forward the by-key
             // deletion there first — the common, modern-key case, one hop.
             let routed = self.read_route(decision_evaluation_key);
+            let mut deleted = false;
             if let Some(node) = routed {
                 match self
                     .forward_decision_instance_deletion(
@@ -18073,12 +18074,13 @@ impl ServerImpl {
                     )
                     .await
                 {
+                    Ok(()) => deleted = true,
                     Err((404, _)) => {}
-                    other => return other,
+                    Err(e) => return Err(e),
                 }
             }
             if self.engine.peer_nodes().is_empty() {
-                return Err(not_found());
+                return if deleted { Ok(()) } else { Err(not_found()) };
             }
             // #3140: a legacy archived key routes to the deployment partition,
             // not the evaluation's owner. Ask EVERY peer (the routed one
@@ -18087,8 +18089,14 @@ impl ServerImpl {
             // model. No listing is used: the filtered-batch listing never
             // selects a root-key alias, which is exactly a legacy key. Each
             // forward carries `no_fan_out`, so no receiver fans out again.
-            let mut deleted = false;
+            // Discovery continues even after a routed success (#3140 review):
+            // a legacy key can be held by SEVERAL nodes, and one holder's
+            // deletion is scoped to its own owning instances. The routed
+            // node is skipped only when it already deleted.
             for node in self.engine.peer_nodes() {
+                if deleted && Some(node) == routed {
+                    continue;
+                }
                 match self
                     .forward_decision_instance_deletion(
                         node,
