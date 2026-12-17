@@ -83,8 +83,8 @@ pub(crate) fn validate_global_task_listener(
     if id.trim().is_empty() {
         errors.push("No id provided.".to_string());
     }
-    let job_type = job_type.map(str::trim).unwrap_or_default();
-    if job_type.is_empty() {
+    let job_type = job_type.unwrap_or_default();
+    if job_type.trim().is_empty() {
         errors.push("No type provided.".to_string());
     }
     let mut types: Vec<GlobalTaskListenerEventType> = Vec::new();
@@ -477,6 +477,7 @@ pub(crate) fn search_global_task_listeners(
         &mut matched,
         &sort,
         |l, field| match field {
+            "id" => query::SortVal::Str(l.id.clone()),
             "type" => query::SortVal::Str(l.job_type.clone()),
             "afterNonGlobal" => query::SortVal::Num(i128::from(l.after_non_global)),
             "priority" => query::SortVal::Num(i128::from(l.priority)),

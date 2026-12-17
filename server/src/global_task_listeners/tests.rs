@@ -271,3 +271,16 @@ async fn writes_land_in_every_partition_engine_state() {
     .await;
     assert_eq!(states, vec![false, false], "a delete clears every copy");
 }
+
+/// The submitted job type is a routing identity: validation must reject a
+/// blank one but never rewrite it (#3363 review).
+#[test]
+fn validation_preserves_the_submitted_job_type_verbatim() {
+    let events = [models::GlobalTaskListenerEventTypeEnum::Completing];
+    let l = validate_global_task_listener(" l ", Some(" audit "), Some(&events), None, None, None)
+        .expect("valid");
+    assert_eq!(l.job_type, " audit ");
+    assert!(
+        validate_global_task_listener("l", Some("  \t"), Some(&events), None, None, None).is_err()
+    );
+}
