@@ -8924,7 +8924,11 @@ fn instance_identity(
                         .get(&inst.process_definition_key)
                 })
         })
-        .flatten();
+        .flatten()
+        // #3104 review: an unpinned (legacy) instance resolves against the
+        // snapshot's own latest definition first, so a pass that runs before
+        // the seed projects `process_definitions` already sees the target.
+        .or_else(|| state.processes.get(&inst.process_id));
     if let Some(deployed) = pinned {
         return Ok((deployed.key.to_string(), deployed.version));
     }
@@ -9336,26 +9340,20 @@ fn refresh_instance_business_ids(
 /// Runs [`reconcile_instance_fields`] for every instance `state` retains,
 /// ahead of the seed (#3104), so rows the seed settles or first inserts take
 /// the migrated identity. [`reconcile_retained_instances`] runs it again after
-/// the seed (a no-op unless a legacy unpinned instance resolves against a
-/// definition the seed just projected).
+/// the seed (a no-op unless the identity only resolves once the seed has
+/// projected the definitions).
 ///
-/// Only instances PINNED to a definition `state` holds are re-homed here: a
-/// legacy unpinned instance resolves its identity against the read model's
-/// `process_definitions`, which the seed has not yet filled from the snapshot,
-/// so it could resolve to the `-1` fallback and stamp that onto rows the seed
-/// then settles. Those are left to the post-seed pass.
+/// [`instance_identity`] resolves pinned AND legacy unpinned instances from
+/// `state` itself, so both are re-homed here. An instance whose identity
+/// would fall back to `-1` (no definition in `state` or the read model) is
+/// skipped: stamping the fallback onto rows the seed then settles could not
+/// be repaired later.
 fn rehome_retained_instances(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
 ) -> rusqlite::Result<()> {
     for inst in state.instances.values() {
-        let pinned = inst.process_definition_key != 0
-            && (state.process_by_key(inst.process_definition_key).is_some()
-                || state
-                    .deleted_resource_archive
-                    .processes
-                    .contains_key(&inst.process_definition_key));
-        if !pinned {
+        if instance_identity(tx, state, inst)?.0 == "-1" {
             continue;
         }
         reconcile_instance_fields(tx, state, inst)?;
@@ -16042,10 +16040,15 @@ mod definition_xml_tests {
         store.reconcile_from_engine_state(&state).unwrap();
 
         for job in store.jobs() {
-            assert_ne!(
-                job.process_definition_key, "-1",
-                "job {} took the fallback identity",
-                job.key
+            assert_eq!(
+                (
+                    job.process_definition_id.as_str(),
+                    job.process_definition_key.as_str()
+                ),
+                ("pb", target.to_string().as_str()),
+                "job {} (state {:?}) not on the target definition",
+                job.key,
+                job.state
             );
         }
         let pi = store
