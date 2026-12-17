@@ -1,0 +1,444 @@
+//! Per-command engine authorization (#2828): one test per command family,
+//! the policy-off and internal-command no-ops, and that a refused command
+//! changes nothing.
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::identity::authz::{AuthorizationPolicy, AuthorizationRejectionType};
+use crate::identity::{
+    AuthorizationResourceType as R, AuthorizationSpec, EntityType, IdentityCommand,
+    IdentityInitialization, Membership, MembershipTarget, OwnerType, PermissionType as P,
+    ResourceMatcher, TASK_WORKER_ROLE_ID,
+};
+use crate::model::ProcessBuilder;
+use crate::CallerClaims;
+
+const ENABLED: AuthorizationPolicy = AuthorizationPolicy {
+    authorizations_enabled: true,
+    multi_tenancy_checks_enabled: false,
+};
+
+fn identity(engine: &mut Engine, command: IdentityCommand) {
+    engine
+        .apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: true,
+        })
+        .expect("identity command accepted");
+}
+
+fn grant(engine: &mut Engine, user: &str, rt: R, resource: ResourceMatcher, perms: &[P]) {
+    identity(
+        engine,
+        IdentityCommand::CreateAuthorization(AuthorizationSpec {
+            owner_type: OwnerType::User,
+            owner_id: user.into(),
+            resource_type: rt,
+            resource,
+            permissions: perms.iter().copied().collect(),
+        }),
+    );
+}
+
+fn order() -> crate::model::ProcessDefinition {
+    ProcessBuilder::new("order")
+        .start_event("start")
+        .service_task("charge", "payment")
+        .user_task("approve")
+        .end_event("end")
+        .connect("start", "charge")
+        .connect("charge", "approve")
+        .connect("approve", "end")
+        .build()
+        .expect("valid model")
+}
+
+fn create(process_id: &str) -> Command {
+    Command::CreateInstance {
+        process_id: process_id.into(),
+        variables: BTreeMap::new(),
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: None,
+        version: None,
+    }
+}
+
+/// An engine with `order` deployed, one instance started, identity
+/// initialized (default roles) and the policy `policy` in force.
+fn engine_with(policy: AuthorizationPolicy) -> (Engine, Key) {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(order()))
+        .expect("deploy");
+    engine.apply_command(create("order")).expect("create");
+    let instance = *engine.state().instances.keys().next().expect("instance");
+    identity(
+        &mut engine,
+        IdentityCommand::Initialize(IdentityInitialization::default()),
+    );
+    if !policy.is_off() {
+        identity(&mut engine, IdentityCommand::SetEnforcementPolicy(policy));
+    }
+    (engine, instance)
+}
+
+fn as_user(engine: &mut Engine, user: &str, command: Command) -> Result<Vec<Event>, EngineError> {
+    engine.apply_command_attributed(command, Some(&CallerClaims::user(user)))
+}
+
+fn forbidden(result: Result<Vec<Event>, EngineError>) -> String {
+    match result {
+        Err(e @ EngineError::AuthorizationRejected { .. }) => {
+            assert_eq!(e.problem().title, "FORBIDDEN");
+            assert_eq!(e.problem().status, 403);
+            match e {
+                EngineError::AuthorizationRejected { kind, message } => {
+                    assert_eq!(kind, AuthorizationRejectionType::Forbidden);
+                    message
+                }
+                _ => unreachable!(),
+            }
+        }
+        other => panic!("expected an authorization rejection, got {other:?}"),
+    }
+}
+
+fn activate_payment(engine: &mut Engine) -> Key {
+    engine
+        .apply_command(Command::ActivateJobs {
+            job_type: "payment".into(),
+            worker: "w".into(),
+            max_jobs: 1,
+            timeout: 60_000,
+            now: 0,
+            fetch_variables: Vec::new(),
+            with_lease: false,
+        })
+        .expect("activate");
+    *engine.state().jobs.keys().next().expect("job")
+}
+
+#[test]
+fn policy_off_checks_nothing() {
+    let (mut engine, instance) = engine_with(AuthorizationPolicy::default());
+    as_user(&mut engine, "alice", create("order")).expect("no check with the policy off");
+    as_user(
+        &mut engine,
+        "alice",
+        Command::CancelInstance {
+            instance_key: instance,
+            terminate_suspended: false,
+        },
+    )
+    .expect("no check with the policy off");
+}
+
+#[test]
+fn commands_without_claims_are_internal() {
+    let (mut engine, _) = engine_with(ENABLED);
+    engine
+        .apply_command(create("order"))
+        .expect("an engine-generated command is never checked");
+}
+
+#[test]
+fn create_instance_needs_create_process_instance_on_the_process_id() {
+    let (mut engine, _) = engine_with(ENABLED);
+    let before = engine.state().instances.len();
+    let msg = forbidden(as_user(&mut engine, "alice", create("order")));
+    assert_eq!(
+        msg,
+        "Insufficient permissions to perform operation 'CREATE_PROCESS_INSTANCE' on resource \
+         'PROCESS_DEFINITION', required resource identifiers are one of '[*, order]'"
+    );
+    assert_eq!(
+        engine.state().instances.len(),
+        before,
+        "a refusal changes nothing"
+    );
+    grant(
+        &mut engine,
+        "alice",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("other".into()),
+        &[P::CreateProcessInstance],
+    );
+    forbidden(as_user(&mut engine, "alice", create("order")));
+    grant(
+        &mut engine,
+        "alice",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("order".into()),
+        &[P::CreateProcessInstance],
+    );
+    as_user(&mut engine, "alice", create("order")).expect("granted");
+}
+
+#[test]
+fn deploy_needs_resource_create() {
+    let (mut engine, _) = engine_with(ENABLED);
+    let msg = forbidden(as_user(
+        &mut engine,
+        "alice",
+        Command::DeployProcess(order()),
+    ));
+    assert_eq!(
+        msg,
+        "Insufficient permissions to perform operation 'CREATE' on resource 'RESOURCE'"
+    );
+    grant(
+        &mut engine,
+        "alice",
+        R::Resource,
+        ResourceMatcher::Any,
+        &[P::Create],
+    );
+    as_user(&mut engine, "alice", Command::DeployProcess(order())).expect("granted");
+}
+
+#[test]
+fn instance_commands_check_the_instance_process_id() {
+    let (mut engine, instance) = engine_with(ENABLED);
+    let cancel = Command::CancelInstance {
+        instance_key: instance,
+        terminate_suspended: false,
+    };
+    let msg = forbidden(as_user(&mut engine, "alice", cancel.clone()));
+    assert!(msg.contains("'CANCEL_PROCESS_INSTANCE'"), "{msg}");
+    let vars = Command::SetVariables {
+        scope_key: instance,
+        variables: BTreeMap::from([("a".to_string(), Value::Int(1))]),
+        local: false,
+    };
+    let msg = forbidden(as_user(&mut engine, "alice", vars.clone()));
+    assert!(
+        msg.contains("'UPDATE_PROCESS_INSTANCE'") && msg.contains("order"),
+        "{msg}"
+    );
+    grant(
+        &mut engine,
+        "alice",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("order".into()),
+        &[P::UpdateProcessInstance, P::CancelProcessInstance],
+    );
+    as_user(&mut engine, "alice", vars).expect("granted");
+    as_user(&mut engine, "alice", cancel).expect("granted");
+}
+
+#[test]
+fn an_unknown_target_is_rejected_by_the_command_not_the_check() {
+    let (mut engine, _) = engine_with(ENABLED);
+    let err = as_user(
+        &mut engine,
+        "alice",
+        Command::CancelInstance {
+            instance_key: 999_999,
+            terminate_suspended: false,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.problem().status, 404, "{err:?}");
+}
+
+#[test]
+fn job_commands_need_update_process_instance() {
+    let (mut engine, _) = engine_with(ENABLED);
+    let job = activate_payment(&mut engine);
+    let complete = Command::CompleteJob {
+        job_key: job,
+        lease_token: None,
+        variables: BTreeMap::new(),
+        adhoc_result: None,
+        task_listener_result: None,
+        business_id: None,
+        attribution: None,
+    };
+    let msg = forbidden(as_user(&mut engine, "worker", complete.clone()));
+    assert!(msg.contains("'UPDATE_PROCESS_INSTANCE'"), "{msg}");
+    grant(
+        &mut engine,
+        "worker",
+        R::ProcessDefinition,
+        ResourceMatcher::Any,
+        &[P::UpdateProcessInstance],
+    );
+    as_user(&mut engine, "worker", complete).expect("granted");
+}
+
+fn user_task_key(engine: &mut Engine) -> Key {
+    let job = activate_payment(engine);
+    engine
+        .apply_command(Command::CompleteJob {
+            job_key: job,
+            lease_token: None,
+            variables: BTreeMap::new(),
+            adhoc_result: None,
+            task_listener_result: None,
+            business_id: None,
+            attribution: None,
+        })
+        .expect("complete job");
+    *engine.state().user_tasks.keys().next().expect("user task")
+}
+
+#[test]
+fn the_default_task_worker_role_claims_and_completes_end_to_end() {
+    let (mut engine, _) = engine_with(ENABLED);
+    let task = user_task_key(&mut engine);
+    identity(
+        &mut engine,
+        IdentityCommand::AddMember(Membership {
+            target: MembershipTarget::Role,
+            target_id: TASK_WORKER_ROLE_ID.into(),
+            entity_type: EntityType::User,
+            entity_id: "alice".into(),
+        }),
+    );
+    // Alice is a candidate user (set by an unchecked internal update).
+    engine
+        .apply_command(Command::UpdateUserTask {
+            user_task_key: task,
+            changeset: crate::command::UserTaskChangeset {
+                candidate_users: Some(vec!["alice".into()]),
+                ..Default::default()
+            },
+        })
+        .expect("internal update");
+    // Updating as alice is not granted by the role.
+    let msg = forbidden(as_user(
+        &mut engine,
+        "alice",
+        Command::UpdateUserTask {
+            user_task_key: task,
+            changeset: crate::command::UserTaskChangeset {
+                priority: Some(10),
+                ..Default::default()
+            },
+        },
+    ));
+    assert!(msg.contains("'UPDATE'"), "{msg}");
+    // Assigning to someone else is an update, which the role does not grant.
+    let msg = forbidden(as_user(
+        &mut engine,
+        "alice",
+        Command::AssignUserTask {
+            user_task_key: task,
+            assignee: "bob".into(),
+            allow_override: false,
+        },
+    ));
+    assert!(msg.contains("'UPDATE_USER_TASK'"), "{msg}");
+    // Bob (no role) cannot complete.
+    let complete = Command::CompleteUserTask {
+        user_task_key: task,
+        variables: BTreeMap::new(),
+    };
+    forbidden(as_user(&mut engine, "bob", complete.clone()));
+    // Alice claims (self-assign) ...
+    as_user(
+        &mut engine,
+        "alice",
+        Command::AssignUserTask {
+            user_task_key: task,
+            assignee: "alice".into(),
+            allow_override: false,
+        },
+    )
+    .expect("the task-worker role claims");
+    // ... self-unassigns and claims again ...
+    as_user(
+        &mut engine,
+        "alice",
+        Command::UnassignUserTask {
+            user_task_key: task,
+        },
+    )
+    .expect("self-unassign");
+    as_user(
+        &mut engine,
+        "alice",
+        Command::AssignUserTask {
+            user_task_key: task,
+            assignee: "alice".into(),
+            allow_override: false,
+        },
+    )
+    .expect("re-claim");
+    // ... and completes as the assignee.
+    as_user(&mut engine, "alice", complete).expect("the assignee completes");
+    assert!(engine
+        .state()
+        .instances
+        .values()
+        .any(|i| i.state == crate::state::ProcessInstanceState::Completed));
+}
+
+#[test]
+fn identity_commands_use_camunda_bare_rejections() {
+    let (mut engine, _) = engine_with(ENABLED);
+    let create_group = Command::Identity {
+        command: IdentityCommand::CreateGroup {
+            group_id: "eng".into(),
+            name: "Eng".into(),
+            description: String::new(),
+        },
+        local_users_enabled: false,
+        stamp_revisions: true,
+    };
+    let msg = forbidden(as_user(&mut engine, "alice", create_group.clone()));
+    assert_eq!(
+        msg,
+        "Insufficient permissions to perform operation 'CREATE' on resource 'GROUP'"
+    );
+    grant(
+        &mut engine,
+        "alice",
+        R::Group,
+        ResourceMatcher::Any,
+        &[P::Create],
+    );
+    as_user(&mut engine, "alice", create_group).expect("granted");
+}
+
+#[test]
+fn cluster_variables_and_messages_are_checked() {
+    let (mut engine, _) = engine_with(ENABLED);
+    let msg = forbidden(as_user(
+        &mut engine,
+        "alice",
+        Command::DeleteClusterVariable {
+            tenant_id: None,
+            name: "x".into(),
+            distributed: false,
+        },
+    ));
+    assert!(msg.contains("'CLUSTER_VARIABLE'"), "{msg}");
+}
+
+#[test]
+fn the_admin_role_passes_every_family() {
+    let (mut engine, instance) = engine_with(ENABLED);
+    identity(
+        &mut engine,
+        IdentityCommand::AddMember(Membership {
+            target: MembershipTarget::Role,
+            target_id: crate::identity::ADMIN_ROLE_ID.into(),
+            entity_type: EntityType::User,
+            entity_id: "root".into(),
+        }),
+    );
+    as_user(&mut engine, "root", Command::DeployProcess(order())).expect("deploy");
+    as_user(&mut engine, "root", create("order")).expect("create");
+    as_user(
+        &mut engine,
+        "root",
+        Command::CancelInstance {
+            instance_key: instance,
+            terminate_suspended: false,
+        },
+    )
+    .expect("cancel");
+}

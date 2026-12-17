@@ -24,6 +24,7 @@ mod consumers;
 mod decision_instance_filter_date_tests;
 mod deploy_leader_probe;
 mod documents;
+mod engine_forbidden;
 mod error_parity;
 mod falcon;
 #[cfg(test)]
@@ -8850,6 +8851,13 @@ mod create_instance_rejection_tests {
                     (p.status, p.title)
                 }
                 Resp::Status503_TheServiceIsCurrentlyUnavailable(p) => (p.status, p.title),
+                // No 403 variant: the body keeps its 403 status and
+                // `engine_forbidden::layer` answers it with HTTP 403 (#2828).
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)
+                    if kind == ProblemKind::Forbidden =>
+                {
+                    (p.status, p.title)
+                }
                 other => panic!("{kind:?}: unexpected variant {other:?}"),
             };
             match kind {
@@ -41074,6 +41082,9 @@ async fn main() {
     // router or body limit answer before a handler runs (#1799). Outside the
     // contract guard so it also covers the guard's own pass-through errors.
     app = error_parity::layer(app);
+    // An engine authorization rejection (#2828) is answered 403 whatever
+    // response variants the endpoint's handler declares.
+    app = engine_forbidden::layer(app);
     // Retry-After on every 503 lacking one (#1869): the generated 503 variants
     // carry no headers, so the publication-gate 503s (#1604/#1866) and the
     // rest of the class would otherwise give clients no retry hint.

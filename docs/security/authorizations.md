@@ -122,7 +122,7 @@ today) are not migrated as effective authorizations. Actions map as follows
 | `ROLE` CRUD | `ROLE` and `MAPPING_RULE` same (the gateway routes mapping rules under `ROLE`) |
 | anything else (`WORK`, `ADMIN`, `CLUSTER_PEER`, `USER_TASK` `UPDATE`, `PROCESS_INSTANCE` `UPDATE_PROCESS_INSTANCE` / `READ` (Camunda's equivalents also permit job, incident and variable operations that need separate grants today), `PROCESS_DEFINITION` `READ` (it also gates form reads and definition statistics, which Camunda gates elsewhere), and aliases no route checks such as `PROCESS_DEFINITION` `CREATE_PROCESS_INSTANCE`, `PROCESS_INSTANCE` `CREATE`, `PROCESS_DEFINITION`/`DECISION` `DELETE`, `MESSAGE` `CREATE`, `DEPLOYMENT` `READ`/`DELETE`, `RESOURCE` `CREATE`) | not migrated: stays a gateway check (logged) |
 
-## Engine authorization check (ADR 0071 §4, #2703 — in progress)
+## Engine authorization check (ADR 0071 §4, #2703)
 
 `engine-core/src/identity/authz.rs` is Camunda's `CslAuthorizationCheck`,
 `CslTenantCheck` and `UserTaskAuthorizationCheck` over the replicated identity
@@ -138,8 +138,47 @@ memberships of the principal and its mapping rules), roles (of the principal,
 its groups and its mapping rules); tenants additionally through roles and
 groups' roles. The pure kernel is `identity/authz_kernel.rs` (Kani harness
 `engine_authz_decide_sound_and_complete`, equivalence proptest
-`kernel_path_matches_reference`). Wiring the check into each engine command
-and reducing the gateway mapping is the remaining part of #2703.
+`kernel_path_matches_reference`).
+
+### Per-command enforcement (#2828)
+
+`engine-core/src/engine/command_authz.rs` runs the check for every client
+command, before the command is planned (a refused command changes nothing),
+whenever the replicated policy below is on. With the policy off (the default)
+nothing is checked and behaviour is unchanged. Each command is checked against
+the resource it targets:
+
+| Command | Required authorization |
+|---|---|
+| deploy (process, resources, DRG, forms, generic, bundle) | `RESOURCE` `CREATE` (`*`) |
+| delete resource | `RESOURCE` `DELETE_PROCESS` on the BPMN process id; other resources `RESOURCE` `DELETE_RESOURCE` (`*`) |
+| create process instance | `PROCESS_DEFINITION` `CREATE_PROCESS_INSTANCE` on the BPMN process id |
+| cancel / modify / suspend+resume instance | `PROCESS_DEFINITION` `CANCEL_PROCESS_INSTANCE` / `MODIFY_PROCESS_INSTANCE` / `SUSPEND_PROCESS_INSTANCE` |
+| migrate, set variables, resolve incident, every job command | `PROCESS_DEFINITION` `UPDATE_PROCESS_INSTANCE` on the instance's BPMN process id |
+| suspend/resume process definition | `PROCESS_DEFINITION` `SUSPEND_PROCESS_DEFINITION` |
+| evaluate decision | `DECISION_DEFINITION` `CREATE_DECISION_INSTANCE` on the decision id |
+| publish / correlate message | `MESSAGE` `CREATE` (`*`) |
+| cluster variable create / update / delete | `CLUSTER_VARIABLE` `CREATE` / `UPDATE` / `DELETE` on the name |
+| user task complete | `PROCESS_DEFINITION` `COMPLETE_USER_TASK` or `USER_TASK` `COMPLETE` (by key or property) |
+| user task claim (assign to self) | `CLAIM_USER_TASK` / `USER_TASK` `CLAIM`, or the update alternatives |
+| user task assign / unassign / update | `PROCESS_DEFINITION` `UPDATE_USER_TASK` or `USER_TASK` `UPDATE`; self-unassign also `USER_TASK` `CLAIM` (`ASSIGNEE_ONLY`) |
+| identity commands | `USER`/`GROUP`/`ROLE`/`TENANT`/`MAPPING_RULE` `CREATE`/`UPDATE`/`DELETE` on the id, `AUTHORIZATION` × op (`*`), membership changes `UPDATE` on the group/role/tenant; Camunda's bare rejection reason |
+
+A command whose target does not exist is not checked; the command answers its
+own `NOT_FOUND`, as Camunda looks the record up first. Engine- and
+cluster-generated commands (timers, job expiry, routed and distributed copies,
+deployment installs, the identity bootstrap and the policy itself) are never
+checked, nor is a command applied without caller claims: the host attaches the
+request's claims to every client command (#2700), so a claim-less command is
+engine work outside any request scope. A refusal is
+`EngineError::AuthorizationRejected`, whose shared ProblemDetail is
+`403 FORBIDDEN` (or `404 NOT_FOUND` for a tenant check that hides existence);
+the server's `engine_forbidden` layer answers it with HTTP 403 on every
+endpoint, whatever response variants the generated handler declares.
+
+The gateway's simplified authorizer stays in force: reducing it to the checks
+that are not commands (console, cluster peer, Falcon session upgrade) is gated
+on search filtering, https://github.com/nanobpm/nano-bpm/issues/2704.
 
 ### Replicated enforcement policy (ADR 0071 rule 4, #2827)
 
@@ -173,6 +212,5 @@ own log like other identity records and folds into `IdentityState::enforcement`.
   a snapshot-only restart, so such a snapshot is never sent to an older peer.
   Install chunk sizing charges the policy stamp to the records that carry it.
 
-The per-command checks that read this policy are
-https://github.com/nanobpm/nano-bpm/issues/2828; seeding it from the config
+The per-command checks above read this policy; seeding it from the config
 flags is slice F.

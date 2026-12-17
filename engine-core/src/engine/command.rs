@@ -100,6 +100,7 @@ impl Engine {
         caller: Option<&crate::CallerClaims>,
     ) -> Result<Vec<Event>, EngineError> {
         let kind = command.kind();
+        self.authorize_command(&command, caller)?;
         let events = self.apply_command_at(command, self.now)?;
         Ok(attribute_caller(events, kind, caller))
     }
@@ -121,6 +122,9 @@ impl Engine {
         caller: Option<&crate::CallerClaims>,
     ) -> Result<Vec<crate::Record>, EngineError> {
         let kind = command.kind();
+        // #2828: the per-command authorization check, before any planning,
+        // so a refused command changes nothing.
+        self.authorize_command(&command, caller)?;
         let stamps = if terminal_deadlines.is_empty() {
             None
         } else {
