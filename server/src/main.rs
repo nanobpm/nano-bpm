@@ -15,6 +15,7 @@ mod console_api;
 mod identity_api;
 mod identity_forward;
 mod identity_init;
+mod keep_alive;
 mod route_metrics;
 // Always built (not console-gated): the REST poll registry feeds the published
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
@@ -41366,6 +41367,11 @@ async fn main() {
     // so every route (health, metrics, console, MCP) and every early
     // auth/CORS response is recorded; labelled by route template.
     app = app.layer(axum::middleware::from_fn(route_metrics::layer));
+
+    // Advertise the HTTP/1.1 keep-alive window (#3170) so pooled clients
+    // (undici: 4 s default) reuse idle sockets instead of closing and
+    // re-dialling them, which exhausted the host's ephemeral ports.
+    app = app.layer(axum::middleware::from_fn(keep_alive::layer));
 
     // Background "tick": drives the host clock into the engine so timers fire and
     // activation locks expire without an inbound request. Timer firing is durable
