@@ -943,3 +943,109 @@ fn global_task_listener_writes_are_checked() {
     )
     .expect("distributed delete is unchecked");
 }
+
+/// #3518: Camunda resolves the target definition before it checks the
+/// grant, so under enforcement an unknown process or decision id is
+/// rejected by the command exactly as with the policy off (an unknown
+/// decision is 404 `NOT_FOUND`; an unknown process id in a create body is
+/// the documented 400, #1145 parity), never 403 from the check.
+#[test]
+fn unresolved_process_and_decision_ids_are_not_found_under_enforcement() {
+    let (mut enforced, _) = engine_with(ENABLED);
+    let (mut off, _) = engine_with(AuthorizationPolicy::default());
+    let create_with = |key: Option<Key>, version: Option<i32>, id: &str| Command::CreateInstance {
+        process_id: id.into(),
+        variables: BTreeMap::new(),
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: key,
+        version,
+    };
+    let commands = [
+        (create("no-such-process"), 400),
+        (create_with(None, Some(99), "order"), 400),
+        (create_with(Some(999_999), None, ""), 400),
+        (
+            Command::EvaluateDecision {
+                decision: crate::command::DecisionReference::Id("no-such-decision".into()),
+                variables: BTreeMap::new(),
+            },
+            404,
+        ),
+        (
+            Command::EvaluateDecision {
+                decision: crate::command::DecisionReference::Key(999_999),
+                variables: BTreeMap::new(),
+            },
+            404,
+        ),
+    ];
+    for (command, status) in commands {
+        let unchecked = as_user(&mut off, "alice", command.clone()).unwrap_err();
+        let err = as_user(&mut enforced, "alice", command.clone()).unwrap_err();
+        assert_eq!(err, unchecked, "{command:?}: same rejection as policy off");
+        assert_eq!(err.problem().status, status, "{command:?}: {err:?}");
+    }
+    // A known id is still checked.
+    let msg = forbidden(as_user(&mut enforced, "alice", create("order")));
+    assert!(msg.contains("'CREATE_PROCESS_INSTANCE'"), "{msg}");
+}
+
+/// #3518: a resource-deletion grant alone suffices for a `deleteHistory`
+/// deletion. The deciding `DeleteResource` needs only `DELETE_PROCESS`, and
+/// the history cleanup it triggers (`CompleteDeferredHistoryCleanup`, the
+/// per-instance `DeleteProcessInstanceHistory` / `DeleteDecisionInstance`
+/// items) is internal work the host submits without the caller's claims,
+/// so it is never checked against `DELETE_*_INSTANCE`.
+#[test]
+fn resource_deletion_grant_suffices_for_history_cleanup() {
+    let (mut engine, instance_key) = engine_with(ENABLED);
+    engine
+        .apply_command(Command::CancelInstance {
+            instance_key,
+            terminate_suspended: false,
+        })
+        .expect("cancel the live instance");
+    let process_key = engine
+        .state()
+        .processes
+        .values()
+        .next()
+        .expect("process")
+        .key;
+    grant(
+        &mut engine,
+        "alice",
+        R::Resource,
+        ResourceMatcher::Id("order".into()),
+        &[P::DeleteProcess],
+    );
+    as_user(
+        &mut engine,
+        "alice",
+        Command::DeleteResource {
+            resource_key: process_key,
+            distributed: None,
+            attempt: 0,
+            delete_history: true,
+            drain: false,
+        },
+    )
+    .expect("DELETE_PROCESS authorizes a deleteHistory deletion");
+    // Alice holds no DELETE_*_INSTANCE grant: her own history commands are
+    // refused, while the internal cleanup items run.
+    let del = Command::DeleteProcessInstanceHistory { instance_key };
+    forbidden(as_user(&mut engine, "alice", del.clone()));
+    engine
+        .apply_command_attributed(del, None)
+        .expect("internal history cleanup is not checked");
+    engine
+        .apply_command_attributed(
+            Command::DeleteDecisionInstance {
+                instance_key: 0,
+                decision_evaluation_key: 1,
+            },
+            None,
+        )
+        .expect("internal decision history cleanup is not checked");
+}
