@@ -35,7 +35,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::session::{
-    SESSION_COOKIE, SessionKey, SessionStore, cookie_value, now_secs, random_token,
+    SESSION_COOKIE, SessionKey, SessionStore, cookie_value, cookie_values, now_secs, random_token,
 };
 use super::{AuthError, AuthFailureReason, AuthProvider, ConfigError, Principal, RequestParts};
 
@@ -435,6 +435,32 @@ impl AppSessions {
         }
     }
 
+    /// The app session behind the request's [`APP_COOKIE`] values for `app`.
+    /// `nano_app` is not `__Host-` (it is path-scoped), so a sibling host can
+    /// plant a parent-domain cookie of the same name: every value is checked,
+    /// a stray one cannot shadow the real session, and when more than one
+    /// distinct value is live for this app the request is ambiguous and none
+    /// is used (fail closed: a planted live session never wins).
+    pub fn lookup_request(
+        &self,
+        headers: &HeaderMap,
+        app: &str,
+    ) -> Option<(Principal, SessionKey)> {
+        let mut found: Option<(&str, (Principal, SessionKey))> = None;
+        for id in cookie_values(headers, APP_COOKIE) {
+            if found.as_ref().is_some_and(|(f, _)| *f == id) {
+                continue;
+            }
+            if let Some(hit) = self.lookup(id, app) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((id, hit));
+            }
+        }
+        found.map(|(_, hit)| hit)
+    }
+
     /// [`Self::lookup_at`] now.
     pub fn lookup(&self, id: &str, app: &str) -> Option<(Principal, SessionKey)> {
         self.lookup_at(id, app, now_secs())
@@ -452,8 +478,7 @@ impl AppSessions {
             return None;
         }
         let app = app_of_path(path)?;
-        let id = cookie_value(headers, APP_COOKIE)?;
-        self.lookup(id, app).map(|(_, key)| key)
+        self.lookup_request(headers, app).map(|(_, key)| key)
     }
 
     /// Pending handoffs and app sessions (tests).
@@ -483,8 +508,7 @@ impl AuthProvider for AppSessionProvider {
             return None;
         }
         let app = app_of_path(req.path)?;
-        let id = cookie_value(req.headers, APP_COOKIE)?;
-        let (principal, _) = self.sessions.lookup(id, app)?;
+        let (principal, _) = self.sessions.lookup_request(req.headers, app)?;
         // The same canonical origin routing matched: `Origin` must be the
         // configured app origin exactly (a `Host` spelled `:443` by a proxy
         // still matches), else the usual same-origin provenance rules apply.

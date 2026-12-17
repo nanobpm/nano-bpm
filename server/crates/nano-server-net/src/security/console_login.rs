@@ -1246,10 +1246,39 @@ pub fn apply_login_redirect<S>(
 where
     S: Clone + Send + Sync + 'static,
 {
-    let apps = login.apps.clone();
-    let router = router.layer(axum::middleware::from_fn_with_state(login, login_redirect));
-    // Outermost (#2854): the app origin serves only the app-view proxy.
-    match apps {
+    let outer = Arc::clone(&login);
+    apply_app_origin_guard(
+        apply_login_redirect_only(router, login),
+        &outer,
+        serves_app_view,
+    )
+}
+
+/// The signed-out-browser redirect alone. A caller that adds outer layers
+/// (CORS) between it and the app-origin guard uses this plus
+/// [`apply_app_origin_guard`], applied outside those layers.
+pub fn apply_login_redirect_only<S>(
+    router: axum::Router<S>,
+    login: Arc<ConsoleLogin>,
+) -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router.layer(axum::middleware::from_fn_with_state(login, login_redirect))
+}
+
+/// The app-origin guard (#2854): the app origin serves only the app-view
+/// proxy. Must be the outermost layer, outside CORS too, so not even a CORS
+/// preflight to a non-app route succeeds on the app origin.
+pub fn apply_app_origin_guard<S>(
+    router: axum::Router<S>,
+    login: &ConsoleLogin,
+    serves_app_view: bool,
+) -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    match login.apps.clone() {
         Some(apps) => router.layer(axum::middleware::from_fn_with_state(
             super::app_origin::OriginGuard {
                 apps,

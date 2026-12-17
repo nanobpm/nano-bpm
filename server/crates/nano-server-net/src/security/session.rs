@@ -307,6 +307,24 @@ pub fn cookie_value<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Optio
         .filter(|v| !v.is_empty())
 }
 
+/// Every non-empty value of cookie `name`, in header order. A parent-domain
+/// cookie of the same name can sit beside the host's own, so a reader that must
+/// not be shadowed checks them all instead of taking the first.
+pub fn cookie_values<'a>(
+    headers: &'a axum::http::HeaderMap,
+    name: &'a str,
+) -> impl Iterator<Item = &'a str> + 'a {
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .filter(move |(k, _)| k.trim() == name)
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+}
+
 /// The `Set-Cookie` value that stores session `id` until `expires_at`.
 pub fn session_cookie(id: &str, expires_at: u64, now: u64) -> String {
     format!(

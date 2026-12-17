@@ -40,6 +40,11 @@ fn gateway(login: &Arc<ConsoleLogin>) -> axum::Router {
 
 /// [`gateway`], optionally with the console's SPA catch-all mounted.
 fn gateway_with(login: &Arc<ConsoleLogin>, spa: bool) -> axum::Router {
+    console_login::apply_login_redirect(gated(login, spa), Arc::clone(login), true)
+}
+
+/// The routes behind the auth gate, before the redirect and origin guard.
+fn gated(login: &Arc<ConsoleLogin>, spa: bool) -> axum::Router {
     use axum::routing::{any, get};
     async fn who(p: Option<axum::Extension<Principal>>) -> Response {
         match p {
@@ -72,13 +77,12 @@ fn gateway_with(login: &Arc<ConsoleLogin>, spa: bool) -> axum::Router {
     } else {
         app
     };
-    let app = apply_gate(
+    apply_gate(
         app,
         Arc::new(ChainGate {
             chain: ProviderChain::new(providers),
         }),
-    );
-    console_login::apply_login_redirect(app, Arc::clone(login), true)
+    )
 }
 
 fn get(host: &str, path: &str, cookie: Option<&str>) -> Request<Body> {
@@ -1098,4 +1102,72 @@ fn gateway_cache_policy_strips_targeted_cache_headers() {
     let resp = no_store(resp);
     assert!(!resp.headers().contains_key("surrogate-control"));
     assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+}
+
+/// Review #3371: `nano_app` is not `__Host-`, so a parent-domain cookie of the
+/// same name can precede the real one. It must not shadow the real session,
+/// and two live sessions for the app are ambiguous (fail closed).
+#[test]
+fn a_parent_domain_app_cookie_cannot_shadow_or_replace_the_session() {
+    let now = super::now_secs();
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(1_000)));
+    let n = console.create_at(alice(), None, now).unwrap();
+    let apps = AppSessions::new(
+        AppOrigin::parse("https://apps.example.com").unwrap(),
+        Arc::clone(&console),
+    );
+    let mint = |app: &str| {
+        let t = apps.mint_at(&n.id, app, now).unwrap();
+        apps.redeem_at(&t, app, now).unwrap()
+    };
+    let real = mint("acme");
+    let cookie = |v: &str| hdrs(&[("cookie", v)]);
+
+    let shadowed = cookie(&format!("{APP_COOKIE}=stray; {APP_COOKIE}={real}"));
+    assert_eq!(apps.lookup_request(&shadowed, "acme").unwrap().0, alice());
+    let other = mint("other");
+    let cross = cookie(&format!("{APP_COOKIE}={other}; {APP_COOKIE}={real}"));
+    assert_eq!(apps.lookup_request(&cross, "acme").unwrap().0, alice());
+    let dup = cookie(&format!("{APP_COOKIE}={real}; {APP_COOKIE}={real}"));
+    assert!(apps.lookup_request(&dup, "acme").is_some());
+
+    let planted = mint("acme");
+    let two = cookie(&format!("{APP_COOKIE}={planted}; {APP_COOKIE}={real}"));
+    assert!(
+        apps.lookup_request(&two, "acme").is_none(),
+        "two live sessions are ambiguous"
+    );
+}
+
+/// Review #3371: with CORS enabled, the origin guard sits outside CORS (as
+/// the server mounts it), so a preflight to a non-app route on the app origin
+/// is refused instead of answered by the CORS layer.
+#[tokio::test]
+async fn app_origin_preflights_to_non_app_routes_are_refused_with_cors_on() {
+    use tower_http::cors::{Any, CorsLayer};
+    let login = login(Some("https://apps.example.com"));
+    let app = console_login::apply_login_redirect_only(gated(&login, false), Arc::clone(&login));
+    let app = app.layer(
+        CorsLayer::new()
+            .allow_origin(Any)
+            .allow_methods(Any)
+            .allow_headers(Any),
+    );
+    let app = console_login::apply_app_origin_guard(app, &login, true);
+    let preflight = |host: &str, path: &str| {
+        Request::options(path)
+            .header(header::HOST, host)
+            .header(header::ORIGIN, "https://apps.example.com")
+            .header("access-control-request-method", "POST")
+            .body(Body::empty())
+            .unwrap()
+    };
+    for path in ["/v2/topology", "/console/api/x"] {
+        let r = send(&app, preflight(APP_HOST, path)).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+        assert!(r.headers().get("access-control-allow-origin").is_none());
+    }
+    // Off the app origin, CORS still answers preflights.
+    let r = send(&app, preflight(CONSOLE_HOST, "/v2/topology")).await;
+    assert!(r.status().is_success());
 }

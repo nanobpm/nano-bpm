@@ -42197,7 +42197,7 @@ async fn main() {
     // its CORS answer; outside every route, so no current or future route is
     // reachable from the network unauthenticated.
     let listen_ip = listen_ip_or_exit();
-    {
+    let console_login = {
         let gate = build_security_gate_or_exit(&security_config, listen_ip);
         crate::security_gate::install(gate.clone());
         // Console login (#2706): the sign-in routes (exempt in the gate) and,
@@ -42221,17 +42221,14 @@ async fn main() {
             crate::security_gate::scope_rest_caller,
         ));
         app = nano_server_net::security::gate::apply_gate(app, gate);
-        if let Some(login) = console_login {
-            app = nano_server_net::security::console_login::apply_login_redirect(
+        if let Some(login) = &console_login {
+            app = nano_server_net::security::console_login::apply_login_redirect_only(
                 app,
-                login,
-                // The app-view proxy exists only where the console router is
-                // mounted (#2854): otherwise refuse handoffs instead of minting
-                // ones that land on a missing route.
-                cfg!(feature = "console") && obs_config.console_enabled(),
+                std::sync::Arc::clone(login),
             );
         }
-    }
+        console_login
+    };
 
     // One caching policy for every console response (issue #3423). Outside the
     // console access guards, the security gate and the login redirect, so a
@@ -42279,6 +42276,19 @@ async fn main() {
                 tracing::info!("CORS enabled for origins: {}", list.join(", "));
             }
         }
+    }
+
+    // App-origin guard (#2854), outside CORS so a preflight to a non-app
+    // route on the app origin is refused too, not answered by CORS.
+    if let Some(login) = console_login {
+        app = nano_server_net::security::console_login::apply_app_origin_guard(
+            app,
+            &login,
+            // The app-view proxy exists only where the console router is
+            // mounted: otherwise refuse handoffs instead of minting ones that
+            // land on a missing route.
+            cfg!(feature = "console") && obs_config.console_enabled(),
+        );
     }
 
     // Per-route request count + duration for `/metrics` (#3103). Installed
