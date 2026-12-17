@@ -4941,9 +4941,11 @@ impl State {
                 for job_key in job_keys {
                     if let Some(job) = self.jobs.remove(&job_key) {
                         self.deindex_job(&job.job_type, job_key, job.priority);
-                        self.element_resources
-                            .jobs
-                            .remove(&(job.element_instance_key, job_key));
+                        self.element_resources.jobs.remove(&(
+                            job.element_instance_key,
+                            job.instance_key,
+                            job_key,
+                        ));
                     }
                 }
             }
@@ -4956,7 +4958,8 @@ impl State {
         self.timers.retain(|_, t| {
             let keep = !victims.contains(&t.instance_key);
             if !keep {
-                ix.timers.remove(&(t.element_instance_key, t.key));
+                ix.timers
+                    .remove(&(t.element_instance_key, t.instance_key, t.key));
             }
             keep
         });
@@ -4967,7 +4970,7 @@ impl State {
             let keep = !victims.contains(&s.instance_key);
             if !keep {
                 ix.message_subscriptions
-                    .remove(&(s.element_instance_key, s.key));
+                    .remove(&(s.element_instance_key, s.instance_key, s.key));
             }
             keep
         });
@@ -4975,15 +4978,18 @@ impl State {
             let keep = !victims.contains(&s.instance_key);
             if !keep {
                 ix.signal_subscriptions
-                    .remove(&(s.element_instance_key, s.key));
+                    .remove(&(s.element_instance_key, s.instance_key, s.key));
             }
             keep
         });
         self.conditional_subscriptions.retain(|_, s| {
             let keep = !victims.contains(&s.instance_key);
             if !keep {
-                ix.conditional_subscriptions
-                    .remove(&(s.element_instance_key, s.key));
+                ix.conditional_subscriptions.remove(&(
+                    s.element_instance_key,
+                    s.instance_key,
+                    s.key,
+                ));
             }
             keep
         });

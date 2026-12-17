@@ -14,13 +14,19 @@ fn guarded() -> ProcessDefinition {
         .service_task("work", "do-work")
         .signal_boundary_event("abort", "work", "kill-switch")
         .timer_boundary_event("deadline", "work", 60_000)
+        .message_boundary_event("recall", "work", "recall", "=\"k\"")
+        .conditional_boundary_event("halt", "work", "=halt = true")
         .end_event("done")
+        .end_event("recalled")
+        .end_event("halted")
         .end_event("aborted")
         .end_event("expired")
         .connect("start", "work")
         .connect("work", "done")
         .connect("abort", "aborted")
         .connect("deadline", "expired")
+        .connect("recall", "recalled")
+        .connect("halt", "halted")
         .build()
         .unwrap()
 }
@@ -175,9 +181,19 @@ fn element_resource_index_survives_every_write_path() {
     assert_eq!(restored.state(), engine.state());
 
     // Streaming decompose + per-instance restore.
+    let live = &engine.state().element_resources;
+    assert!(!live.message_subscriptions.is_empty());
+    assert!(!live.conditional_subscriptions.is_empty());
     let (mut control, instances) = Engine::decompose_state_for_streaming(engine.state().clone());
     control.assert_element_resource_index_consistent();
     assert!(control.element_resources.timers.is_empty());
+    assert!(control.element_resources.message_subscriptions.is_empty());
+    assert!(control
+        .element_resources
+        .conditional_subscriptions
+        .is_empty());
+    assert!(control.element_resources.signal_subscriptions.is_empty());
+    assert!(control.element_resources.jobs.is_empty());
     for snap in instances {
         crate::state::restore_instance_snapshot(&mut control, snap);
     }
@@ -187,4 +203,37 @@ fn element_resource_index_survives_every_write_path() {
     // A broadcast interrupting every remaining recipient keeps it in lockstep.
     engine.broadcast_signal("kill-switch", BTreeMap::new(), 0);
     engine.state().assert_element_resource_index_consistent();
+}
+
+/// Every process root shares scope key `0`, so a root-scope lookup must be
+/// narrowed to ONE process instance: otherwise disarming N roots each reads
+/// the partition-wide bucket (`O(N²)`), canceled records included.
+#[test]
+fn root_scope_lookup_is_narrowed_to_one_instance() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(guarded()))
+        .unwrap();
+    let instances = start(&mut engine, 4);
+    let template = engine.state().timers.values().next().unwrap().clone();
+    let mut next = 1_000_000;
+    for &ik in &instances {
+        for _ in 0..3 {
+            let mut t = template.clone();
+            t.key = next;
+            next += 1;
+            t.instance_key = ik;
+            t.element_instance_key = 0;
+            engine.state.put_timer(t);
+        }
+    }
+    engine.state().assert_element_resource_index_consistent();
+    let st = engine.state();
+    assert_eq!(st.timers_on(0).count(), 12);
+    for &ik in &instances {
+        let mine: Vec<Key> = st.timers_on_in(ik, 0).map(|t| t.key).collect();
+        assert_eq!(mine.len(), 3);
+        assert!(mine.windows(2).all(|w| w[0] < w[1]));
+        assert!(st.timers_on_in(ik, 0).all(|t| t.instance_key == ik));
+    }
 }

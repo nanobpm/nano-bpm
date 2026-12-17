@@ -19,20 +19,24 @@ use super::types::{
     ConditionalSubscription, Job, Key, MessageSubscription, SignalSubscription, State, Timer,
 };
 
-/// `(element_instance_key, record key)` pairs per resource map.
+/// `(element_instance_key, instance_key, record key)` triples per resource
+/// map. The process-instance key sits second so a lookup on a scope key that
+/// is shared across instances (every process root uses scope key `0`) can be
+/// narrowed to one instance instead of reading a partition-wide bucket.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ElementResourceIndex {
-    pub jobs: BTreeSet<(Key, Key)>,
-    pub timers: BTreeSet<(Key, Key)>,
-    pub message_subscriptions: BTreeSet<(Key, Key)>,
-    pub signal_subscriptions: BTreeSet<(Key, Key)>,
-    pub conditional_subscriptions: BTreeSet<(Key, Key)>,
+    pub jobs: BTreeSet<(Key, Key, Key)>,
+    pub timers: BTreeSet<(Key, Key, Key)>,
+    pub message_subscriptions: BTreeSet<(Key, Key, Key)>,
+    pub signal_subscriptions: BTreeSet<(Key, Key, Key)>,
+    pub conditional_subscriptions: BTreeSet<(Key, Key, Key)>,
 }
 
 /// A resource record indexed by the element instance it rests on.
 pub trait ElementOwned {
     fn record_key(&self) -> Key;
     fn owner_element(&self) -> Key;
+    fn owner_instance(&self) -> Key;
 }
 
 macro_rules! element_owned {
@@ -43,6 +47,9 @@ macro_rules! element_owned {
             }
             fn owner_element(&self) -> Key {
                 self.element_instance_key
+            }
+            fn owner_instance(&self) -> Key {
+                self.instance_key
             }
         }
     )*};
@@ -55,22 +62,37 @@ element_owned!(
     ConditionalSubscription
 );
 
-fn pair<V: ElementOwned>(v: &V) -> (Key, Key) {
-    (v.owner_element(), v.record_key())
+fn pair<V: ElementOwned>(v: &V) -> (Key, Key, Key) {
+    (v.owner_element(), v.owner_instance(), v.record_key())
 }
 
-/// The records of `map` resting on `eik`, in ascending record-key order.
+/// The records of `map` resting on `eik` (any instance), ordered by
+/// `(instance_key, record key)`.
 pub fn records_on<'a, V>(
     map: &'a BTreeMap<Key, V>,
-    index: &'a BTreeSet<(Key, Key)>,
+    index: &'a BTreeSet<(Key, Key, Key)>,
     eik: Key,
 ) -> impl Iterator<Item = &'a V> + 'a {
     index
-        .range((eik, Key::MIN)..=(eik, Key::MAX))
-        .filter_map(move |&(_, key)| map.get(&key))
+        .range((eik, Key::MIN, Key::MIN)..=(eik, Key::MAX, Key::MAX))
+        .filter_map(move |&(_, _, key)| map.get(&key))
 }
 
-fn put<V: ElementOwned>(map: &mut BTreeMap<Key, V>, index: &mut BTreeSet<(Key, Key)>, v: V) {
+/// The records of `map` resting on `eik` within process instance `ik`, in
+/// ascending record-key order. Use this whenever the scope key may be shared
+/// across instances (the root scope key `0`).
+pub fn records_on_in<'a, V>(
+    map: &'a BTreeMap<Key, V>,
+    index: &'a BTreeSet<(Key, Key, Key)>,
+    ik: Key,
+    eik: Key,
+) -> impl Iterator<Item = &'a V> + 'a {
+    index
+        .range((eik, ik, Key::MIN)..=(eik, ik, Key::MAX))
+        .filter_map(move |&(_, _, key)| map.get(&key))
+}
+
+fn put<V: ElementOwned>(map: &mut BTreeMap<Key, V>, index: &mut BTreeSet<(Key, Key, Key)>, v: V) {
     let new = pair(&v);
     if let Some(old) = map.insert(v.record_key(), v) {
         index.remove(&pair(&old));
@@ -78,7 +100,7 @@ fn put<V: ElementOwned>(map: &mut BTreeMap<Key, V>, index: &mut BTreeSet<(Key, K
     index.insert(new);
 }
 
-fn derive<V: ElementOwned>(map: &BTreeMap<Key, V>) -> BTreeSet<(Key, Key)> {
+fn derive<V: ElementOwned>(map: &BTreeMap<Key, V>) -> BTreeSet<(Key, Key, Key)> {
     map.values().map(pair).collect()
 }
 
@@ -211,6 +233,49 @@ impl State {
         records_on(
             &self.conditional_subscriptions,
             &self.element_resources.conditional_subscriptions,
+            eik,
+        )
+    }
+    /// Timer records resting on `eik` within instance `ik`, ascending by key.
+    pub fn timers_on_in(&self, ik: Key, eik: Key) -> impl Iterator<Item = &Timer> + '_ {
+        records_on_in(&self.timers, &self.element_resources.timers, ik, eik)
+    }
+    /// MessageSubscription records resting on `eik` within instance `ik`, ascending by key.
+    pub fn message_subscriptions_on_in(
+        &self,
+        ik: Key,
+        eik: Key,
+    ) -> impl Iterator<Item = &MessageSubscription> + '_ {
+        records_on_in(
+            &self.message_subscriptions,
+            &self.element_resources.message_subscriptions,
+            ik,
+            eik,
+        )
+    }
+    /// SignalSubscription records resting on `eik` within instance `ik`, ascending by key.
+    pub fn signal_subscriptions_on_in(
+        &self,
+        ik: Key,
+        eik: Key,
+    ) -> impl Iterator<Item = &SignalSubscription> + '_ {
+        records_on_in(
+            &self.signal_subscriptions,
+            &self.element_resources.signal_subscriptions,
+            ik,
+            eik,
+        )
+    }
+    /// ConditionalSubscription records resting on `eik` within instance `ik`, ascending by key.
+    pub fn conditional_subscriptions_on_in(
+        &self,
+        ik: Key,
+        eik: Key,
+    ) -> impl Iterator<Item = &ConditionalSubscription> + '_ {
+        records_on_in(
+            &self.conditional_subscriptions,
+            &self.element_resources.conditional_subscriptions,
+            ik,
             eik,
         )
     }
