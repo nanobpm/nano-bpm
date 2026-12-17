@@ -2229,10 +2229,11 @@ jobs:
     # Live-browser + TLS-proxy validation of the `basic` provider (#2572): the
     # gateway binary from the server test archive, behind a TLS-terminating
     # proxy, driven by Chromium (e2e/security-basic). Member of the required
-    # aggregate 'server (clippy + test)', so it gates on the same `code` filter.
+    # aggregate 'server (clippy + test)', so it gates on the same filter as the
+    # other aggregate members (`console_tls_gate`: code OR console TLS changes).
     runs-on: ubuntu-24.04
     needs: [changes, server-build]
-    if: *code_gate
+    if: *console_tls_gate
     defaults:
       run:
         working-directory: e2e/security-basic
