@@ -61,6 +61,29 @@ UI isolation is off. Isolation needs a console login (`basic`, or an `oidc`
 issuer with `console-login`); without one there is no console session to
 isolate, the setting is ignored and the gateway logs a warning.
 
+## Why a same-site app origin cannot use the console session
+
+The app origin is same-site with the console (see setup step 1), and the
+console session cookie is `SameSite=Lax`, so a browser **does** attach it when
+app JavaScript calls the console origin (`fetch(..., {credentials: "include"})`,
+a form POST, a WebSocket). Cookie scoping alone does not stop that; the
+gateway does:
+
+- **The console session refuses any request that is not same-origin.** A
+  request carrying the session cookie with `Sec-Fetch-Site` other than
+  `same-origin`/`none`, or with an `Origin` that is not the console's own, is
+  rejected (`401`) before it reaches `/v2` or `/console/api`, whatever its
+  method. This is the same browser-provenance rule as Basic auth. It is why the
+  app origin must not be in the CORS allow-list: an allow-listed `Origin` is
+  exempt from that rule.
+- **App responses cannot touch the gateway's cookies.** The app-view proxy
+  drops any `Set-Cookie` from an app that names `__Host-nano_session`,
+  `__Host-nano_login` or `nano_app` (in any letter case), on either origin, so
+  an app cannot log the user out or plant a session. Cookies an app sets on
+  the app origin are host-only to it and never reach the console host; the
+  `__Host-` prefix also forbids a `Domain` cookie that would shadow the console
+  session from the app origin.
+
 ## Operator setup
 
 1. **DNS.** Point a second name at the gateway, for example

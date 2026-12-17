@@ -534,6 +534,20 @@ mod tests {
             "cross-site use of the cookie is refused"
         );
         h.remove("sec-fetch-site");
+        // #2854: an app served from a separate, same-site app origin cannot
+        // use the console session: browsers attach the `SameSite=Lax` cookie
+        // to same-site requests, so the provider itself refuses them.
+        h.insert("sec-fetch-site", "same-site".parse().unwrap());
+        assert!(auth(&h).unwrap().is_err(), "same-site use is refused");
+        h.remove("sec-fetch-site");
+        h.insert("host", "nano.example.com".parse().unwrap());
+        h.insert("origin", "https://apps.nano.example.com".parse().unwrap());
+        assert!(
+            auth(&h).unwrap().is_err(),
+            "a request from the app origin (no Sec-Fetch-Site) is refused"
+        );
+        h.remove("origin");
+        h.remove("host");
         store.remove(&n.id);
         assert!(auth(&h).is_none(), "after logout");
     }

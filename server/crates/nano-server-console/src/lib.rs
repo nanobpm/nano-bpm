@@ -1720,6 +1720,13 @@ async fn app_view_proxy_inner(
         if app_view_strip_response_header(key) {
             continue;
         }
+        // #2854: an app response must not set, overwrite or clear the
+        // gateway's own cookies (session fixation / forced logout).
+        if key == "set-cookie"
+            && nano_server_net::security::console_login::sets_gateway_cookie(v.as_bytes())
+        {
+            continue;
+        }
         if key == "location" {
             if let Ok(loc) = v.to_str() {
                 let rewritten = app_view_rewrite_location(loc, &name, port);

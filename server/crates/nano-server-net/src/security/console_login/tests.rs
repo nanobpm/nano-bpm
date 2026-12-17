@@ -456,3 +456,23 @@ async fn discovery_is_single_flight_and_backs_off_after_failure() {
         "backed off after the failure"
     );
 }
+
+/// #2854: a proxied app's response must never set, overwrite or clear a
+/// gateway cookie (session fixation / forced logout on the console origin).
+#[test]
+fn app_responses_cannot_set_gateway_cookies() {
+    for v in [
+        "__Host-nano_session=; Path=/; Max-Age=0; Secure; HttpOnly",
+        "__Host-nano_session=attacker; Path=/; Secure",
+        "__host-NANO_SESSION=x; Path=/; Secure",
+        " __Host-nano_login =x",
+        "nano_app=x; Path=/console/app-view/other/",
+        "__Host-nano_session",
+    ] {
+        assert!(sets_gateway_cookie(v.as_bytes()), "{v} must be dropped");
+    }
+    assert!(sets_gateway_cookie(b"\xff=x"), "unreadable fails closed");
+    for v in ["theme=dark; Path=/", "nano_session=x", "app_nano_app=1"] {
+        assert!(!sets_gateway_cookie(v.as_bytes()), "{v} is the app's own");
+    }
+}

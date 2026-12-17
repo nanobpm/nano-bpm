@@ -74,6 +74,21 @@ pub fn app_cookie_header(headers: &axum::http::HeaderMap) -> Option<String> {
     cookie_header_without(headers, &GATEWAY_COOKIES)
 }
 
+/// `true` when a `Set-Cookie` value from a proxied app would set, overwrite or
+/// clear one of the gateway's own cookies ([`GATEWAY_COOKIES`]). A proxy must
+/// drop such a header: on the console origin an app response could otherwise
+/// log the user out or fix their session. The name is compared
+/// case-insensitively (browsers match the `__Host-` prefix that way), and an
+/// unreadable value counts as gateway-owned (fail closed).
+pub fn sets_gateway_cookie(set_cookie: &[u8]) -> bool {
+    let Ok(v) = std::str::from_utf8(set_cookie) else {
+        return true;
+    };
+    let pair = v.split(';').next().unwrap_or("");
+    let name = pair.split_once('=').map_or(pair, |(k, _)| k).trim();
+    GATEWAY_COOKIES.iter().any(|g| g.eq_ignore_ascii_case(name))
+}
+
 /// The request's `Cookie` headers merged into one value without the cookies
 /// named in `drop`; `None` when nothing is left.
 pub fn cookie_header_without(headers: &axum::http::HeaderMap, drop: &[&str]) -> Option<String> {
