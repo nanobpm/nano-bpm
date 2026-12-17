@@ -470,12 +470,16 @@ export function namesPath(text, f) {
  * under a GitHub runner checkout. A whole-tree guard can report the offending
  * directory rather than the file (the dependabot coverage guard, #3425). The
  * repository root is never matched: it would tie every failure to every change.
+ * A single-component directory (`server`) is also an ordinary word, so it
+ * matches only as a path: with a leading `/` or under a runner checkout, never
+ * bare (`Error: server closed the connection` names no directory).
  */
 export function namesDir(text, f) {
   const i = f.lastIndexOf("/");
   if (i <= 0) return false;
   const dir = f.slice(0, i);
-  const re = new RegExp(`(?:^|[\\s'"\`(\\[=]|/home/runner/work/[^/\\s]+/[^/\\s]+/)/?${escapeRe(dir)}/?(?=$|[\\s'"\`:),\\]])`, "m");
+  const lead = dir.includes("/") ? "/?" : "/";
+  const re = new RegExp(`(?:^|[\\s'"\`(\\[=])${lead}${escapeRe(dir)}/?(?=$|[\\s'"\`:),\\]])|/home/runner/work/[^/\\s]+/[^/\\s]+/${escapeRe(dir)}/?(?=$|[\\s'"\`:),\\]])`, "m");
   return re.test(text);
 }
 
