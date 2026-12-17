@@ -5805,7 +5805,7 @@ impl ReadStore {
         // #3391 review: boot recovery after compaction seeds every row under
         // the instance's CURRENT identity; a row the migration log names
         // takes the identity it settled under instead, as replay would.
-        rehome_logged_rows(&tx, state)?;
+        rehome_logged_rows(&tx, state, &KnownRows::new())?;
         tx.commit()?;
         Ok(())
     }
@@ -5853,8 +5853,13 @@ impl ReadStore {
         // snapshot holds terminal (the re-home then skips them as settled) and
         // inserts snapshot-only rows under the instance row's identity.
         rehome_retained_instances(&tx, state)?;
+        // #3391 review: rows the follower already held, captured before the
+        // seed inserts the snapshot-only ones. A `kept` log entry seeds only a
+        // row the seed inserted; a row the follower projected keeps its
+        // event-derived identity.
+        let known = known_migrated_rows(&tx, state)?;
         project_engine_state(&tx, state, now)?;
-        reconcile_retained_instances(&tx, state, now)?;
+        reconcile_retained_instances(&tx, state, now, &known)?;
         // Deletions the adopted state applied, unconditionally: the
         // schema-upgrade gate of `reconcile_engine_deletions` does not apply
         // to a runtime adoption (#2589 review).
@@ -9245,6 +9250,7 @@ fn reconcile_retained_instances(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
     now_ms: u64,
+    known: &KnownRows,
 ) -> rusqlite::Result<()> {
     let active_el = element_instance_state_code(ElementInstanceState::Active);
     let canceled = job_state_code(JobState::Canceled);
@@ -9255,7 +9261,7 @@ fn reconcile_retained_instances(
             "UPDATE process_instances SET state = ?2 WHERE key = ?1 AND state != ?2",
             params![inst.key as i64, code],
         )?;
-        reconcile_instance_fields(tx, state, inst)?;
+        reconcile_instance_fields(tx, state, inst, known)?;
         // An element the snapshot no longer holds open ended on the leader:
         // a completed instance's elements completed, otherwise they were
         // interrupted (the snapshot cannot tell which, so Terminated).
@@ -9447,7 +9453,8 @@ fn rehome_retained_instances(
         if instance_identity(tx, state, inst)?.0 == "-1" {
             continue;
         }
-        reconcile_instance_fields(tx, state, inst)?;
+        // Before the seed every row is one the follower projected.
+        reconcile_instance_fields(tx, state, inst, &KnownRows::All)?;
     }
     Ok(())
 }
@@ -9460,6 +9467,7 @@ fn reconcile_instance_fields(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
     inst: &nanobpmn_engine_core::ProcessInstance,
+    known: &KnownRows,
 ) -> rusqlite::Result<()> {
     let key = inst.key as i64;
     tx.cexecute(
@@ -9486,7 +9494,7 @@ fn reconcile_instance_fields(
     if !inst.migrations.is_empty() {
         // #3391: the instance carries migration provenance, so each live
         // dependent row is re-homed to the identity it settled under.
-        return rehome_rows_by_provenance(tx, state, inst, &def_key, version);
+        return rehome_rows_by_provenance(tx, state, inst, &def_key, version, known);
     }
     if moved == 0 {
         return Ok(());
@@ -9536,12 +9544,75 @@ fn reconcile_instance_fields(
     Ok(())
 }
 
+/// The dependent rows of migrated instances the read model held before a
+/// seed inserted snapshot-only rows (#3391 review): a `kept` migration-log
+/// entry may seed only a row NOT in this set.
+enum KnownRows {
+    /// Every row is follower-projected (the re-home before the seed runs).
+    All,
+    /// Only these `(table, key)` rows are (empty: a reseed of a reset shard).
+    Rows(std::collections::HashSet<(&'static str, i64)>),
+}
+
+impl KnownRows {
+    fn new() -> Self {
+        KnownRows::Rows(std::collections::HashSet::new())
+    }
+
+    fn contains(&self, table: &str, key: i64) -> bool {
+        match self {
+            KnownRows::All => true,
+            KnownRows::Rows(rows) => rows.contains(&(table_name(table), key)),
+        }
+    }
+}
+
+/// Collects [`KnownRows`] for every instance carrying a migration log.
+fn known_migrated_rows(
+    tx: &rusqlite::Transaction,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<KnownRows> {
+    let mut known = std::collections::HashSet::new();
+    for inst in state.instances.values() {
+        if inst.migrations.is_empty() {
+            continue;
+        }
+        for (table, key_col) in MIGRATED_ROW_TABLES {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {key_col} FROM {table} WHERE instance_key = ?1"
+            ))?;
+            let keys = stmt.query_map(params![inst.key as i64], |r| r.get::<_, i64>(0))?;
+            for k in keys {
+                known.insert((table, k?));
+            }
+        }
+    }
+    Ok(KnownRows::Rows(known))
+}
+
+/// The dependent tables a migration re-homes, with their key column.
+const MIGRATED_ROW_TABLES: [(&str, &str); 4] = [
+    ("element_instances", "element_instance_key"),
+    ("jobs", "key"),
+    ("user_tasks", "key"),
+    ("incidents", "key"),
+];
+
+/// Interns a dependent table name to its `'static` entry.
+fn table_name(table: &str) -> &'static str {
+    MIGRATED_ROW_TABLES
+        .iter()
+        .find(|(t, _)| *t == table)
+        .map_or("", |(t, _)| t)
+}
+
 /// Applies the migration log of every migrated instance to its seeded rows
 /// (#3391) — the boot reseed's counterpart of the re-home the runtime
 /// adoption does in [`reconcile_instance_fields`].
 fn rehome_logged_rows(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
+    known: &KnownRows,
 ) -> rusqlite::Result<()> {
     for inst in state.instances.values() {
         if inst.migrations.is_empty() {
@@ -9551,7 +9622,7 @@ fn rehome_logged_rows(
         if def_key == "-1" {
             continue;
         }
-        rehome_rows_by_provenance(tx, state, inst, &def_key, version)?;
+        rehome_rows_by_provenance(tx, state, inst, &def_key, version, known)?;
     }
     Ok(())
 }
@@ -9575,6 +9646,7 @@ fn rehome_rows_by_provenance(
     inst: &nanobpmn_engine_core::ProcessInstance,
     def_key: &str,
     version: i32,
+    known: &KnownRows,
 ) -> rusqlite::Result<()> {
     let key = inst.key as i64;
     // Built once per instance (#3391 review): a per-row scan of the log is
@@ -9647,12 +9719,14 @@ fn rehome_rows_by_provenance(
         for (row, live_here, row_def_key) in rows {
             let row_key = row as Key;
             // A `kept` entry records where a row the migration did NOT move
-            // stayed; it only seeds a row still carrying the instance's
-            // current identity (a rehome-all seed) and never overwrites a
-            // known, older provenance (#3391 review).
-            let logged_here = logged
-                .get(&row_key)
-                .filter(|m| !m.kept || row_def_key.as_deref() == Some(def_key));
+            // stayed; it only seeds a row the seed just inserted under the
+            // instance's current identity, and never overwrites a row the
+            // follower projected from events — even one whose identity
+            // happens to equal the current one after a return migration
+            // (#3391 review).
+            let logged_here = logged.get(&row_key).filter(|m| {
+                !m.kept || (!known.contains(table, row) && row_def_key.as_deref() == Some(def_key))
+            });
             if logged.get(&row_key).is_some_and(|m| m.kept) && logged_here.is_none() {
                 continue;
             }
@@ -16653,6 +16727,14 @@ mod definition_xml_tests {
     /// A (as replay does) — a `kept` entry never overwrites a known identity.
     #[test]
     fn kept_entry_never_overwrites_follower_source_identity() {
+        // `pc`: B→C; `pa`: a return B→A, where the follower's `t` row on A
+        // already equals the instance's current identity.
+        for last in ["pc", "pa"] {
+            kept_entry_case(last);
+        }
+    }
+
+    fn kept_entry_case(last: &str) {
         use nanobpmn_engine_core::{Command, Engine, Event};
         let mut engine = Engine::new();
         let mut events: Vec<Event> = Vec::new();
@@ -16683,7 +16765,7 @@ mod definition_xml_tests {
             .clear();
         let mut engine = Engine::from_snapshot(snap);
         let seen = events.len();
-        let c = def_key_of(&engine, "pc");
+        let c = def_key_of(&engine, last);
         run_cmd(
             &mut engine,
             &mut events,
@@ -16706,8 +16788,12 @@ mod definition_xml_tests {
                 .unwrap()
                 .process_definition_id
         };
-        assert_eq!(on(&replay), "pa", "replay keeps `t` on A");
-        assert_eq!(on(&follower), "pa", "snapshot adoption keeps `t` on A");
+        assert_eq!(on(&replay), "pa", "{last}: replay keeps `t` on A");
+        assert_eq!(
+            on(&follower),
+            "pa",
+            "{last}: snapshot adoption keeps `t` on A"
+        );
     }
 
     /// #3391 review: an EXPLICITLY mapped completed job (`t → t`) is moved to
