@@ -2014,3 +2014,103 @@ fn latch_precondition_detects_an_old_binary_that_already_ships_the_feature() {
     }
     assert!(!binary_carries_feature(b"anything", ""));
 }
+
+/// #3399 (openraft 0.10 port): a member-by-member rolling upgrade from the
+/// previous build (openraft 0.9) to this build, with traffic and visibility
+/// checks while the cluster runs mixed binaries, then a crash of an upgraded
+/// member. No capability latch is involved, so any old build works as
+/// `NANO_UPGRADE_OLD_BIN`.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn raft_core_survives_a_real_mixed_binary_rolling_upgrade() {
+    let mut c = Cluster::new("raft-rolling");
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
+
+    // Replace members one at a time; after each swap the cluster runs mixed
+    // binaries and must keep committing through every member.
+    for id in (0..NODES).rev() {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        wait_all_partitions_led(&c);
+        for via in 0..NODES {
+            keys.extend(create_instances(&c, via, 2));
+        }
+        assert_visible_everywhere(&mut c, &keys);
+        c.assert_no_divergence(&format!("after upgrading node {id}"));
+    }
+
+    // Fully upgraded: crash a member, keep writing, bring it back.
+    kill_and_await_reelection(&mut c, 1);
+    keys.extend(create_instances(&c, 0, 4));
+    c.start(1, Bin::New);
+    wait_ready(&c, 1);
+    wait_all_partitions_led(&c);
+    assert_visible_everywhere(&mut c, &keys);
+    c.assert_no_divergence("after the post-upgrade crash");
+}
+
+/// #3399: crash/recovery soak. Each round SIGKILLs one member (rotating),
+/// every other round while a forced journal snapshot is in flight on it,
+/// keeps writing through the survivors, restarts it and checks that every
+/// instance is visible on every member with no replica divergence. Runs the
+/// binary named by `NANO_SOAK_BIN` (`new`, default, or `old` for the baseline
+/// on the previous build) for `NANO_SOAK_ROUNDS` rounds (default 9).
+#[test]
+#[ignore = "soak; run explicitly (NANO_SOAK_BIN=old also needs NANO_UPGRADE_OLD_BIN)"]
+fn raft_core_crash_recovery_soak() {
+    let bin = match std::env::var("NANO_SOAK_BIN").as_deref() {
+        Ok("old") => Bin::Old,
+        _ => Bin::New,
+    };
+    let rounds: usize = std::env::var("NANO_SOAK_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(9);
+    let mut c = Cluster::new("raft-soak");
+    for id in 0..NODES {
+        c.start(id, bin);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_instances(&c, 0, 3);
+    for round in 0..rounds {
+        let victim = round % NODES;
+        let writer = (victim + 1) % NODES;
+        keys.extend(create_instances(&c, victim, 2));
+        if round % 2 == 1 {
+            // Kill while a journal snapshot is being taken on the victim.
+            let port = c.port(victim);
+            let t = std::thread::spawn(move || {
+                let _ = request(port, "POST", "/debug/journal-snapshot", None);
+            });
+            std::thread::sleep(Duration::from_millis(5 + 7 * round as u64 % 40));
+            kill_and_await_reelection(&mut c, victim);
+            let _ = t.join();
+        } else {
+            kill_and_await_reelection(&mut c, victim);
+        }
+        keys.extend(create_instances(&c, writer, 3));
+        c.start(victim, bin);
+        wait_ready(&c, victim);
+        wait_all_partitions_led(&c);
+        assert_visible_everywhere(&mut c, &keys);
+        c.assert_no_divergence(&format!("soak round {round} ({bin:?})"));
+        eprintln!(
+            "[soak] round {round}: killed node {victim}, {} instances visible on all members",
+            keys.len()
+        );
+    }
+}
