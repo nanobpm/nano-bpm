@@ -7818,9 +7818,16 @@ mod subscription_caller_tests {
                 .unwrap_or(0.0)
         };
         let before = stream_creates();
+        let frames_before = crate::metrics::stream_frame_processing_count();
         let (status, body) = send(frame(1, rest.clone())).await;
         assert_eq!(status, 200, "{body:?}");
         assert!(stream_creates() > before, "FALCON create counted as stream");
+        // The REST-field create returns early from `handle_client_frame`; its
+        // processing time must still be recorded (#3115).
+        assert!(
+            crate::metrics::stream_frame_processing_count() > frames_before,
+            "REST-field create early return records frame processing time"
+        );
         let falcon_created = created_events(&path);
         let body = rest_create_instruction(Some("sub-caller".into()), None, None, rest.clone())
             .expect("REST instruction");
