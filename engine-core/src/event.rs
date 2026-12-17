@@ -2243,6 +2243,11 @@ pub enum Event {
     /// the same log index, a snapshot carries it and a journal replay restores
     /// it. Additive variant (old journals never contain it).
     LenientCompletionSet { lenient: bool },
+    /// The partition's exporting phase changed (#3276) through a replicated
+    /// [`crate::Command::SetExportingPhase`]. Engine state, so every replica
+    /// holds the same phase at the same log index and a snapshot or replay
+    /// restores it. Additive variant (old journals never contain it).
+    ExportingPhaseSet { phase: crate::ExportingPhase },
     /// A completing call-activity child's output was retained for its
     /// parent's release (#2118). Written just before the child's
     /// `ProcessInstanceCompleted` (which drops the child's variables, ADR
@@ -3448,6 +3453,7 @@ impl Event {
             | Event::ProcessStartTimerFired { .. }
             | Event::RaftEntryApplied { .. }
             | Event::LenientCompletionSet { .. }
+            | Event::ExportingPhaseSet { .. }
             | Event::RoutedDeliveryRecorded { .. }
             | Event::ClusterVariableCreated { .. }
             | Event::ClusterVariableUpdated { .. }

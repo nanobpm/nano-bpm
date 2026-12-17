@@ -46,6 +46,7 @@ mod fanout_budget;
 mod flow_scope;
 pub(crate) mod gateway_route;
 mod incidents;
+pub mod exporting_phase;
 pub mod install_stage;
 mod jobs;
 pub(crate) mod join_bookkeeping;
