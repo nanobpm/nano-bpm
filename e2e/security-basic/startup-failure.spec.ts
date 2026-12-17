@@ -51,3 +51,40 @@ exit 1
     rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+test("teardown waits for a group that ignores SIGTERM before removing the data dir", async () => {
+  const scratch = mkdtempSync(path.join(tmpdir(), "nano-basic-e2e-stall-"));
+  const stackTmp = path.join(scratch, "tmp");
+  mkdirSync(stackTmp);
+  const pidFile = path.join(scratch, "grandchild.pid");
+  // The grandchild ignores SIGTERM (graceful termination stalls), so only the
+  // SIGKILL escalation ends it.
+  const fake = path.join(scratch, "fake-gateway.sh");
+  writeFileSync(
+    fake,
+    `#!/bin/sh
+if [ "$1" = security ]; then cat >/dev/null; echo fake-hash; exit 0; fi
+sh -c 'trap "" TERM; while :; do sleep 1; done' &
+echo $! > ${JSON.stringify(pidFile)}
+sleep 0.3
+exit 1
+`,
+  );
+  chmodSync(fake, 0o755);
+  const prevTmp = process.env.TMPDIR;
+  process.env.TMPDIR = stackTmp;
+  let grandchild: number | undefined;
+  try {
+    await expect(startStack({ u: "p" }, fake, { termGraceMs: 300 })).rejects.toThrow(/exited early/);
+    grandchild = Number(readFileSync(pidFile, "utf8").trim());
+    // No polling: the group must already be gone when teardown returns, and
+    // only then is the data directory removed.
+    expect(alive(grandchild)).toBe(false);
+    expect(readdirSync(stackTmp)).toEqual([]);
+  } finally {
+    if (grandchild !== undefined && alive(grandchild)) process.kill(grandchild, "SIGKILL");
+    if (prevTmp === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = prevTmp;
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});

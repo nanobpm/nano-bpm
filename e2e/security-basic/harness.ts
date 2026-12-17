@@ -96,16 +96,48 @@ function listen(server: net.Server): Promise<number> {
   });
 }
 
+function groupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (e) {
+    // EPERM means a member still exists; only ESRCH means the group is gone.
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+async function waitGroupExit(pgid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (groupAlive(pgid)) {
+    if (Date.now() >= deadline) return false;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return true;
+}
+
 /**
  * Kills the gateway's whole process group (it is spawned `detached`, so it
- * leads its own group), so nothing it started outlives the stack.
+ * leads its own group) and waits until every member has exited: SIGTERM, a
+ * bounded grace period, then SIGKILL and a second bounded wait. Only after
+ * this resolves may the data directory be removed, or a still-running member
+ * could keep writing into a deleted directory.
  */
-function killGroup(child: ChildProcess): void {
-  if (child.pid === undefined) return;
+async function killGroup(child: ChildProcess, graceMs: number): Promise<void> {
+  const pgid = child.pid;
+  if (pgid === undefined) return;
   try {
-    process.kill(-child.pid, "SIGTERM");
+    process.kill(-pgid, "SIGTERM");
   } catch {
-    // The group is already gone.
+    return; // The group is already gone.
+  }
+  if (await waitGroupExit(pgid, graceMs)) return;
+  try {
+    process.kill(-pgid, "SIGKILL");
+  } catch {
+    return;
+  }
+  if (!(await waitGroupExit(pgid, 10_000))) {
+    throw new Error(`gateway process group ${pgid} survived SIGKILL`);
   }
 }
 
@@ -236,6 +268,7 @@ export function statusLineReader(): { push(chunk: Buffer): { status: number; buf
 export async function startStack(
   users: Record<string, string>,
   bin: string | undefined = process.env.NANOBPM_GATEWAY_BIN,
+  { termGraceMs = 5_000 }: { termGraceMs?: number } = {},
 ): Promise<Stack> {
   if (!bin) {
     throw new Error(
@@ -258,7 +291,8 @@ export async function startStack(
       if (s instanceof http.Server || s instanceof https.Server) s.closeAllConnections();
     }
     await Promise.all(servers.map((s) => new Promise((r) => s.close(r))));
-    if (child !== undefined) killGroup(child);
+    // Wait for the whole group to exit before removing its data directory.
+    if (child !== undefined) await killGroup(child, termGraceMs);
     rmSync(dir, { recursive: true, force: true });
   };
   try {
