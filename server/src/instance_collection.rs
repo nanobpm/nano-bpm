@@ -133,11 +133,13 @@ pub(crate) enum InstanceFactQuery {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SelectedInstanceFact {
     pub key: u64,
-    /// The parent process instance (live store or terminal archive), so the
-    /// gateway can drop a selected descendant whose ancestor is selected on
-    /// another owner. Only resolved for deletion selections.
+    /// The instance's FULL ancestry (live store or terminal archive), nearest
+    /// parent first, so the gateway can drop a selected descendant whose
+    /// ancestor is selected on another owner even when the intermediate
+    /// ancestors are not selected (and so not reported). Only resolved for
+    /// deletion selections; empty for a root.
     #[serde(default)]
-    pub parent_key: Option<u64>,
+    pub ancestor_keys: Vec<u64>,
     /// The instance's ACTIVE incidents (incident-resolution batch items).
     #[serde(default)]
     pub active_incident_keys: Vec<u64>,
@@ -286,21 +288,24 @@ pub(crate) fn element_statistics_from_facts(
 }
 
 /// Drops every selected instance whose ancestor is also selected (its
-/// ancestor's deletion removes it). Parents come from the owners' facts first,
-/// then from `local_parent_of` for ancestors no owner reported.
+/// ancestor's deletion removes it). Parent links come from the owners'
+/// reported ancestry chains first, then from `local_parent_of` for links no
+/// owner reported.
 pub(crate) fn dedupe_selected_facts(
     selected: &[SelectedInstanceFact],
     local_parent_of: impl Fn(u64) -> Option<u64>,
 ) -> Vec<u64> {
-    let parents: std::collections::HashMap<u64, Option<u64>> =
-        selected.iter().map(|f| (f.key, f.parent_key)).collect();
-    crate::dedupe_selected_descendants(
-        selected.iter().map(|f| f.key).collect(),
-        |key| match parents.get(&key) {
-            Some(Some(p)) => Some(*p),
-            _ => local_parent_of(key),
-        },
-    )
+    let mut parents: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    for fact in selected {
+        let mut child = fact.key;
+        for &ancestor in &fact.ancestor_keys {
+            parents.entry(child).or_insert(ancestor);
+            child = ancestor;
+        }
+    }
+    crate::dedupe_selected_descendants(selected.iter().map(|f| f.key).collect(), |key| {
+        parents.get(&key).copied().or_else(|| local_parent_of(key))
+    })
 }
 
 fn decode_filter(filter: &Value) -> Result<models::ProcessInstanceFilter, (u16, String)> {
@@ -313,6 +318,25 @@ fn encode<T: Serialize>(facts: &[T]) -> Result<Value, (u16, String)> {
 }
 
 impl ServerImpl {
+    /// `key`'s ancestry across the live store and the terminal archive,
+    /// nearest parent first. Bounded (a corrupt parent cycle cannot hang the
+    /// selection); a failed lookup ends the chain there.
+    fn deletion_ancestry(&self, key: u64) -> Vec<u64> {
+        const MAX_DEPTH: usize = 4096;
+        let mut chain = Vec::new();
+        let mut cur = key;
+        while chain.len() < MAX_DEPTH {
+            match self.store.try_parent_process_instance_key_any(cur) {
+                Ok(Some(p)) if p != key && !chain.contains(&p) => {
+                    chain.push(p);
+                    cur = p;
+                }
+                _ => break,
+            }
+        }
+        chain
+    }
+
     /// This node's facts for `query`, read from its own shards (no fence: the
     /// callers fence). The one evaluator both the gateway and every peer run,
     /// so the local and remote halves of a collection cannot drift.
@@ -358,13 +382,10 @@ impl ServerImpl {
                     .into_iter()
                     .map(|key| SelectedInstanceFact {
                         key,
-                        parent_key: if deletion {
-                            self.store
-                                .try_parent_process_instance_key_any(key)
-                                .ok()
-                                .flatten()
+                        ancestor_keys: if deletion {
+                            self.deletion_ancestry(key)
                         } else {
-                            None
+                            Vec::new()
                         },
                         active_incident_keys: {
                             let mut v = incidents.remove(&key).unwrap_or_default();

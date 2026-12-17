@@ -12,7 +12,7 @@ use crate::subscription_placement_tests::{MESSAGE_CATCH_BPMN, two_node_cluster};
 fn selected(key: u64, parent_key: Option<u64>) -> SelectedInstanceFact {
     SelectedInstanceFact {
         key,
-        parent_key,
+        ancestor_keys: parent_key.into_iter().collect(),
         active_incident_keys: Vec::new(),
     }
 }
@@ -111,6 +111,19 @@ fn deletion_dedupe_uses_owner_reported_parents() {
     ];
     let kept = instance_collection::dedupe_selected_facts(&facts, |_| None);
     assert_eq!(kept, vec![1, 3]);
+}
+
+/// Root and grandchild selected, intermediate child NOT selected (so no owner
+/// reports it): the grandchild's reported full ancestry still connects it to
+/// the selected root at a gateway that holds neither, so it is dropped rather
+/// than left as a redundant item that 404s after the root's deletion.
+#[test]
+fn deletion_dedupe_bridges_unselected_intermediate_ancestor() {
+    let mut grandchild = selected(3, None);
+    grandchild.ancestor_keys = vec![2, 1];
+    let facts = vec![selected(1, None), grandchild];
+    let kept = instance_collection::dedupe_selected_facts(&facts, |_| None);
+    assert_eq!(kept, vec![1]);
 }
 
 /// Deploys the message-catch process and creates `n` parked instances through
