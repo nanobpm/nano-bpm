@@ -2610,3 +2610,139 @@ fn deferred_history_cleanup_completes_only_after_every_partition_finalizes() {
         assert!(!engine.resource_deletion_deferred_history_ever_used());
     }
 }
+
+/// #3273: restart durability with the cleanup STILL PENDING. At every point
+/// between the deferral and its completion, the engine is restarted by
+/// replaying its journal; the replica recovers the outstanding cleanup and
+/// it completes exactly once.
+#[test]
+fn pending_deferred_history_cleanup_survives_a_restart_and_completes_once() {
+    for restart_at in 0..3 {
+        let mut engine = Engine::new();
+        engine.set_num_partitions(2);
+        let mut journal: Vec<Event> = Vec::new();
+        let run = |engine: &mut Engine, journal: &mut Vec<Event>, c: Command| {
+            let evs = engine.apply_command(c).unwrap();
+            journal.extend(evs.clone());
+            evs
+        };
+        let restart = |journal: &Vec<Event>| {
+            let mut replica = Engine::replay(journal.clone());
+            replica.set_num_partitions(2);
+            replica
+        };
+        run(
+            &mut engine,
+            &mut journal,
+            Command::DeployProcess(orders("a")),
+        );
+        let v1 = journal
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap();
+        let pi = instance_key(&run(
+            &mut engine,
+            &mut journal,
+            Command::CreateInstance {
+                process_id: String::new(),
+                variables: Default::default(),
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: Some(v1),
+                version: None,
+            },
+        ));
+        let attempt = fenced_attempt(&run(
+            &mut engine,
+            &mut journal,
+            Command::BeginResourceDeletion {
+                resource_key: v1,
+                drain: true,
+            },
+        ))
+        .unwrap();
+        let complete = Command::CompleteDeferredHistoryCleanup { resource_key: v1 };
+        run(
+            &mut engine,
+            &mut journal,
+            Command::DeleteResource {
+                resource_key: v1,
+                distributed: None,
+                attempt,
+                delete_history: true,
+                drain: true,
+            },
+        );
+        assert!(engine.state().has_deferred_history_cleanup(v1));
+        if restart_at == 0 {
+            engine = restart(&journal);
+            assert!(
+                engine.state().has_deferred_history_cleanup(v1),
+                "{restart_at}"
+            );
+        }
+        run(
+            &mut engine,
+            &mut journal,
+            Command::CancelInstance {
+                instance_key: pi,
+                terminate_suspended: false,
+            },
+        );
+        if restart_at == 1 {
+            engine = restart(&journal);
+            assert!(
+                engine.state().has_deferred_history_cleanup(v1),
+                "{restart_at}"
+            );
+        }
+        run(
+            &mut engine,
+            &mut journal,
+            Command::AckResourceDeletionRelease {
+                resource_key: v1,
+                target: 1,
+                through: attempt,
+                tombstone: true,
+            },
+        );
+        if restart_at == 2 {
+            engine = restart(&journal);
+            assert!(
+                engine.state().has_deferred_history_cleanup(v1),
+                "{restart_at}"
+            );
+        }
+        assert_eq!(
+            engine.state().deferred_history_cleanups_ready(),
+            vec![v1],
+            "{restart_at}"
+        );
+        assert_eq!(
+            run(&mut engine, &mut journal, complete.clone()),
+            vec![Event::HistoryCleanupDeferral {
+                partition: 0,
+                resource_key: v1,
+                pending: false,
+            }],
+            "{restart_at}"
+        );
+        assert!(run(&mut engine, &mut journal, complete.clone()).is_empty());
+        // Exactly once across the whole journal, and a post-completion
+        // restart does not resurrect it.
+        let completions = journal
+            .iter()
+            .filter(|e| matches!(e, Event::HistoryCleanupDeferral { pending: false, .. }))
+            .count();
+        assert_eq!(completions, 1, "{restart_at}");
+        let mut after = restart(&journal);
+        assert!(!after.state().has_deferred_history_cleanup(v1));
+        assert!(after.apply_command(complete).unwrap().is_empty());
+    }
+}
