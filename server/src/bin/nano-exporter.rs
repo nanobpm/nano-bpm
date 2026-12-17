@@ -537,17 +537,20 @@ struct PartitionSlot {
     /// newest last, at most [`RECENT_BATCH_DIGESTS`]. A retry of any of them
     /// (the node re-sends a whole split batch after a downstream target
     /// failed on a later chunk, so its chunks arrive alternately) is not
-    /// appended again, so a prolonged target outage cannot fill the disk
-    /// with copies.
+    /// appended again at the same node time, so retries do not multiply
+    /// copies (a retry at a newer node time is a new copy, see below;
+    /// compaction of such copies is a follow-up).
     /// Each entry carries the batch's instance keys (`None` when a line has
     /// none, so it overlaps every batch): appending a batch drops every
     /// remembered digest it overlaps, so an A→B→A update sequence stores
     /// the final A again instead of skipping it as a retry while B is the
     /// newest physical copy.
-    /// The `bool` records whether the stored copy carries a node-supplied
-    /// archive time: a node-stamped retry never reuses an exporter-stamped
-    /// copy (its host-clock time may predate the node's deletion-coverage
-    /// floor), it is appended again with the node's time.
+    /// The `Option<u64>` is the stored copy's node-supplied archive time
+    /// (`None` when exporter-stamped). A node-stamped retry reuses a copy
+    /// only when that copy's node time is at least the retry's; a newer
+    /// node time is appended again (and advances the watermark), so the
+    /// acknowledged watermark never names a time with no durable copy.
+    /// Identical content is thus stored at most once per distinct node time.
     recent: RecentBatches,
 }
 
@@ -604,8 +607,8 @@ fn batch_digest(lines: &[String]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Remembered batches: (digest, instance keys, node-stamped).
-type RecentBatches = std::collections::VecDeque<([u8; 32], Option<Vec<u64>>, bool)>;
+/// Remembered batches: (digest, instance keys, node archive time if stamped).
+type RecentBatches = std::collections::VecDeque<([u8; 32], Option<Vec<u64>>, Option<u64>)>;
 
 /// Appends `lines` through `write` unless `recent` already holds a copy at
 /// least as authoritative (a retry). Overlapping remembered snapshots are
@@ -616,16 +619,20 @@ type RecentBatches = std::collections::VecDeque<([u8; 32], Option<Vec<u64>>, boo
 fn dedupe_append(
     recent: &mut RecentBatches,
     lines: &[String],
-    node_stamped: bool,
+    node_at: Option<u64>,
     write: impl FnOnce(&[String]) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
     let digest = batch_digest(lines);
-    // A stored copy satisfies a retry only if its timestamp provenance is
-    // at least as authoritative as the retry's.
-    if recent
-        .iter()
-        .any(|(d, _, stamped)| *d == digest && (*stamped || !node_stamped))
-    {
+    // A stored copy satisfies a retry only if it is node-stamped at a time
+    // no older than the retry's (an unstamped retry accepts any copy).
+    if recent.iter().any(|(d, _, stored)| {
+        *d == digest
+            && match (node_at, stored) {
+                (None, _) => true,
+                (Some(at), Some(t)) => *t >= at,
+                (Some(_), None) => false,
+            }
+    }) {
         return Ok(false);
     }
     let keys = batch_instance_keys(lines);
@@ -633,7 +640,7 @@ fn dedupe_append(
     // remembered snapshot of the same instances.
     recent.retain(|(_, k, _)| !keys_overlap(k, &keys));
     write(lines)?;
-    recent.push_back((digest, keys, node_stamped));
+    recent.push_back((digest, keys, node_at));
     let mut held: usize = recent.iter().map(|(_, k, _)| entry_keys(k)).sum();
     while recent.len() > 1 && (recent.len() > RECENT_BATCH_DIGESTS || held > RECENT_BATCH_KEYS) {
         if let Some((_, k, _)) = recent.pop_front() {
@@ -770,7 +777,7 @@ impl ArchiveDir {
                 "archive writer not open",
             )));
         };
-        let wrote = dedupe_append(&mut slot.recent, lines, archived_at.is_some(), |l| {
+        let wrote = dedupe_append(&mut slot.recent, lines, archived_at, |l| {
             writer.append(l, at)
         })?;
         // Any failure after the content write must drop the cached digests:
@@ -1969,18 +1976,18 @@ mod tests {
         let a = vec![serde_json::json!({"instanceKey": 1, "v": "a"}).to_string()];
         let b = vec![serde_json::json!({"instanceKey": 1, "v": "b"}).to_string()];
         let mut writes = 0;
-        dedupe_append(&mut recent, &a, true, |_| {
+        dedupe_append(&mut recent, &a, Some(1), |_| {
             writes += 1;
             Ok(())
         })
         .unwrap();
         assert!(
-            dedupe_append(&mut recent, &b, true, |_| Err(std::io::Error::other(
+            dedupe_append(&mut recent, &b, Some(1), |_| Err(std::io::Error::other(
                 "fsync"
             )))
             .is_err()
         );
-        dedupe_append(&mut recent, &a, true, |_| {
+        dedupe_append(&mut recent, &a, Some(1), |_| {
             writes += 1;
             Ok(())
         })
@@ -2004,14 +2011,22 @@ mod tests {
             Err(AppendError::Superseded { .. })
         ));
         assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10]);
-        // A batch identical to a recent one is a retry (even with another
-        // batch in between: a split batch's chunks alternate) and kept once;
-        // a deduplicated retry wrote nothing, so it does not advance the
-        // watermark past durable content.
+        // A batch identical to a recent one at the same node time is a retry
+        // (even with another batch in between: a split batch's chunks
+        // alternate) and kept once. At a newer node time it is written again
+        // (at most one copy per distinct node time), so the watermark it
+        // advances always names durable content.
         let other = vec![serde_json::json!({"instanceKey": 2}).to_string()];
         ad.append(3, &other, Some(NODE_MS + 10)).unwrap();
-        ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
+        ad.append(3, &line, Some(NODE_MS + 10)).unwrap();
         assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10, NODE_MS + 10]);
+        ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
+        ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
+        assert_eq!(
+            manifest_times(dir.path()),
+            vec![NODE_MS + 10, NODE_MS + 10, NODE_MS + 20]
+        );
+        assert_eq!(durable_newest(dir.path(), 3).unwrap(), Some(NODE_MS + 20));
         let other = vec![serde_json::json!({"instanceKey": 3}).to_string()];
         ad.append(3, &other, Some(NODE_MS + 20)).unwrap();
         // The watermark survives an exporter restart (#2678): a reopened
@@ -2023,7 +2038,7 @@ mod tests {
             Err(AppendError::Superseded { seen, .. }) if seen == NODE_MS + 20
         ));
         ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
-        assert_eq!(manifest_times(dir.path()).len(), 4);
+        assert_eq!(manifest_times(dir.path()).len(), 5);
     }
 
     /// #2678 durability: a crash between the content write and the watermark
@@ -2151,9 +2166,11 @@ mod tests {
     }
 
     /// #2678: with a durable target next to the directory, repeated target
-    /// failures make the node retry the same batch; the directory keeps one
-    /// copy, the batch is acknowledged only once the target accepts it, and a
-    /// different batch afterwards is still appended.
+    /// failures make the node retry the same batch; the directory keeps at
+    /// most one copy per distinct node time (a newer time is written again so
+    /// the watermark it advances names durable content), the batch is
+    /// acknowledged only once the target accepts it, and a different batch
+    /// afterwards is still appended.
     #[tokio::test(flavor = "multi_thread")]
     async fn retries_during_a_target_outage_do_not_duplicate_directory_batches() {
         let dir = tempfile::tempdir().unwrap();
@@ -2163,49 +2180,58 @@ mod tests {
             target: target.clone(),
             ..readable_state(dir.path())
         };
-        for i in 0..5u64 {
+        for i in [0u64, 0, 0, 1, 1] {
             let at = (NODE_MS + i).to_string();
             assert_eq!(
                 send(st.clone(), archive_post(Some(&at))).await.0,
                 StatusCode::SERVICE_UNAVAILABLE
             );
         }
-        assert_eq!(manifest_times(dir.path()).len(), 1);
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS, NODE_MS + 1]);
         target
             .fail
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        let at = (NODE_MS + 5).to_string();
+        let at = (NODE_MS + 1).to_string();
         assert_eq!(
             send(st.clone(), archive_post(Some(&at))).await.0,
             StatusCode::NO_CONTENT
         );
-        assert_eq!(manifest_times(dir.path()).len(), 1);
+        assert_eq!(manifest_times(dir.path()).len(), 2);
         assert_eq!(target.archived.lock().unwrap().len(), 1);
         let ad = st.archive_dir.clone().unwrap();
         let other = vec![serde_json::json!({"format": 1, "instanceKey": 99}).to_string()];
         ad.append(3, &other, Some(NODE_MS + 6)).unwrap();
-        assert_eq!(manifest_times(dir.path()).len(), 2);
+        assert_eq!(manifest_times(dir.path()).len(), 3);
     }
 
     /// #2678: a split batch whose later chunk keeps failing downstream is
     /// re-sent whole, so its chunks reach the directory alternately; each
-    /// chunk is still stored once, and the remembered window stays bounded.
+    /// chunk is still stored once per distinct node time (a retry keeps its
+    /// node time), and the remembered window stays bounded.
     #[test]
-    fn alternating_chunk_retries_are_archived_once() {
+    fn alternating_chunk_retries_are_archived_once_per_node_time() {
         let dir = tempfile::tempdir().unwrap();
         let ad = ArchiveDir::new(dir.path().to_path_buf());
         let a = vec![serde_json::json!({"format": 1, "instanceKey": 1}).to_string()];
         let b = vec![serde_json::json!({"format": 1, "instanceKey": 2}).to_string()];
-        for i in 0..5u64 {
-            ad.append(3, &a, Some(NODE_MS + i)).unwrap();
-            ad.append(3, &b, Some(NODE_MS + i)).unwrap();
+        for _ in 0..5 {
+            ad.append(3, &a, Some(NODE_MS)).unwrap();
+            ad.append(3, &b, Some(NODE_MS)).unwrap();
         }
         assert_eq!(manifest_times(dir.path()).len(), 2);
+        // A newer node time is a new copy: the watermark it advances must
+        // name durable content.
+        for _ in 0..3 {
+            ad.append(3, &a, Some(NODE_MS + 1)).unwrap();
+            ad.append(3, &b, Some(NODE_MS + 1)).unwrap();
+        }
+        assert_eq!(manifest_times(dir.path()).len(), 4);
+        assert_eq!(durable_newest(dir.path(), 3).unwrap(), Some(NODE_MS + 1));
         // The window bound itself, without an fsync per entry.
         let mut recent = RecentBatches::new();
         for k in 0..(RECENT_BATCH_DIGESTS as u64 + 10) {
             let l = vec![serde_json::json!({"format": 1, "instanceKey": 100 + k}).to_string()];
-            dedupe_append(&mut recent, &l, true, |_| Ok(())).unwrap();
+            dedupe_append(&mut recent, &l, Some(1), |_| Ok(())).unwrap();
         }
         assert_eq!(recent.len(), RECENT_BATCH_DIGESTS);
     }
@@ -2237,8 +2263,8 @@ mod tests {
             .map(|k| serde_json::json!({"format": 1, "instanceKey": k}).to_string())
             .collect();
         let small = vec![serde_json::json!({"format": 1, "instanceKey": u64::MAX}).to_string()];
-        dedupe_append(&mut recent, &small, true, |_| Ok(())).unwrap();
-        dedupe_append(&mut recent, &big, true, |_| Ok(())).unwrap();
+        dedupe_append(&mut recent, &small, Some(1), |_| Ok(())).unwrap();
+        dedupe_append(&mut recent, &big, Some(1), |_| Ok(())).unwrap();
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].0, batch_digest(&big));
     }
@@ -2259,9 +2285,11 @@ mod tests {
         let times = manifest_times(dir.path());
         assert_eq!(times.len(), 2);
         assert!(times.contains(&NODE_MS));
-        ad.append(3, &a, Some(NODE_MS + 1)).unwrap();
+        ad.append(3, &a, Some(NODE_MS)).unwrap();
         ad.append(3, &a, None).unwrap();
         assert_eq!(manifest_times(dir.path()).len(), 2);
+        ad.append(3, &a, Some(NODE_MS + 1)).unwrap();
+        assert_eq!(manifest_times(dir.path()).len(), 3);
     }
 
     /// #2678: a terminal instance updated A→B→A across captures stores the
@@ -2281,11 +2309,12 @@ mod tests {
         ad.append(3, &a, Some(NODE_MS + 2)).unwrap();
         assert_eq!(manifest_times(dir.path()).len(), 4);
         ad.append(3, &c, Some(NODE_MS + 2)).unwrap();
-        assert_eq!(manifest_times(dir.path()).len(), 4);
+        ad.append(3, &c, Some(NODE_MS + 2)).unwrap();
+        assert_eq!(manifest_times(dir.path()).len(), 5);
         let keyless = vec![serde_json::json!({"k": 1}).to_string()];
-        ad.append(3, &keyless, Some(NODE_MS + 3)).unwrap();
-        ad.append(3, &c, Some(NODE_MS + 3)).unwrap();
-        assert_eq!(manifest_times(dir.path()).len(), 6);
+        ad.append(3, &keyless, Some(NODE_MS + 2)).unwrap();
+        ad.append(3, &c, Some(NODE_MS + 2)).unwrap();
+        assert_eq!(manifest_times(dir.path()).len(), 7);
     }
 
     /// #2678: an append overlapping one still running on the same partition
