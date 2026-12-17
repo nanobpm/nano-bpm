@@ -206,6 +206,48 @@ fn variable_spill_selects_only_job_parked_instances() {
 }
 
 #[test]
+fn rehydrate_merges_writes_made_while_spilled_newest_wins() {
+    // #3397: a write into a spilled instance's root (here `SetVariables`; in
+    // production a call-activity output mapping) lands in the empty spill
+    // placeholder. Rehydration must merge it over the restored payload — the
+    // newer value wins, untouched spilled variables survive — never replace it
+    // with the stale spilled set.
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(linear_with_task()))
+        .unwrap();
+    let mut vars = BTreeMap::new();
+    vars.insert("k".to_string(), Value::Int(7));
+    vars.insert("status".to_string(), Value::Null);
+    let key = engine
+        .apply_command(Command::create_instance_with("order", vars))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+
+    let payload = engine.spill_variables(key).expect("spillable");
+    let mut update = BTreeMap::new();
+    update.insert("status".to_string(), Value::Str("opened".to_string()));
+    engine
+        .apply_command(Command::SetVariables {
+            scope_key: key,
+            variables: update,
+            local: false,
+        })
+        .unwrap();
+
+    engine.rehydrate_variables(key, payload);
+    let restored = &engine.instance(key).unwrap().variables;
+    assert_eq!(
+        restored.get("status"),
+        Some(&Value::Str("opened".to_string())),
+        "the post-spill write wins over the stale spilled value"
+    );
+    assert_eq!(restored.get("k"), Some(&Value::Int(7)), "spilled set kept");
+}
+
+#[test]
 fn spilling_a_nested_scope_instance_preserves_the_merged_job_view() {
     // Regression (Part C spill): a variable spill sheds only the ROOT payload;
     // the sub-process scope-local map stays resident. After the host rehydrates
