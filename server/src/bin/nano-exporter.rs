@@ -51,7 +51,11 @@
 //! `x-nano-archived-at-ms`; the directory stores that time, not this host's
 //! clock, because the node compares it with its own deletion coverage. Only a
 //! batch from an older node without the header is stamped with this host's
-//! clock (and logged). When the directory is created empty next to a durable
+//! clock (and logged). The time is data, never an order: each batch also
+//! carries a durable, strictly increasing per-partition generation in
+//! `x-nano-archive-generation`, and a batch not newer than the newest one the
+//! directory accepted is rejected with 409 (nothing written, not acknowledged)
+//! unless it is an exact retry of that newest batch. When the directory is created empty next to a durable
 //! target (Elasticsearch), earlier history may exist only in that target: the
 //! directory then records its coverage start (`coverage-start.json`) and the
 //! listing reports it in `x-nano-archive-coverage-start-ms`, so a node treats a
@@ -73,7 +77,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use nano_server_storage::history_archive::{ARCHIVED_AT_HEADER, PARTITION_HEADER};
+use nano_server_storage::history_archive::{
+    ARCHIVE_GENERATION_HEADER, ARCHIVED_AT_HEADER, ArchiveGeneration, PARTITION_HEADER,
+};
 use nano_server_storage::remote_sink::{
     EXPORTER_SECRET_HEADER, exporter_secret_ok, validate_exporter_secret,
 };
@@ -442,7 +448,7 @@ async fn archive(
     work: Option<axum::Extension<Work>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
-) -> StatusCode {
+) -> Response {
     let partition = partition_of(&headers);
     let archived_at = match archived_at_of(&headers) {
         Ok(at) => at,
@@ -450,26 +456,32 @@ async fn archive(
             tracing::warn!(
                 "nano-exporter: partition {partition} archive batch with a malformed {ARCHIVED_AT_HEADER}"
             );
-            return StatusCode::BAD_REQUEST;
+            return StatusCode::BAD_REQUEST.into_response();
         }
+    };
+    let Ok(generation) = generation_of(&headers) else {
+        tracing::warn!(
+            "nano-exporter: partition {partition} archive batch with a malformed {ARCHIVE_GENERATION_HEADER}"
+        );
+        return StatusCode::BAD_REQUEST.into_response();
     };
     let records = match parse_archive_records(&body) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("nano-exporter: partition {partition} malformed archive batch: {e}");
-            return StatusCode::BAD_REQUEST;
+            return StatusCode::BAD_REQUEST.into_response();
         }
     };
     if let Some(dir) = &state.archive_dir {
         if partition == u64::MAX {
             tracing::warn!("nano-exporter: archive batch without a valid {PARTITION_HEADER}");
-            return StatusCode::BAD_REQUEST;
+            return StatusCode::BAD_REQUEST.into_response();
         }
         let lines: Vec<String> = records.iter().map(Value::to_string).collect();
         let dir = dir.clone();
         let written = tokio::task::spawn_blocking(move || {
             let _work = work; // holds the admission permit until the write ends
-            dir.append(partition, &lines, archived_at)
+            dir.append(partition, &lines, archived_at, generation)
         })
         .await;
         match written {
@@ -478,38 +490,42 @@ async fn archive(
                 tracing::warn!(
                     "nano-exporter: partition {partition} archive directory write failed: {e}"
                 );
-                return append_error_status(&e);
+                return append_error_response(&e);
             }
             Err(e) => {
                 tracing::warn!("nano-exporter: partition {partition} archive write task: {e}");
-                return StatusCode::SERVICE_UNAVAILABLE;
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
         }
         // The directory is the durable copy; a non-durable target adds nothing.
         if !state.target.keeps_archive() {
-            return StatusCode::NO_CONTENT;
+            return StatusCode::NO_CONTENT.into_response();
         }
     }
     match state.target.write_archive(partition, &records).await {
-        Ok(()) => StatusCode::NO_CONTENT,
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {
             tracing::warn!(
                 "nano-exporter: partition {partition} archive write failed ({} records): {e}",
                 records.len()
             );
-            StatusCode::SERVICE_UNAVAILABLE
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
     }
 }
 
-/// The status for a failed directory append. A supersession is a definite
-/// rejection of the batch's node time (409, still not an acknowledgement), so
-/// the node retries with a fresh stamp instead of re-sending the rejected one;
-/// every other failure is a retryable 503.
-fn append_error_status(e: &AppendError) -> StatusCode {
+/// The answer for a failed directory append. A supersession is a definite
+/// rejection of the batch's generation (409, still not an acknowledgement),
+/// carrying the partition's watermark in [`ARCHIVE_GENERATION_HEADER`] so the
+/// node moves past it before its retry; every other failure is a retryable 503.
+fn append_error_response(e: &AppendError) -> Response {
     match e {
-        AppendError::Superseded { .. } => StatusCode::CONFLICT,
-        AppendError::Busy | AppendError::Io(_) => StatusCode::SERVICE_UNAVAILABLE,
+        AppendError::Superseded { seen, .. } => (
+            StatusCode::CONFLICT,
+            [(ARCHIVE_GENERATION_HEADER, seen.to_string())],
+        )
+            .into_response(),
+        AppendError::Busy | AppendError::Io(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 
@@ -523,12 +539,17 @@ fn append_error_status(e: &AppendError) -> StatusCode {
 /// still running on the same partition is rejected ([`AppendError::Busy`],
 /// a retryable 503) instead of queuing while it holds an admission permit.
 ///
-/// Each writer also records the newest node archive time it appended. A
-/// batch stamped older than that ([`AppendError::Superseded`]) is not
-/// written, so it can never land after and shadow the newer snapshot; but it
-/// is never acknowledged either (a 409, see [`append_error_status`]), so a node whose clock
-/// went backwards cannot be told its unwritten records are durable and prune
-/// them.
+/// Batches are ordered by the node's [`ArchiveGeneration`] alone, never by a
+/// clock. Each partition keeps a durable watermark: the newest generation it
+/// accepted. A batch whose generation is not newer than the watermark
+/// ([`AppendError::Superseded`]) is not written, so a delayed older snapshot
+/// can never land after and shadow a newer one; nor is it acknowledged (a
+/// 409, see [`append_error_response`]), so the node keeps its records and
+/// retries at a fresh, newer generation. The one exception is an exact retry
+/// of the newest batch (same generation and content digest) this process made
+/// durable: it is acknowledged without another write.
+///
+/// [`DirArchive`]: nano_server_storage::history_archive::DirArchive
 struct ArchiveDir {
     dir: std::path::PathBuf,
     writers:
@@ -548,71 +569,18 @@ enum CrashPoint {
     AfterContent,
 }
 
-/// One partition's writer (opened lazily) and newest appended archive time.
+/// One partition's writer (opened lazily), durable generation watermark and
+/// the newest batch made durable by this process.
 #[derive(Default)]
 struct PartitionSlot {
     writer: Option<nano_server_storage::history_archive::DirArchive>,
-    newest: Option<u64>,
-    /// Digests of the most recent batches (or chunks) made durable here,
-    /// newest last, at most [`RECENT_BATCH_DIGESTS`]. A retry of any of them
-    /// (the node re-sends a whole split batch after a downstream target
-    /// failed on a later chunk, so its chunks arrive alternately) is not
-    /// appended again at the same node time, so retries do not multiply
-    /// copies (a retry at a newer node time is a new copy, see below;
-    /// compaction of such copies is a follow-up).
-    /// Each entry carries the batch's instance keys (`None` when a line has
-    /// none, so it overlaps every batch): appending a batch drops every
-    /// remembered digest it overlaps, so an A→B→A update sequence stores
-    /// the final A again instead of skipping it as a retry while B is the
-    /// newest physical copy.
-    /// The `Option<u64>` is the stored copy's node-supplied archive time
-    /// (`None` when exporter-stamped). A node-stamped retry reuses a copy
-    /// only when that copy's node time is at least the retry's; a newer
-    /// node time is appended again (and advances the watermark), so the
-    /// acknowledged watermark never names a time with no durable copy.
-    /// Identical content is thus stored at most once per distinct node time.
-    recent: RecentBatches,
-}
-
-/// The instance keys of a batch's lines, sorted and deduplicated; `None`
-/// when any line is not a JSON object with an integer `instanceKey`.
-fn batch_instance_keys(lines: &[String]) -> Option<Vec<u64>> {
-    let mut keys = Vec::with_capacity(lines.len());
-    for l in lines {
-        let v: serde_json::Value = serde_json::from_str(l).ok()?;
-        keys.push(v.get("instanceKey")?.as_u64()?);
-    }
-    keys.sort_unstable();
-    keys.dedup();
-    Some(keys)
-}
-
-/// Whether two batches' instance-key sets (see [`batch_instance_keys`])
-/// may share an instance; unknown keys overlap everything.
-fn keys_overlap(a: &Option<Vec<u64>>, b: &Option<Vec<u64>>) -> bool {
-    match (a, b) {
-        (Some(a), Some(b)) => a.iter().any(|k| b.binary_search(k).is_ok()),
-        _ => true,
-    }
-}
-
-/// How many recent batch digests a partition remembers for retry dedupe.
-/// Derived from the node's eviction batch: every request carries at least one
-/// record, so a whole eviction (which the node re-sends from the start while
-/// any of its requests fails) never exceeds this many requests, and a retry
-/// of its first request still hits the window.
-const RECENT_BATCH_DIGESTS: usize = nano_server_storage::history_archive::MAX_EVICTION_RECORDS;
-
-/// Total instance keys the window may hold (memory bound). One eviction holds
-/// at most [`MAX_EVICTION_RECORDS`] keys, so this keeps several whole
-/// evictions; older entries are dropped first, the newest is always kept.
-///
-/// [`MAX_EVICTION_RECORDS`]: nano_server_storage::history_archive::MAX_EVICTION_RECORDS
-const RECENT_BATCH_KEYS: usize = 4 * RECENT_BATCH_DIGESTS;
-
-/// Instance keys an entry counts against [`RECENT_BATCH_KEYS`].
-fn entry_keys(keys: &Option<Vec<u64>>) -> usize {
-    keys.as_ref().map_or(0, Vec::len)
+    /// The durable watermark: the newest generation accepted (persisted
+    /// before its content is written).
+    newest: Option<ArchiveGeneration>,
+    /// `(generation, digest)` of the batch at `newest`, once its content is
+    /// durable in this process (`None` after a restart or a failed write): the
+    /// only batch an exact retry may be acknowledged against.
+    committed: Option<(ArchiveGeneration, [u8; 32])>,
 }
 
 /// Content digest of one batch's lines (length-prefixed, so line boundaries
@@ -627,54 +595,35 @@ fn batch_digest(lines: &[String]) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Remembered batches: (digest, instance keys, node archive time if stamped).
-type RecentBatches = std::collections::VecDeque<([u8; 32], Option<Vec<u64>>, Option<u64>)>;
-
-/// Whether `recent` holds a durable, non-superseded copy satisfying a retry
-/// of `digest` stamped `node_at`: a stored copy qualifies only if it is
-/// node-stamped at a time no older than the retry's (an unstamped retry
-/// accepts any copy). Every remembered entry is non-superseded, because an
-/// overlapping write drops it (see [`dedupe_append`]).
-fn holds_retry(recent: &RecentBatches, digest: &[u8; 32], node_at: Option<u64>) -> bool {
-    recent.iter().any(|(d, _, stored)| {
-        d == digest
-            && match (node_at, stored) {
-                (None, _) => true,
-                (Some(at), Some(t)) => *t >= at,
-                (Some(_), None) => false,
-            }
-    })
+/// What [`ArchiveDir::append`] does with a generation-stamped batch, given
+/// the partition's watermark and the newest batch it made durable.
+#[derive(Debug, PartialEq, Eq)]
+enum Admission {
+    /// Newer than the watermark: persist it as the watermark, then write.
+    Write,
+    /// An exact retry of the newest durable batch: acknowledge, no write.
+    Retry,
+    /// Not newer than the watermark: reject (409), nothing written.
+    Superseded,
 }
 
-/// Appends `lines` through `write` unless `recent` already holds a copy at
-/// least as authoritative (a retry). Overlapping remembered snapshots are
-/// invalidated **before** the fallible write: a failed write may still leave
-/// its records visible (e.g. manifest fsync and rollback both fail), so a
-/// later identical batch of an older snapshot must never be deduped against
-/// a cache entry the failed write may have superseded.
-fn dedupe_append(
-    recent: &mut RecentBatches,
-    lines: &[String],
-    node_at: Option<u64>,
-    write: impl FnOnce(&[String]) -> std::io::Result<()>,
-) -> std::io::Result<bool> {
-    let digest = batch_digest(lines);
-    if holds_retry(recent, &digest, node_at) {
-        return Ok(false);
-    }
-    let keys = batch_instance_keys(lines);
-    // This write supersedes (or, on a partial failure, may supersede) every
-    // remembered snapshot of the same instances.
-    recent.retain(|(_, k, _)| !keys_overlap(k, &keys));
-    write(lines)?;
-    recent.push_back((digest, keys, node_at));
-    let mut held: usize = recent.iter().map(|(_, k, _)| entry_keys(k)).sum();
-    while recent.len() > 1 && (recent.len() > RECENT_BATCH_DIGESTS || held > RECENT_BATCH_KEYS) {
-        if let Some((_, k, _)) = recent.pop_front() {
-            held = held.saturating_sub(entry_keys(&k));
+/// The pure ordering decision for one generation-stamped batch.
+fn admit_generation(
+    generation: ArchiveGeneration,
+    digest: &[u8; 32],
+    newest: Option<ArchiveGeneration>,
+    committed: Option<&(ArchiveGeneration, [u8; 32])>,
+) -> Admission {
+    match newest {
+        Some(seen) if generation <= seen => {
+            if committed.is_some_and(|(g, d)| *g == generation && d == digest) {
+                Admission::Retry
+            } else {
+                Admission::Superseded
+            }
         }
+        _ => Admission::Write,
     }
-    Ok(true)
 }
 
 /// Why [`ArchiveDir::append`] wrote nothing. Every variant is answered as a
@@ -683,10 +632,10 @@ fn dedupe_append(
 enum AppendError {
     /// Another append on this partition is still running.
     Busy,
-    /// The batch is older than one already durable (`at < seen`).
+    /// The batch's generation is not newer than the watermark (`at <= seen`).
     Superseded {
-        at: u64,
-        seen: u64,
+        at: ArchiveGeneration,
+        seen: ArchiveGeneration,
     },
     Io(std::io::Error),
 }
@@ -697,8 +646,8 @@ impl std::fmt::Display for AppendError {
             Self::Busy => write!(f, "another archive append on this partition is in progress"),
             Self::Superseded { at, seen } => write!(
                 f,
-                "batch archived at {at} is older than one already durable at {seen} \
-                 (superseded request or node clock rollback); not written"
+                "batch generation {at} is not newer than {seen} already accepted \
+                 (a delayed request or an older partition owner); not written"
             ),
             Self::Io(e) => write!(f, "{e}"),
         }
@@ -745,38 +694,17 @@ impl ArchiveDir {
         Arc::clone(writers.entry(partition).or_default())
     }
 
-    /// Persists the node-time watermark **before** the content write;
-    /// `Some(at)` when it advanced. Write-ahead order: content is never
-    /// durable at a node time newer than the durable watermark, so a crash
-    /// between the two can never let a delayed older snapshot land after a
-    /// durable newer one. A watermark ahead of durable content (a crash
-    /// before the content write) is clamped back on recovery
-    /// ([`recovered_watermark`]). Only a batch that will be written reaches
-    /// here: a retry the cache holds is answered before.
-    fn persist_watermark(
-        &self,
-        partition: u64,
-        at: u64,
-        archived_at: Option<u64>,
-        newest: Option<u64>,
-    ) -> Result<Option<u64>, AppendError> {
-        if archived_at.is_some() && newest.is_none_or(|seen| at > seen) {
-            // Fail closed: if the watermark cannot be made durable the batch
-            // is not acknowledged (the node retries; `at == seen` is allowed).
-            persist_newest(&self.dir, partition, at)?;
-            return Ok(Some(at));
-        }
-        Ok(None)
-    }
-
     /// Appends one batch to `partition`'s archive, stamped with the node's
     /// archive time `archived_at` (this host's clock only for an older node
-    /// that sends none); `Ok` once it is `fsync`ed, and only then.
+    /// that sends none) and ordered by its `generation`; `Ok` once it is
+    /// `fsync`ed, and only then. A batch without a generation (an older
+    /// node) is written unordered, as before generations existed.
     fn append(
         &self,
         partition: u64,
         lines: &[String],
         archived_at: Option<u64>,
+        generation: Option<ArchiveGeneration>,
     ) -> Result<(), AppendError> {
         use nano_server_storage::history_archive::{DEFAULT_SEGMENT_BYTES, DirArchive};
         let slot = self.slot(partition);
@@ -794,136 +722,96 @@ impl ArchiveDir {
         });
         let slot = &mut *slot;
         if slot.writer.is_none() {
-            // Restore the durable node-time watermark: a restarted exporter
-            // must still reject a batch older than one already durable from
-            // a previous run.
             let w = DirArchive::open(&self.dir, partition, DEFAULT_SEGMENT_BYTES)?;
-            // Crash-safe order: the watermark is fsynced before the content,
-            // so a watermark past the newest durable manifest entry names a
-            // batch that never became durable (and was never acknowledged);
-            // it is clamped back on recovery.
-            slot.newest = recovered_watermark(
-                durable_newest(&self.dir, partition)?,
-                durable_content_newest(&self.dir, partition)?,
-            );
+            // A restarted exporter still rejects a generation it accepted in
+            // an earlier run. A watermark whose content never became durable
+            // (a crash in between) only rejects older generations, which are
+            // stale anyway: the node retries at a newer one.
+            slot.newest = durable_newest(&self.dir, partition)?;
+            slot.committed = None;
             slot.writer = Some(w);
-        }
-        // A proven retry of a copy still remembered here (so not superseded:
-        // an overlapping write drops it) is acknowledged
-        // before the supersession check: a split eviction re-sends its
-        // earlier sub-batches with their original (older) stamps after a
-        // later one advanced the watermark, and rejecting them would force a
-        // fresh stamp that supersedes the later sub-batch in turn.
-        // Only an exact stamp match qualifies: identical content at an
-        // older stamp than its stored copy (a node clock rollback) is still
-        // answered as superseded, never acknowledged.
-        if archived_at.is_some() && {
-            let digest = batch_digest(lines);
-            slot.recent
-                .iter()
-                .any(|(d, _, stored)| *d == digest && *stored == archived_at)
-        } {
-            return Ok(());
-        }
-        if let (Some(at), Some(seen)) = (archived_at, slot.newest)
-            && at < seen
-        {
-            return Err(AppendError::Superseded { at, seen });
         }
         let Some(writer) = slot.writer.as_mut() else {
             return Err(AppendError::Io(std::io::Error::other(
                 "archive writer not open",
             )));
         };
-        if !holds_retry(&slot.recent, &batch_digest(lines), archived_at)
-            && let Some(new) = self.persist_watermark(partition, at, archived_at, slot.newest)?
-        {
-            slot.newest = Some(new);
+        let Some(generation) = generation else {
+            writer.append(lines, at)?;
+            return Ok(());
+        };
+        let digest = batch_digest(lines);
+        match admit_generation(generation, &digest, slot.newest, slot.committed.as_ref()) {
+            Admission::Retry => return Ok(()),
+            Admission::Superseded => {
+                return Err(AppendError::Superseded {
+                    at: generation,
+                    seen: slot.newest.unwrap_or(generation),
+                });
+            }
+            Admission::Write => {}
         }
+        // Write-ahead: the watermark is durable before the content, so
+        // content is never durable at a generation newer than the durable
+        // watermark, and a crash in between cannot let a delayed older
+        // batch land after a durable newer one. Fail closed: if it cannot be
+        // made durable, nothing is written or acknowledged.
+        persist_newest(&self.dir, partition, generation)?;
+        slot.newest = Some(generation);
+        slot.committed = None;
         self.maybe_crash(CrashPoint::AfterWatermark)?;
-        dedupe_append(&mut slot.recent, lines, archived_at, |l| {
-            writer.append(l, at)
-        })?;
-        if let Err(e) = self.maybe_crash(CrashPoint::AfterContent) {
-            // A crashed process forgets its cache.
-            slot.recent.clear();
-            return Err(e);
-        }
+        writer.append(lines, at)?;
+        // A crashed process forgets what it committed.
+        self.maybe_crash(CrashPoint::AfterContent)?;
+        slot.committed = Some((generation, digest));
         Ok(())
     }
 }
 
-/// The partition's node-time supersession watermark file. It records only
-/// node-stamped (`ARCHIVED_AT_HEADER`) archive times, never this host's
-/// clock used for headerless legacy batches, so a reopened partition applies
-/// exactly the watermark the running one did. It is a dotfile, so it is
-/// never listed or served as an archive file.
+/// The partition's generation watermark file. It is a dotfile, so it is never
+/// listed or served as an archive file. (An earlier build kept a node-time
+/// watermark in `.node-watermark-p<N>`; it is no longer read.)
 fn watermark_path(dir: &std::path::Path, partition: u64) -> std::path::PathBuf {
-    dir.join(format!(".node-watermark-p{partition}"))
+    dir.join(format!(".archive-generation-p{partition}"))
 }
 
-/// The durable node-time watermark (`None` when none was ever recorded). A
+/// The durable generation watermark (`None` when none was ever recorded). A
 /// small fixed-size read, independent of archive size; an unreadable value
 /// fails closed (an error, never an acknowledgement).
-fn durable_newest(dir: &std::path::Path, partition: u64) -> std::io::Result<Option<u64>> {
+fn durable_newest(
+    dir: &std::path::Path,
+    partition: u64,
+) -> std::io::Result<Option<ArchiveGeneration>> {
     let path = watermark_path(dir, partition);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    text.trim().parse::<u64>().map(Some).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("{}: malformed node watermark", path.display()),
-        )
-    })
+    text.trim()
+        .parse::<ArchiveGeneration>()
+        .map(Some)
+        .map_err(|()| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: malformed archive generation watermark", path.display()),
+            )
+        })
 }
 
-/// The watermark a reopened partition applies: the stored one, but never
-/// past the newest durable archive time. A stored watermark ahead of every
-/// durable manifest entry (content lost or never written) was not
-/// acknowledged with its content, so it is not honoured.
-fn recovered_watermark(stored: Option<u64>, durable: Option<u64>) -> Option<u64> {
-    match (stored, durable) {
-        (Some(s), Some(d)) => Some(s.min(d)),
-        _ => None,
-    }
-}
-
-/// The newest `archivedAtMs` among the partition's durable manifest entries
-/// (`None` when there are none). Streams the manifest line by line; a torn
-/// or unparseable line is not durable content and is skipped.
-fn durable_content_newest(dir: &std::path::Path, partition: u64) -> std::io::Result<Option<u64>> {
-    use std::io::BufRead;
-    let path = dir.join(format!("manifest-p{partition}.ndjson"));
-    let file = match std::fs::File::open(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut newest: Option<u64> = None;
-    for line in std::io::BufReader::new(file).lines() {
-        let line = line?;
-        let at = serde_json::from_str::<Value>(&line)
-            .ok()
-            .and_then(|v| v.get("archivedAtMs").and_then(Value::as_u64));
-        if let Some(at) = at {
-            newest = Some(newest.map_or(at, |n| n.max(at)));
-        }
-    }
-    Ok(newest)
-}
-
-/// Durably records `at` as the node-time watermark (temp file, `fsync`,
-/// rename, directory `fsync` on unix) before the batch is acknowledged.
-fn persist_newest(dir: &std::path::Path, partition: u64, at: u64) -> std::io::Result<()> {
+/// Durably records `generation` as the watermark (temp file, `fsync`,
+/// rename, directory `fsync` on unix) before the batch's content is written.
+fn persist_newest(
+    dir: &std::path::Path,
+    partition: u64,
+    generation: ArchiveGeneration,
+) -> std::io::Result<()> {
     use std::io::Write;
     let path = watermark_path(dir, partition);
-    let tmp = dir.join(format!(".node-watermark-p{partition}.tmp"));
+    let tmp = dir.join(format!(".archive-generation-p{partition}.tmp"));
     {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(at.to_string().as_bytes())?;
+        f.write_all(generation.to_string().as_bytes())?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &path)?;
@@ -950,6 +838,15 @@ fn archived_at_of(headers: &HeaderMap) -> Result<Option<u64>, ()> {
             .and_then(|s| s.parse::<u64>().ok())
             .map(Some)
             .ok_or(()),
+    }
+}
+
+/// The batch's [`ARCHIVE_GENERATION_HEADER`]: `Ok(None)` when absent (an
+/// older node), `Err` when malformed.
+fn generation_of(headers: &HeaderMap) -> Result<Option<ArchiveGeneration>, ()> {
+    match headers.get(ARCHIVE_GENERATION_HEADER) {
+        None => Ok(None),
+        Some(v) => v.to_str().map_err(|_| ())?.parse().map(Some),
     }
 }
 
@@ -1947,6 +1844,10 @@ mod tests {
             Some("s3cret".to_string()),
             3,
             std::time::Duration::from_secs(10),
+            nano_server_storage::history_archive::GenerationSource::open(
+                &dir.path().join(".node-epoch"),
+            )
+            .unwrap(),
         )
         .unwrap();
         let source = ColdArchive::Exporter(ExporterSource {
@@ -2024,99 +1925,118 @@ mod tests {
         assert_eq!(manifest_times(dir.path()).len(), 2);
     }
 
-    /// #2678: a failed write that may still leave its records visible
-    /// (A -> failed B -> A) must not let the final A dedupe against A's
-    /// cached digest: the cache entry is invalidated before the write.
-    #[test]
-    fn a_failed_append_invalidates_overlapping_cached_digests() {
-        let mut recent = std::collections::VecDeque::new();
-        let a = vec![serde_json::json!({"instanceKey": 1, "v": "a"}).to_string()];
-        let b = vec![serde_json::json!({"instanceKey": 1, "v": "b"}).to_string()];
-        let mut writes = 0;
-        dedupe_append(&mut recent, &a, Some(1), |_| {
-            writes += 1;
-            Ok(())
-        })
-        .unwrap();
-        assert!(
-            dedupe_append(&mut recent, &b, Some(1), |_| Err(std::io::Error::other(
-                "fsync"
-            )))
-            .is_err()
-        );
-        dedupe_append(&mut recent, &a, Some(1), |_| {
-            writes += 1;
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(writes, 2, "the final A must be written again, not deduped");
+    fn g(epoch: u64, seq: u64) -> Option<ArchiveGeneration> {
+        Some(ArchiveGeneration { epoch, seq })
     }
 
-    /// #2678: an older request's append that runs after a newer one (a
-    /// timed-out POST outliving its retry, or a node whose clock went
-    /// backwards) is not written, so the newer snapshot stays the latest in
-    /// the archive, and it is an error, never an acknowledgement, so the
-    /// node does not prune records nobody stored.
+    fn post_gen(at: &str, generation: Option<&str>) -> Request<Body> {
+        let mut req = archive_post(Some(at));
+        if let Some(gen_) = generation {
+            req.headers_mut()
+                .insert(ARCHIVE_GENERATION_HEADER, gen_.parse().unwrap());
+        }
+        req
+    }
+
+    /// #2678: a superseded generation is a definite 409 carrying the
+    /// watermark (so the node moves past it), never a retryable 503 and
+    /// never an acknowledgement.
     #[test]
-    fn a_superseded_append_is_a_conflict_not_a_retryable_outage() {
-        let sup = AppendError::Superseded { at: 1, seen: 2 };
-        assert_eq!(append_error_status(&sup), StatusCode::CONFLICT);
+    fn a_superseded_append_is_a_conflict_carrying_the_watermark() {
+        let sup = AppendError::Superseded {
+            at: ArchiveGeneration { epoch: 1, seq: 1 },
+            seen: ArchiveGeneration { epoch: 2, seq: 7 },
+        };
+        let r = append_error_response(&sup);
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert_eq!(r.headers()[ARCHIVE_GENERATION_HEADER], "2.7");
         assert_eq!(
-            append_error_status(&AppendError::Busy),
+            append_error_response(&AppendError::Busy).status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
-            append_error_status(&AppendError::Io(std::io::Error::other("x"))),
+            append_error_response(&AppendError::Io(std::io::Error::other("x"))).status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
 
+    /// #2678: the ordering decision, exhaustively over small generations:
+    /// write iff strictly newer than the watermark; otherwise acknowledge
+    /// only an exact (generation, digest) retry of the committed batch.
     #[test]
-    fn a_superseded_older_append_never_lands_after_a_newer_one() {
+    fn admit_generation_writes_only_newer_and_acks_only_exact_retries() {
+        let (d1, d2) = ([1u8; 32], [2u8; 32]);
+        for e in 0..3 {
+            for q in 0..3 {
+                let gen_ = ArchiveGeneration { epoch: e, seq: q };
+                assert_eq!(admit_generation(gen_, &d1, None, None), Admission::Write);
+                for we in 0..3 {
+                    for wq in 0..3 {
+                        let seen = ArchiveGeneration { epoch: we, seq: wq };
+                        for committed in [None, Some((seen, d1)), Some((seen, d2))] {
+                            let got = admit_generation(gen_, &d1, Some(seen), committed.as_ref());
+                            let want = if gen_ > seen {
+                                Admission::Write
+                            } else if committed == Some((gen_, d1)) {
+                                Admission::Retry
+                            } else {
+                                Admission::Superseded
+                            };
+                            assert_eq!(got, want, "{gen_} vs {seen} {committed:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_superseded_older_generation_never_lands_after_a_newer_one() {
         let dir = tempfile::tempdir().unwrap();
         let ad = ArchiveDir::new(dir.path().to_path_buf());
         let line = vec![serde_json::json!({"instanceKey": 1}).to_string()];
-        ad.append(3, &line, Some(NODE_MS + 10)).unwrap();
+        let other = vec![serde_json::json!({"instanceKey": 2}).to_string()];
+        ad.append(3, &line, Some(NODE_MS), g(1, 2)).unwrap();
+        // Order is the generation's alone: a later node time does not help.
         assert!(matches!(
-            ad.append(3, &line, Some(NODE_MS)),
+            ad.append(3, &other, Some(NODE_MS + 99), g(1, 1)),
+            Err(AppendError::Superseded { seen, .. }) if Some(seen) == g(1, 2)
+        ));
+        // An exact retry of the newest batch is acknowledged without a write;
+        // the same generation with other content is not.
+        ad.append(3, &line, Some(NODE_MS), g(1, 2)).unwrap();
+        assert!(matches!(
+            ad.append(3, &other, Some(NODE_MS), g(1, 2)),
             Err(AppendError::Superseded { .. })
         ));
-        assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10]);
-        // A batch identical to a recent one at the same node time is a retry
-        // (even with another batch in between: a split batch's chunks
-        // alternate) and kept once. At a newer node time it is written again
-        // (at most one copy per distinct node time), so the watermark it
-        // advances always names durable content.
-        let other = vec![serde_json::json!({"instanceKey": 2}).to_string()];
-        ad.append(3, &other, Some(NODE_MS + 10)).unwrap();
-        ad.append(3, &line, Some(NODE_MS + 10)).unwrap();
-        assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10, NODE_MS + 10]);
-        ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
-        ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
-        assert_eq!(
-            manifest_times(dir.path()),
-            vec![NODE_MS + 10, NODE_MS + 10, NODE_MS + 20]
-        );
-        assert_eq!(durable_newest(dir.path(), 3).unwrap(), Some(NODE_MS + 20));
-        let other = vec![serde_json::json!({"instanceKey": 3}).to_string()];
-        ad.append(3, &other, Some(NODE_MS + 20)).unwrap();
-        // The watermark survives an exporter restart (#2678): a reopened
-        // partition still rejects a batch older than one durable on disk.
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS]);
+        // A newer generation is written even at an older node time.
+        ad.append(3, &other, Some(NODE_MS - 50), g(2, 1)).unwrap();
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS, NODE_MS - 50]);
+        // An exact retry of an older batch is no longer the newest: rejected.
+        assert!(matches!(
+            ad.append(3, &line, Some(NODE_MS), g(1, 2)),
+            Err(AppendError::Superseded { .. })
+        ));
+        assert_eq!(durable_newest(dir.path(), 3).unwrap(), g(2, 1));
+        // The watermark survives an exporter restart; what this process
+        // committed does not, so even an exact retry is then rejected (the
+        // node retries at a newer generation: a duplicate, never a loss).
         drop(ad);
         let ad = ArchiveDir::new(dir.path().to_path_buf());
         assert!(matches!(
-            ad.append(3, &line, Some(NODE_MS + 15)),
-            Err(AppendError::Superseded { seen, .. }) if seen == NODE_MS + 20
+            ad.append(3, &other, Some(NODE_MS), g(2, 1)),
+            Err(AppendError::Superseded { seen, .. }) if Some(seen) == g(2, 1)
         ));
-        ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
-        assert_eq!(manifest_times(dir.path()).len(), 5);
+        ad.append(3, &other, Some(NODE_MS), g(3, 1)).unwrap();
+        assert_eq!(manifest_times(dir.path()).len(), 3);
     }
 
     /// #2678 durability (crash-ordering): a crash at each point of the
     /// acknowledgement protocol, then recovery. Whatever the crash point, no
-    /// acknowledged record is lost, the unacknowledged batch's retry is
-    /// accepted, and a delayed older snapshot of the same instance never
-    /// lands after (and so shadows) a newer one that reached the disk.
+    /// acknowledged record is lost, the node's retry (at a fresh, newer
+    /// generation) is accepted, and a delayed older snapshot of the same
+    /// instance never lands after (and so shadows) a newer one.
     #[test]
     fn a_crash_at_any_ack_step_loses_nothing_and_never_lets_an_older_snapshot_win() {
         for point in [CrashPoint::AfterWatermark, CrashPoint::AfterContent] {
@@ -2125,26 +2045,29 @@ mod tests {
                 vec![serde_json::json!({"format": 1, "instanceKey": 1, "v": v, "tables": {"process_instances": [{"key": 1, "state": 1}]}}).to_string()]
             };
             let ad = ArchiveDir::new(dir.path().to_path_buf());
-            ad.append(3, &snap("acked"), Some(NODE_MS)).unwrap();
+            ad.append(3, &snap("acked"), Some(NODE_MS), g(1, 1))
+                .unwrap();
             ad.crash_at(Some(point));
             assert!(
-                ad.append(3, &snap("newest"), Some(NODE_MS + 10)).is_err(),
+                ad.append(3, &snap("newest"), Some(NODE_MS + 10), g(1, 3))
+                    .is_err(),
                 "{point:?}: not acked"
             );
             drop(ad); // the simulated crash
             let ad = ArchiveDir::new(dir.path().to_path_buf());
-            // A delayed older snapshot (e.g. a timed-out request outliving
-            // its retry) must not land after a newer copy on disk.
-            let older = ad.append(3, &snap("older"), Some(NODE_MS + 5));
-            let newest_on_disk = manifest_times(dir.path()).contains(&(NODE_MS + 10));
-            if newest_on_disk {
-                assert!(
-                    matches!(older, Err(AppendError::Superseded { .. })),
-                    "{point:?}: an older snapshot landed after a durable newer one: {older:?}"
-                );
-            }
-            // The node's retry of the unacknowledged batch is accepted.
-            ad.append(3, &snap("newest"), Some(NODE_MS + 10)).unwrap();
+            // A delayed older snapshot (a timed-out request outliving its
+            // retry) is rejected whether or not the newer content landed.
+            assert!(
+                matches!(
+                    ad.append(3, &snap("older"), Some(NODE_MS + 20), g(1, 2)),
+                    Err(AppendError::Superseded { .. })
+                ),
+                "{point:?}"
+            );
+            // The node's retry of the unacknowledged batch, at a fresh
+            // generation, is accepted.
+            ad.append(3, &snap("newest"), Some(NODE_MS + 10), g(2, 1))
+                .unwrap();
             let (hit, _) = nano_server_storage::history_cold::find_instance(
                 dir.path(),
                 &|_| true,
@@ -2153,145 +2076,135 @@ mod tests {
             );
             let (rec, at) = hit.expect("acknowledged record lost");
             assert_eq!(at.archived_at_ms, NODE_MS + 10, "{point:?}: {rec:?}");
-            assert_eq!(durable_newest(dir.path(), 3).unwrap(), Some(NODE_MS + 10));
-            assert!(matches!(
-                ad.append(3, &snap("older"), Some(NODE_MS + 5)),
-                Err(AppendError::Superseded { .. })
-            ));
+            assert_eq!(durable_newest(dir.path(), 3).unwrap(), g(2, 1));
+            assert!(!manifest_times(dir.path()).contains(&(NODE_MS + 20)));
         }
     }
 
     /// #2678 durability: partition ownership fails over while an ack is in
     /// flight. The old owner's batch is durable but its ack is lost; the new
-    /// owner (clock behind) re-sends the instance and is told 409, not acked;
-    /// it re-stamps fresh and is stored; the old owner's delayed retry is then
-    /// superseded, never acknowledged, and never shadows the new owner's copy.
+    /// owner (a lower epoch) is told 409 with the watermark, not acked; it
+    /// moves its epoch past it and is stored; the old owner's delayed retry is
+    /// then superseded, never acknowledged, and never shadows the new copy.
     #[test]
     fn an_ownership_failover_mid_ack_loses_nothing_and_keeps_the_newest() {
         let dir = tempfile::tempdir().unwrap();
         let ad = ArchiveDir::new(dir.path().to_path_buf());
         let snap = |v: &str| vec![serde_json::json!({"instanceKey": 1, "v": v}).to_string()];
-        ad.append(3, &snap("old-owner"), Some(NODE_MS + 10))
+        ad.append(3, &snap("old-owner"), Some(NODE_MS + 10), g(5, 9))
             .unwrap(); // ack lost
-        assert!(matches!(
-            ad.append(3, &snap("new-owner"), Some(NODE_MS + 8)),
-            Err(AppendError::Superseded { .. })
-        ));
-        ad.append(3, &snap("new-owner"), Some(NODE_MS + 12))
+        let seen = match ad.append(3, &snap("new-owner"), Some(NODE_MS + 12), g(2, 1)) {
+            Err(AppendError::Superseded { seen, .. }) => seen,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(Some(seen), g(5, 9));
+        ad.append(3, &snap("new-owner"), Some(NODE_MS + 12), g(6, 1))
             .unwrap();
         assert!(matches!(
-            ad.append(3, &snap("old-owner"), Some(NODE_MS + 10)),
+            ad.append(3, &snap("old-owner"), Some(NODE_MS + 10), g(5, 9)),
             Err(AppendError::Superseded { .. })
         ));
-        // Same after an exporter restart (the retry cache is gone).
         drop(ad);
         let ad = ArchiveDir::new(dir.path().to_path_buf());
         assert!(matches!(
-            ad.append(3, &snap("old-owner"), Some(NODE_MS + 10)),
+            ad.append(3, &snap("old-owner"), Some(NODE_MS + 10), g(5, 9)),
             Err(AppendError::Superseded { .. })
         ));
         assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10, NODE_MS + 12]);
     }
 
-    /// #2678 durability: a failure after the content write must not leave a
-    /// stale cache that lets a delayed older snapshot in: the retry (same
-    /// process, no restart) is acknowledged with the new watermark in force.
+    /// #2678: a write that fails after the watermark moved (in the same
+    /// process) leaves nothing committed, so a retry of that generation is
+    /// never acknowledged on a copy that may not be durable.
     #[test]
-    fn a_failed_watermark_write_forces_the_retry_to_persist_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let ad = ArchiveDir::new(dir.path().to_path_buf());
-        let a = vec![serde_json::json!({"instanceKey": 1, "v": "a"}).to_string()];
-        let b = vec![serde_json::json!({"instanceKey": 1, "v": "b"}).to_string()];
-        ad.append(3, &a, Some(NODE_MS)).unwrap();
-        ad.crash_at(Some(CrashPoint::AfterContent));
-        assert!(ad.append(3, &b, Some(NODE_MS + 10)).is_err(), "not acked");
-        ad.crash_at(None);
-        ad.append(3, &b, Some(NODE_MS + 10)).unwrap(); // the node's retry
-        assert_eq!(durable_newest(dir.path(), 3).unwrap(), Some(NODE_MS + 10));
-        assert!(matches!(
-            ad.append(3, &a, Some(NODE_MS + 5)),
-            Err(AppendError::Superseded { .. })
-        ));
+    fn a_failed_write_is_not_acknowledged_by_an_exact_retry() {
+        for point in [CrashPoint::AfterWatermark, CrashPoint::AfterContent] {
+            let dir = tempfile::tempdir().unwrap();
+            let ad = ArchiveDir::new(dir.path().to_path_buf());
+            let a = vec![serde_json::json!({"instanceKey": 1}).to_string()];
+            ad.crash_at(Some(point));
+            assert!(ad.append(3, &a, Some(NODE_MS), g(1, 1)).is_err());
+            ad.crash_at(None);
+            assert!(matches!(
+                ad.append(3, &a, Some(NODE_MS), g(1, 1)),
+                Err(AppendError::Superseded { .. })
+            ));
+            ad.append(3, &a, Some(NODE_MS), g(1, 2)).unwrap();
+            ad.append(3, &a, Some(NODE_MS), g(1, 2)).unwrap();
+            assert!(!manifest_times(dir.path()).is_empty());
+        }
     }
 
-    /// #2678 durability: a watermark that points past durable content (its
-    /// content was lost or never made durable) is not honoured on recovery,
-    /// so it cannot reject the node's retry of the unacknowledged batch.
+    /// #2678: a malformed watermark file fails closed (an error, never an
+    /// acknowledgement); a legacy node-time watermark is not read.
     #[test]
-    fn a_watermark_past_durable_content_is_not_acknowledged_on_recovery() {
-        assert_eq!(recovered_watermark(Some(9), Some(5)), Some(5));
-        assert_eq!(recovered_watermark(Some(5), Some(9)), Some(5));
-        assert_eq!(recovered_watermark(Some(9), None), None);
-        assert_eq!(recovered_watermark(None, Some(9)), None);
+    fn a_malformed_watermark_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".node-watermark-p3"), "1600000000123").unwrap();
         let ad = ArchiveDir::new(dir.path().to_path_buf());
         let a = vec![serde_json::json!({"instanceKey": 1}).to_string()];
-        ad.append(3, &a, Some(NODE_MS)).unwrap();
-        drop(ad);
-        persist_newest(dir.path(), 3, NODE_MS + 100).unwrap();
-        let ad = ArchiveDir::new(dir.path().to_path_buf());
-        let b = vec![serde_json::json!({"instanceKey": 2}).to_string()];
-        ad.append(3, &b, Some(NODE_MS + 50)).unwrap();
+        ad.append(3, &a, Some(NODE_MS), g(1, 1)).unwrap();
+        std::fs::write(watermark_path(dir.path(), 4), "1600000000123").unwrap();
         assert!(matches!(
-            ad.append(3, &a, Some(NODE_MS + 10)),
-            Err(AppendError::Superseded { seen, .. }) if seen == NODE_MS + 50
+            ad.append(4, &a, Some(NODE_MS), g(9, 9)),
+            Err(AppendError::Io(_))
         ));
     }
 
-    /// #2678: a headerless (legacy, exporter-clock) batch never raises the
-    /// node-time watermark, neither while running nor after a restart, so an
-    /// exporter clock ahead of the node cannot 503 modern batches.
+    /// #2678: a batch without a generation (an older node) is written
+    /// unordered and never touches the watermark, and the watermark file is
+    /// never listed as an archive file.
     #[test]
-    fn a_legacy_batch_does_not_raise_the_reopened_watermark() {
+    fn a_legacy_batch_does_not_touch_the_watermark() {
         let dir = tempfile::tempdir().unwrap();
         let ad = ArchiveDir::new(dir.path().to_path_buf());
         let line = vec![serde_json::json!({"k": 1}).to_string()];
-        ad.append(3, &line, Some(NODE_MS)).unwrap();
-        ad.append(3, &line, None).unwrap(); // stamped with this (later) clock
-        ad.append(3, &line, Some(NODE_MS + 1)).unwrap();
-        drop(ad);
-        let ad = ArchiveDir::new(dir.path().to_path_buf());
-        ad.append(3, &line, Some(NODE_MS + 2)).unwrap();
-        assert!(matches!(
-            ad.append(3, &line, Some(NODE_MS)),
-            Err(AppendError::Superseded { seen, .. }) if seen == NODE_MS + 2
-        ));
+        ad.append(3, &line, Some(NODE_MS), g(1, 5)).unwrap();
+        ad.append(3, &line, None, None).unwrap(); // stamped with this clock
+        assert_eq!(durable_newest(dir.path(), 3).unwrap(), g(1, 5));
+        assert_eq!(manifest_times(dir.path()).len(), 2);
         assert!(
             nano_server_storage::history_cold_remote::list_archive_dir(dir.path())
                 .unwrap()
                 .iter()
-                .all(|f| !f.name.contains("watermark"))
+                .all(|f| !f.name.contains("generation"))
         );
     }
 
-    /// #2678: after a node clock rollback, an older-stamped batch is answered
-    /// 409 (rejected stamp: retry with a fresh one), never 204, so the node keeps records the exporter did not
-    /// store.
+    /// #2678 over HTTP: a stale generation is 409 with the watermark, never
+    /// 204, so the node keeps records the exporter did not store; a malformed
+    /// generation is 400.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_clock_rolled_back_batch_is_not_acknowledged() {
+    async fn a_stale_generation_is_not_acknowledged() {
         let dir = tempfile::tempdir().unwrap();
         let st = readable_state(dir.path());
-        let later = (NODE_MS + 10).to_string();
-        let earlier = NODE_MS.to_string();
+        let at = NODE_MS.to_string();
         assert_eq!(
-            send(st.clone(), archive_post(Some(&later))).await.0,
+            send(st.clone(), post_gen(&at, Some("4.2"))).await.0,
             StatusCode::NO_CONTENT
         );
-        assert_eq!(
-            send(st.clone(), archive_post(Some(&earlier))).await.0,
-            StatusCode::CONFLICT
-        );
-        assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10]);
+        let resp = app(st.clone(), 1 << 20)
+            .oneshot(post_gen(&at, Some("4.1")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(resp.headers()[ARCHIVE_GENERATION_HEADER], "4.2");
+        for bad in ["4", "x.1", "4.-1", ""] {
+            assert_eq!(
+                send(st.clone(), post_gen(&at, Some(bad))).await.0,
+                StatusCode::BAD_REQUEST,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS]);
     }
 
-    /// #2678: with a durable target next to the directory, repeated target
-    /// failures make the node retry the same batch; the directory keeps at
-    /// most one copy per distinct node time (a newer time is written again so
-    /// the watermark it advances names durable content), the batch is
-    /// acknowledged only once the target accepts it, and a different batch
-    /// afterwards is still appended.
+    /// #2678: with a durable target next to the directory, the batch is
+    /// acknowledged only once the target accepts it; an exact retry of the
+    /// newest request is not written to the directory again, and every node
+    /// retry (a fresh generation) is.
     #[tokio::test(flavor = "multi_thread")]
-    async fn retries_during_a_target_outage_do_not_duplicate_directory_batches() {
+    async fn a_target_outage_is_not_acknowledged_and_exact_retries_are_not_rewritten() {
         let dir = tempfile::tempdir().unwrap();
         let target = Arc::new(RecordingTarget::default());
         target.fail.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2299,170 +2212,23 @@ mod tests {
             target: target.clone(),
             ..readable_state(dir.path())
         };
-        for i in [0u64, 0, 0, 1, 1] {
-            let at = (NODE_MS + i).to_string();
+        let at = NODE_MS.to_string();
+        for gen_ in ["1.1", "1.1", "1.2"] {
             assert_eq!(
-                send(st.clone(), archive_post(Some(&at))).await.0,
+                send(st.clone(), post_gen(&at, Some(gen_))).await.0,
                 StatusCode::SERVICE_UNAVAILABLE
             );
         }
-        assert_eq!(manifest_times(dir.path()), vec![NODE_MS, NODE_MS + 1]);
+        assert_eq!(manifest_times(dir.path()).len(), 2);
         target
             .fail
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        let at = (NODE_MS + 1).to_string();
         assert_eq!(
-            send(st.clone(), archive_post(Some(&at))).await.0,
+            send(st.clone(), post_gen(&at, Some("1.2"))).await.0,
             StatusCode::NO_CONTENT
         );
         assert_eq!(manifest_times(dir.path()).len(), 2);
         assert_eq!(target.archived.lock().unwrap().len(), 1);
-        let ad = st.archive_dir.clone().unwrap();
-        let other = vec![serde_json::json!({"format": 1, "instanceKey": 99}).to_string()];
-        ad.append(3, &other, Some(NODE_MS + 6)).unwrap();
-        assert_eq!(manifest_times(dir.path()).len(), 3);
-    }
-
-    /// #2678: a split batch whose later chunk keeps failing downstream is
-    /// re-sent whole, so its chunks reach the directory alternately; each
-    /// chunk is still stored once per distinct node time (a retry keeps its
-    /// node time), and the remembered window stays bounded.
-    #[test]
-    fn alternating_chunk_retries_are_archived_once_per_node_time() {
-        let dir = tempfile::tempdir().unwrap();
-        let ad = ArchiveDir::new(dir.path().to_path_buf());
-        let a = vec![serde_json::json!({"format": 1, "instanceKey": 1}).to_string()];
-        let b = vec![serde_json::json!({"format": 1, "instanceKey": 2}).to_string()];
-        for _ in 0..5 {
-            ad.append(3, &a, Some(NODE_MS)).unwrap();
-            ad.append(3, &b, Some(NODE_MS)).unwrap();
-        }
-        assert_eq!(manifest_times(dir.path()).len(), 2);
-        // A newer node time is a new copy: the watermark it advances must
-        // name durable content.
-        for _ in 0..3 {
-            ad.append(3, &a, Some(NODE_MS + 1)).unwrap();
-            ad.append(3, &b, Some(NODE_MS + 1)).unwrap();
-        }
-        assert_eq!(manifest_times(dir.path()).len(), 4);
-        assert_eq!(durable_newest(dir.path(), 3).unwrap(), Some(NODE_MS + 1));
-        // The window bound itself, without an fsync per entry.
-        let mut recent = RecentBatches::new();
-        for k in 0..(RECENT_BATCH_DIGESTS as u64 + 10) {
-            let l = vec![serde_json::json!({"format": 1, "instanceKey": 100 + k}).to_string()];
-            dedupe_append(&mut recent, &l, Some(1), |_| Ok(())).unwrap();
-        }
-        assert_eq!(recent.len(), RECENT_BATCH_DIGESTS);
-    }
-
-    /// #2678 review: an eviction split into more requests than the old
-    /// 64-entry window, re-sent whole while its last request keeps failing
-    /// downstream, still stores every request exactly once.
-    #[test]
-    fn a_resent_eviction_larger_than_64_requests_is_archived_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let ad = ArchiveDir::new(dir.path().to_path_buf());
-        let reqs: Vec<Vec<String>> = (0..200u64)
-            .map(|k| vec![serde_json::json!({"format": 1, "instanceKey": k}).to_string()])
-            .collect();
-        for _sweep in 0..3 {
-            for r in &reqs {
-                ad.append(3, r, Some(NODE_MS)).unwrap();
-            }
-        }
-        assert_eq!(manifest_times(dir.path()).len(), reqs.len());
-    }
-
-    /// The window's memory is bounded by total instance keys too; the newest
-    /// entry is always kept.
-    #[test]
-    fn the_recent_window_is_bounded_by_total_keys() {
-        let mut recent = RecentBatches::new();
-        let big: Vec<String> = (0..RECENT_BATCH_KEYS as u64 + 5)
-            .map(|k| serde_json::json!({"format": 1, "instanceKey": k}).to_string())
-            .collect();
-        let small = vec![serde_json::json!({"format": 1, "instanceKey": u64::MAX}).to_string()];
-        dedupe_append(&mut recent, &small, Some(1), |_| Ok(())).unwrap();
-        dedupe_append(&mut recent, &big, Some(1), |_| Ok(())).unwrap();
-        assert_eq!(recent.len(), 1);
-        assert_eq!(recent[0].0, batch_digest(&big));
-    }
-
-    /// #2678: a headerless (exporter-stamped) copy never satisfies a
-    /// node-stamped retry of the same content: the retry is stored again with
-    /// the node's archive time, while further retries of either provenance
-    /// are deduplicated against it.
-    #[test]
-    fn a_node_stamped_retry_does_not_reuse_an_exporter_stamped_copy() {
-        let dir = tempfile::tempdir().unwrap();
-        let ad = ArchiveDir::new(dir.path().to_path_buf());
-        let a = vec![serde_json::json!({"format": 1, "instanceKey": 1}).to_string()];
-        ad.append(3, &a, None).unwrap();
-        ad.append(3, &a, None).unwrap();
-        assert_eq!(manifest_times(dir.path()).len(), 1);
-        ad.append(3, &a, Some(NODE_MS)).unwrap();
-        let times = manifest_times(dir.path());
-        assert_eq!(times.len(), 2);
-        assert!(times.contains(&NODE_MS));
-        ad.append(3, &a, Some(NODE_MS)).unwrap();
-        ad.append(3, &a, None).unwrap();
-        assert_eq!(manifest_times(dir.path()).len(), 2);
-        ad.append(3, &a, Some(NODE_MS + 1)).unwrap();
-        assert_eq!(manifest_times(dir.path()).len(), 3);
-    }
-
-    /// #2678: an eviction split into sub-batches A (stored at t1) and B
-    /// (stored at t2 > t1, then failing downstream) is re-sent whole with
-    /// both original stamps. A's cached retry is acknowledged without a write
-    /// even though the watermark is now t2: it is a proven, non-superseded
-    /// durable copy, so the retry neither 409s (forcing a fresh stamp that
-    /// would supersede B in turn) nor appends another copy.
-    #[test]
-    fn a_cached_retry_older_than_the_watermark_is_acknowledged_not_superseded() {
-        let dir = tempfile::tempdir().unwrap();
-        let ad = ArchiveDir::new(dir.path().to_path_buf());
-        let a = vec![serde_json::json!({"format": 1, "instanceKey": 1}).to_string()];
-        let b = vec![serde_json::json!({"format": 1, "instanceKey": 2}).to_string()];
-        ad.append(3, &a, Some(NODE_MS)).unwrap();
-        ad.append(3, &b, Some(NODE_MS + 5)).unwrap();
-        for _ in 0..3 {
-            ad.append(3, &a, Some(NODE_MS)).unwrap();
-            ad.append(3, &b, Some(NODE_MS + 5)).unwrap();
-        }
-        assert_eq!(manifest_times(dir.path()), vec![NODE_MS, NODE_MS + 5]);
-        // A copy superseded by a newer snapshot of the same instance is no
-        // longer a proven retry: the older stamp is still rejected.
-        let a2 = vec![serde_json::json!({"format": 1, "instanceKey": 1, "v": 2}).to_string()];
-        ad.append(3, &a2, Some(NODE_MS + 6)).unwrap();
-        assert!(matches!(
-            ad.append(3, &a, Some(NODE_MS)),
-            Err(AppendError::Superseded { .. })
-        ));
-    }
-
-    /// #2678: a terminal instance updated A→B→A across captures stores the
-    /// final A again (the newest physical copy must be the newest state),
-    /// while a retry of a non-overlapping chunk is still deduplicated; a
-    /// keyless batch overlaps everything.
-    #[test]
-    fn a_reverted_snapshot_is_archived_again_not_deduplicated() {
-        let dir = tempfile::tempdir().unwrap();
-        let ad = ArchiveDir::new(dir.path().to_path_buf());
-        let a = vec![serde_json::json!({"format": 1, "instanceKey": 1, "v": "A"}).to_string()];
-        let b = vec![serde_json::json!({"format": 1, "instanceKey": 1, "v": "B"}).to_string()];
-        let c = vec![serde_json::json!({"format": 1, "instanceKey": 2}).to_string()];
-        ad.append(3, &a, Some(NODE_MS)).unwrap();
-        ad.append(3, &c, Some(NODE_MS)).unwrap();
-        ad.append(3, &b, Some(NODE_MS + 1)).unwrap();
-        ad.append(3, &a, Some(NODE_MS + 2)).unwrap();
-        assert_eq!(manifest_times(dir.path()).len(), 4);
-        ad.append(3, &c, Some(NODE_MS + 2)).unwrap();
-        ad.append(3, &c, Some(NODE_MS + 2)).unwrap();
-        assert_eq!(manifest_times(dir.path()).len(), 5);
-        let keyless = vec![serde_json::json!({"k": 1}).to_string()];
-        ad.append(3, &keyless, Some(NODE_MS + 2)).unwrap();
-        ad.append(3, &c, Some(NODE_MS + 2)).unwrap();
-        assert_eq!(manifest_times(dir.path()).len(), 7);
     }
 
     /// #2678: an append overlapping one still running on the same partition
@@ -2476,12 +2242,12 @@ mod tests {
         let slot = ad.slot(3);
         let held = slot.lock().unwrap();
         assert!(matches!(
-            ad.append(3, &line, Some(NODE_MS)),
+            ad.append(3, &line, Some(NODE_MS), g(1, 1)),
             Err(AppendError::Busy)
         ));
-        ad.append(4, &line, Some(NODE_MS)).unwrap();
+        ad.append(4, &line, Some(NODE_MS), g(1, 1)).unwrap();
         drop(held);
-        ad.append(3, &line, Some(NODE_MS)).unwrap();
+        ad.append(3, &line, Some(NODE_MS), g(1, 1)).unwrap();
     }
 
     /// #2678: a directory created empty next to a durable target records its

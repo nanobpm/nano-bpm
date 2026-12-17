@@ -5903,6 +5903,19 @@ fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// The durable archive-epoch file of a shard's exporter archive target
+/// (#2678): next to the shard's database, so it is per partition and survives
+/// a restart. An in-memory shard has no durable place for it, so the archive
+/// fails closed (no archive, no pruning; an in-memory shard is not pruned).
+fn archive_epoch_path(shard: Option<&std::path::Path>) -> std::io::Result<std::path::PathBuf> {
+    let shard = shard.ok_or_else(|| {
+        std::io::Error::other("an in-memory read model has no durable archive epoch")
+    })?;
+    let mut p = shard.as_os_str().to_owned();
+    p.push(".archive-epoch");
+    Ok(p.into())
+}
+
 /// Spawns the decoupled adaptive-retention pruner for one shard. Disk-pressure
 /// pruning is expensive relative to a single insert (it must find and delete the
 /// oldest terminal instances), and the exporter thread is already saturated
@@ -5927,7 +5940,7 @@ fn spawn_adaptive_pruner(
     archive_target: Option<&ArchiveTarget>,
 ) {
     use nano_server_storage::history_archive::{
-        BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive, ExporterArchive,
+        BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive, ExporterArchive, GenerationSource,
     };
     // Hold live data between `low_bytes` and `high_bytes` (7/8 hysteresis, matching
     // the former keep-target). Small per-batch/per-wake bounds keep each write-lock
@@ -5948,18 +5961,23 @@ fn spawn_adaptive_pruner(
                 history_archive_timeout(),
             )
             .and_then(|a| BoundedArchive::s3(a, history_archive_timeout(), unix_now_ms)),
-            ArchiveTarget::Exporter(endpoint) => ExporterArchive::new(
-                endpoint.clone(),
-                ReadExporterCfg::transport_secret(
-                    endpoint,
-                    "history archive",
-                    "NANOBPMN_HISTORY_ARCHIVE_ENDPOINT",
-                ),
-                partition,
-                history_archive_timeout(),
-            )
-            .map(|a| a.with_max_body(history_archive_max_body()))
-            .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
+            ArchiveTarget::Exporter(endpoint) => archive_epoch_path(store.path())
+                .and_then(|p| GenerationSource::open(&p))
+                .and_then(|generations| {
+                    ExporterArchive::new(
+                        endpoint.clone(),
+                        ReadExporterCfg::transport_secret(
+                            endpoint,
+                            "history archive",
+                            "NANOBPMN_HISTORY_ARCHIVE_ENDPOINT",
+                        ),
+                        partition,
+                        history_archive_timeout(),
+                        generations,
+                    )
+                })
+                .map(|a| a.with_max_body(history_archive_max_body()))
+                .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
         } {
             Ok(a) => Some(a),
             Err(e) => {

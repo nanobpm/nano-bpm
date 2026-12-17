@@ -241,6 +241,20 @@ target instead of a directory. If both are set, the directory wins.
   compares it with its own deletion coverage), so the directory stores it, not
   the exporter's clock. A batch from an older node without the header is
   stamped with the exporter's clock, and the exporter logs a warning.
+- The archive time is data, never an order. Each `POST /archive` also carries
+  a per-partition generation in `x-nano-archive-generation` (`<epoch>.<seq>`).
+  The node takes a fresh one before every request and never reuses one: the
+  epoch is kept in `<read-model shard file>.archive-epoch` and is bumped and
+  `fsync`ed at startup, before anything is sent. The exporter keeps, per
+  partition, the newest generation it accepted (`.archive-generation-p<N>`,
+  `fsync`ed before the batch's content). A batch whose generation is not newer
+  is answered `409` with that watermark in the same header, and nothing is
+  written or acknowledged. The only exception is an exact retry (same
+  generation and content) of the newest batch this exporter process made
+  durable. On a `409` the node moves its epoch past the watermark and
+  retries, so a delayed older request never lands after a newer snapshot,
+  and a new partition owner with a lower epoch catches up after one rejected
+  attempt. A batch without the header (an older node) is written unordered.
 - If the directory is created empty while Elasticsearch is configured,
   Elasticsearch may already hold history the directory never received. The
   exporter then writes `coverage-start.json` (`{"coverageStartMs": …}`) into
