@@ -694,6 +694,9 @@ jobs:
         run: |
           npm ci --prefix scripts --no-audit --no-fund --ignore-scripts
           node --test scripts/nano-response-extensions.test.mjs
+          # #3368: run the consumer's own validator (assert-json-body, pinned)
+          # against the upstream and the derived spec.
+          node --test scripts/assert-json-body-consumer.test.mjs
       - name: make fmt works in a fresh clone and leaves the tree clean (#2222)
         # with-fmt-stubs.sh must provide the codegen stubs, remove only the ones
         # it created (even on failure), and defer to an outer owner.
