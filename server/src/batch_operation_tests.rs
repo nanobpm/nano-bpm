@@ -461,3 +461,45 @@ async fn incident_resolution_mints_the_right_type() {
         models::BatchOperationTypeEnum::ResolveIncident
     );
 }
+
+/// #3407 review: the tracked executor reports whether EVERY item succeeded,
+/// so a caller completing durable bookkeeping after the batch (the deferred
+/// `deleteHistory` cleanup) never completes it over a failed item or a
+/// cancelled batch.
+#[tokio::test]
+async fn tracked_executor_reports_full_success_only() {
+    let server = ServerImpl::default();
+    let items = || [1, 2].map(BatchItem::process_instance).to_vec();
+    let op = models::BatchOperationTypeEnum::DeleteProcessInstance;
+    let (_, ok) = server.drive_process_instance_batch_tracked(op, items(), |_, _| async { Ok(()) });
+    assert!(ok.await.expect("executor"), "every item succeeded");
+    let (_, failed) =
+        server.drive_process_instance_batch_tracked(op, items(), |_, item| async move {
+            if item == 2 {
+                Err("boom".to_string())
+            } else {
+                Ok(())
+            }
+        });
+    assert!(
+        !failed.await.expect("executor"),
+        "a failed item is not success"
+    );
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    let g = gate.clone();
+    let (key, cancelled) = server.drive_process_instance_batch_tracked(op, items(), move |_, _| {
+        let g = g.clone();
+        async move {
+            g.notified().await;
+            Ok(())
+        }
+    });
+    server
+        .batch_operations
+        .transition(key, models::BatchOperationStateEnum::Canceled);
+    gate.notify_one();
+    assert!(
+        !cancelled.await.expect("executor"),
+        "a cancelled batch is not success"
+    );
+}

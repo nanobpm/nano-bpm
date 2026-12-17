@@ -320,6 +320,18 @@ pub const FEATURE_RESOURCE_DELETION_HISTORY_INTENT: &str = "resource-deletion-hi
 /// deletion or finalize never ships to a peer that does not.
 pub const FEATURE_RESOURCE_DELETION_DRAIN: &str = "resource-deletion-drain-v1";
 
+/// Deferred `deleteHistory` cleanup of a draining deletion (#3273, #3407):
+/// this binary decodes and applies `Event::HistoryCleanupDeferral` and
+/// `Command::CompleteDeferredHistoryCleanup`, so a `deleteHistory` deletion
+/// of a process definition with running instances drains (Camunda 8.10)
+/// and its history batch runs once every partition finalized the drain. An
+/// older binary decodes neither, so a gateway drain-stamps a `deleteHistory`
+/// deletion only while every peer advertises this (otherwise it keeps the
+/// legacy 409 for live instances), and an entry carrying such a deletion or
+/// completion never ships to a peer that does not.
+pub const FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY: &str =
+    "resource-deletion-deferred-history-v1";
+
 /// Cluster-wide history listing for `deleteHistory` (#2281): this binary
 /// answers `ListDefinitionInstances { ended: true }` with every ended instance
 /// of the definitions across its live read model and terminal archive, failing
@@ -443,6 +455,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_RESOURCE_DELETION_FENCE,
     FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
     FEATURE_RESOURCE_DELETION_DRAIN,
+    FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY,
     FEATURE_DEFINITION_HISTORY_LISTING,
     FEATURE_FENCED_DEFINITION_HISTORY_LISTING,
     FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING,
