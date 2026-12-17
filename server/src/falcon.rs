@@ -8591,14 +8591,12 @@ fn key_listing_reply(
     page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
     keys: Result<Vec<u64>, (u16, String)>,
 ) -> ServerFrame {
-    key_listing_reply_within(
-        corr,
-        page,
-        keys,
-        nano_falcon_protocol::collection_page::collection_page_budget(
-            nano_server_raft::raft_net::max_cluster_ws_message_bytes(),
-        ),
-    )
+    let own = nano_server_raft::raft_net::max_cluster_ws_message_bytes();
+    let budget = page.as_ref().map_or_else(
+        || nano_falcon_protocol::collection_page::collection_page_budget(own),
+        |req| nano_falcon_protocol::collection_page::request_page_budget(own, req),
+    );
+    key_listing_reply_within(corr, page, keys, budget)
 }
 
 /// [`key_listing_reply`] with an explicit page byte budget.
@@ -8642,6 +8640,7 @@ fn key_listing_reply_within(
 mod collection_paging_tests {
     use nano_falcon_protocol::collection_page::{
         CollectionPage, CollectionPageRequest, collect_paged, collection_page_budget,
+        request_page_budget,
     };
     use nano_server_raft::raft_net::{rpc_cap_from_config, ws_message_bytes_for_rpc_cap};
 
@@ -8668,7 +8667,7 @@ mod collection_paging_tests {
 
         let mut pages = 0usize;
         let got = {
-            let mut walk = std::pin::pin!(collect_paged(|req: CollectionPageRequest| {
+            let mut walk = std::pin::pin!(collect_paged(ws_cap, |req: CollectionPageRequest| {
                 pages += 1;
                 let frame = key_listing_reply_within(
                     7,
@@ -8700,6 +8699,54 @@ mod collection_paging_tests {
         };
         assert_eq!(got.unwrap(), keys);
         assert!(pages > 1, "the walk paged");
+    }
+
+    /// A gateway with a SMALLER receive cap than the owner (owner on the
+    /// default RPC cap, gateway on the smallest): every page frame the owner
+    /// builds for the gateway's advertised limit fits the gateway's limit.
+    #[test]
+    fn pages_fit_a_gateway_with_a_smaller_cap_than_the_owner() {
+        let owner_cap = ws_message_bytes_for_rpc_cap(rpc_cap_from_config(None));
+        let gateway_cap = ws_message_bytes_for_rpc_cap(rpc_cap_from_config(Some(1)));
+        assert!(gateway_cap < owner_cap, "the fixture needs unequal caps");
+        let keys: Vec<u64> = (0..60_000u64)
+            .map(|i| 2_251_799_813_685_248 + i * 3)
+            .collect();
+        let mut pages = 0usize;
+        let got = {
+            let mut walk =
+                std::pin::pin!(collect_paged(gateway_cap, |req: CollectionPageRequest| {
+                    pages += 1;
+                    let frame = key_listing_reply_within(
+                        7,
+                        Some(req),
+                        Ok(keys.clone()),
+                        request_page_budget(owner_cap, &req),
+                    );
+                    let wire = serde_json::to_string(&frame).unwrap();
+                    assert!(
+                        wire.len() <= gateway_cap,
+                        "page frame {} > gateway limit {gateway_cap}",
+                        wire.len()
+                    );
+                    let ServerFrame::CommandResult {
+                        body: Some(body), ..
+                    } = frame
+                    else {
+                        panic!("a page");
+                    };
+                    std::future::ready(
+                        serde_json::from_value::<CollectionPage>(body).map_err(|_| ()),
+                    )
+                }));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(got) = walk.as_mut().poll(&mut cx) else {
+                panic!("ready fetches complete in one poll");
+            };
+            got
+        };
+        assert_eq!(got.unwrap(), keys);
+        assert!(pages > 1);
     }
 
     /// Without a page request (an older gateway) the reply keeps the legacy

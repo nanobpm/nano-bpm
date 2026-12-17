@@ -34,6 +34,12 @@ pub struct CollectionPageRequest {
     /// previous page); absent for the first page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<u64>,
+    /// The gateway's own WebSocket receive limit, in bytes. The owner sizes
+    /// the page to the smaller of this and its own limit, so a gateway with a
+    /// smaller cap than the owner still receives frames it can accept. Absent
+    /// from an older gateway: the owner then uses its own limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<u64>,
 }
 
 /// One page of an owner's answer to a paged collection frame (the 200
@@ -57,6 +63,16 @@ const PAGE_ENVELOPE_BYTES: usize = 1024;
 /// at least one maximal key, so a page always makes progress.
 pub fn collection_page_budget(ws_message_bytes: usize) -> usize {
     (ws_message_bytes.saturating_sub(PAGE_ENVELOPE_BYTES) / 2).max(MAX_KEY_JSON_BYTES)
+}
+
+/// The owner side's page budget for `req`: sized to the smaller of the
+/// owner's own WebSocket message limit and the gateway's advertised receive
+/// limit (`req.max_bytes`), so the reply fits both ends of the link.
+pub fn request_page_budget(own_ws_message_bytes: usize, req: &CollectionPageRequest) -> usize {
+    let gateway = req
+        .max_bytes
+        .map_or(usize::MAX, |b| usize::try_from(b).unwrap_or(usize::MAX));
+    collection_page_budget(own_ws_message_bytes.min(gateway))
 }
 
 /// The JSON length of the widest `u64` plus its separator.
@@ -119,8 +135,13 @@ pub enum PagedCollectError<E> {
 /// The gateway side: walks an owner's pages from the first, calling `fetch`
 /// with each cursor, and returns the union of every page's keys — only once
 /// the last page (no `next`) arrived. Any failed fetch or cursor violation
-/// fails the walk.
-pub async fn collect_paged<E, F, Fut>(mut fetch: F) -> Result<Vec<u64>, PagedCollectError<E>>
+/// fails the walk. Every request carries `receive_limit_bytes` (the gateway's
+/// own WebSocket receive limit) so the owner never sends a page larger than
+/// the gateway accepts.
+pub async fn collect_paged<E, F, Fut>(
+    receive_limit_bytes: usize,
+    mut fetch: F,
+) -> Result<Vec<u64>, PagedCollectError<E>>
 where
     F: FnMut(CollectionPageRequest) -> Fut,
     Fut: Future<Output = Result<CollectionPage, E>>,
@@ -128,9 +149,12 @@ where
     let mut all = Vec::new();
     let mut after: Option<u64> = None;
     loop {
-        let page = fetch(CollectionPageRequest { after })
-            .await
-            .map_err(PagedCollectError::Fetch)?;
+        let page = fetch(CollectionPageRequest {
+            after,
+            max_bytes: Some(u64::try_from(receive_limit_bytes).unwrap_or(u64::MAX)),
+        })
+        .await
+        .map_err(PagedCollectError::Fetch)?;
         if let Some(a) = after
             && page.keys.iter().any(|k| *k <= a)
         {
@@ -192,7 +216,7 @@ mod tests {
         expected.sort_unstable();
         for budget in [MAX_KEY_JSON_BYTES, 40, 100, 1000, 1 << 20] {
             let mut pages = 0usize;
-            let got = block_on(collect_paged(|req: CollectionPageRequest| {
+            let got = block_on(collect_paged(usize::MAX, |req: CollectionPageRequest| {
                 pages += 1;
                 let page = page_keys(keys.iter().copied(), req.after, budget);
                 let body = serde_json::to_string(&page.keys).unwrap();
@@ -228,7 +252,7 @@ mod tests {
     fn a_failed_page_fails_the_collection() {
         let keys: Vec<u64> = (1..=100).collect();
         let mut calls = 0;
-        let res = block_on(collect_paged(|req: CollectionPageRequest| {
+        let res = block_on(collect_paged(usize::MAX, |req: CollectionPageRequest| {
             calls += 1;
             let out = if calls == 3 {
                 Err("peer answered 503")
@@ -247,14 +271,14 @@ mod tests {
     /// is not its last key) fails closed instead of looping or skipping.
     #[test]
     fn a_cursor_violation_fails_closed() {
-        let res = block_on(collect_paged(|_req: CollectionPageRequest| {
+        let res = block_on(collect_paged(usize::MAX, |_req: CollectionPageRequest| {
             std::future::ready(Ok::<_, ()>(CollectionPage {
                 keys: vec![1, 2],
                 next: Some(2),
             }))
         }));
         assert!(matches!(res, Err(PagedCollectError::Protocol(_))));
-        let res = block_on(collect_paged(|_req: CollectionPageRequest| {
+        let res = block_on(collect_paged(usize::MAX, |_req: CollectionPageRequest| {
             std::future::ready(Ok::<_, ()>(CollectionPage {
                 keys: vec![1, 2],
                 next: Some(5),
@@ -268,8 +292,43 @@ mod tests {
         assert_eq!(collection_page_budget(0), MAX_KEY_JSON_BYTES);
         assert_eq!(collection_page_budget(1024 + 2000), 1000);
         assert_eq!(
-            serde_json::to_value(CollectionPageRequest { after: Some(3) }).unwrap(),
+            serde_json::to_value(CollectionPageRequest {
+                after: Some(3),
+                max_bytes: None
+            })
+            .unwrap(),
             serde_json::json!({"after": 3})
         );
+    }
+
+    /// The owner sizes a page to the SMALLER of its own and the gateway's
+    /// receive limit (both directions), and an older gateway (no `maxBytes`)
+    /// gets the owner's own budget.
+    #[test]
+    fn request_budget_is_clamped_to_both_ends() {
+        let small = 1024 + 2000;
+        let big = 1024 + 2_000_000;
+        let req = |max_bytes| CollectionPageRequest {
+            after: None,
+            max_bytes,
+        };
+        assert_eq!(request_page_budget(big, &req(Some(small as u64))), 1000);
+        assert_eq!(request_page_budget(small, &req(Some(big as u64))), 1000);
+        assert_eq!(request_page_budget(small, &req(None)), 1000);
+        assert_eq!(request_page_budget(small, &req(Some(u64::MAX))), 1000);
+    }
+
+    /// The gateway stamps its receive limit on every page request.
+    #[test]
+    fn the_walk_advertises_the_gateway_receive_limit() {
+        let mut seen = Vec::new();
+        let keys: Vec<u64> = (1..=50).collect();
+        block_on(collect_paged(4096, |req: CollectionPageRequest| {
+            seen.push(req.max_bytes);
+            std::future::ready(Ok::<_, ()>(page_keys(keys.iter().copied(), req.after, 40)))
+        }))
+        .unwrap();
+        assert!(seen.len() > 1);
+        assert!(seen.iter().all(|m| *m == Some(4096)));
     }
 }

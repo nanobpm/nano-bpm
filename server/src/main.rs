@@ -44479,14 +44479,17 @@ where
             })
             .map(Option::unwrap_or_default);
     }
-    collect_paged(|req| {
-        let fut = fetch(Some(req));
-        async {
-            let body = check(fut.await)?;
-            serde_json::from_value::<CollectionPage>(body.unwrap_or_default())
-                .map_err(|e| (502, format!("malformed {what} page from peer {node}: {e}")))
-        }
-    })
+    collect_paged(
+        nano_server_raft::raft_net::max_cluster_ws_message_bytes(),
+        |req| {
+            let fut = fetch(Some(req));
+            async {
+                let body = check(fut.await)?;
+                serde_json::from_value::<CollectionPage>(body.unwrap_or_default())
+                    .map_err(|e| (502, format!("malformed {what} page from peer {node}: {e}")))
+            }
+        },
+    )
     .await
     .map_err(|e| match e {
         PagedCollectError::Fetch(err) => err,
