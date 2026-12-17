@@ -99,10 +99,11 @@ impl DirArchive {
         let lock = acquire_writer_lock(dir, partition)?;
         let manifest = dir.join(format!("manifest-p{partition}.ndjson"));
         repair_manifest_tail(&manifest)?;
-        let sealer = Sealer::spawn();
-        for (seg, expected) in unsealed_segments(dir, &manifest) {
-            sealer.queue(seg, expected);
-        }
+        // Discovery of segments left unsealed by an earlier run streams off
+        // the startup path, on the sealer thread (#3120): `open` never reads
+        // the whole manifest, and discovery holds one manifest line plus one
+        // segment group at a time, independent of the archive's size.
+        let sealer = Sealer::spawn(Some(SealDiscovery::new(dir, &manifest)));
         Ok(Self {
             dir: dir.to_path_buf(),
             partition,
@@ -334,6 +335,8 @@ struct SealQueue {
     stop: bool,
     /// The sealer thread is gone: nothing will drain the queue.
     dead: bool,
+    /// Startup discovery (`SealDiscovery`) still has segments to offer.
+    discovering: bool,
 }
 
 struct SealShared {
@@ -364,6 +367,7 @@ impl Drop for SealerExit {
         let mut q = self.0.lock();
         q.dead = true;
         q.busy = false;
+        q.discovering = false;
         q.pending.clear();
         q.bytes = 0;
         drop(q);
@@ -377,7 +381,7 @@ impl Drop for SealerExit {
 /// capped at `cap` bytes; excess requests are dropped, never blocking the
 /// writer, and resealed on the next open). Dropping it
 /// finishes the seal in progress, abandons the rest of the queue and joins:
-/// an abandoned segment stays unsealed and `unsealed_segments` queues it again
+/// an abandoned segment stays unsealed and `SealDiscovery` offers it again
 /// on the next open, so shutdown (with the writer lock held) never waits on a
 /// backlog.
 struct Sealer {
@@ -387,25 +391,42 @@ struct Sealer {
 }
 
 impl Sealer {
-    fn spawn() -> Self {
-        Self::spawn_with(
+    fn spawn(discovery: Option<SealDiscovery>) -> Self {
+        Self::spawn_with_discovery(
             |seg, expected| {
                 if let Err(e) = crate::history_seal::seal_segment(seg, expected) {
                     tracing::warn!(segment = %seg.display(), error = %e, "history segment not sealed");
                 }
             },
             SEAL_BACKLOG_MAX_BYTES,
+            discovery,
         )
     }
 
+    #[cfg(test)]
     fn spawn_with<F>(seal: F, cap: usize) -> Self
     where
         F: Fn(&Path, Option<u64>) + Send + 'static,
     {
+        Self::spawn_with_discovery(seal, cap, None)
+    }
+
+    /// Spawns the sealer thread. Explicit requests (`queue`) take priority;
+    /// whenever the queue is empty the thread pulls the next segment from
+    /// `discovery`, so discovered work never occupies the capped queue and
+    /// discovery never runs on the caller's thread.
+    fn spawn_with_discovery<F>(seal: F, cap: usize, discovery: Option<SealDiscovery>) -> Self
+    where
+        F: Fn(&Path, Option<u64>) + Send + 'static,
+    {
         let shared = std::sync::Arc::new(SealShared {
-            queue: std::sync::Mutex::new(SealQueue::default()),
+            queue: std::sync::Mutex::new(SealQueue {
+                discovering: discovery.is_some(),
+                ..SealQueue::default()
+            }),
             changed: std::sync::Condvar::new(),
         });
+        let mut discovery = discovery;
         let worker = std::sync::Arc::clone(&shared);
         let handle = std::thread::Builder::new()
             .name("history-sealer".into())
@@ -414,13 +435,26 @@ impl Sealer {
                 let shared = &exit.0;
                 loop {
                     let mut q = shared.lock();
-                    while !q.stop && q.pending.is_empty() {
+                    while !q.stop && q.pending.is_empty() && !q.discovering {
                         q = shared.wait(q);
                     }
                     if q.stop {
                         return;
                     }
                     let Some((seg, expected)) = q.pending.pop_front() else {
+                        // Queue empty, discovery pending: take its next
+                        // segment outside the lock (it reads the manifest).
+                        q.busy = true;
+                        drop(q);
+                        let next = discovery.as_mut().and_then(SealDiscovery::next_segment);
+                        if let Some((seg, expected)) = next {
+                            seal(&seg, expected);
+                        } else {
+                            discovery = None;
+                            shared.lock().discovering = false;
+                        }
+                        shared.lock().busy = false;
+                        shared.changed.notify_all();
                         continue;
                     };
                     q.bytes = q.bytes.saturating_sub(seal_request_cost(&seg));
@@ -476,7 +510,7 @@ impl Sealer {
     /// Blocks until the backlog is drained and no seal is running.
     fn flush(&self) {
         let mut q = self.shared.lock();
-        while !q.dead && !q.stop && (q.busy || !q.pending.is_empty()) {
+        while !q.dead && !q.stop && (q.busy || q.discovering || !q.pending.is_empty()) {
             q = self.shared.wait(q);
         }
     }
@@ -498,49 +532,167 @@ impl Drop for Sealer {
     }
 }
 
-/// Every segment `manifest` lists that still exists, with its
+/// Streams the segments `manifest` lists that still exist, each with its
 /// acknowledged record count (summed over its manifest lines; `None` if any
-/// line lacks a count). Segments with no sidecar file come first, so the
-/// capped seal queue admits the ones that actually need sealing before
-/// already-sealed ones (which would otherwise fill it in filename order and
-/// starve newer unsealed segments on every reopen). Called on open, when no segment is being appended to,
-/// so all of them are closed. Best effort: an unreadable manifest queues
-/// nothing (the gzip segments stay readable).
-fn unsealed_segments(dir: &Path, manifest: &Path) -> Vec<(PathBuf, Option<u64>)> {
-    let mut counts: std::collections::BTreeMap<PathBuf, Option<u64>> =
-        std::collections::BTreeMap::new();
-    let Ok(f) = File::open(manifest) else {
-        return Vec::new();
-    };
-    for line in std::io::BufRead::lines(std::io::BufReader::new(f)) {
-        let Ok(line) = line else { break };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        let Some(file) = v.get("file").and_then(|f| f.as_str()) else {
-            continue;
-        };
-        if file.contains(['/', '\\']) || file.is_empty() {
-            continue;
+/// line lacks a count), for the sealer to seal after an open (#3120).
+///
+/// Bounded and incremental: it holds one manifest line and one segment group,
+/// never the whole manifest, so a long-lived archive costs no startup time
+/// (it runs on the sealer thread) and no memory beyond the seal queue's
+/// bound. Grouping relies on the writer's layout: every manifest line for a
+/// segment is contiguous (a segment is only appended to while it is current,
+/// and a closed segment is never reopened, see `segment_for`). Should a
+/// segment's lines ever not be contiguous, each run is offered with its
+/// partial count; the seal then refuses the count mismatch, which is safe
+/// (the gzip segment stays authoritative).
+///
+/// Two passes: the first offers segments with no sidecar file, the second
+/// those with one (re-verified, normally `AlreadySealed`), so segments that
+/// actually need sealing are not starved behind already-sealed ones. Only
+/// cheap existence checks here; `seal_segment` does the validation. Best
+/// effort: an unreadable manifest offers nothing (the gzip segments stay
+/// readable).
+struct SealDiscovery {
+    dir: PathBuf,
+    manifest: PathBuf,
+    /// 0: unsealed segments; 1: segments with a sidecar; 2: done.
+    pass: u8,
+    reader: Option<std::io::BufReader<File>>,
+    /// The segment group being accumulated.
+    group: Option<(PathBuf, Option<u64>)>,
+    /// The current pass has read the manifest to its end.
+    eof: bool,
+    line: String,
+}
+
+impl SealDiscovery {
+    fn new(dir: &Path, manifest: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            manifest: manifest.to_path_buf(),
+            pass: 0,
+            reader: None,
+            group: None,
+            eof: false,
+            line: String::new(),
         }
-        let n = v.get("instances").and_then(serde_json::Value::as_u64);
-        let slot = counts.entry(dir.join(file)).or_insert(Some(0));
-        *slot = match (*slot, n) {
-            (Some(a), Some(b)) => Some(a.saturating_add(b)),
-            _ => None,
-        };
     }
-    // Only a cheap existence check here: this runs synchronously on startup,
-    // so validating each sidecar (count + integrity check) would make a
-    // restart cost a full scan of the archive. The background sealer's
-    // `seal_segment` skips an already-valid sidecar (`AlreadySealed`).
-    // A sidecar's existence is equally cheap, and orders the queue.
-    counts.retain(|seg, _| seg.exists());
-    let (mut out, sealed): (Vec<_>, Vec<_>) = counts
-        .into_iter()
-        .partition(|(seg, _)| !crate::history_seal::sidecar_path(seg).exists());
-    out.extend(sealed);
-    out
+
+    /// The next segment to seal, or `None` when discovery is done.
+    fn next_segment(&mut self) -> Option<(PathBuf, Option<u64>)> {
+        while self.pass < 2 {
+            while let Some(group) = self.next_group() {
+                if self.wanted(&group.0) {
+                    return Some(group);
+                }
+            }
+            self.pass = self.pass.saturating_add(1);
+            self.reader = None;
+            self.eof = false;
+        }
+        None
+    }
+
+    fn wanted(&self, seg: &Path) -> bool {
+        seg.exists() && (crate::history_seal::sidecar_path(seg).exists() == (self.pass == 1))
+    }
+
+    /// The next contiguous run of manifest lines for one segment, in the
+    /// current pass.
+    fn next_group(&mut self) -> Option<(PathBuf, Option<u64>)> {
+        if self.eof {
+            return self.group.take();
+        }
+        if self.reader.is_none() {
+            match File::open(&self.manifest) {
+                Ok(f) => self.reader = Some(std::io::BufReader::new(f)),
+                Err(_) => {
+                    self.eof = true;
+                    return None;
+                }
+            }
+        }
+        loop {
+            self.line.clear();
+            let read = match self.reader.as_mut() {
+                Some(r) => read_bounded_line(r, &mut self.line),
+                None => Ok(0),
+            };
+            if !matches!(read, Ok(n) if n > 0) {
+                self.reader = None;
+                self.eof = true;
+                return self.group.take();
+            }
+            let Some((seg, count)) = manifest_entry(&self.dir, &self.line) else {
+                continue;
+            };
+            match self.group.as_mut() {
+                Some((cur, total)) if *cur == seg => {
+                    *total = match (*total, count) {
+                        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                        _ => None,
+                    };
+                }
+                _ => {
+                    let done = self.group.replace((seg, count));
+                    if done.is_some() {
+                        return done;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Longest manifest line discovery reads (a real entry is a few hundred
+/// bytes). A longer line is skipped without being buffered, so one corrupt
+/// line cannot grow discovery's memory.
+const MANIFEST_LINE_MAX: usize = 64 << 10;
+
+/// Reads one line into `line` (cleared by the caller), buffering at most
+/// `MANIFEST_LINE_MAX` bytes; an over-long line is consumed and left empty.
+/// Returns the bytes consumed (0 at end of file).
+fn read_bounded_line(r: &mut impl std::io::BufRead, line: &mut String) -> io::Result<usize> {
+    let mut buf = Vec::new();
+    let mut consumed = 0usize;
+    let mut too_long = false;
+    loop {
+        let chunk = r.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        let (take, done) = match chunk.iter().position(|b| *b == b'\n') {
+            Some(i) => (i.saturating_add(1), true),
+            None => (chunk.len(), false),
+        };
+        if !too_long {
+            if buf.len().saturating_add(take) > MANIFEST_LINE_MAX {
+                too_long = true;
+                buf = Vec::new();
+            } else {
+                buf.extend_from_slice(chunk.get(..take).unwrap_or_default());
+            }
+        }
+        r.consume(take);
+        consumed = consumed.saturating_add(take);
+        if done {
+            break;
+        }
+    }
+    line.push_str(&String::from_utf8_lossy(&buf));
+    Ok(consumed)
+}
+
+/// One manifest line's segment path and record count, or `None` for a line
+/// that does not parse or names no plain file in `dir`.
+fn manifest_entry(dir: &Path, line: &str) -> Option<(PathBuf, Option<u64>)> {
+    let v = serde_json::from_str::<serde_json::Value>(line.trim_end()).ok()?;
+    let file = v.get("file").and_then(|f| f.as_str())?;
+    if file.contains(['/', '\\']) || file.is_empty() {
+        return None;
+    }
+    let n = v.get("instances").and_then(serde_json::Value::as_u64);
+    Some((dir.join(file), n))
 }
 
 /// Request header naming the shard on `POST /archive` (same as `/ingest`).
@@ -2568,7 +2720,7 @@ mod tests {
     }
 
     #[test]
-    fn unsealed_segments_queue_before_already_sealed_ones() {
+    fn discovery_offers_unsealed_segments_before_already_sealed_ones() {
         let tmp = tmp("seal-order");
         let dir = tmp.as_path();
         let manifest = dir.join("manifest-p0.ndjson");
@@ -2583,8 +2735,8 @@ mod tests {
             lines.push_str(&format!("{{\"file\":\"seg-{i:04}\",\"instances\":1}}\n"));
         }
         std::fs::write(&manifest, lines).unwrap();
-        let order: Vec<String> = unsealed_segments(dir, &manifest)
-            .into_iter()
+        let mut d = SealDiscovery::new(dir, &manifest);
+        let order: Vec<String> = std::iter::from_fn(|| d.next_segment())
             .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(
@@ -2593,6 +2745,112 @@ mod tests {
                 "seg-0003", "seg-0004", "seg-0005", "seg-0000", "seg-0001", "seg-0002"
             ]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Writes a manifest whose lines are `(file, instances)`, creating each
+    /// named segment file.
+    fn write_manifest(dir: &Path, entries: &[(&str, Option<u64>)]) -> PathBuf {
+        let manifest = dir.join("manifest-p0.ndjson");
+        let mut lines = String::new();
+        for (file, n) in entries {
+            std::fs::write(dir.join(file), b"x").unwrap();
+            match n {
+                Some(n) => lines.push_str(&format!("{{\"file\":\"{file}\",\"instances\":{n}}}\n")),
+                None => lines.push_str(&format!("{{\"file\":\"{file}\"}}\n")),
+            }
+        }
+        std::fs::write(&manifest, lines).unwrap();
+        manifest
+    }
+
+    /// Discovery sums a segment's contiguous manifest lines, propagates a
+    /// missing count as `None`, and skips junk, an over-long line and
+    /// segments that no longer exist.
+    #[test]
+    fn discovery_groups_contiguous_lines_and_skips_junk() {
+        let tmp = tmp("discovery-groups");
+        let dir = tmp.as_path();
+        let manifest = write_manifest(
+            dir,
+            &[
+                ("a", Some(2)),
+                ("a", Some(3)),
+                ("b", Some(1)),
+                ("b", None),
+                ("c", Some(4)),
+            ],
+        );
+        std::fs::remove_file(dir.join("c")).unwrap();
+        let mut extra = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&manifest)
+            .unwrap();
+        extra.write_all(b"not json\n").unwrap();
+        extra.write_all(&vec![b'{'; MANIFEST_LINE_MAX * 2]).unwrap();
+        extra
+            .write_all(b"\n{\"file\":\"../evil\",\"instances\":1}\n")
+            .unwrap();
+        extra
+            .write_all(b"{\"file\":\"a2\",\"instances\":7}")
+            .unwrap(); // no trailing newline
+        std::fs::write(dir.join("a2"), b"x").unwrap();
+        drop(extra);
+        let mut d = SealDiscovery::new(dir, &manifest);
+        let got: Vec<_> = std::iter::from_fn(|| d.next_segment()).collect();
+        assert_eq!(
+            got,
+            [
+                (dir.join("a"), Some(5)),
+                (dir.join("b"), None),
+                (dir.join("a2"), Some(7)),
+            ]
+        );
+        assert_eq!(d.next_segment(), None, "discovery stays done");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn discovery_of_a_missing_manifest_offers_nothing() {
+        let tmp = tmp("discovery-missing");
+        let mut d = SealDiscovery::new(tmp.as_path(), &tmp.as_path().join("nope.ndjson"));
+        assert_eq!(d.next_segment(), None);
+        let _ = std::fs::remove_dir_all(tmp.as_path());
+    }
+
+    static DISCOVERED: std::sync::Mutex<Vec<(PathBuf, Option<u64>)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn record_discovered(seg: &Path, expected: Option<u64>) {
+        DISCOVERED
+            .lock()
+            .unwrap()
+            .push((seg.to_path_buf(), expected));
+    }
+
+    /// The sealer drains startup discovery on its own thread, without it
+    /// ever entering the capped queue, and `flush` waits for it: far more
+    /// segments than the queue's cap admits are all sealed (#3120).
+    #[test]
+    fn sealer_drains_discovery_beyond_the_queue_cap() {
+        let tmp = tmp("discovery-drain");
+        let dir = tmp.as_path();
+        let names: Vec<String> = (0..300).map(|i| format!("seg-{i:04}")).collect();
+        let entries: Vec<(&str, Option<u64>)> =
+            names.iter().map(|n| (n.as_str(), Some(1))).collect();
+        let manifest = write_manifest(dir, &entries);
+        let cap = seal_request_cost(&dir.join("seg-0000"));
+        let sealer = Sealer::spawn_with_discovery(
+            record_discovered,
+            cap,
+            Some(SealDiscovery::new(dir, &manifest)),
+        );
+        sealer.flush();
+        assert_eq!(sealer.backlog(), (0, 0));
+        let got = DISCOVERED.lock().unwrap().clone();
+        let want: Vec<_> = names.iter().map(|n| (dir.join(n), Some(1))).collect();
+        assert_eq!(got, want);
+        drop(sealer);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
