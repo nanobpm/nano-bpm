@@ -41864,6 +41864,15 @@ async fn main() {
         }
     }
 
+    // One caching policy for every console response (issue #3423). Outside the
+    // console access guards, the security gate and the login redirect, so a
+    // rejected or redirected `/console/**` response is covered too (the layer
+    // is path-scoped: non-console responses are left untouched).
+    #[cfg(feature = "console")]
+    {
+        app = nano_server_console::cache_policy::apply_cache_policy(app);
+    }
+
     // CORS (issue #2299): OFF by default — browsers apply the same-origin
     // policy, so a page on another origin cannot drive this gateway from a
     // victim's browser. Allow specific origins (the Nano IDE GUI on its own
