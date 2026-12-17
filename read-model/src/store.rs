@@ -9518,6 +9518,19 @@ fn reconcile_incidents_and_message_waits(
             }
         }
     }
+    // #3105: a subscription can live on a different partition from its
+    // instance (the message partition), so the instance loop above never
+    // visits it there. Reconcile every snapshot-held subscription by KEY: one
+    // the adopted state settled (and not still awaiting its ack) is no longer
+    // a live wait, wherever its instance lives.
+    for sub in state.message_subscriptions.values() {
+        if !is_live_message_wait(sub) {
+            tx.cexecute(
+                "DELETE FROM message_subscriptions WHERE subscription_key = ?1",
+                params![sub.key as i64],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -22121,6 +22134,50 @@ mod element_instance_tests {
                 &paced_delivery(sub, msg),
             ])
             .unwrap();
+    }
+
+    /// #3105: an adopted snapshot on the MESSAGE partition holds a
+    /// subscription whose instance lives on another partition. A wait the
+    /// snapshot settled must disappear on reconcile; one still awaiting its
+    /// ack must stay.
+    #[test]
+    fn adoption_reconcile_settles_cross_partition_message_waits() {
+        use nanobpmn_engine_core::{AwaitingAck, MessageSubscriptionState};
+        let mut state = canceled_awaiting_state(3401, 46);
+        let open = state.message_subscriptions.get_mut(&3401).unwrap();
+        open.state = MessageSubscriptionState::Open;
+        open.awaiting_ack = None;
+        let mut paced = open.clone();
+        paced.key = 3402;
+        state.message_subscriptions.insert(3402, paced);
+        assert!(state.instances.is_empty(), "instance is not resident");
+        let store = ReadStore::open(None).unwrap();
+        store.seed_from_engine_state(&state).unwrap();
+        assert_eq!(store.message_subscriptions().len(), 2);
+
+        let settled = state.message_subscriptions.get_mut(&3401).unwrap();
+        settled.state = MessageSubscriptionState::Correlated;
+        let acking = state.message_subscriptions.get_mut(&3402).unwrap();
+        acking.state = MessageSubscriptionState::Correlated;
+        acking.awaiting_ack = Some(AwaitingAck {
+            message_key: 47,
+            delivery_key: 947,
+        });
+        store.reconcile_from_engine_state(&state).unwrap();
+        let keys: Vec<Key> = store
+            .message_subscriptions()
+            .iter()
+            .map(|w| w.subscription_key)
+            .collect();
+        assert_eq!(keys, vec![3402], "settled wait gone, ack-pending kept");
+
+        state.message_subscriptions.get_mut(&3402).unwrap().state =
+            MessageSubscriptionState::Canceled;
+        store.reconcile_from_engine_state(&state).unwrap();
+        assert!(
+            store.message_subscriptions().is_empty(),
+            "canceled wait gone"
+        );
     }
 
     fn canceled_awaiting_state(sub: Key, msg: Key) -> nanobpmn_engine_core::State {
