@@ -587,8 +587,8 @@ impl Drop for Sealer {
 /// `AlreadySealed`), so segments that actually need sealing are not starved
 /// behind already-sealed ones, and a sidecar the first pass just built is not
 /// re-validated by the second. Which sidecars pass 0 built is explicit
-/// provenance, not a timestamp: pass 0 records, one bit per segment group,
-/// the groups it offered, and pass 1 skips exactly those (the manifest
+/// provenance, not a timestamp: pass 0 records (sparsely, capped) the
+/// ordinals of the groups it offered, and pass 1 skips exactly those (the manifest
 /// prefix is fixed, so both passes see the same groups in the same order).
 /// Every sidecar that already existed is re-validated, whatever its mtime
 /// (a clock rollback or a sidecar written just before startup). Each
@@ -620,11 +620,18 @@ struct SealDiscovery {
     too_long: bool,
     /// Ordinal of the next segment group in the current pass.
     group_idx: usize,
-    /// One bit per segment group: pass 0 offered it (it had no sidecar).
-    /// Pass 1 skips these, since that seal already validated or built the
-    /// sidecar; every other sidecar is re-validated.
+    /// Ordinals (ascending) of the segment groups pass 0 offered (they had
+    /// no sidecar). Pass 1 skips these, since that seal already validated or
+    /// built the sidecar; every other sidecar is re-validated. Sparse and
+    /// capped at `DISCOVERY_OFFERED_MAX` entries, so its memory is bounded
+    /// whatever the manifest's group count: past the cap, ordinals are not
+    /// recorded and pass 1 merely re-validates those sidecars (fail safe).
     offered: Vec<u64>,
 }
+
+/// Most pass-0 offered ordinals [`SealDiscovery`] records (8 bytes each,
+/// 256 KiB total), keeping discovery inside its 1 MiB memory bound.
+const DISCOVERY_OFFERED_MAX: usize = 32 << 10;
 
 /// Segment groups one [`SealDiscovery::step`] may examine before yielding.
 const DISCOVERY_STEP_GROUPS: usize = 64;
@@ -754,20 +761,16 @@ impl SealDiscovery {
         }
     }
 
+    /// Pass 0 visits groups in ascending order, so pushing keeps `offered`
+    /// sorted. Past the cap the ordinal is dropped (pass 1 re-validates).
     fn mark_offered(&mut self, idx: usize) {
-        let word = idx / 64;
-        if self.offered.len() <= word {
-            self.offered.resize(word.saturating_add(1), 0);
-        }
-        if let Some(w) = self.offered.get_mut(word) {
-            *w |= 1u64 << (idx % 64);
+        if self.offered.len() < DISCOVERY_OFFERED_MAX {
+            self.offered.push(idx as u64);
         }
     }
 
     fn was_offered(&self, idx: usize) -> bool {
-        self.offered
-            .get(idx / 64)
-            .is_some_and(|w| w & (1u64 << (idx % 64)) != 0)
+        self.offered.binary_search(&(idx as u64)).is_ok()
     }
 
     /// The next contiguous run of manifest lines for one segment, in the
@@ -3110,6 +3113,31 @@ mod tests {
             }
         }
         assert_eq!(offers, ["seg-b", "seg-a"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Pass-0 provenance memory is bounded by `DISCOVERY_OFFERED_MAX`, not by
+    /// the manifest's group count: a sparse offer at a huge ordinal costs one
+    /// entry, and past the cap ordinals are dropped (fail safe: pass 1 then
+    /// re-validates them) rather than growing the set.
+    #[test]
+    fn discovery_offered_provenance_is_sparse_and_capped() {
+        let tmp = tmp("seal-offered-cap");
+        let dir = tmp.as_path();
+        let manifest = write_manifest(dir, &[("seg-a", Some(1))]);
+        let mut d = SealDiscovery::new(dir, &manifest);
+        d.mark_offered(8_388_608);
+        assert_eq!(d.offered.len(), 1);
+        assert!(d.offered.capacity() * 8 < 1 << 10);
+        assert!(d.was_offered(8_388_608));
+        assert!(!d.was_offered(8_388_607));
+        for i in 8_388_609..8_388_609 + 2 * DISCOVERY_OFFERED_MAX {
+            d.mark_offered(i);
+        }
+        assert_eq!(d.offered.len(), DISCOVERY_OFFERED_MAX);
+        assert!(d.offered.capacity() * 8 <= 1 << 20);
+        assert!(d.was_offered(8_388_608 + DISCOVERY_OFFERED_MAX - 1));
+        assert!(!d.was_offered(8_388_608 + DISCOVERY_OFFERED_MAX));
         let _ = std::fs::remove_dir_all(dir);
     }
 
