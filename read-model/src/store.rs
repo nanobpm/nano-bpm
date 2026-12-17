@@ -1745,17 +1745,32 @@ fn retract_decision_evaluation(
     schema: &str,
     instance_key: Key,
     decision_evaluation_key: Key,
+    deletion_position: u64,
 ) -> rusqlite::Result<()> {
+    // #3165: a row projected at a LATER journal position (an overlapping
+    // re-export split at the deletion) is never retracted by it — the same
+    // positional protection [`resolve_decision_deletion`] applies.
+    let position = deletion_position.min(i64::MAX as u64) as i64;
     conn.prepare_cached(&format!(
         "DELETE FROM {schema}.decision_instances \
-         WHERE decision_evaluation_key = ?1 AND instance_key = ?2"
+         WHERE decision_evaluation_key = ?1 AND instance_key = ?2 \
+           AND (event_position = 0 OR event_position <= ?3)"
     ))?
-    .execute(params![decision_evaluation_key as i64, instance_key as i64])?;
+    .execute(params![
+        decision_evaluation_key as i64,
+        instance_key as i64,
+        position
+    ])?;
     conn.prepare_cached(&format!(
         "DELETE FROM {schema}.decision_instances \
-         WHERE instance_key = ?2 AND root_decision_key = ?1"
+         WHERE instance_key = ?2 AND root_decision_key = ?1 \
+           AND (event_position = 0 OR event_position <= ?3)"
     ))?
-    .execute(params![decision_evaluation_key as i64, instance_key as i64])?;
+    .execute(params![
+        decision_evaluation_key as i64,
+        instance_key as i64,
+        position
+    ])?;
     Ok(())
 }
 
@@ -5145,12 +5160,9 @@ impl ReadStore {
         // `database is locked`.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        // #1948: a queued archive retraction survives the reset, so the archive
-        // replay that typically follows still honours the deletion.
-        // #2045: a replay-from-journal rebuild re-derives every correlation
-        // snapshot, so stale ones must not survive to shadow the replayed rows.
-        rebuild_schema_preserving_retractions(&conn, RebuildKeep::RetractionsOnly)?;
-        // #3165: the cursor restarts at 0 (a rebuild from a possibly rewritten
+        // #3165 (done BEFORE the rebuild commits cursor 0, so a crash or an
+        // archive-write failure can never pair the new cursor with stale
+        // positions): the cursor restarts at 0 (a rebuild from a possibly rewritten
         // journal), so archived evaluation positions no longer order against
         // the positions replayed next: mark them unknown, which falls back to
         // the in-batch look-ahead instead of protecting a row from a deletion
@@ -5167,6 +5179,11 @@ impl ReadStore {
             let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
             cleared?;
         }
+        // #1948: a queued archive retraction survives the reset, so the archive
+        // replay that typically follows still honours the deletion.
+        // #2045: a replay-from-journal rebuild re-derives every correlation
+        // snapshot, so stale ones must not survive to shadow the replayed rows.
+        rebuild_schema_preserving_retractions(&conn, RebuildKeep::RetractionsOnly)?;
         Ok(())
     }
 
@@ -13110,6 +13127,7 @@ fn project_event(
                 "main",
                 *instance_key,
                 *decision_evaluation_key,
+                position,
             )?;
         }
 
@@ -20551,6 +20569,13 @@ mod decision_deletion_tests {
                 .execute("UPDATE meta SET v = 0 WHERE k = 'exported_position'", [])
                 .unwrap();
             store.export(&[&created, &e100, &deleted]).unwrap();
+            assert!(
+                store
+                    .decision_instances()
+                    .iter()
+                    .any(|r| r.instance_key == 5 && r.decision_evaluation_key == 101),
+                "the live deletion retracted the later evaluation between split batches"
+            );
             store.export(&[&e101, &completed]).unwrap();
             store.reset().unwrap();
             store.replay_terminal_archive().unwrap();
