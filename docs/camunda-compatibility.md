@@ -351,6 +351,9 @@ nested in an extension (for example `/nano/bogus`). Verified against
 assert-json-body 1.8.1: with the upstream schema, `processCompleted` and `nano` fail
 as `[EXTRA]`. With the derived schema they pass. The retired `jobs/0/leaseToken`
 alias is not declared, so the derived schema still rejects it.
+`scripts/assert-json-body-consumer.test.mjs` runs these cases in CI with the
+consumer's own validator (assert-json-body pinned to 1.8.1 in
+`scripts/package.json`, extracting from both specs).
 `scripts/nano-response-extensions.test.mjs` keeps this table, the allowance and
 the overlay in sync.
 
