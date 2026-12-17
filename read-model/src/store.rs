@@ -2285,22 +2285,41 @@ enum RebuildKeep {
     ReseedState,
 }
 
-/// Creates (if absent) the connection-local stash of opening-time business
-/// IDs a below-floor reseed carries across its destructive rebuild. Keyed by
+/// Creates (if absent) the persistent stash of opening-time business IDs a
+/// below-floor reseed carries across its destructive rebuild. Keyed by
 /// `(subscription_key, message_key)`; `message_key = -1` is an open wait's
 /// row, any other key a paced reservation's capture.
-const OPENING_BUSINESS_ID_STASH: &str = "CREATE TEMP TABLE IF NOT EXISTS _reseed_business_ids (\
+///
+/// #3234: it lives in `main` (not `temp`), written in the SAME transaction
+/// as the reset, so a crash between the reset and the seed keeps it; the
+/// retried reseed on the next start finishes from it, and the seed drops it
+/// in the transaction that consumes it. It is deliberately not part of
+/// [`SCHEMA`]: it exists only while a reseed is in flight.
+const OPENING_BUSINESS_ID_STASH: &str = "CREATE TABLE IF NOT EXISTS main.reseed_business_ids (\
      subscription_key INTEGER NOT NULL, message_key INTEGER NOT NULL, business_id TEXT, \
      PRIMARY KEY (subscription_key, message_key))";
 
 /// #3229 review: the engine snapshot a reseed rebuilds from carries no
 /// opening-time business ID, so the seed would take the instance's CURRENT
 /// value for a reconstructed wait or reservation. Stash the captured ones
-/// before the wipe; [`project_engine_state`] prefers them and clears the
-/// stash. Lives in `temp`, so the main-schema drop does not touch it.
+/// before the wipe into `temp` (which the main-schema drop does not touch);
+/// [`persist_opening_business_ids`] moves them into the rebuilt schema.
+/// #3234: a stash left by an interrupted reseed is carried over too (the
+/// wiped tables no longer hold those values); a row the current tables
+/// still hold wins over it.
 fn stash_opening_business_ids(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(OPENING_BUSINESS_ID_STASH)?;
-    conn.execute_batch("DELETE FROM temp._reseed_business_ids")?;
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS temp._reseed_business_ids; \
+         CREATE TEMP TABLE _reseed_business_ids (\
+         subscription_key INTEGER NOT NULL, message_key INTEGER NOT NULL, business_id TEXT, \
+         PRIMARY KEY (subscription_key, message_key))",
+    )?;
+    if table_exists(conn, "reseed_business_ids")? {
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO temp._reseed_business_ids \
+             SELECT subscription_key, message_key, business_id FROM main.reseed_business_ids",
+        )?;
+    }
     if table_exists(conn, "message_subscriptions")? {
         conn.execute_batch(
             "INSERT OR REPLACE INTO temp._reseed_business_ids \
@@ -2315,6 +2334,17 @@ fn stash_opening_business_ids(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Moves what [`stash_opening_business_ids`] kept into the persistent
+/// stash of the rebuilt schema (same transaction as the reset, #3234).
+fn persist_opening_business_ids(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(OPENING_BUSINESS_ID_STASH)?;
+    conn.execute_batch(
+        "INSERT OR REPLACE INTO main.reseed_business_ids \
+         SELECT subscription_key, message_key, business_id FROM temp._reseed_business_ids; \
+         DROP TABLE temp._reseed_business_ids",
+    )
 }
 
 /// Destructively rebuilds the schema on `conn` while carrying the
@@ -2424,6 +2454,9 @@ fn rebuild_schema_preserving_retractions(
         }
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
+        if keep == RebuildKeep::ReseedState {
+            persist_opening_business_ids(conn)?;
+        }
         restore_correlation_definition_snapshots(conn, &snapshots)?;
         for (key, at) in &instance_tombstones {
             conn.execute(
@@ -9568,7 +9601,7 @@ fn project_engine_state(
     // [`stash_opening_business_ids`]); empty outside a reseed.
     tx.execute_batch(OPENING_BUSINESS_ID_STASH)?;
     project_engine_state_rows(tx, state, now_ms)?;
-    tx.execute_batch("DELETE FROM temp._reseed_business_ids")
+    tx.execute_batch("DROP TABLE main.reseed_business_ids")
 }
 
 fn project_engine_state_rows(
@@ -10023,9 +10056,9 @@ fn project_engine_state_rows(
                  element_instance_key, element_id, message_name, correlation_key, created_at_ms, \
                  non_interrupting, business_id) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, \
-                 CASE WHEN EXISTS (SELECT 1 FROM temp._reseed_business_ids \
+                 CASE WHEN EXISTS (SELECT 1 FROM main.reseed_business_ids \
                      WHERE subscription_key = ?1 AND message_key = -1) \
-                 THEN (SELECT business_id FROM temp._reseed_business_ids \
+                 THEN (SELECT business_id FROM main.reseed_business_ids \
                      WHERE subscription_key = ?1 AND message_key = -1) \
                  ELSE (SELECT business_id FROM process_instances WHERE key = ?2) END) \
                  ON CONFLICT(subscription_key) DO UPDATE SET \
@@ -10056,12 +10089,12 @@ fn project_engine_state_rows(
                      message_key, instance_key, element_instance_key, element_id, \
                      message_name, correlation_key, business_id, business_id_captured) \
                      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, \
-                     CASE WHEN EXISTS (SELECT 1 FROM temp._reseed_business_ids \
+                     CASE WHEN EXISTS (SELECT 1 FROM main.reseed_business_ids \
                          WHERE subscription_key = ?1 AND message_key = ?2) \
-                     THEN (SELECT business_id FROM temp._reseed_business_ids \
+                     THEN (SELECT business_id FROM main.reseed_business_ids \
                          WHERE subscription_key = ?1 AND message_key = ?2) \
                      ELSE (SELECT business_id FROM message_subscriptions WHERE subscription_key = ?1) END, \
-                     EXISTS (SELECT 1 FROM temp._reseed_business_ids \
+                     EXISTS (SELECT 1 FROM main.reseed_business_ids \
                          WHERE subscription_key = ?1 AND message_key = ?2) \
                      OR EXISTS (SELECT 1 FROM message_subscriptions WHERE subscription_key = ?1) \
                      ON CONFLICT(subscription_key, message_key) DO UPDATE SET \
@@ -22179,6 +22212,52 @@ mod element_instance_tests {
         let corr = store.correlated_message_subscriptions();
         assert_eq!(corr.len(), 1);
         assert_eq!(corr[0].subscription_business_id, Some(None));
+    }
+
+    /// #3234: a crash between `reset_for_reseed` and the seed must not lose
+    /// the stashed opening-time business IDs: the stash is persistent, and
+    /// the retried reseed on the next start finishes from it.
+    #[test]
+    fn reseed_interrupted_between_reset_and_seed_keeps_the_opening_business_id() {
+        let path = crate::store::writability_tests::scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store
+                .export(&[&deploy(), &created(), &paced_sub_created(3306)])
+                .unwrap();
+            store
+                .export(&[
+                    &Event::ProcessInstanceBusinessIdAssigned {
+                        instance_key: INST,
+                        business_id: "order-1".into(),
+                    },
+                    &paced_delivery(3306, 46),
+                ])
+                .unwrap();
+            store.reset_for_reseed().unwrap();
+            // Process killed here: the store (and its connection) is gone.
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store.reset_for_reseed().unwrap();
+        store
+            .seed_from_engine_state(&canceled_awaiting_state(3306, 46))
+            .unwrap();
+        store.export(&[&paced_ack(3306, 46, true, true)]).unwrap();
+        let corr = store.correlated_message_subscriptions();
+        assert_eq!(corr.len(), 1);
+        assert_eq!(corr[0].subscription_business_id, Some(None));
+        // The completed seed consumed the stash.
+        let left: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name = 'reseed_business_ids'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0);
     }
 
     /// #3229: a reservation rebuilt from the snapshot after its open wait is
