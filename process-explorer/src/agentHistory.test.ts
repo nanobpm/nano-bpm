@@ -469,6 +469,11 @@ test("needsFinalRefresh: refetch once when a run's status turns final (nano-bpm#
   assert.equal(needsFinalRefresh("THINKING", "IDLE"), false);
   // First observation: the history's first fetch already follows this status.
   assert.equal(needsFinalRefresh(undefined, "COMPLETED"), false);
+  // Remount (nano-bpm#3261): a fetch started before the unmount is reused on
+  // mount and may predate completion, so it is replaced once.
+  assert.equal(needsFinalRefresh(undefined, "COMPLETED", true), true);
+  assert.equal(needsFinalRefresh(undefined, "THINKING", true), false);
+  assert.equal(needsFinalRefresh("COMPLETED", "COMPLETED", true), false);
 });
 
 test("refreshFinalHistory: a pending first fetch is cancelled, not reused, when the run turns final (nano-bpm#3255)", async () => {

@@ -379,12 +379,19 @@ function isHistoryFinal(status: AgentInstanceStatusEnum): boolean {
  *  filter (`historyMayChange`) will now skip: one refresh after observing the
  *  final status, started after it and cancelling any older in-flight fetch,
  *  seals the history at its final snapshot. `prev` is `undefined` when the
- *  panel first observes the run (its first fetch already follows the status). */
+ *  panel first observes the run (e.g. on remount): its own fetch follows the
+ *  status, UNLESS a history fetch started earlier (before an unmount, so
+ *  possibly before completion) is still in flight — mounting reuses that
+ *  request rather than refetching, so its stale snapshot would stick
+ *  (nano-bpm#3261). `historyInFlight` reports such a fetch. */
 export function needsFinalRefresh(
   prev: AgentInstanceStatusEnum | undefined,
   next: AgentInstanceStatusEnum,
+  historyInFlight = false,
 ): boolean {
-  return prev !== undefined && !isHistoryFinal(prev) && isHistoryFinal(next);
+  if (!isHistoryFinal(next)) return false;
+  if (prev === undefined) return historyInFlight;
+  return !isHistoryFinal(prev);
 }
 
 /** The slice of a React Query client that {@link refreshFinalHistory} uses. */

@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import {
+  createMountGuard,
   invalidateMarketplace,
   marketplaceBadgeEnabled,
   MARKETPLACE_QUERY_KEY,
@@ -51,21 +52,30 @@ test("invalidation (project template update) refetches without waiting for the p
 });
 
 test("invalidation never overlaps an in-flight fetch (#1330)", async () => {
-  let calls = 0;
-  let release: () => void = () => {};
+  let live = 0;
+  let maxLive = 0;
+  const pending: Array<() => void> = [];
   let gated = false;
   const { qc, unsub } = await badge(() => {
     if (!gated) return Promise.resolve(listing(0));
-    calls++;
-    return new Promise((r) => (release = () => r(listing(0))));
+    live++;
+    maxLive = Math.max(maxLive, live);
+    return new Promise((r) =>
+      pending.push(() => {
+        live--;
+        r(listing(0));
+      }),
+    );
   });
   gated = true;
   const first = qc.refetchQueries({ queryKey: MARKETPLACE_QUERY_KEY });
   const second = invalidateMarketplace(qc);
-  await new Promise((r) => setTimeout(r, 0));
-  release();
+  for (let i = 0; i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 0));
+    pending.shift()?.();
+  }
   await Promise.all([first, second]);
-  assert.ok(calls <= 1, `expected no overlapping fetch, got ${calls}`);
+  assert.equal(maxLive, 1, `expected no overlapping fetch, got ${maxLive}`);
   unsub();
   qc.clear();
 });
@@ -165,4 +175,34 @@ test("a queued GET never starts once the tab is hidden while it waits (#3257)", 
   await q.first;
   await assert.rejects(q.queued, { name: "AbortError" });
   assert.equal(q.started(), 0);
+});
+
+test("post-action invalidation replaces a pre-action poll still in flight (#3261)", async () => {
+  let n = 1;
+  let release: () => void = () => {};
+  let gated = false;
+  const { qc, obs, unsub } = await badge(() => {
+    if (!gated) return Promise.resolve(listing(n));
+    gated = false;
+    // The poll captured pre-action state (1 update) but settles late.
+    return new Promise((r) => (release = () => r(listing(1))));
+  });
+  gated = true;
+  void qc.refetchQueries({ queryKey: MARKETPLACE_QUERY_KEY });
+  await new Promise((r) => setTimeout(r, 0));
+  n = 0; // the action applied the update
+  const done = invalidateMarketplace(qc);
+  await new Promise((r) => setTimeout(r, 0));
+  release();
+  await done;
+  assert.equal(obs.getCurrentResult().data, 0);
+  unsub();
+  qc.clear();
+});
+
+test("a mount guard reports the view unmounted (#3261)", () => {
+  const g = createMountGuard();
+  assert.equal(g.live, true);
+  g.unmount();
+  assert.equal(g.live, false);
 });

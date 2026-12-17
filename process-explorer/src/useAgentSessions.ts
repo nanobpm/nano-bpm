@@ -57,7 +57,14 @@ export function useAgentHistory(
     if (
       agentInstanceKey !== undefined &&
       status !== undefined &&
-      needsFinalRefresh(prev, status)
+      needsFinalRefresh(
+        prev,
+        status,
+        qc.isFetching({
+          queryKey: [AGENT_HISTORY_KEY, agentInstanceKey],
+          exact: true,
+        }) > 0,
+      )
     ) {
       void refreshFinalHistory(qc, agentInstanceKey);
     }

@@ -129,10 +129,41 @@ export function publishMarketplace(
   qc.setQueryData(MARKETPLACE_QUERY_KEY, data);
 }
 
-/** Mark the listing stale and refetch it, without overlapping a fetch. */
-export function invalidateMarketplace(qc: QueryClient): Promise<void> {
-  return qc.invalidateQueries(
-    { queryKey: MARKETPLACE_QUERY_KEY },
-    { cancelRefetch: false },
-  );
+/**
+ * Mark the listing stale and refetch it after a state-changing action, without
+ * overlapping a GET on the wire (#1330, #3261).
+ *
+ * A poll already in flight may have captured PRE-action state, so reusing it
+ * (`cancelRefetch: false`) would leave the badge stale until the next poll.
+ * It is cancelled explicitly first — `invalidateQueries({ cancelRefetch: true })`
+ * would still reuse a pending first fetch of a query with no data — so its
+ * result is discarded, and the one final refetch waits behind
+ * `serialisedFetch`'s wire gate, so the HTTP requests never overlap.
+ */
+export async function invalidateMarketplace(qc: QueryClient): Promise<void> {
+  await qc.cancelQueries({ queryKey: MARKETPLACE_QUERY_KEY });
+  await qc.invalidateQueries({ queryKey: MARKETPLACE_QUERY_KEY });
+}
+
+/**
+ * Liveness of a mounted view (#3261): a listing fetched by a view that has
+ * since unmounted is ignored rather than published, since it may predate a
+ * state-changing action taken after the unmount and would otherwise overwrite
+ * the badge's fresher listing.
+ */
+export interface MountGuard {
+  readonly live: boolean;
+  unmount(): void;
+}
+
+export function createMountGuard(): MountGuard {
+  let live = true;
+  return {
+    get live() {
+      return live;
+    },
+    unmount() {
+      live = false;
+    },
+  };
 }

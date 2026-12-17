@@ -30,7 +30,7 @@ import {
 import { PostUpdateProjectsDialog } from "../components/PostUpdateProjectsDialog";
 import { registerFileTypesFromOverview } from "../lib/editorLang";
 import { MARKETPLACE_POLL_MS } from "../lib/marketplace";
-import { publishMarketplace } from "../lib/marketplaceQuery";
+import { createMountGuard, publishMarketplace } from "../lib/marketplaceQuery";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   createMarketFetchGate,
@@ -129,6 +129,8 @@ export default function Extensions() {
   // dropped — the user asked to bypass the cache, so silently serving the
   // cached listing would be wrong.
   const marketGate = useRef(createMarketFetchGate());
+  // Ignore a listing that lands after this view unmounted (#3261).
+  const mounted = useRef(createMountGuard());
   const queryClient = useQueryClient();
   const [q, setQ] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -245,6 +247,7 @@ export default function Extensions() {
           query: force ? { refresh: true } : undefined,
         })
       ).data;
+      if (!mounted.current.live) return;
       setMarket(listing.entries);
       // Feed the shared `["marketplace"]` query, so the rail badge reflects
       // this listing — including the post-install/update/remove reload — at
@@ -264,9 +267,12 @@ export default function Extensions() {
     }
   };
   useEffect(() => {
+    const guard = createMountGuard();
+    mounted.current = guard;
     void load();
     void loadMarket();
     void loadProjects();
+    return () => guard.unmount();
   }, []);
 
   // Poll the marketplace while this view is mounted so freshly published pack
