@@ -2272,6 +2272,12 @@ pub fn record_stream_frame_processing(elapsed: Duration) {
         .observe(elapsed.as_secs_f64());
 }
 
+/// Cumulative number of stream frames whose processing time was recorded
+/// (#3115: lets tests assert every return path of the frame handler records).
+pub fn stream_frame_processing_count() -> u64 {
+    METRICS.stream_frame_processing_seconds.get_sample_count()
+}
+
 /// Records a process instance create (by protocol: "rest" or "stream").
 pub fn record_create(protocol: &str) {
     METRICS.creates_total.with_label_values(&[protocol]).inc();
