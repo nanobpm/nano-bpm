@@ -36,6 +36,33 @@
 //! while differing snapshots of one instance become separate documents, so
 //! readers must pick the latest per `instanceKey`.
 //!
+//! Readable archive (issue #2678): with `NANO_EXPORTER_ARCHIVE_DIR` set, every
+//! archive batch is also written to that directory in the node's own archive
+//! format (per-partition manifests and gzip NDJSON segments), and acknowledged
+//! only once it is `fsync`ed there (and, when a durable target is configured,
+//! accepted by it too). The directory is served read-only, behind the same
+//! secret and admission, so nodes can serve cold reads from it:
+//! `GET /archive/files` lists the manifest and segment files (`[{"name",
+//! "bytes"}]`) and `GET /archive/files/{name}` returns one. Without the
+//! directory both answer 501: Elasticsearch documents are not a readable
+//! archive.
+//!
+//! Each archive batch carries the node's archive time in
+//! `x-nano-archived-at-ms`; the directory stores that time, not this host's
+//! clock, because the node compares it with its own deletion coverage. Only a
+//! batch from an older node without the header is stamped with this host's
+//! clock (and logged). The time is data, never an order: each batch also
+//! carries a durable, strictly increasing per-partition generation in
+//! `x-nano-archive-generation`, and a batch not newer than the newest one the
+//! directory accepted is rejected with 409 (nothing written, not acknowledged)
+//! unless it is an exact retry of that newest batch. When the directory is created empty next to a durable
+//! target (Elasticsearch), earlier history may exist only in that target: the
+//! directory then records its coverage start (`coverage-start.json`) and the
+//! listing reports it in `x-nano-archive-coverage-start-ms`, so a node treats a
+//! lookup miss as unavailable (503), not a definitive 404. Deleting the marker
+//! (for example after backfilling the directory from Elasticsearch) declares
+//! the directory complete.
+//!
 //! Targets are pluggable behind [`RemoteTarget`]:
 //! * [`ElasticsearchTarget`] — bulk-appends to an ES index via `_bulk`.
 //! * [`StdoutTarget`] — logs batch summaries (and rejects `/archive`: it is not
@@ -50,7 +77,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use nano_server_storage::history_archive::PARTITION_HEADER;
+use nano_server_storage::history_archive::{
+    ARCHIVE_GENERATION_HEADER, ARCHIVED_AT_HEADER, ArchiveGeneration, PARTITION_HEADER,
+};
 use nano_server_storage::remote_sink::{
     EXPORTER_SECRET_HEADER, exporter_secret_ok, validate_exporter_secret,
 };
@@ -71,6 +100,8 @@ const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 #[derive(Clone)]
 struct AppState {
     target: Arc<dyn RemoteTarget>,
+    /// The readable archive directory (`NANO_EXPORTER_ARCHIVE_DIR`, #2678).
+    archive_dir: Option<Arc<ArchiveDir>>,
     secret: Arc<[u8]>,
     gate: Arc<tokio::sync::Semaphore>,
     request_timeout: std::time::Duration,
@@ -86,6 +117,14 @@ fn app(state: AppState, max_body: usize) -> Router {
         .route(
             "/archive",
             post(archive).route_layer(middleware::from_fn_with_state(state.clone(), admit)),
+        )
+        .route(
+            "/archive/files",
+            get(archive_files).route_layer(middleware::from_fn_with_state(state.clone(), admit)),
+        )
+        .route(
+            "/archive/files/{name}",
+            get(archive_file).route_layer(middleware::from_fn_with_state(state.clone(), admit)),
         )
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(max_body))
@@ -105,6 +144,7 @@ struct Config {
     secret: String,
     max_concurrency: usize,
     max_body: usize,
+    archive_dir: Option<std::path::PathBuf>,
 }
 
 impl Config {
@@ -130,6 +170,9 @@ impl Config {
             max_concurrency: positive("NANO_EXPORTER_MAX_CONCURRENCY")
                 .unwrap_or(DEFAULT_MAX_CONCURRENCY),
             max_body: positive("NANO_EXPORTER_MAX_BODY_BYTES").unwrap_or(64 * 1024 * 1024),
+            archive_dir: lookup("NANO_EXPORTER_ARCHIVE_DIR")
+                .filter(|s| !s.trim().is_empty())
+                .map(std::path::PathBuf::from),
         })
     }
 }
@@ -153,13 +196,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         secret,
         max_concurrency,
         max_body,
+        archive_dir,
     } = Config::from_lookup(|k| std::env::var(k).ok())?;
     let target = build_target();
     tracing::info!("nano-exporter: target = {}", target.name());
+    let archive_dir = match archive_dir {
+        Some(dir) => {
+            // Durable creation (parent fsyncs): the directory may be the only
+            // copy of batches the node pruned after our 204.
+            nano_server_storage::history_archive::create_dir_all_synced(&dir).map_err(|e| {
+                format!(
+                    "nano-exporter: NANO_EXPORTER_ARCHIVE_DIR {} unusable: {e}",
+                    dir.display()
+                )
+            })?;
+            if target.keeps_archive() {
+                // The durable target may already hold history this new
+                // directory never received: record where its coverage starts.
+                let marked = nano_server_storage::history_cold_remote::ensure_coverage_marker(
+                    &dir,
+                    unix_now_ms(),
+                )
+                .map_err(|e| {
+                    format!(
+                        "nano-exporter: NANO_EXPORTER_ARCHIVE_DIR {} coverage marker: {e}",
+                        dir.display()
+                    )
+                })?;
+                if let Some(at) = marked {
+                    tracing::info!(
+                        "nano-exporter: readable archive covers batches archived from {at} (unix ms)"
+                    );
+                }
+            }
+            tracing::info!("nano-exporter: readable archive in {}", dir.display());
+            Some(Arc::new(ArchiveDir::new(dir)))
+        }
+        None => None,
+    };
 
     let app = app(
         AppState {
             target,
+            archive_dir,
             secret: Arc::from(secret.into_bytes()),
             gate: Arc::new(tokio::sync::Semaphore::new(max_concurrency)),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -211,13 +290,20 @@ async fn admit(State(state): State<AppState>, req: Request, next: Next) -> Respo
         return StatusCode::UNAUTHORIZED.into_response();
     }
     // Shed, don't queue: a 503 makes the node retry with backoff.
-    let Ok(_permit) = state.gate.clone().try_acquire_owned() else {
+    let Ok(permit) = state.gate.clone().try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    // The permit is shared: blocking tasks (`Work`) and the streamed response
+    // body each hold a clone, so it is released only once ALL work for the
+    // request has stopped — not when the handler future returns or times out.
+    let permit = Work(Arc::new(permit));
+    let mut req = req;
+    req.extensions_mut().insert(permit.clone());
     // Bound the permit's lifetime: a stalled target must not pin it forever.
+    let deadline = tokio::time::Instant::now() + state.request_timeout;
     let path = req.uri().path().to_owned();
-    match tokio::time::timeout(state.request_timeout, next.run(req)).await {
-        Ok(resp) => resp,
+    match tokio::time::timeout_at(deadline, next.run(req)).await {
+        Ok(resp) => bounded_body(resp, permit, deadline),
         Err(_) => {
             tracing::warn!(
                 "nano-exporter: {} exceeded {:?}; shedding with 503",
@@ -227,6 +313,86 @@ async fn admit(State(state): State<AppState>, req: Request, next: Next) -> Respo
             StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
     }
+}
+
+/// A clone of a request's admission permit (see [`admit`]); the permit is
+/// returned to the gate when the last clone drops.
+#[derive(Clone)]
+struct Work(
+    #[allow(dead_code, reason = "held for its Drop")] Arc<tokio::sync::OwnedSemaphorePermit>,
+);
+
+/// Keeps `permit` and `deadline` attached to `resp`'s body: the body is
+/// streamed after the handler returns, so the permit drops only when the body
+/// finishes or is dropped, and a body still streaming at `deadline` is cut.
+///
+/// The deadline is enforced by a supervised producer task, independently of
+/// whether the client polls the response: the producer owns the source body
+/// and the permit, forwards chunks through a bounded channel, and at
+/// `deadline` drops both even if the receiver has stopped reading
+/// (backpressure). Outstanding blocking I/O keeps its own `Work` clone, so
+/// the permit returns only once that I/O has stopped too.
+fn bounded_body(resp: Response, permit: Work, deadline: tokio::time::Instant) -> Response {
+    use futures_util::StreamExt;
+    let (parts, body) = resp.into_parts();
+    let mut data = body.into_data_stream();
+    // `Ok(None)` is the explicit clean end. The receiver treats a channel that
+    // closes without it (or an error) as a cut body, so no early return of the
+    // producer can ever reach the client as a silent, truncated-but-complete EOF.
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<Result<Option<axum::body::Bytes>, std::io::Error>>(1);
+    tokio::spawn(async move {
+        let permit = permit;
+        let timed_out = || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "nano-exporter request deadline",
+            ))
+        };
+        loop {
+            let next = tokio::select! {
+                n = tokio::time::timeout_at(deadline, data.next()) => n,
+                // The client dropped the response: stop now, release the permit.
+                () = tx.closed() => return,
+            };
+            let item = match next {
+                Ok(Some(Ok(chunk))) => Ok(Some(chunk)),
+                Ok(Some(Err(e))) => Err(std::io::Error::other(e)),
+                Ok(None) => Ok(None),
+                Err(_) => {
+                    // Release before signalling, so a reader seeing the error
+                    // observes the permit already returned.
+                    drop(data);
+                    drop(permit);
+                    // Best effort: tell a reading client; never wait for it.
+                    let _ = tx.try_send(timed_out());
+                    return;
+                }
+            };
+            let last = !matches!(item, Ok(Some(_)));
+            match tokio::time::timeout_at(deadline, tx.send(item)).await {
+                Ok(Ok(())) if !last => {}
+                _ => return,
+            }
+        }
+    });
+    let stream = futures_util::stream::unfold(Some(rx), |rx| async move {
+        let mut rx = rx?;
+        match rx.recv().await {
+            Some(Ok(Some(chunk))) => Some((Ok(chunk), Some(rx))),
+            Some(Ok(None)) => None,
+            Some(Err(e)) => Some((Err(e), None)),
+            // Closed without the end marker: the producer was cut (deadline).
+            None => Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "nano-exporter request deadline",
+                )),
+                None,
+            )),
+        }
+    });
+    Response::from_parts(parts, axum::body::Body::from_stream(stream))
 }
 
 /// `POST /ingest` handler (behind [`admit`]): parse the batch and hand it to
@@ -279,27 +445,541 @@ fn partition_of(headers: &HeaderMap) -> u64 {
 /// is 503 (the node rolls back and retries).
 async fn archive(
     State(state): State<AppState>,
+    work: Option<axum::Extension<Work>>,
     headers: HeaderMap,
     body: axum::body::Bytes,
-) -> StatusCode {
+) -> Response {
     let partition = partition_of(&headers);
+    let archived_at = match archived_at_of(&headers) {
+        Ok(at) => at,
+        Err(()) => {
+            tracing::warn!(
+                "nano-exporter: partition {partition} archive batch with a malformed {ARCHIVED_AT_HEADER}"
+            );
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    };
+    let Ok(generation) = generation_of(&headers) else {
+        tracing::warn!(
+            "nano-exporter: partition {partition} archive batch with a malformed {ARCHIVE_GENERATION_HEADER}"
+        );
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let records = match parse_archive_records(&body) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("nano-exporter: partition {partition} malformed archive batch: {e}");
-            return StatusCode::BAD_REQUEST;
+            return StatusCode::BAD_REQUEST.into_response();
         }
     };
+    if let Some(dir) = &state.archive_dir {
+        if partition == u64::MAX {
+            tracing::warn!("nano-exporter: archive batch without a valid {PARTITION_HEADER}");
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let lines: Vec<String> = records.iter().map(Value::to_string).collect();
+        let dir = dir.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let _work = work; // holds the admission permit until the write ends
+            dir.append(partition, &lines, archived_at, generation)
+        })
+        .await;
+        match written {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(
+                    "nano-exporter: partition {partition} archive directory write failed: {e}"
+                );
+                return append_error_response(&e);
+            }
+            Err(e) => {
+                tracing::warn!("nano-exporter: partition {partition} archive write task: {e}");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        }
+        // The directory is the durable copy; a non-durable target adds nothing.
+        if !state.target.keeps_archive() {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+    }
     match state.target.write_archive(partition, &records).await {
-        Ok(()) => StatusCode::NO_CONTENT,
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {
             tracing::warn!(
                 "nano-exporter: partition {partition} archive write failed ({} records): {e}",
                 records.len()
             );
-            StatusCode::SERVICE_UNAVAILABLE
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
     }
+}
+
+/// The answer for a failed directory append. A supersession is a definite
+/// rejection of the batch's generation (409, still not an acknowledgement),
+/// carrying the partition's watermark in [`ARCHIVE_GENERATION_HEADER`] so the
+/// node moves past it before its retry; every other failure is a retryable 503.
+fn append_error_response(e: &AppendError) -> Response {
+    match e {
+        AppendError::Superseded { seen, .. } => (
+            StatusCode::CONFLICT,
+            [(ARCHIVE_GENERATION_HEADER, seen.to_string())],
+        )
+            .into_response(),
+        AppendError::Busy | AppendError::Io(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+/// The readable archive directory (#2678): one [`DirArchive`] writer per
+/// partition, opened on its first batch and kept (it holds the partition's
+/// writer lock, so two exporters cannot share a directory).
+///
+/// Each partition has its own lock, taken with `try_lock`: the shared map
+/// lock is held only to look the partition's slot up, never across I/O, so a
+/// stalled partition cannot block another, and an append overlapping one
+/// still running on the same partition is rejected ([`AppendError::Busy`],
+/// a retryable 503) instead of queuing while it holds an admission permit.
+///
+/// Batches are ordered by the node's [`ArchiveGeneration`] alone, never by a
+/// clock. Each partition keeps a durable watermark: the newest generation it
+/// accepted. A batch whose generation is not newer than the watermark
+/// ([`AppendError::Superseded`]) is not written, so a delayed older snapshot
+/// can never land after and shadow a newer one; nor is it acknowledged (a
+/// 409, see [`append_error_response`]), so the node keeps its records and
+/// retries at a fresh, newer generation. The one exception is an exact retry
+/// of the newest batch (same generation and content digest) this process made
+/// durable: it is acknowledged without another write.
+///
+/// [`DirArchive`]: nano_server_storage::history_archive::DirArchive
+struct ArchiveDir {
+    dir: std::path::PathBuf,
+    writers:
+        std::sync::Mutex<std::collections::BTreeMap<u64, Arc<std::sync::Mutex<PartitionSlot>>>>,
+    /// Fault injection: simulate a crash at one step of an append.
+    #[cfg(test)]
+    crash: std::sync::Mutex<Option<CrashPoint>>,
+}
+
+/// A step of [`ArchiveDir::append`] a test can crash at.
+#[cfg_attr(not(test), allow(dead_code, reason = "constructed only by tests"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CrashPoint {
+    /// The watermark is durable, the content is not written.
+    AfterWatermark,
+    /// Watermark and content are durable, the ack is not sent.
+    AfterContent,
+}
+
+/// One partition's writer (opened lazily), durable generation watermark and
+/// the newest batch made durable by this process.
+#[derive(Default)]
+struct PartitionSlot {
+    writer: Option<nano_server_storage::history_archive::DirArchive>,
+    /// The durable watermark: the newest generation accepted (persisted
+    /// before its content is written).
+    newest: Option<ArchiveGeneration>,
+    /// `(generation, digest)` of the batch at `newest`, once its content is
+    /// durable in this process (`None` after a restart or a failed write): the
+    /// only batch an exact retry may be acknowledged against.
+    committed: Option<(ArchiveGeneration, [u8; 32])>,
+}
+
+/// Content digest of one batch's lines (length-prefixed, so line boundaries
+/// are part of the digest).
+fn batch_digest(lines: &[String]) -> [u8; 32] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    for l in lines {
+        h.update((l.len() as u64).to_le_bytes());
+        h.update(l.as_bytes());
+    }
+    h.finalize().into()
+}
+
+/// What [`ArchiveDir::append`] does with a generation-stamped batch, given
+/// the partition's watermark and the newest batch it made durable.
+#[derive(Debug, PartialEq, Eq)]
+enum Admission {
+    /// Newer than the watermark: persist it as the watermark, then write.
+    Write,
+    /// An exact retry of the newest durable batch: acknowledge, no write.
+    Retry,
+    /// Not newer than the watermark: reject (409), nothing written.
+    Superseded,
+}
+
+/// The pure ordering decision for one generation-stamped batch.
+fn admit_generation(
+    generation: ArchiveGeneration,
+    digest: &[u8; 32],
+    newest: Option<ArchiveGeneration>,
+    committed: Option<&(ArchiveGeneration, [u8; 32])>,
+) -> Admission {
+    match newest {
+        Some(seen) if generation <= seen => {
+            if committed.is_some_and(|(g, d)| *g == generation && d == digest) {
+                Admission::Retry
+            } else {
+                Admission::Superseded
+            }
+        }
+        _ => Admission::Write,
+    }
+}
+
+/// Why [`ArchiveDir::append`] wrote nothing. Every variant is answered as a
+/// retryable failure, never as an acknowledgement.
+#[derive(Debug)]
+enum AppendError {
+    /// Another append on this partition is still running.
+    Busy,
+    /// The batch's generation is not newer than the watermark (`at <= seen`).
+    Superseded {
+        at: ArchiveGeneration,
+        seen: ArchiveGeneration,
+    },
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for AppendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => write!(f, "another archive append on this partition is in progress"),
+            Self::Superseded { at, seen } => write!(
+                f,
+                "batch generation {at} is not newer than {seen} already accepted \
+                 (a delayed request or an older partition owner); not written"
+            ),
+            Self::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<std::io::Error> for AppendError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl ArchiveDir {
+    fn new(dir: std::path::PathBuf) -> Self {
+        Self {
+            dir,
+            writers: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(test)]
+            crash: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    fn crash_at(&self, point: Option<CrashPoint>) {
+        *self.crash.lock().unwrap_or_else(|e| e.into_inner()) = point;
+    }
+
+    /// Fault injection: fail as if the process crashed at `point`.
+    #[allow(clippy::unused_self, reason = "no-op outside tests")]
+    fn maybe_crash(&self, point: CrashPoint) -> Result<(), AppendError> {
+        #[cfg(test)]
+        if *self.crash.lock().unwrap_or_else(|e| e.into_inner()) == Some(point) {
+            return Err(AppendError::Io(std::io::Error::other(format!(
+                "injected crash {point:?}"
+            ))));
+        }
+        let _ = point;
+        Ok(())
+    }
+
+    /// The partition's slot; the map lock is released on return.
+    fn slot(&self, partition: u64) -> Arc<std::sync::Mutex<PartitionSlot>> {
+        let mut writers = self.writers.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(writers.entry(partition).or_default())
+    }
+
+    /// Appends one batch to `partition`'s archive, stamped with the node's
+    /// archive time `archived_at` (this host's clock only for an older node
+    /// that sends none) and ordered by its `generation`; `Ok` once it is
+    /// `fsync`ed, and only then. A batch without a generation (an older
+    /// node) is written unordered, as before generations existed.
+    fn append(
+        &self,
+        partition: u64,
+        lines: &[String],
+        archived_at: Option<u64>,
+        generation: Option<ArchiveGeneration>,
+    ) -> Result<(), AppendError> {
+        use nano_server_storage::history_archive::{DEFAULT_SEGMENT_BYTES, DirArchive};
+        let slot = self.slot(partition);
+        let mut slot = match slot.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(AppendError::Busy),
+        };
+        let at = archived_at.unwrap_or_else(|| {
+            tracing::warn!(
+                "nano-exporter: partition {partition} archive batch without {ARCHIVED_AT_HEADER} \
+                 (an older node): stamping it with this host's clock"
+            );
+            unix_now_ms()
+        });
+        let slot = &mut *slot;
+        if slot.writer.is_none() {
+            let w = DirArchive::open(&self.dir, partition, DEFAULT_SEGMENT_BYTES)?;
+            // A restarted exporter still rejects a generation it accepted in
+            // an earlier run. A watermark whose content never became durable
+            // (a crash in between) only rejects older generations, which are
+            // stale anyway: the node retries at a newer one.
+            slot.newest = durable_newest(&self.dir, partition)?;
+            slot.committed = None;
+            slot.writer = Some(w);
+        }
+        let Some(writer) = slot.writer.as_mut() else {
+            return Err(AppendError::Io(std::io::Error::other(
+                "archive writer not open",
+            )));
+        };
+        let Some(generation) = generation else {
+            writer.append(lines, at)?;
+            return Ok(());
+        };
+        let digest = batch_digest(lines);
+        match admit_generation(generation, &digest, slot.newest, slot.committed.as_ref()) {
+            Admission::Retry => return Ok(()),
+            Admission::Superseded => {
+                return Err(AppendError::Superseded {
+                    at: generation,
+                    seen: slot.newest.unwrap_or(generation),
+                });
+            }
+            Admission::Write => {}
+        }
+        // Write-ahead: the watermark is durable before the content, so
+        // content is never durable at a generation newer than the durable
+        // watermark, and a crash in between cannot let a delayed older
+        // batch land after a durable newer one. Fail closed: if it cannot be
+        // made durable, nothing is written or acknowledged.
+        persist_newest(&self.dir, partition, generation)?;
+        slot.newest = Some(generation);
+        slot.committed = None;
+        self.maybe_crash(CrashPoint::AfterWatermark)?;
+        writer.append(lines, at)?;
+        // A crashed process forgets what it committed.
+        self.maybe_crash(CrashPoint::AfterContent)?;
+        slot.committed = Some((generation, digest));
+        Ok(())
+    }
+}
+
+/// The partition's generation watermark file. It is a dotfile, so it is never
+/// listed or served as an archive file. (An earlier build kept a node-time
+/// watermark in `.node-watermark-p<N>`; it is no longer read.)
+fn watermark_path(dir: &std::path::Path, partition: u64) -> std::path::PathBuf {
+    dir.join(format!(".archive-generation-p{partition}"))
+}
+
+/// The durable generation watermark (`None` when none was ever recorded). A
+/// small fixed-size read, independent of archive size; an unreadable value
+/// fails closed (an error, never an acknowledgement).
+fn durable_newest(
+    dir: &std::path::Path,
+    partition: u64,
+) -> std::io::Result<Option<ArchiveGeneration>> {
+    let path = watermark_path(dir, partition);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    text.trim()
+        .parse::<ArchiveGeneration>()
+        .map(Some)
+        .map_err(|()| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: malformed archive generation watermark", path.display()),
+            )
+        })
+}
+
+/// Durably records `generation` as the watermark (temp file, `fsync`,
+/// rename, directory `fsync` on unix) before the batch's content is written.
+fn persist_newest(
+    dir: &std::path::Path,
+    partition: u64,
+    generation: ArchiveGeneration,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let path = watermark_path(dir, partition);
+    let tmp = dir.join(format!(".archive-generation-p{partition}.tmp"));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(generation.to_string().as_bytes())?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, &path)?;
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// This host's clock, unix ms.
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The node's archive time ([`ARCHIVED_AT_HEADER`]): `Ok(None)` when absent
+/// (an older node), `Err` when malformed.
+fn archived_at_of(headers: &HeaderMap) -> Result<Option<u64>, ()> {
+    match headers.get(ARCHIVED_AT_HEADER) {
+        None => Ok(None),
+        Some(v) => v
+            .to_str()
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(Some)
+            .ok_or(()),
+    }
+}
+
+/// The batch's [`ARCHIVE_GENERATION_HEADER`]: `Ok(None)` when absent (an
+/// older node), `Err` when malformed.
+fn generation_of(headers: &HeaderMap) -> Result<Option<ArchiveGeneration>, ()> {
+    match headers.get(ARCHIVE_GENERATION_HEADER) {
+        None => Ok(None),
+        Some(v) => v.to_str().map_err(|_| ())?.parse().map(Some),
+    }
+}
+
+/// Answer for a read when no readable archive is kept.
+fn no_readable_archive() -> Response {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        "this nano-exporter keeps no readable archive (set NANO_EXPORTER_ARCHIVE_DIR)",
+    )
+        .into_response()
+}
+
+/// `GET /archive/files` (behind [`admit`]): the readable archive's manifest
+/// and segment files with their sizes (#2678).
+async fn archive_files(
+    State(state): State<AppState>,
+    work: Option<axum::Extension<Work>>,
+) -> Response {
+    let Some(dir) = state.archive_dir.clone() else {
+        return no_readable_archive();
+    };
+    let listed = tokio::task::spawn_blocking(move || {
+        let _work = work; // holds the admission permit until the listing ends
+        use nano_server_storage::history_cold_remote as remote;
+        let files = remote::list_archive_dir(&dir.dir)?;
+        Ok::<_, std::io::Error>((files, remote::read_coverage_marker(&dir.dir)?))
+    })
+    .await;
+    match listed {
+        Ok(Ok((files, coverage_start))) => {
+            let mut resp = axum::Json(files).into_response();
+            if let Some(at) = coverage_start {
+                resp.headers_mut().insert(
+                    nano_server_storage::history_cold_remote::COVERAGE_START_HEADER,
+                    axum::http::HeaderValue::from(at),
+                );
+            }
+            resp
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("nano-exporter: archive listing failed: {e}");
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
+/// Open an archive file for serving without following symlinks, and only if
+/// it is a regular file (#2678): a name passing the allow-list must not let a
+/// symlink (or a FIFO/device) inside the archive directory expose anything
+/// else. A refused entry reports `NotFound`, like an absent one.
+fn open_archive_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let refused =
+        || std::io::Error::new(std::io::ErrorKind::NotFound, "not a regular archive file");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(refused());
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(refused()),
+        Err(e) => return Err(e),
+    };
+    if !file.metadata()?.file_type().is_file() {
+        return Err(refused());
+    }
+    Ok(file)
+}
+
+/// `GET /archive/files/{name}` (behind [`admit`]): one manifest or segment
+/// file, streamed. Only bare archive file names are served (#2678).
+async fn archive_file(
+    State(state): State<AppState>,
+    work: Option<axum::Extension<Work>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+) -> Response {
+    let Some(dir) = state.archive_dir.clone() else {
+        return no_readable_archive();
+    };
+    if !nano_server_storage::history_cold_remote::servable_name(&name) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // Every filesystem call runs in a blocking task that owns a `Work` clone,
+    // so the admission permit is held until the I/O itself ends, even when
+    // the request or body is dropped first.
+    let path = dir.dir.join(&name);
+    let open_work = work.clone();
+    let opened = tokio::task::spawn_blocking(move || {
+        let _work = open_work;
+        open_archive_file(&path)
+    })
+    .await;
+    let file = match opened {
+        Ok(Ok(f)) => f,
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Ok(Err(e)) => {
+            tracing::warn!("nano-exporter: archive file {name} unreadable: {e}");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let chunks = futures_util::stream::unfold(Some(file), move |file| {
+        let work = work.clone();
+        async move {
+            let mut file = file?;
+            let read = tokio::task::spawn_blocking(move || {
+                use std::io::Read;
+                let _work = work;
+                let mut buf = vec![0u8; 64 * 1024];
+                let n = file.read(&mut buf)?;
+                buf.truncate(n);
+                Ok::<_, std::io::Error>((buf, file))
+            })
+            .await;
+            match read {
+                Ok(Ok((buf, _))) if buf.is_empty() => None,
+                Ok(Ok((buf, file))) => Some((Ok(axum::body::Bytes::from(buf)), Some(file))),
+                Ok(Err(e)) => Some((Err(e), None)),
+                Err(e) => Some((Err(std::io::Error::other(e)), None)),
+            }
+        }
+    });
+    Response::new(axum::body::Body::from_stream(chunks))
 }
 
 /// Parses an NDJSON archive body: every non-blank line must be a JSON object
@@ -333,6 +1013,10 @@ trait RemoteTarget: Send + Sync {
     /// acknowledgement the node deletes on, so it MUST mean every record was
     /// accepted. Records may be redelivered and should be stored idempotently.
     async fn write_archive(&self, partition: u64, records: &[Value]) -> anyhow::Result<()>;
+    /// Whether [`Self::write_archive`] can durably keep an archive at all.
+    fn keeps_archive(&self) -> bool {
+        true
+    }
     fn name(&self) -> &'static str;
 }
 
@@ -532,6 +1216,9 @@ impl RemoteTarget for StdoutTarget {
         )
     }
 
+    fn keeps_archive(&self) -> bool {
+        false
+    }
     fn name(&self) -> &'static str {
         "stdout"
     }
@@ -548,6 +1235,7 @@ mod tests {
     fn state(permits: usize) -> AppState {
         AppState {
             target: Arc::new(StdoutTarget),
+            archive_dir: None,
             secret: Arc::from(b"s3cret".to_vec()),
             gate: Arc::new(tokio::sync::Semaphore::new(permits)),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -560,6 +1248,30 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         Config::from_lookup(|k| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
+    }
+
+    /// An allowed archive name that is a symlink to a file outside the
+    /// archive directory is refused, not followed (#2678).
+    #[cfg(unix)]
+    #[test]
+    fn archive_file_open_refuses_symlinks_and_non_regular_files() {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("private");
+        std::fs::write(&secret, b"secret").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("manifest-p3.ndjson");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let err = open_archive_file(&link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        let sub = dir.path().join("manifest-p4.ndjson");
+        std::fs::create_dir(&sub).unwrap();
+        assert_eq!(
+            open_archive_file(&sub).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let real = dir.path().join("manifest-p5.ndjson");
+        std::fs::write(&real, b"ok").unwrap();
+        assert!(open_archive_file(&real).is_ok());
     }
 
     /// Without NANO_EXPORTER_BIND the service binds loopback only.
@@ -601,6 +1313,16 @@ mod tests {
         assert_eq!(c.bind, "10.0.0.1:1");
         assert_eq!(c.max_concurrency, DEFAULT_MAX_CONCURRENCY);
         assert_eq!(c.max_body, 7);
+        assert_eq!(c.archive_dir, None);
+        let c = cfg(&[
+            ("NANO_EXPORTER_SECRET", "s3cret"),
+            ("NANO_EXPORTER_ARCHIVE_DIR", "/var/lib/nano-archive"),
+        ])
+        .unwrap();
+        assert_eq!(
+            c.archive_dir.as_deref(),
+            Some(std::path::Path::new("/var/lib/nano-archive"))
+        );
     }
 
     /// A target that never completes, standing in for a hung Elasticsearch.
@@ -630,6 +1352,7 @@ mod tests {
         let gate = Arc::new(tokio::sync::Semaphore::new(1));
         let st = AppState {
             target: Arc::new(StallTarget),
+            archive_dir: None,
             secret: Arc::from(b"s3cret".to_vec()),
             gate: gate.clone(),
             request_timeout: std::time::Duration::from_millis(50),
@@ -887,5 +1610,719 @@ mod tests {
     async fn stdout_target_never_acknowledges_an_archive() {
         let records = parse_archive_records(ARCHIVE_BODY.as_bytes()).unwrap();
         assert!(StdoutTarget.write_archive(3, &records).await.is_err());
+    }
+
+    const READABLE_BODY: &str = concat!(
+        "{\"format\":1,\"instanceKey\":11,\"tables\":{\"process_instances\":[{\"key\":11,\"state\":1}]}}\n",
+        "{\"format\":1,\"instanceKey\":12,\"tables\":{\"process_instances\":[{\"key\":12,\"state\":1}]}}\n",
+    );
+
+    fn readable_state(dir: &std::path::Path) -> AppState {
+        AppState {
+            archive_dir: Some(Arc::new(ArchiveDir::new(dir.to_path_buf()))),
+            ..state(4)
+        }
+    }
+
+    async fn send(st: AppState, req: Request<Body>) -> (StatusCode, Vec<u8>) {
+        let resp = app(st, 1 << 20).oneshot(req).await.unwrap();
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec();
+        (status, body)
+    }
+
+    fn get(path: &str, secret: Option<&str>) -> Request<Body> {
+        let mut req = Request::get(path);
+        if let Some(s) = secret {
+            req = req.header(EXPORTER_SECRET_HEADER, s);
+        }
+        req.body(Body::empty()).unwrap()
+    }
+
+    /// #2678: with a readable archive directory, an archive batch is kept
+    /// in the node's archive format and served back read-only (even with the
+    /// non-durable stdout target, the directory being the durable copy).
+    #[tokio::test]
+    async fn a_readable_archive_is_written_and_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = readable_state(dir.path());
+        let post = Request::post("/archive")
+            .header("x-nano-partition", "3")
+            .header(EXPORTER_SECRET_HEADER, "s3cret")
+            .body(Body::from(READABLE_BODY))
+            .unwrap();
+        assert_eq!(send(st.clone(), post).await.0, StatusCode::NO_CONTENT);
+        let (status, body) = send(st.clone(), get("/archive/files", Some("s3cret"))).await;
+        assert_eq!(status, StatusCode::OK);
+        let files: Vec<nano_server_storage::history_cold_remote::ListedFile> =
+            serde_json::from_slice(&body).unwrap();
+        assert!(
+            files.iter().any(|f| f.name == "manifest-p3.ndjson"),
+            "{files:?}"
+        );
+        let seg = files
+            .iter()
+            .find(|f| f.name.starts_with("history-p3-"))
+            .unwrap();
+        let (status, bytes) = send(
+            st.clone(),
+            get(&format!("/archive/files/{}", seg.name), Some("s3cret")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, std::fs::read(dir.path().join(&seg.name)).unwrap());
+        // Reads need the secret, and only archive files are ever served.
+        assert_eq!(
+            send(st.clone(), get("/archive/files", None)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        std::fs::write(dir.path().join("other.txt"), b"x").unwrap();
+        for name in ["other.txt", "..%2Fother.txt", ".lock-p3"] {
+            assert_eq!(
+                send(
+                    st.clone(),
+                    get(&format!("/archive/files/{name}"), Some("s3cret"))
+                )
+                .await
+                .0,
+                StatusCode::NOT_FOUND,
+                "{name}"
+            );
+        }
+        // A batch for no partition cannot be filed.
+        let post = Request::post("/archive")
+            .header(EXPORTER_SECRET_HEADER, "s3cret")
+            .body(Body::from(READABLE_BODY))
+            .unwrap();
+        assert_eq!(send(st, post).await.0, StatusCode::BAD_REQUEST);
+    }
+
+    /// A streamed file download keeps its admission permit until the body is
+    /// finished or dropped (not merely until the handler returns), and a
+    /// body still streaming at the request deadline is cut.
+    #[tokio::test]
+    async fn a_streamed_download_holds_its_permit_until_the_body_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("manifest-p3.ndjson"), b"{}\n").unwrap();
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let st = AppState {
+            gate: gate.clone(),
+            ..readable_state(dir.path())
+        };
+        let resp = app(st.clone(), 1 << 20)
+            .oneshot(get("/archive/files/manifest-p3.ndjson", Some("s3cret")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            gate.available_permits(),
+            0,
+            "permit released before the body"
+        );
+        assert_eq!(
+            send(st.clone(), get("/archive/files", Some("s3cret")))
+                .await
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(resp);
+        // The producer task notices the dropped receiver and releases the permit.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), gate.acquire())
+                .await
+                .is_ok(),
+            "permit not released after the body was dropped"
+        );
+
+        // Deadline: a body that never ends is cut at the request timeout.
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let pending = axum::body::Body::from_stream(futures_util::stream::pending::<
+            Result<axum::body::Bytes, std::io::Error>,
+        >());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+        let permit = Work(Arc::new(gate.clone().try_acquire_owned().unwrap()));
+        let resp = bounded_body(Response::new(pending), permit, deadline);
+        assert!(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .is_err()
+        );
+        assert_eq!(gate.available_permits(), 1);
+
+        // Deadline without polling: an endless body the client never reads
+        // (backpressure) must still release the permit at the deadline.
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let endless = axum::body::Body::from_stream(futures_util::stream::repeat_with(|| {
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"x"))
+        }));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+        let permit = Work(Arc::new(gate.clone().try_acquire_owned().unwrap()));
+        let resp = bounded_body(Response::new(endless), permit, deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            gate.available_permits(),
+            1,
+            "an unconsumed response outlived its deadline"
+        );
+        drop(resp);
+
+        // Deadline while blocked on a slow reader: the body must end in an
+        // error, never a clean (truncated-but-complete-looking) EOF.
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let endless = axum::body::Body::from_stream(futures_util::stream::repeat_with(|| {
+            Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"x"))
+        }));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+        let permit = Work(Arc::new(gate.clone().try_acquire_owned().unwrap()));
+        let resp = bounded_body(Response::new(endless), permit, deadline);
+        use futures_util::StreamExt;
+        let mut body = resp.into_body().into_data_stream();
+        let mut saw_err = false;
+        while let Some(frame) = body.next().await {
+            if frame.is_err() {
+                saw_err = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(saw_err, "a body cut at the deadline ended as a clean EOF");
+        // A body that ends normally still ends cleanly.
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let permit = Work(Arc::new(gate.clone().try_acquire_owned().unwrap()));
+        let resp = bounded_body(
+            Response::new(axum::body::Body::from("ok")),
+            permit,
+            deadline,
+        );
+        assert_eq!(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()[..],
+            b"ok"
+        );
+    }
+
+    /// Without a readable archive directory the read endpoints say so (501),
+    /// which a node reports as an unavailable archive.
+    #[tokio::test]
+    async fn without_a_readable_archive_reads_are_not_implemented() {
+        assert_eq!(
+            send(state(4), get("/archive/files", Some("s3cret")))
+                .await
+                .0,
+            StatusCode::NOT_IMPLEMENTED
+        );
+        assert_eq!(
+            send(
+                state(4),
+                get("/archive/files/manifest-p3.ndjson", Some("s3cret"))
+            )
+            .await
+            .0,
+            StatusCode::NOT_IMPLEMENTED
+        );
+    }
+
+    /// End to end (#2678): a node's bounded cold read finds an instance
+    /// archived through this service, over HTTP.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_node_cold_read_finds_an_instance_archived_through_the_exporter() {
+        use nano_server_storage::history_cold::{
+            ColdArchive, ColdBudget, ExporterSource, find_instance_in,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let st = readable_state(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, app(st, 1 << 20)).into_future());
+        let mut archive = nano_server_storage::history_archive::ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            Some("s3cret".to_string()),
+            3,
+            std::time::Duration::from_secs(10),
+            nano_server_storage::history_archive::GenerationSource::open(
+                &dir.path().join(".node-epoch"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let source = ColdArchive::Exporter(ExporterSource {
+            endpoint: format!("http://{addr}/archive"),
+            secret: Some("s3cret".to_string()),
+        });
+        let (found, coverage) = tokio::task::spawn_blocking(move || {
+            let lines: Vec<String> = READABLE_BODY.lines().map(str::to_string).collect();
+            // A node clock far behind this host's (clock skew, #2678).
+            archive.append(&lines, NODE_MS).unwrap();
+            find_instance_in(&source, &|_| true, 12, &ColdBudget::default())
+        })
+        .await
+        .unwrap();
+        assert!(coverage.complete(), "{coverage:?}");
+        assert!(coverage.definitive_miss(), "{coverage:?}");
+        let (rec, at) = found.unwrap();
+        assert_eq!(rec.instance_key, 12);
+        assert!(at.segment.starts_with("history-p3-"));
+        // The node's archive time is stored, not this host's clock.
+        assert_eq!(at.archived_at_ms, NODE_MS);
+    }
+
+    const NODE_MS: u64 = 1_600_000_000_123;
+
+    fn archive_post(at: Option<&str>) -> Request<Body> {
+        let mut req = Request::post("/archive")
+            .header("x-nano-partition", "3")
+            .header(EXPORTER_SECRET_HEADER, "s3cret");
+        if let Some(at) = at {
+            req = req.header(ARCHIVED_AT_HEADER, at);
+        }
+        req.body(Body::from(READABLE_BODY)).unwrap()
+    }
+
+    fn manifest_times(dir: &std::path::Path) -> Vec<u64> {
+        std::fs::read_to_string(dir.join("manifest-p3.ndjson"))
+            .unwrap()
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["archivedAtMs"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    /// #2678: the node's archive time is the source of truth; only an older
+    /// node without the header gets this host's clock, and a malformed one
+    /// is rejected rather than guessed.
+    #[tokio::test]
+    async fn the_archive_dir_stores_the_node_archive_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = readable_state(dir.path());
+        let sent = NODE_MS.to_string();
+        assert_eq!(
+            send(st.clone(), archive_post(Some(&sent))).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS]);
+        let before = unix_now_ms();
+        let mut legacy = archive_post(None);
+        *legacy.body_mut() = Body::from("{\"format\":1,\"instanceKey\":13}\n");
+        assert_eq!(send(st.clone(), legacy).await.0, StatusCode::NO_CONTENT);
+        let times = manifest_times(dir.path());
+        assert_eq!(times.len(), 2);
+        assert!(times[1] >= before, "{times:?}");
+        for bad in ["soon", "-1", ""] {
+            assert_eq!(
+                send(st.clone(), archive_post(Some(bad))).await.0,
+                StatusCode::BAD_REQUEST,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(manifest_times(dir.path()).len(), 2);
+    }
+
+    fn g(epoch: u64, seq: u64) -> Option<ArchiveGeneration> {
+        Some(ArchiveGeneration { epoch, seq })
+    }
+
+    fn post_gen(at: &str, generation: Option<&str>) -> Request<Body> {
+        let mut req = archive_post(Some(at));
+        if let Some(gen_) = generation {
+            req.headers_mut()
+                .insert(ARCHIVE_GENERATION_HEADER, gen_.parse().unwrap());
+        }
+        req
+    }
+
+    /// #2678: a superseded generation is a definite 409 carrying the
+    /// watermark (so the node moves past it), never a retryable 503 and
+    /// never an acknowledgement.
+    #[test]
+    fn a_superseded_append_is_a_conflict_carrying_the_watermark() {
+        let sup = AppendError::Superseded {
+            at: ArchiveGeneration { epoch: 1, seq: 1 },
+            seen: ArchiveGeneration { epoch: 2, seq: 7 },
+        };
+        let r = append_error_response(&sup);
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        assert_eq!(r.headers()[ARCHIVE_GENERATION_HEADER], "2.7");
+        assert_eq!(
+            append_error_response(&AppendError::Busy).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            append_error_response(&AppendError::Io(std::io::Error::other("x"))).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    /// #2678: the ordering decision, exhaustively over small generations:
+    /// write iff strictly newer than the watermark; otherwise acknowledge
+    /// only an exact (generation, digest) retry of the committed batch.
+    #[test]
+    fn admit_generation_writes_only_newer_and_acks_only_exact_retries() {
+        let (d1, d2) = ([1u8; 32], [2u8; 32]);
+        for e in 0..3 {
+            for q in 0..3 {
+                let gen_ = ArchiveGeneration { epoch: e, seq: q };
+                assert_eq!(admit_generation(gen_, &d1, None, None), Admission::Write);
+                for we in 0..3 {
+                    for wq in 0..3 {
+                        let seen = ArchiveGeneration { epoch: we, seq: wq };
+                        for committed in [None, Some((seen, d1)), Some((seen, d2))] {
+                            let got = admit_generation(gen_, &d1, Some(seen), committed.as_ref());
+                            let want = if gen_ > seen {
+                                Admission::Write
+                            } else if committed == Some((gen_, d1)) {
+                                Admission::Retry
+                            } else {
+                                Admission::Superseded
+                            };
+                            assert_eq!(got, want, "{gen_} vs {seen} {committed:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_superseded_older_generation_never_lands_after_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let line = vec![serde_json::json!({"instanceKey": 1}).to_string()];
+        let other = vec![serde_json::json!({"instanceKey": 2}).to_string()];
+        ad.append(3, &line, Some(NODE_MS), g(1, 2)).unwrap();
+        // Order is the generation's alone: a later node time does not help.
+        assert!(matches!(
+            ad.append(3, &other, Some(NODE_MS + 99), g(1, 1)),
+            Err(AppendError::Superseded { seen, .. }) if Some(seen) == g(1, 2)
+        ));
+        // An exact retry of the newest batch is acknowledged without a write;
+        // the same generation with other content is not.
+        ad.append(3, &line, Some(NODE_MS), g(1, 2)).unwrap();
+        assert!(matches!(
+            ad.append(3, &other, Some(NODE_MS), g(1, 2)),
+            Err(AppendError::Superseded { .. })
+        ));
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS]);
+        // A newer generation is written even at an older node time.
+        ad.append(3, &other, Some(NODE_MS - 50), g(2, 1)).unwrap();
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS, NODE_MS - 50]);
+        // An exact retry of an older batch is no longer the newest: rejected.
+        assert!(matches!(
+            ad.append(3, &line, Some(NODE_MS), g(1, 2)),
+            Err(AppendError::Superseded { .. })
+        ));
+        assert_eq!(durable_newest(dir.path(), 3).unwrap(), g(2, 1));
+        // The watermark survives an exporter restart; what this process
+        // committed does not, so even an exact retry is then rejected (the
+        // node retries at a newer generation: a duplicate, never a loss).
+        drop(ad);
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        assert!(matches!(
+            ad.append(3, &other, Some(NODE_MS), g(2, 1)),
+            Err(AppendError::Superseded { seen, .. }) if Some(seen) == g(2, 1)
+        ));
+        ad.append(3, &other, Some(NODE_MS), g(3, 1)).unwrap();
+        assert_eq!(manifest_times(dir.path()).len(), 3);
+    }
+
+    /// #2678 durability (crash-ordering): a crash at each point of the
+    /// acknowledgement protocol, then recovery. Whatever the crash point, no
+    /// acknowledged record is lost, the node's retry (at a fresh, newer
+    /// generation) is accepted, and a delayed older snapshot of the same
+    /// instance never lands after (and so shadows) a newer one.
+    #[test]
+    fn a_crash_at_any_ack_step_loses_nothing_and_never_lets_an_older_snapshot_win() {
+        for point in [CrashPoint::AfterWatermark, CrashPoint::AfterContent] {
+            let dir = tempfile::tempdir().unwrap();
+            let snap = |v: &str| {
+                vec![serde_json::json!({"format": 1, "instanceKey": 1, "v": v, "tables": {"process_instances": [{"key": 1, "state": 1}]}}).to_string()]
+            };
+            let ad = ArchiveDir::new(dir.path().to_path_buf());
+            ad.append(3, &snap("acked"), Some(NODE_MS), g(1, 1))
+                .unwrap();
+            ad.crash_at(Some(point));
+            assert!(
+                ad.append(3, &snap("newest"), Some(NODE_MS + 10), g(1, 3))
+                    .is_err(),
+                "{point:?}: not acked"
+            );
+            drop(ad); // the simulated crash
+            let ad = ArchiveDir::new(dir.path().to_path_buf());
+            // A delayed older snapshot (a timed-out request outliving its
+            // retry) is rejected whether or not the newer content landed.
+            assert!(
+                matches!(
+                    ad.append(3, &snap("older"), Some(NODE_MS + 20), g(1, 2)),
+                    Err(AppendError::Superseded { .. })
+                ),
+                "{point:?}"
+            );
+            // The node's retry of the unacknowledged batch, at a fresh
+            // generation, is accepted.
+            ad.append(3, &snap("newest"), Some(NODE_MS + 10), g(2, 1))
+                .unwrap();
+            let (hit, _) = nano_server_storage::history_cold::find_instance(
+                dir.path(),
+                &|_| true,
+                1,
+                &nano_server_storage::history_cold::ColdBudget::default(),
+            );
+            let (rec, at) = hit.expect("acknowledged record lost");
+            assert_eq!(at.archived_at_ms, NODE_MS + 10, "{point:?}: {rec:?}");
+            assert_eq!(durable_newest(dir.path(), 3).unwrap(), g(2, 1));
+            assert!(!manifest_times(dir.path()).contains(&(NODE_MS + 20)));
+        }
+    }
+
+    /// #2678 durability: partition ownership fails over while an ack is in
+    /// flight. The old owner's batch is durable but its ack is lost; the new
+    /// owner (a lower epoch) is told 409 with the watermark, not acked; it
+    /// moves its epoch past it and is stored; the old owner's delayed retry is
+    /// then superseded, never acknowledged, and never shadows the new copy.
+    #[test]
+    fn an_ownership_failover_mid_ack_loses_nothing_and_keeps_the_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let snap = |v: &str| vec![serde_json::json!({"instanceKey": 1, "v": v}).to_string()];
+        ad.append(3, &snap("old-owner"), Some(NODE_MS + 10), g(5, 9))
+            .unwrap(); // ack lost
+        let seen = match ad.append(3, &snap("new-owner"), Some(NODE_MS + 12), g(2, 1)) {
+            Err(AppendError::Superseded { seen, .. }) => seen,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(Some(seen), g(5, 9));
+        ad.append(3, &snap("new-owner"), Some(NODE_MS + 12), g(6, 1))
+            .unwrap();
+        assert!(matches!(
+            ad.append(3, &snap("old-owner"), Some(NODE_MS + 10), g(5, 9)),
+            Err(AppendError::Superseded { .. })
+        ));
+        drop(ad);
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        assert!(matches!(
+            ad.append(3, &snap("old-owner"), Some(NODE_MS + 10), g(5, 9)),
+            Err(AppendError::Superseded { .. })
+        ));
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10, NODE_MS + 12]);
+    }
+
+    /// #2678: a write that fails after the watermark moved (in the same
+    /// process) leaves nothing committed, so a retry of that generation is
+    /// never acknowledged on a copy that may not be durable.
+    #[test]
+    fn a_failed_write_is_not_acknowledged_by_an_exact_retry() {
+        for point in [CrashPoint::AfterWatermark, CrashPoint::AfterContent] {
+            let dir = tempfile::tempdir().unwrap();
+            let ad = ArchiveDir::new(dir.path().to_path_buf());
+            let a = vec![serde_json::json!({"instanceKey": 1}).to_string()];
+            ad.crash_at(Some(point));
+            assert!(ad.append(3, &a, Some(NODE_MS), g(1, 1)).is_err());
+            ad.crash_at(None);
+            assert!(matches!(
+                ad.append(3, &a, Some(NODE_MS), g(1, 1)),
+                Err(AppendError::Superseded { .. })
+            ));
+            ad.append(3, &a, Some(NODE_MS), g(1, 2)).unwrap();
+            ad.append(3, &a, Some(NODE_MS), g(1, 2)).unwrap();
+            assert!(!manifest_times(dir.path()).is_empty());
+        }
+    }
+
+    /// #2678: a malformed watermark file fails closed (an error, never an
+    /// acknowledgement); a legacy node-time watermark is not read.
+    #[test]
+    fn a_malformed_watermark_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".node-watermark-p3"), "1600000000123").unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let a = vec![serde_json::json!({"instanceKey": 1}).to_string()];
+        ad.append(3, &a, Some(NODE_MS), g(1, 1)).unwrap();
+        std::fs::write(watermark_path(dir.path(), 4), "1600000000123").unwrap();
+        assert!(matches!(
+            ad.append(4, &a, Some(NODE_MS), g(9, 9)),
+            Err(AppendError::Io(_))
+        ));
+    }
+
+    /// #2678: a batch without a generation (an older node) is written
+    /// unordered and never touches the watermark, and the watermark file is
+    /// never listed as an archive file.
+    #[test]
+    fn a_legacy_batch_does_not_touch_the_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let line = vec![serde_json::json!({"k": 1}).to_string()];
+        ad.append(3, &line, Some(NODE_MS), g(1, 5)).unwrap();
+        ad.append(3, &line, None, None).unwrap(); // stamped with this clock
+        assert_eq!(durable_newest(dir.path(), 3).unwrap(), g(1, 5));
+        assert_eq!(manifest_times(dir.path()).len(), 2);
+        assert!(
+            nano_server_storage::history_cold_remote::list_archive_dir(dir.path())
+                .unwrap()
+                .iter()
+                .all(|f| !f.name.contains("generation"))
+        );
+    }
+
+    /// #2678 over HTTP: a stale generation is 409 with the watermark, never
+    /// 204, so the node keeps records the exporter did not store; a malformed
+    /// generation is 400.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stale_generation_is_not_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = readable_state(dir.path());
+        let at = NODE_MS.to_string();
+        assert_eq!(
+            send(st.clone(), post_gen(&at, Some("4.2"))).await.0,
+            StatusCode::NO_CONTENT
+        );
+        let resp = app(st.clone(), 1 << 20)
+            .oneshot(post_gen(&at, Some("4.1")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        assert_eq!(resp.headers()[ARCHIVE_GENERATION_HEADER], "4.2");
+        for bad in ["4", "x.1", "4.-1", ""] {
+            assert_eq!(
+                send(st.clone(), post_gen(&at, Some(bad))).await.0,
+                StatusCode::BAD_REQUEST,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS]);
+    }
+
+    /// #2678: with a durable target next to the directory, the batch is
+    /// acknowledged only once the target accepts it; an exact retry of the
+    /// newest request is not written to the directory again, and every node
+    /// retry (a fresh generation) is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_target_outage_is_not_acknowledged_and_exact_retries_are_not_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = Arc::new(RecordingTarget::default());
+        target.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let st = AppState {
+            target: target.clone(),
+            ..readable_state(dir.path())
+        };
+        let at = NODE_MS.to_string();
+        for gen_ in ["1.1", "1.1", "1.2"] {
+            assert_eq!(
+                send(st.clone(), post_gen(&at, Some(gen_))).await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        assert_eq!(manifest_times(dir.path()).len(), 2);
+        target
+            .fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            send(st.clone(), post_gen(&at, Some("1.2"))).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(manifest_times(dir.path()).len(), 2);
+        assert_eq!(target.archived.lock().unwrap().len(), 1);
+    }
+
+    /// #2678: an append overlapping one still running on the same partition
+    /// is rejected (no queuing while holding a permit), and a busy partition
+    /// never blocks another one.
+    #[test]
+    fn an_overlapping_append_is_rejected_and_other_partitions_proceed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let line = vec![serde_json::json!({"k": 1}).to_string()];
+        let slot = ad.slot(3);
+        let held = slot.lock().unwrap();
+        assert!(matches!(
+            ad.append(3, &line, Some(NODE_MS), g(1, 1)),
+            Err(AppendError::Busy)
+        ));
+        ad.append(4, &line, Some(NODE_MS), g(1, 1)).unwrap();
+        drop(held);
+        ad.append(3, &line, Some(NODE_MS), g(1, 1)).unwrap();
+    }
+
+    /// #2678: a directory created empty next to a durable target records its
+    /// coverage start; the listing reports it, and a node then answers a miss
+    /// as unavailable, never as a definitive "not archived". Deleting the
+    /// marker (after a backfill) makes misses definitive again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_late_archive_dir_reports_its_coverage_start_and_misses_are_not_definitive() {
+        use nano_server_storage::history_cold::{
+            ColdArchive, ColdBudget, ExporterSource, find_instance_in,
+        };
+        use nano_server_storage::history_cold_remote as remote;
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            remote::ensure_coverage_marker(dir.path(), 1_700_000_000_000).unwrap(),
+            Some(1_700_000_000_000)
+        );
+        // Kept across restarts, never moved forward.
+        assert_eq!(
+            remote::ensure_coverage_marker(dir.path(), 1_800_000_000_000).unwrap(),
+            Some(1_700_000_000_000)
+        );
+        let st = readable_state(dir.path());
+        let listing = Request::get("/archive/files")
+            .header(EXPORTER_SECRET_HEADER, "s3cret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app(st.clone(), 1 << 20).oneshot(listing).await.unwrap();
+        assert_eq!(
+            resp.headers()
+                .get(remote::COVERAGE_START_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1700000000000")
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(axum::serve(listener, app(st, 1 << 20)).into_future());
+        let source = ColdArchive::Exporter(ExporterSource {
+            endpoint: format!("http://{addr}/archive"),
+            secret: Some("s3cret".to_string()),
+        });
+        let path = dir.path().to_path_buf();
+        let (late, after) = tokio::task::spawn_blocking(move || {
+            let (found, late) = find_instance_in(&source, &|_| true, 99, &ColdBudget::default());
+            assert!(found.is_none());
+            std::fs::remove_file(path.join(remote::COVERAGE_MARKER_FILE)).unwrap();
+            let (_, after) = find_instance_in(&source, &|_| true, 99, &ColdBudget::default());
+            (late, after)
+        })
+        .await
+        .unwrap();
+        assert_eq!(late.coverage_starts_at_ms, Some(1_700_000_000_000));
+        assert!(!late.definitive_miss(), "{late:?}");
+        assert!(after.definitive_miss(), "{after:?}");
+    }
+
+    /// A directory that already holds archive files from before markers
+    /// existed gets none (its start is unknown; nothing is invented), and a
+    /// corrupt marker fails the listing rather than reading as "complete".
+    #[tokio::test]
+    async fn coverage_marker_edge_cases() {
+        use nano_server_storage::history_cold_remote as remote;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("manifest-p3.ndjson"), b"").unwrap();
+        assert_eq!(remote::ensure_coverage_marker(dir.path(), 5).unwrap(), None);
+        assert!(!dir.path().join(remote::COVERAGE_MARKER_FILE).exists());
+        std::fs::write(dir.path().join(remote::COVERAGE_MARKER_FILE), b"{oops").unwrap();
+        assert_eq!(
+            send(
+                readable_state(dir.path()),
+                get("/archive/files", Some("s3cret"))
+            )
+            .await
+            .0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }
