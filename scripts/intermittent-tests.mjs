@@ -737,11 +737,18 @@ function playwrightModuleHandle(ts, sf) {
     if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier) && aliasesDeviceRegistry(n.moduleSpecifier.text)) {
       const c = n.importClause;
       const trustedModule = PLAYWRIGHT_MODULES.has(n.moduleSpecifier.text);
-      if (c && !c.isTypeOnly && (c.name || (c.namedBindings && (ts.isNamespaceImport(c.namedBindings) || !trustedModule)))) found = true;
+      const defaultBinding = (b) => !b.isTypeOnly && (b.propertyName ?? b.name).text === "default";
+      const nb = c?.namedBindings;
+      if (c && !c.isTypeOnly && (c.name || (nb && (ts.isNamespaceImport(nb) || !trustedModule || nb.elements.some(defaultBinding))))) found = true;
     } else if (ts.isImportEqualsDeclaration(n) && !n.isTypeOnly) {
       const r = n.moduleReference;
       if (ts.isExternalModuleReference(r) && isPw(r.expression)) found = true;
-    } else if (ts.isCallExpression(n) && (n.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(n.expression) && n.expression.text === "require")) && isPw(n.arguments[0])) {
+    } else if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword && isPw(n.arguments[0])) {
+      found = true;
+    } else if (ts.isIdentifier(n) && LOADER_NAMES.has(n.text)) {
+      // Any mention of a CommonJS loader (a direct, wrapped, aliased or
+      // `createRequire`-made call, or `module.require`) can reach the registry
+      // through a computed specifier: fail closed instead of tracking it.
       found = true;
     }
     ts.forEachChild(n, visit);
@@ -749,6 +756,9 @@ function playwrightModuleHandle(ts, sf) {
   visit(sf);
   return found;
 }
+
+/** Identifiers that name a CommonJS module loader. */
+const LOADER_NAMES = new Set(["require", "createRequire"]);
 
 /** The exact module specifiers whose `defineConfig` / `devices` we trust (no suffix match: `./playwright/test` is a local helper). */
 const PLAYWRIGHT_MODULES = new Set(["@playwright/test", "playwright/test"]);
