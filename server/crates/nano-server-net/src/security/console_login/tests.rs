@@ -468,7 +468,6 @@ fn app_responses_cannot_set_gateway_cookies() {
         " __Host-nano_login =x",
         "nano_app=x; Path=/console/app-view/other/",
         "__Host-nano_app=x; Path=/; Secure",
-        "__Host-nano_handoff=x; Path=/; Secure",
         "__Host-nano_session",
     ] {
         assert!(sets_gateway_cookie(v.as_bytes()), "{v} must be dropped");

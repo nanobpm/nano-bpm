@@ -38,23 +38,25 @@ Set `[security.console] app-origin`. The gateway then:
   1. With a live console session, the gateway records a pending handoff for
      that session and app and redirects the frame to
      `https://<app-origin>/console/auth/app-handoff/<name>/begin`.
-  2. `begin` sets a host-only state cookie (`__Host-nano_handoff`, `HttpOnly;
-     Secure; SameSite=Lax; Path=/`, 60 seconds) holding a random nonce, binds
-     the nonce to the handoff and redirects back to the console handoff URL.
+  2. `begin` makes sure the browser holds its app-origin browser credential
+     (the `__Host-nano_app` cookie, `HttpOnly; Secure; SameSite=Lax; Path=/`,
+     host-only; set here only when the browser has none, and never rewritten
+     afterwards), binds the credential to the handoff and redirects back to
+     the console handoff URL.
   3. The console mints the redemption token only for the console session that
      started the handoff, and answers with a page that `POST`s it to
      `https://<app-origin>/console/auth/app-handoff/<name>/redeem`. The token
      is only ever in that request body, never in a URL (a `GET` redemption is
      `405`).
 
-  Redemption succeeds only when the browser's state cookie holds the nonce the
-  token was bound to, so a token minted for one user cannot sign another
-  browser in. It sets the `__Host-nano_app` cookie (`HttpOnly; Secure;
-  SameSite=Lax; Path=/`, host-only; a sibling host cannot plant a `__Host-`
-  cookie, and a plain `nano_app` cookie is never read) and returns a small
-  page that navigates to the app. That navigation starts on the app origin, so the app
+  Redemption succeeds only when the browser presents the credential the token
+  was bound to, so a token minted for one user cannot sign another browser
+  in. It records the grant (credential, app) on the gateway, writes no cookie
+  (so overlapping handoffs and redemptions for different apps cannot
+  overwrite each other), and returns a small page that navigates to the app. That navigation starts on the app origin, so the app
   request is same-origin (a plain redirect would still count as same-site,
-  coming from the console). Each console session keeps at most 8 live
+  coming from the console). A sibling host cannot plant a `__Host-` cookie,
+  and a plain `nano_app` cookie is never read. Each console session keeps at most 8 live
   credentials per app; a refresh beyond that drops the oldest.
 - **Mints a handoff only for console-origin navigations.** The handoff start
   starts a handoff only when `Sec-Fetch-Site` is `same-origin` or `none`, or the
@@ -70,8 +72,8 @@ Set `[security.console] app-origin`. The gateway then:
   including `/v2` on either origin and other apps' paths, it is not a
   credential (`401`). It is valid only while the console session it came from
   is live: signing out of the console revokes it, and a proxied app WebSocket
-  ends with the session. The proxy never forwards `__Host-nano_app`,
-  `nano_app` or `__Host-nano_handoff` to the app.
+  ends with the session. The proxy never forwards `__Host-nano_app` or
+  `nano_app` to the app.
 - **Moves browsers off the console origin.** A browser request (one with a
   `Sec-Fetch-*` header or the console session cookie) to
   `/console/app-view/…` on the console origin is redirected (`GET`, `303`) into
@@ -111,7 +113,7 @@ gateway does:
   exempt from that rule.
 - **App responses cannot touch the gateway's cookies.** The app-view proxy
   drops any `Set-Cookie` from an app that names `__Host-nano_session`,
-  `__Host-nano_login`, `__Host-nano_app`, `nano_app` or `__Host-nano_handoff`
+  `__Host-nano_login`, `__Host-nano_app` or `nano_app`
   (in any letter case), on either origin, so
   an app cannot log the user out or plant a session. Cookies an app sets on
   the app origin are host-only to it and never reach the console host; the
@@ -129,7 +131,12 @@ gateway does:
    `http` is accepted only for loopback (`http://127.0.0.1:<port>`), for local
    testing.
 3. **Reverse proxy.** Route the app name to the same gateway and **preserve the
-   `Host` header**: the gateway tells the two origins apart by `Host`.
+   `Host` header**: the gateway tells the two origins apart by `Host`. "The
+   same gateway" means the same gateway **process**, not just the same backend
+   pool: console sessions, pending handoffs and app grants are held in that
+   process's memory, so behind a load balancer the session affinity must span
+   **both** hostnames (a browser's console-host and app-host requests must
+   reach the same replica), or the handoff fails with `401`.
    A non-loopback `Host` trips the default local-operator console policy, so
    the app-view proxy answers `403` even with the proxy on the same machine:
    set `NANOBPM_CONSOLE_REMOTE=on` for this setup. Note that this also opens

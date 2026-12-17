@@ -16,19 +16,23 @@
 //!   1. `GET {HANDOFF_PREFIX}{name}` (console origin, signed in) records a
 //!      pending handoff and sends the browser to the app origin's
 //!      `…/{name}/begin`;
-//!   2. `begin` sets a short-lived host-only state cookie ([`STATE_COOKIE`])
-//!      holding a fresh nonce, binds the nonce's digest to the handoff and
-//!      sends the browser back to the console with a new one-time handle;
+//!   2. `begin` makes sure the browser holds its app-origin browser
+//!      credential ([`APP_COOKIE`], minted and set here when absent), binds
+//!      the credential's digest to the handoff and sends the browser back to
+//!      the console with a new one-time handle;
 //!   3. the console (only for the same console session) mints the single-use
 //!      token and returns a page that `POST`s it to `…/{name}/redeem` on the
-//!      app origin, which redeems it only when the browser's state cookie
-//!      carries the bound nonce, and sets [`APP_COOKIE`].
+//!      app origin, which redeems it only when the browser presents the bound
+//!      credential, and records the app grant server-side.
 //!
 //!   [`APP_COOKIE`] is a `__Host-` HttpOnly cookie (host-only, `Path=/`), so a
 //!   sibling host can never plant one; a plain `nano_app` cookie is never read.
-//!   Each credential in it is valid only for its app's proxy path on the app
-//!   origin, and only while the console session it was minted from is live
-//!   (logout revokes it). [`AppSessionProvider`] abstains everywhere else, so
+//!   It is written only once per browser (at its first `begin`) and never per
+//!   app, so overlapping handoffs and redemptions for different apps cannot
+//!   overwrite each other's state: each grant is a separate server-side entry
+//!   keyed by (credential, app). A grant is valid only for its app's proxy
+//!   path on the app origin, and only while the console session it was minted
+//!   from is live (logout revokes it). [`AppSessionProvider`] abstains everywhere else, so
 //!   `/v2` rejects it;
 //! - redirects a console-origin browser request to `/console/app-view/…` into
 //!   the handoff, so the SPA iframe and existing links keep working, while
@@ -55,17 +59,13 @@ use super::{AuthError, AuthFailureReason, AuthProvider, ConfigError, Principal, 
 pub const NAME: &str = "app-session";
 /// The app session cookie, set on the app origin only. `__Host-`: the browser
 /// accepts it only host-only, `Secure` and `Path=/`, so a sibling host cannot
-/// plant one. Its value is the browser's app credentials joined by `.` (each
-/// is bound to one app server-side).
+/// plant one. Its value is one random browser credential; the apps it may
+/// reach are grants held server-side (see [`AppSessions`]).
 pub const APP_COOKIE: &str = "__Host-nano_app";
 /// The pre-`__Host-` app cookie name. Never read (a parent-domain cookie of
 /// this name may have been planted by a sibling host); still a gateway cookie,
 /// so it is never forwarded to an app.
 pub const LEGACY_APP_COOKIE: &str = "nano_app";
-/// The handoff state cookie, set on the app origin by `begin`: the nonces of
-/// this browser's handoffs in flight, joined by `.`. Host-only (`__Host-`)
-/// and short-lived; redemption requires the nonce its token was bound to.
-pub const STATE_COOKIE: &str = "__Host-nano_handoff";
 /// Handoff routes: `GET {HANDOFF_PREFIX}{name}` (console origin),
 /// `GET {HANDOFF_PREFIX}{name}/begin` and `POST {HANDOFF_PREFIX}{name}/redeem`
 /// (app origin). Under the auth prefix, so the gate lets them through; each
@@ -195,56 +195,31 @@ pub fn app_of_path(path: &str) -> Option<&str> {
     Some(name)
 }
 
-/// The `Set-Cookie` value for the app credentials `ids` (`.`-joined).
-pub fn app_cookie(ids: &str) -> String {
-    format!("{APP_COOKIE}={ids}; Path=/; HttpOnly; Secure; SameSite=Lax")
+/// The `Set-Cookie` value for browser credential `id`.
+pub fn app_cookie(id: &str) -> String {
+    format!("{APP_COOKIE}={id}; Path=/; HttpOnly; Secure; SameSite=Lax")
 }
 
-/// The `Set-Cookie` value for the handoff nonces `nonces` (`.`-joined); an
-/// empty list clears the cookie.
-pub fn state_cookie(nonces: &str) -> String {
-    let max_age = if nonces.is_empty() {
-        0
-    } else {
-        HANDOFF_TTL_SECS
-    };
-    format!("{STATE_COOKIE}={nonces}; Path=/; Max-Age={max_age}; HttpOnly; Secure; SameSite=Lax")
-}
-
-/// The request's one distinct value of cookie `name`, or `None` when it has
+/// The request's one distinct [`APP_COOKIE`] value, or `None` when it has
 /// none or several distinct ones (ambiguous: see
 /// [`AppSessions::lookup_request`]).
-fn single_cookie<'a>(headers: &'a HeaderMap, name: &'a str) -> Option<&'a str> {
-    let mut values = cookie_values(headers, name);
-    let first = values.next()?;
-    values.all(|v| v == first).then_some(first)
-}
-
-/// The request's one distinct [`APP_COOKIE`] value (see [`single_cookie`]).
 pub fn single_app_cookie(headers: &HeaderMap) -> Option<&str> {
-    single_cookie(headers, APP_COOKIE)
-}
-
-/// The entries of a `.`-joined cookie list, at most `cap` of them.
-fn cookie_list(value: Option<&str>, cap: usize) -> impl Iterator<Item = &str> {
-    value
-        .unwrap_or("")
-        .split('.')
-        .filter(|v| !v.is_empty())
-        .take(cap)
-}
-
-/// `kept` (oldest first) trimmed to its newest `cap - 1`, then `new`, joined
-/// by `.`.
-fn push_list(kept: Vec<&str>, new: &str, cap: usize) -> String {
-    let skip = kept.len().saturating_sub(cap.saturating_sub(1));
-    let mut out: Vec<&str> = kept.into_iter().skip(skip).collect();
-    out.push(new);
-    out.join(".")
+    let mut values = cookie_values(headers, APP_COOKIE);
+    let first = values.next()?;
+    (!first.is_empty() && values.all(|v| v == first)).then_some(first)
 }
 
 fn digest(id: &str) -> [u8; 32] {
     Sha256::digest(id.as_bytes()).into()
+}
+
+/// The server-side key of browser credential `browser`'s grant for `app`.
+fn grant_key(browser: &str, app: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(browser.as_bytes());
+    h.update([0u8]);
+    h.update(app.as_bytes());
+    h.finalize().into()
 }
 
 /// Where a handoff is in its three steps (see the module docs).
@@ -252,7 +227,7 @@ fn digest(id: &str) -> [u8; 32] {
 enum Stage {
     /// Recorded by the console; keyed by the `begin` handle.
     Begun,
-    /// Bound to a browser's state nonce; keyed by the console return handle.
+    /// Bound to a browser credential; keyed by the console return handle.
     Bound,
     /// Token minted; keyed by the redemption token.
     Issued,
@@ -267,39 +242,76 @@ struct Handoff {
     /// `scheme://host` of the console that started it (`begin` returns there).
     console_origin: String,
     stage: Stage,
-    /// The digest of the browser's state nonce (set by `begin`).
-    nonce: Option<[u8; 32]>,
+    /// The digest of the browser credential it is bound to (set by `begin`).
+    browser: Option<[u8; 32]>,
+    /// The digest of its current handle (the `begin` handle, the console
+    /// return handle, then the redemption token).
+    handle: [u8; 32],
 }
 
 /// Pending handoffs, indexed so minting and redeeming touch only the minting
 /// session's entries and the expired front of the queue, never the whole
-/// table.
+/// table. Each handoff lives in a fixed slot (its `begin` handle's digest)
+/// for its whole life; advancing it only moves its handle alias, so it keeps
+/// its quota slot and its expiry entry.
 #[derive(Debug, Default)]
 struct Handoffs {
     by_token: HashMap<[u8; 32], Handoff>,
-    /// Each session's pending tokens, oldest first (at most
+    /// Current handle digest -> slot.
+    handles: HashMap<[u8; 32], [u8; 32]>,
+    /// Each session's pending slots, oldest first (at most
     /// [`MAX_HANDOFFS_PER_SESSION`]).
     by_session: HashMap<SessionKey, VecDeque<[u8; 32]>>,
-    /// Every minted token in expiry order (the TTL is constant). Entries
-    /// already redeemed or evicted are skipped when they reach the front.
+    /// Every slot in expiry order (the TTL is constant). Entries already
+    /// redeemed or evicted are skipped when they reach the front.
     expiry: VecDeque<(u64, [u8; 32])>,
 }
 
 impl Handoffs {
-    fn insert(&mut self, key: [u8; 32], h: Handoff) {
-        self.by_session.entry(h.session).or_default().push_back(key);
-        self.expiry.push_back((h.expires_at, key));
-        self.by_token.insert(key, h);
+    fn insert(&mut self, slot: [u8; 32], mut h: Handoff) {
+        h.handle = slot;
+        self.handles.insert(slot, slot);
+        self.by_session
+            .entry(h.session)
+            .or_default()
+            .push_back(slot);
+        self.expiry.push_back((h.expires_at, slot));
+        self.by_token.insert(slot, h);
     }
 
-    fn remove(&mut self, token: &[u8; 32]) -> Option<Handoff> {
-        let h = self.by_token.remove(token)?;
+    /// Removes the handoff in `slot`.
+    fn remove(&mut self, slot: &[u8; 32]) -> Option<Handoff> {
+        let h = self.by_token.remove(slot)?;
+        self.handles.remove(&h.handle);
         if let Some(q) = self.by_session.get_mut(&h.session) {
-            q.retain(|t| t != token);
+            q.retain(|t| t != slot);
             if q.is_empty() {
                 self.by_session.remove(&h.session);
             }
         }
+        Some(h)
+    }
+
+    /// The handoff whose current handle has digest `handle`.
+    fn get_handle(&self, handle: &[u8; 32]) -> Option<&Handoff> {
+        self.by_token.get(self.handles.get(handle)?)
+    }
+
+    /// Removes the handoff whose current handle has digest `handle`.
+    fn remove_handle(&mut self, handle: &[u8; 32]) -> Option<Handoff> {
+        let slot = *self.handles.get(handle)?;
+        self.remove(&slot)
+    }
+
+    /// Moves the handoff's handle from `old` to `new` in O(1): its slot, and
+    /// so its quota slot and expiry entry, are unchanged, so a stage change
+    /// can neither let a concurrent mint exceed a cap nor reorder the expiry
+    /// queue.
+    fn rekey(&mut self, old: &[u8; 32], new: [u8; 32]) -> Option<&mut Handoff> {
+        let slot = self.handles.remove(old)?;
+        self.handles.insert(new, slot);
+        let h = self.by_token.get_mut(&slot)?;
+        h.handle = new;
         Some(h)
     }
 
@@ -469,7 +481,8 @@ impl AppSessions {
                 expires_at: now.saturating_add(HANDOFF_TTL_SECS),
                 console_origin: console_origin.to_string(),
                 stage: Stage::Begun,
-                nonce: None,
+                browser: None,
+                handle: [0; 32],
             },
         );
         Some(token)
@@ -483,7 +496,7 @@ impl AppSessions {
             .handoffs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&digest(handle))?;
+            .remove_handle(&digest(handle))?;
         if h.stage != stage || h.expires_at <= now || h.app != app {
             return None;
         }
@@ -491,58 +504,90 @@ impl AppSessions {
         Some(h)
     }
 
-    /// Re-keys `h` at `stage` under a fresh handle, which it returns.
-    fn advance(&self, mut h: Handoff, stage: Stage) -> Option<String> {
-        let handle = random_token(32)?;
-        h.stage = stage;
-        self.handoffs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(digest(&handle), h);
-        Some(handle)
+    /// Advances the handoff keyed by `handle` from `from` to `to` under a
+    /// fresh handle, which it returns, after `check` accepts it (and sets its
+    /// fields). One lock covers the check and the re-key, and the handoff
+    /// keeps its quota slot and expiry entry (see [`Handoffs::rekey`]). A
+    /// handoff that fails any check is consumed.
+    fn advance(
+        &self,
+        handle: &str,
+        from: Stage,
+        to: Stage,
+        app: &str,
+        now: u64,
+        check: impl FnOnce(&mut Handoff) -> bool,
+    ) -> Option<(String, String)> {
+        let next = random_token(32)?;
+        let old = digest(handle);
+        let mut t = self.handoffs.lock().unwrap_or_else(|e| e.into_inner());
+        let ok = t.get_handle(&old).is_some_and(|h| {
+            h.stage == from
+                && h.expires_at > now
+                && h.app == app
+                && self.console.lookup_key_at(&h.session, now).is_some()
+        });
+        let mut advanced = None;
+        if ok
+            && let Some(h) = t.rekey(&old, digest(&next))
+            && check(h)
+        {
+            h.stage = to;
+            advanced = Some(h.console_origin.clone());
+        }
+        match advanced {
+            Some(origin) => Some((next, origin)),
+            None => {
+                t.remove_handle(&old);
+                t.remove_handle(&digest(&next));
+                None
+            }
+        }
     }
 
-    /// Step 2 (app origin): binds the handoff of `begin` handle `handle` to a
-    /// fresh browser nonce. Returns the console return handle, the nonce (for
-    /// the state cookie) and the console origin to return to.
-    pub fn bind_at(&self, handle: &str, app: &str, now: u64) -> Option<(String, String, String)> {
-        let mut h = self.take(handle, Stage::Begun, app, now)?;
-        let nonce = random_token(32)?;
-        h.nonce = Some(digest(&nonce));
-        let origin = h.console_origin.clone();
-        let back = self.advance(h, Stage::Bound)?;
-        Some((back, nonce, origin))
+    /// Step 2 (app origin): binds the handoff of `begin` handle `handle` to
+    /// browser credential `browser`. Returns the console return handle and
+    /// the console origin to return to.
+    pub fn bind_at(
+        &self,
+        handle: &str,
+        app: &str,
+        browser: &str,
+        now: u64,
+    ) -> Option<(String, String)> {
+        let bound = digest(browser);
+        self.advance(handle, Stage::Begun, Stage::Bound, app, now, |h| {
+            h.browser = Some(bound);
+            true
+        })
     }
 
     /// Step 3 (console origin): mints the redemption token for return handle
     /// `handle`, only for the console session that started the handoff.
     pub fn issue_at(&self, handle: &str, session_id: &str, app: &str, now: u64) -> Option<String> {
-        let h = self.take(handle, Stage::Bound, app, now)?;
-        if h.session != SessionKey::of(session_id) {
-            return None;
-        }
-        self.advance(h, Stage::Issued)
+        let key = SessionKey::of(session_id);
+        self.advance(handle, Stage::Bound, Stage::Issued, app, now, |h| {
+            h.session == key
+        })
+        .map(|(token, _)| token)
     }
 
-    /// Redeems `token` for app `app`: consumes it (even on mismatch) and
-    /// returns a new app session id and the index of the matching nonce in
-    /// `nonces` (the browser's state cookie), or `None` when the token is
-    /// unknown, expired, for another app, bound to a nonce this browser does
-    /// not hold, or its console session has ended.
-    pub fn redeem_at(
-        &self,
-        token: &str,
-        app: &str,
-        nonces: &[&str],
-        now: u64,
-    ) -> Option<(String, usize)> {
+    /// Redeems `token` for app `app` from the browser presenting credential
+    /// `browser`: consumes it (even on mismatch) and records the grant of
+    /// `browser` for `app`. Returns `None` when the token is unknown,
+    /// expired, for another app, bound to another browser, or its console
+    /// session has ended.
+    pub fn redeem_at(&self, token: &str, app: &str, browser: &str, now: u64) -> Option<()> {
         let handoff = self.take(token, Stage::Issued, app, now)?;
-        let bound = handoff.nonce?;
-        let used = nonces.iter().position(|n| digest(n) == bound)?;
+        if handoff.browser? != digest(browser) {
+            return None;
+        }
         let key = handoff.session;
         self.console.lookup_key_at(&key, now)?;
-        let id = random_token(32)?;
+        let d = grant_key(browser, app);
         let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        // A re-redemption replaces this browser's grant for `app`.
+        s.remove(&d);
         s.make_room(&key, app);
         if s.by_id.len() >= MAX_APP_SESSIONS {
             // Only reachable when more console sessions hold credentials
@@ -562,7 +607,6 @@ impl AppSessions {
                 return None;
             }
         }
-        let d = digest(&id);
         s.by_id.insert(
             d,
             AppSession {
@@ -574,35 +618,14 @@ impl AppSessions {
             .entry(key)
             .or_default()
             .push_back((d, app.to_string()));
-        Some((id, used))
-    }
-
-    /// The app of live app credential `id`, or `None`.
-    fn live_app_at(&self, id: &str, now: u64) -> Option<String> {
-        let (session, app) = {
-            let s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let e = s.by_id.get(&digest(id))?;
-            (e.session, e.app.clone())
-        };
-        self.console.lookup_key_at(&session, now)?;
-        Some(app)
-    }
-
-    /// The [`APP_COOKIE`] value after adding `new_id` for `app` to the
-    /// request's credentials: live ones for other apps are kept (bounded),
-    /// so one browser can hold several apps at once.
-    fn merged_app_ids(&self, headers: &HeaderMap, app: &str, new_id: &str, now: u64) -> String {
-        let kept: Vec<&str> = cookie_list(single_app_cookie(headers), MAX_APP_SESSIONS_PER_SESSION)
-            .filter(|id| self.live_app_at(id, now).is_some_and(|a| a != app))
-            .collect();
-        push_list(kept, new_id, MAX_APP_SESSIONS_PER_SESSION)
+        Some(())
     }
 
     /// The principal and console session key of app session `id` for app
     /// `app`, or `None` when unknown, for another app, or its console session
     /// has ended (the entry is then dropped).
     pub fn lookup_at(&self, id: &str, app: &str, now: u64) -> Option<(Principal, SessionKey)> {
-        let d = digest(id);
+        let d = grant_key(id, app);
         let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let entry = s.by_id.get(&d)?;
         if entry.app != app {
@@ -619,7 +642,7 @@ impl AppSessions {
     }
 
     /// The app session behind the request's [`APP_COOKIE`] for `app`: the
-    /// first credential in it bound to `app`. Only the `__Host-` cookie is
+    /// grant of its browser credential for `app`. Only the `__Host-` cookie is
     /// read (a sibling host cannot plant it; [`LEGACY_APP_COOKIE`] never
     /// authenticates). A request carrying more than one distinct value is
     /// still ambiguous and none is used, so the credential chosen here is the
@@ -629,8 +652,7 @@ impl AppSessions {
         headers: &HeaderMap,
         app: &str,
     ) -> Option<(Principal, SessionKey)> {
-        cookie_list(single_app_cookie(headers), MAX_APP_SESSIONS_PER_SESSION)
-            .find_map(|id| self.lookup(id, app))
+        self.lookup(single_app_cookie(headers)?, app)
     }
 
     /// [`Self::lookup_at`] now.
@@ -852,8 +874,8 @@ async fn handoff_start(
 }
 
 /// `GET {HANDOFF_PREFIX}{name}/begin` on the app origin (step 2): binds the
-/// handoff to a fresh nonce in this browser's host-only state cookie and
-/// sends the browser back to the console with a new one-time handle.
+/// handoff to this browser's credential ([`APP_COOKIE`], minted and set when
+/// absent) and sends the browser back to the console with a new one-time handle.
 async fn handoff_begin(
     State(apps): State<Arc<AppSessions>>,
     Path(name): Path<String>,
@@ -870,9 +892,15 @@ async fn handoff_begin(
     if !valid_app_name(&name) {
         return refused(StatusCode::BAD_REQUEST, "invalid app name");
     }
-    let Some((back, nonce, console)) =
+    // Reuse the browser's credential, so its grants for other apps (and
+    // its other handoffs in flight) stay valid; mint one only when absent.
+    let existing = single_app_cookie(&headers).map(str::to_string);
+    let Some(browser) = existing.clone().or_else(|| random_token(32)) else {
+        return refused(StatusCode::INTERNAL_SERVER_ERROR, "no randomness");
+    };
+    let Some((back, console)) =
         q.h.as_deref()
-            .and_then(|h| apps.bind_at(h, &name, now_secs()))
+            .and_then(|h| apps.bind_at(h, &name, &browser, now_secs()))
     else {
         return refused(StatusCode::UNAUTHORIZED, "invalid or expired handoff");
     };
@@ -882,21 +910,17 @@ async fn handoff_begin(
         super::console_login::query_encode(&back),
         super::console_login::query_encode(&next)
     ));
-    let kept: Vec<&str> = cookie_list(
-        single_cookie(&headers, STATE_COOKIE),
-        MAX_HANDOFFS_PER_SESSION,
-    )
-    .collect();
-    let nonces = push_list(kept, &nonce, MAX_HANDOFFS_PER_SESSION);
-    if let Ok(v) = HeaderValue::from_str(&state_cookie(&nonces)) {
+    if existing.is_none()
+        && let Ok(v) = HeaderValue::from_str(&app_cookie(&browser))
+    {
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
     resp
 }
 
 /// `POST {HANDOFF_PREFIX}{name}/redeem` on the app origin: redeems the token
-/// (form body) when this browser holds its bound nonce, sets the app cookie
-/// and lands on the app.
+/// (form body) when this browser presents the credential it was bound to,
+/// records the grant server-side and lands on the app.
 async fn handoff_redeem(
     State(apps): State<Arc<AppSessions>>,
     Path(name): Path<String>,
@@ -916,29 +940,15 @@ async fn handoff_redeem(
     let Some(token) = f.token.as_deref() else {
         return refused(StatusCode::UNAUTHORIZED, "missing handoff token");
     };
-    let nonces: Vec<&str> = cookie_list(
-        single_cookie(&headers, STATE_COOKIE),
-        MAX_HANDOFFS_PER_SESSION,
-    )
-    .collect();
-    let now = now_secs();
-    let Some((id, used)) = apps.redeem_at(token, &name, &nonces, now) else {
+    // No cookie is written here: the grant is server-side, so concurrent
+    // redemptions for different apps cannot overwrite each other.
+    // Without a credential the token is still consumed (no browser binds to
+    // the empty one).
+    let browser = single_app_cookie(&headers).unwrap_or("");
+    if apps.redeem_at(token, &name, browser, now_secs()).is_none() {
         return refused(StatusCode::UNAUTHORIZED, "invalid or expired handoff token");
-    };
-    let ids = apps.merged_app_ids(&headers, &name, &id, now);
-    let rest: Vec<&str> = nonces
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != used)
-        .map(|(_, n)| *n)
-        .collect();
-    let mut resp = landing_page(&sanitize_next(&name, f.next.as_deref()));
-    for c in [app_cookie(&ids), state_cookie(&rest.join("."))] {
-        if let Ok(v) = HeaderValue::from_str(&c) {
-            resp.headers_mut().append(header::SET_COOKIE, v);
-        }
     }
-    resp
+    landing_page(&sanitize_next(&name, f.next.as_deref()))
 }
 
 /// The script of [`redeem_form`], allowed by its CSP hash.

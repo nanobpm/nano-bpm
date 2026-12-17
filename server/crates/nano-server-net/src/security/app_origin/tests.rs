@@ -106,15 +106,16 @@ struct Issued {
 /// Runs steps 1–3 for console session `sid` and `app` at `now`.
 fn mint(apps: &AppSessions, sid: &str, app: &str, now: u64) -> Option<Issued> {
     let h = apps.mint_at(sid, app, "https://console.example.com", now)?;
-    let (back, nonce, _) = apps.bind_at(&h, app, now)?;
+    let nonce = random_token(32)?;
+    let (back, _) = apps.bind_at(&h, app, &nonce, now)?;
     let token = apps.issue_at(&back, sid, app, now)?;
     Some(Issued { token, nonce })
 }
 
 /// Redeems `t` from the browser that holds its nonce.
 fn redeem(apps: &AppSessions, t: &Issued, app: &str, now: u64) -> Option<String> {
-    apps.redeem_at(&t.token, app, &[t.nonce.as_str()], now)
-        .map(|(id, _)| id)
+    apps.redeem_at(&t.token, app, &t.nonce, now)
+        .map(|()| t.nonce.clone())
 }
 
 async fn send(app: &axum::Router, req: Request<Body>) -> Response {
@@ -166,8 +167,27 @@ struct Started {
     state: String,
 }
 
-/// Runs the browser through steps 1–3 for `name`.
+/// Runs a fresh browser through steps 1–3 for `name`.
 async fn start_handoff(app: &axum::Router, session_cookie: &str, name: &str) -> Started {
+    start_handoff_in(app, session_cookie, name, None).await
+}
+
+/// Runs the browser holding app-origin cookie `jar` (`None`: a fresh one)
+/// through steps 1–3 for `name`.
+async fn start_handoff_in(
+    app: &axum::Router,
+    session_cookie: &str,
+    name: &str,
+    jar: Option<&str>,
+) -> Started {
+    let (to, path) = begin_url(app, session_cookie, name).await;
+    let _ = to;
+    let back = begin(app, &path, jar).await;
+    finish_handoff(app, session_cookie, name, back.0, back.1).await
+}
+
+/// Step 1: the console's redirect to `begin`, and its path on the app host.
+async fn begin_url(app: &axum::Router, session_cookie: &str, name: &str) -> (String, String) {
     let start = format!("{HANDOFF_PREFIX}{name}?next=%2Fconsole%2Fapp-view%2F{name}%2Fx%3Fq%3D1");
     let r = send(app, get(CONSOLE_HOST, &start, Some(session_cookie))).await;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
@@ -175,22 +195,48 @@ async fn start_handoff(app: &axum::Router, session_cookie: &str, name: &str) -> 
     let prefix = format!("https://{APP_HOST}{HANDOFF_PREFIX}{name}/begin?h=");
     assert!(to.starts_with(&prefix), "{to}");
     assert!(!to.contains("token="), "no token in a URL: {to}");
-    // Step 2: the app origin sets the state cookie and sends us back.
-    let path = to.strip_prefix(&format!("https://{APP_HOST}")).unwrap();
-    let r = send(app, get(APP_HOST, path, None)).await;
+    // Step 2: the app origin sets the browser credential (a fresh browser
+    // has none) and sends us back.
+    let path = to
+        .strip_prefix(&format!("https://{APP_HOST}"))
+        .unwrap()
+        .to_string();
+    (to, path)
+}
+
+/// Step 2 from the browser holding `jar`: the console return URL and the
+/// browser's app-origin cookie (`name=value`) afterwards.
+async fn begin(app: &axum::Router, path: &str, jar: Option<&str>) -> (String, String) {
+    let r = send(app, get(APP_HOST, path, jar)).await;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    let state = set_cookie(&r, STATE_COOKIE).expect("state cookie");
-    for attr in [
-        "HttpOnly",
-        "Secure",
-        "SameSite=Lax",
-        "Path=/;",
-        "Max-Age=60",
-    ] {
-        assert!(state.contains(attr), "{state}");
-    }
-    assert!(!state.contains("Domain"), "host-only: {state}");
-    let back = location(&r);
+    let state = match jar {
+        Some(j) => {
+            assert!(
+                set_cookie(&r, APP_COOKIE).is_none(),
+                "an existing browser credential is never rewritten"
+            );
+            j.to_string()
+        }
+        None => {
+            let set = set_cookie(&r, APP_COOKIE).expect("browser credential");
+            for attr in ["HttpOnly", "Secure", "SameSite=Lax", "Path=/;"] {
+                assert!(set.contains(attr), "{set}");
+            }
+            assert!(!set.contains("Domain"), "host-only: {set}");
+            set.split(';').next().unwrap().to_string()
+        }
+    };
+    (location(&r), state)
+}
+
+/// Step 3: follows the return URL `back` with the console session.
+async fn finish_handoff(
+    app: &axum::Router,
+    session_cookie: &str,
+    name: &str,
+    back: String,
+    state: String,
+) -> Started {
     let path = back
         .strip_prefix(&format!("https://{CONSOLE_HOST}"))
         .unwrap_or_else(|| panic!("{back}"));
@@ -220,7 +266,7 @@ async fn start_handoff(app: &axum::Router, session_cookie: &str, name: &str) -> 
     Started {
         token: form_value(&page, "token"),
         next: form_value(&page, "next"),
-        state: state.split(';').next().unwrap().to_string(),
+        state,
     }
 }
 
@@ -256,19 +302,16 @@ async fn hand_off(app: &axum::Router, session_cookie: &str, name: &str) -> Strin
         StatusCode::OK,
         "a page, not a cross-site redirect"
     );
-    let set = set_cookie(&r, APP_COOKIE).expect("app cookie");
-    let cleared = set_cookie(&r, STATE_COOKIE).expect("state cookie cleared");
-    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+    assert!(
+        set_cookie(&r, APP_COOKIE).is_none(),
+        "redemption writes no cookie: the grant is server-side"
+    );
     let page = body(r).await;
     assert!(
         page.contains(&format!("url=/console/app-view/{name}/x?q=1\"")),
         "{page}"
     );
-    for attr in ["HttpOnly", "Secure", "SameSite=Lax", "Path=/;"] {
-        assert!(set.contains(attr), "{set}");
-    }
-    assert!(!set.contains("Domain"), "host-only: {set}");
-    set.split(';').next().unwrap().to_string()
+    s.state
 }
 
 /// The #2854 acceptance test: with isolation configured, an embedded app (its
@@ -1525,22 +1568,21 @@ async fn only_the_host_only_app_cookie_authenticates() {
         "a plain nano_app cookie is ignored"
     );
 
-    // A second app joins the same cookie; the first stays valid.
-    let s = start_handoff(&app, &cookie, "other").await;
-    let jar = format!("{}; {acme}", s.state);
+    // A second app joins the same browser credential; the first stays valid.
+    let s = start_handoff_in(&app, &cookie, "other", Some(&acme)).await;
     let r = send(
         &app,
         post_form(
             APP_HOST,
             &redeem_path("other"),
             &redeem_body(&s),
-            Some(&jar),
+            Some(&acme),
         ),
     )
     .await;
     assert_eq!(r.status(), StatusCode::OK);
-    let both = set_cookie(&r, APP_COOKIE).unwrap();
-    let both = both.split(';').next().unwrap().to_string();
+    assert!(set_cookie(&r, APP_COOKIE).is_none());
+    let both = acme.clone();
     for name in ["acme", "other"] {
         let r = send(
             &app,
@@ -1557,9 +1599,7 @@ async fn only_the_host_only_app_cookie_authenticates() {
     let mut h = HeaderMap::new();
     h.insert(
         header::COOKIE,
-        format!("{both}; {legacy}; {}; theirs=1", s.state)
-            .parse()
-            .unwrap(),
+        format!("{both}; {legacy}; theirs=1").parse().unwrap(),
     );
     assert_eq!(
         console_login::app_cookie_header(&h).as_deref(),
@@ -1685,4 +1725,90 @@ async fn the_handoff_token_never_appears_in_a_url() {
     .await;
     assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(r.headers()[header::ALLOW], "POST");
+}
+
+/// Review #3371 (round 5): overlapping handoffs from one browser cannot
+/// clobber each other. Two `begin`s run before either redeems, then the
+/// redemptions run in the opposite order; both apps stay reachable, because
+/// neither step rewrites browser state (the grants are server-side).
+#[tokio::test]
+async fn interleaved_handoffs_for_two_apps_both_stay_valid() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let jar = hand_off(&app, &cookie, "first").await;
+
+    let (_, pa) = begin_url(&app, &cookie, "acme").await;
+    let (_, pb) = begin_url(&app, &cookie, "other").await;
+    let ba = begin(&app, &pa, Some(&jar)).await;
+    let bb = begin(&app, &pb, Some(&jar)).await;
+    let sa = finish_handoff(&app, &cookie, "acme", ba.0, ba.1).await;
+    let sb = finish_handoff(&app, &cookie, "other", bb.0, bb.1).await;
+    for (name, s) in [("other", &sb), ("acme", &sa)] {
+        let r = send(
+            &app,
+            post_form(APP_HOST, &redeem_path(name), &redeem_body(s), Some(&jar)),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::OK, "{name}");
+        assert!(set_cookie(&r, APP_COOKIE).is_none(), "{name}");
+    }
+    for name in ["first", "acme", "other"] {
+        let r = send(
+            &app,
+            get(APP_HOST, &format!("/console/app-view/{name}/x"), Some(&jar)),
+        )
+        .await;
+        assert_eq!(body(r).await, alice().qualified_id(), "{name}");
+    }
+}
+
+/// Review #3371 (round 5): advancing a handoff keeps its quota slot and its
+/// expiry entry, so a stage change at capacity never lets the session exceed
+/// its budget, and the expiry queue stays in order (no stale entry is left
+/// behind a live one).
+#[test]
+fn advancing_a_handoff_keeps_its_quota_slot_and_expiry() {
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(1_000)));
+    let now = 1_000;
+    let sid = console.create_at(alice(), None, now).unwrap().id;
+    let apps = AppSessions::new(
+        AppOrigin::parse("https://apps.example.com").unwrap(),
+        Arc::clone(&console),
+    );
+    let mut handles = Vec::new();
+    for i in 0..MAX_HANDOFFS_PER_SESSION {
+        handles.push(
+            apps.mint_at(&sid, "acme", "https://c.example.com", now + i as u64)
+                .unwrap(),
+        );
+    }
+    let browser = random_token(32).unwrap();
+    let (back, _) = apps
+        .bind_at(&handles[0], "acme", &browser, now + 20)
+        .unwrap();
+    {
+        let h = apps.handoffs.lock().unwrap();
+        assert_eq!(h.by_token.len(), MAX_HANDOFFS_PER_SESSION);
+        let q = h.by_session.values().next().unwrap();
+        assert_eq!(q.len(), MAX_HANDOFFS_PER_SESSION);
+        let slot = h.handles.get(&digest(&back)).copied();
+        assert_eq!(q.front().copied(), slot, "kept its slot");
+        let order: Vec<u64> = h.expiry.iter().map(|(at, _)| *at).collect();
+        assert!(order.windows(2).all(|w| w[0] <= w[1]), "{order:?}");
+        assert_eq!(h.expiry.front().map(|e| e.1), slot);
+        assert_eq!(h.handles.len(), MAX_HANDOFFS_PER_SESSION);
+    }
+    // One more mint at capacity evicts the oldest (the advanced one).
+    apps.mint_at(&sid, "acme", "https://c.example.com", now + 21)
+        .unwrap();
+    assert_eq!(apps.sizes().0, MAX_HANDOFFS_PER_SESSION);
+    assert!(apps.issue_at(&back, &sid, "acme", now + 22).is_none());
+    // The advanced handoff still expires at its original deadline.
+    let (back2, _) = apps
+        .bind_at(&handles[1], "acme", &browser, now + 22)
+        .unwrap();
+    let expired = now + 1 + HANDOFF_TTL_SECS;
+    assert!(apps.issue_at(&back2, &sid, "acme", expired).is_none());
 }
