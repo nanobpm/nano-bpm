@@ -104,7 +104,7 @@ tokio-tungstenite = "0.29"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
-openraft = { version = "0.9.24", features = ["serde", "storage-v2"] }
+openraft = { version = "0.10.2", features = ["serde"] }
 anyhow = "1.0.102"
 
 base64 = "0.22.1"

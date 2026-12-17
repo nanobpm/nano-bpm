@@ -87,7 +87,9 @@ openraft::declare_raft_types!(
     pub RaftConfig:
         D = ReplicatedBatch,
         R = ReplicatedResponse,
-        SnapshotData = SnapshotFile,
+        NodeId = NodeId,
+        Node = BasicNode,
+        AsyncRuntime = openraft::TokioRuntime,
 );
 
 /// The unit replicated through the Raft log: an engine [`Command`] plus the
