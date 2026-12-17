@@ -13301,8 +13301,11 @@ impl ServerImpl {
             if local_scope.as_ref().is_some_and(|s| s.is_empty()) {
                 (None, None, false)
             } else {
-                let local = self
-                    .correlate_message_local_tracked(
+                // A pre-flight that already delivered the hash partition
+                // accepted the request: partition 0 continues it (#2828 review).
+                let local = continue_if_accepted(
+                    !completed.is_empty(),
+                    self.correlate_message_local_tracked(
                         name.clone(),
                         correlation_key.clone(),
                         engine_vars,
@@ -13312,8 +13315,9 @@ impl ServerImpl {
                         // Partition 0 records the key the hash partition minted.
                         pre_key,
                         &buffering,
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
                 // Only a local target that PROVABLY applied is delivered: a
                 // failed apply is indeterminate even though this node stays
                 // its writer (#1943 review).
@@ -13462,8 +13466,12 @@ impl ServerImpl {
                                  buffering; not sending a buffered publication to it"
                             )
                         }
-                        Ok(link) => match link
-                            .publish_message(
+                        // Once any partition provably applied (locally or on
+                        // an earlier send), the rest continues an accepted
+                        // publication and is sent unattributed (#2828 review).
+                        Ok(link) => match continue_if_accepted(
+                            !completed.is_empty(),
+                            link.publish_message(
                                 name.clone(),
                                 correlation_key.clone(),
                                 variables.clone(),
@@ -13477,8 +13485,9 @@ impl ServerImpl {
                                 buffering.time_to_live,
                                 buffering.message_id.clone(),
                                 buffering.deadline,
-                            )
-                            .await
+                            ),
+                        )
+                        .await
                         {
                             // The peer owning the hash partition rejected a
                             // duplicate `message_id` (#1943): nothing applied
@@ -43782,6 +43791,30 @@ mod keyed_continuation_scope_tests {
     /// unattributed and is never re-authorized (a policy flip between the
     /// two applies cannot refuse a half-delivered publication). A target
     /// that is not here or rejects does not count as acceptance.
+    /// #2828 review: the split publish (hash-partition pre-flight, then a
+    /// fresh partition-0 apply, then peer sends) carries acceptance across
+    /// calls through this one helper: before acceptance it runs as the
+    /// caller, after it unattributed.
+    #[tokio::test]
+    async fn continuation_runs_as_caller_until_accepted() {
+        let caller = nanobpmn_engine_core::CallerClaims {
+            authorized_username: Some("alice".into()),
+            ..Default::default()
+        };
+        let who = || async {
+            nano_server_storage::caller_scope::current().and_then(|c| c.authorized_username)
+        };
+        let (before, after) = nano_server_storage::caller_scope::scope(Some(caller), async {
+            (
+                continue_if_accepted(false, who()).await,
+                continue_if_accepted(true, who()).await,
+            )
+        })
+        .await;
+        assert_eq!(before.as_deref(), Some("alice"));
+        assert_eq!(after, None);
+    }
+
     #[tokio::test]
     async fn later_targets_continue_unattributed_after_the_first_accepts() {
         let caller = nanobpmn_engine_core::CallerClaims {
@@ -43814,6 +43847,21 @@ mod keyed_continuation_scope_tests {
             seen.into_inner().unwrap_or_else(|e| e.into_inner()),
             vec![(3, alice.clone()), (1, alice), (0, None), (2, None)],
         );
+    }
+}
+
+/// Runs `fut` as the ambient caller until the request has been accepted
+/// somewhere, and unattributed (internal, never re-authorized) once it has
+/// (#2828 review). A fan-out that already committed on one partition or node
+/// continues an accepted request: a policy or grant change between two
+/// applies must not refuse the rest of a half-delivered request. `accepted`
+/// must rest on this request's own provable progress, never on a
+/// client-supplied value.
+async fn continue_if_accepted<F: std::future::Future>(accepted: bool, fut: F) -> F::Output {
+    if accepted {
+        nano_server_storage::caller_scope::internal(fut).await
+    } else {
+        fut.await
     }
 }
 
@@ -43863,12 +43911,7 @@ where
         // applies must not refuse delivery after part of it committed. This
         // rests on this request's own progress, never on a (possibly
         // client-supplied) key.
-        let routed = apply(target, key);
-        let outcome = if out.applied.is_empty() {
-            routed.await
-        } else {
-            nano_server_storage::caller_scope::internal(routed).await
-        };
+        let outcome = continue_if_accepted(!out.applied.is_empty(), apply(target, key)).await;
         match outcome {
             RoutedApply::Applied(events) => {
                 if key.is_none() {
