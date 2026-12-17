@@ -1478,21 +1478,35 @@ async fn handle_client_frame(
     frame: ClientFrame,
     channel: Channel,
 ) {
-    let start = std::time::Instant::now();
-    handle_client_frame_body(server, registry, conn, default_worker, frame, channel).await;
-    // Recorded here, around the whole body, so every exit path — including the
-    // early `return`s of inline creates and rejections — is timed (#3155).
-    crate::metrics::record_stream_frame_processing(start.elapsed());
-    #[cfg(test)]
-    FRAMES_TIMED.with(|c| c.set(c.get().saturating_add(1)));
+    handle_client_frame_timed(
+        server,
+        registry,
+        conn,
+        default_worker,
+        frame,
+        channel,
+        crate::metrics::record_stream_frame_processing,
+    )
+    .await;
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Per-thread count of frames [`handle_client_frame`] timed. The process-wide
-    /// histogram is shared by concurrently running tests, so tests assert the
-    /// exact delta on this instead (a `#[tokio::test]` runs on its own thread).
-    static FRAMES_TIMED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+/// Runs [`handle_client_frame_body`] and hands its elapsed time to `record`
+/// exactly once. Recorded around the whole body, so every exit path —
+/// including the early `return`s of inline creates and rejections — is timed
+/// (#3155). `record` is injected so tests observe the recording call itself
+/// (the process-wide histogram is shared by concurrently running tests).
+async fn handle_client_frame_timed(
+    server: &ServerImpl,
+    registry: &Arc<Registry>,
+    conn: &Arc<Connection>,
+    default_worker: &str,
+    frame: ClientFrame,
+    channel: Channel,
+    record: impl FnOnce(std::time::Duration),
+) {
+    let start = std::time::Instant::now();
+    handle_client_frame_body(server, registry, conn, default_worker, frame, channel).await;
+    record(start.elapsed());
 }
 
 /// The frame dispatch behind [`handle_client_frame`]. It may `return` from any
@@ -7695,15 +7709,24 @@ mod subscription_caller_tests {
                 ..Default::default()
             },
         };
-        let before = super::FRAMES_TIMED.with(std::cell::Cell::get);
-        handle_client_frame(&server, &registry, &conn, "w", frame, Channel::Client).await;
+        let recorded = std::cell::Cell::new(0u32);
+        handle_client_frame_timed(
+            &server,
+            &registry,
+            &conn,
+            "w",
+            frame,
+            Channel::Client,
+            |_| recorded.set(recorded.get() + 1),
+        )
+        .await;
         assert!(matches!(
             rx.try_recv(),
             Ok(ServerFrame::CommandResult { corr: 1, .. })
         ));
         assert_eq!(
-            super::FRAMES_TIMED.with(std::cell::Cell::get),
-            before + 1,
+            recorded.get(),
+            1,
             "inline create must record frame processing time exactly once"
         );
     }
