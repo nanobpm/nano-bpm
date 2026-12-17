@@ -535,9 +535,30 @@ pub fn sanitize_next(name: &str, next: Option<&str>) -> String {
     if ok { n.to_string() } else { base }
 }
 
+/// Cache-policy headers a shared cache (CDN, reverse proxy) may honour in
+/// preference to `Cache-Control`. The gateway owns the cache policy of every
+/// session-gated or console-origin app response, so these are always
+/// stripped wherever it sets `Cache-Control` (see [`set_cache_policy`]).
+const TARGETED_CACHE_HEADERS: [&str; 5] = [
+    "cdn-cache-control",
+    "surrogate-control",
+    "edge-control",
+    "cloudflare-cdn-cache-control",
+    "vercel-cdn-cache-control",
+];
+
+/// The single place the gateway imposes its cache policy on a response:
+/// drops every targeted cache-policy header an upstream set, then replaces
+/// `Cache-Control` with `policy`.
+fn set_cache_policy(headers: &mut HeaderMap, policy: HeaderValue) {
+    for name in TARGETED_CACHE_HEADERS {
+        headers.remove(name);
+    }
+    headers.insert(header::CACHE_CONTROL, policy);
+}
+
 fn no_store(mut resp: Response) -> Response {
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    set_cache_policy(resp.headers_mut(), HeaderValue::from_static("no-store"));
     resp.headers_mut().insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
@@ -875,7 +896,7 @@ pub async fn origin_guard(
         // A stricter `no-store` (the handoff pages) is kept.
         let mut resp = next.run(req).await;
         let cc = app_cache_control(resp.headers());
-        resp.headers_mut().insert(header::CACHE_CONTROL, cc);
+        set_cache_policy(resp.headers_mut(), cc);
         return resp;
     }
     // Only browsers are moved: app JavaScript runs in a browser, and only a

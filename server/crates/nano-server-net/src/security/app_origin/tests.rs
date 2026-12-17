@@ -1075,3 +1075,27 @@ fn app_cache_control_is_gateway_owned() {
     assert_eq!(cc(&["public", "No-Store"]), "no-store");
     assert_eq!(cc(&["max-age=0, no-store"]), "no-store");
 }
+
+#[test]
+fn gateway_cache_policy_strips_targeted_cache_headers() {
+    for policy in ["no-store", "private, no-cache"] {
+        let mut h = HeaderMap::new();
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("public"));
+        for name in TARGETED_CACHE_HEADERS {
+            h.insert(name, HeaderValue::from_static("max-age=600"));
+        }
+        set_cache_policy(&mut h, HeaderValue::from_static(policy));
+        assert_eq!(h.get_all(header::CACHE_CONTROL).iter().count(), 1);
+        assert_eq!(h[header::CACHE_CONTROL], policy);
+        for name in TARGETED_CACHE_HEADERS {
+            assert!(!h.contains_key(name), "{name} survived");
+        }
+    }
+    // The console-origin pass-through path goes through the same helper.
+    let mut resp = Response::new(Body::empty());
+    resp.headers_mut()
+        .insert("surrogate-control", HeaderValue::from_static("max-age=600"));
+    let resp = no_store(resp);
+    assert!(!resp.headers().contains_key("surrogate-control"));
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+}
