@@ -716,6 +716,27 @@ function typescript() {
   return tsModule;
 }
 
+/** True when the file holds a Playwright module handle other than named imports (#3076). */
+function playwrightModuleHandle(ts, sf) {
+  let found = false;
+  const isPw = (a) => !a || !ts.isStringLiteralLike(a) || PLAYWRIGHT_MODULES.has(a.text);
+  const visit = (n) => {
+    if (found) return;
+    if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier) && PLAYWRIGHT_MODULES.has(n.moduleSpecifier.text)) {
+      const c = n.importClause;
+      if (c && !c.isTypeOnly && (c.name || (c.namedBindings && ts.isNamespaceImport(c.namedBindings)))) found = true;
+    } else if (ts.isImportEqualsDeclaration(n) && !n.isTypeOnly) {
+      const r = n.moduleReference;
+      if (ts.isExternalModuleReference(r) && isPw(r.expression)) found = true;
+    } else if (ts.isCallExpression(n) && (n.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(n.expression) && n.expression.text === "require")) && isPw(n.arguments[0])) {
+      found = true;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return found;
+}
+
 /** The exact module specifiers whose `defineConfig` / `devices` we trust (no suffix match: `./playwright/test` is a local helper). */
 const PLAYWRIGHT_MODULES = new Set(["@playwright/test", "playwright/test"]);
 
@@ -971,6 +992,10 @@ export function playwrightTestDirs(text) {
       // A device descriptor is trusted to carry no testDir/projects only while
       // nothing can mutate it: every reference to a trusted `devices` must be
       // `devices[…]` spread directly into an object literal (#3076).
+      // Any other handle on a Playwright module (namespace/default import,
+      // `import x = require(…)`, `require(…)`, `import(…)`) reaches the same
+      // `devices` object unchecked, so it voids that trust (#3076).
+      if ([...trusted.values()].includes("devices") && playwrightModuleHandle(ts, sf)) fail();
       for (const [local, orig] of trusted) {
         if (orig !== "devices") continue;
         for (const r of refsOf.get(local) ?? []) {
