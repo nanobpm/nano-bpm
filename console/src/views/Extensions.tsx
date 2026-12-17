@@ -30,7 +30,11 @@ import {
 import { PostUpdateProjectsDialog } from "../components/PostUpdateProjectsDialog";
 import { registerFileTypesFromOverview } from "../lib/editorLang";
 import { MARKETPLACE_POLL_MS } from "../lib/marketplace";
-import { createMountGuard, publishMarketplace } from "../lib/marketplaceQuery";
+import {
+  createMountGuard,
+  invalidateMarketplace,
+  settleMarketListing,
+} from "../lib/marketplaceQuery";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   createMarketFetchGate,
@@ -247,13 +251,25 @@ export default function Extensions() {
           query: force ? { refresh: true } : undefined,
         })
       ).data;
-      if (!mounted.current.live) return;
-      setMarket(listing.entries);
       // Feed the shared `["marketplace"]` query, so the rail badge reflects
       // this listing — including the post-install/update/remove reload — at
-      // once rather than on its next 5-minute poll (#3257).
-      publishMarketplace(queryClient, listing);
+      // once rather than on its next 5-minute poll (#3257). After unmount the
+      // listing is not published, but a post-mutation reload still refreshes
+      // the badge (#3261).
+      const settled = settleMarketListing(
+        queryClient,
+        mounted.current,
+        listing,
+        opts?.mutation ?? false,
+      );
+      if (settled === "published") setMarket(listing.entries);
     } catch (e) {
+      // A failed post-mutation reload after unmount must still refresh the
+      // badge: the mutation itself succeeded (#3261).
+      if (!mounted.current.live && opts?.mutation) {
+        void invalidateMarketplace(queryClient);
+        return;
+      }
       setMarketErr(String(e));
     } finally {
       const { runQueued } = marketFetchEnd(marketGate.current);

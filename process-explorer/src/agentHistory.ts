@@ -394,6 +394,36 @@ export function needsFinalRefresh(
   return !isHistoryFinal(prev);
 }
 
+/** The last status a mounted `useAgentHistory` observed for a run. */
+export interface SeenStatus {
+  key: string | undefined;
+  status?: AgentInstanceStatusEnum;
+}
+
+/** A fresh mount has observed NO status yet, even when the run is already
+ *  final: seeding it with the current status would make a remount onto a
+ *  COMPLETED run look like a final→final no-op and skip refreshing an
+ *  inherited in-flight (pre-completion) history fetch (nano-bpm#3261). */
+export function initialSeenStatus(key: string | undefined): SeenStatus {
+  return { key, status: undefined };
+}
+
+/** Record `status` for `key` in `seen` and decide whether the run's history
+ *  needs its one final refresh. A key change counts as a first observation. */
+export function observeStatus(
+  seen: SeenStatus,
+  key: string | undefined,
+  status: AgentInstanceStatusEnum | undefined,
+  historyInFlight: boolean,
+): { seen: SeenStatus; refresh: boolean } {
+  const prev = seen.key === key ? seen.status : undefined;
+  const refresh =
+    key !== undefined &&
+    status !== undefined &&
+    needsFinalRefresh(prev, status, historyInFlight);
+  return { seen: { key, status }, refresh };
+}
+
 /** The slice of a React Query client that {@link refreshFinalHistory} uses. */
 export interface HistoryRefresher {
   cancelQueries(filters: {

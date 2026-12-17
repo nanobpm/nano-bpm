@@ -167,3 +167,28 @@ export function createMountGuard(): MountGuard {
     },
   };
 }
+
+/**
+ * Hand a listing the Extensions view fetched to the shared query (#3261).
+ * While the view is mounted it is published directly. After unmount it is
+ * never published (it may predate a later action), but a POST-MUTATION reload
+ * still owes the badge a refresh: the successful install/update/removal
+ * changed server state, so the shared query is invalidated instead,
+ * independently of the view's lifetime.
+ */
+export function settleMarketListing(
+  qc: QueryClient,
+  guard: MountGuard,
+  listing: GetMarketplaceResponse,
+  mutation: boolean,
+): "published" | "invalidated" | "ignored" {
+  if (guard.live) {
+    publishMarketplace(qc, listing);
+    return "published";
+  }
+  if (mutation) {
+    void invalidateMarketplace(qc);
+    return "invalidated";
+  }
+  return "ignored";
+}

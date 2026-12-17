@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import {
   createMountGuard,
+  settleMarketListing,
   invalidateMarketplace,
   marketplaceBadgeEnabled,
   MARKETPLACE_QUERY_KEY,
@@ -205,4 +206,57 @@ test("a mount guard reports the view unmounted (#3261)", () => {
   assert.equal(g.live, true);
   g.unmount();
   assert.equal(g.live, false);
+});
+
+test("settleMarketListing: publishes while mounted; after unmount a post-mutation reload still refreshes the badge (#3261)", async () => {
+  const listing = {
+    entries: [{ updateAvailable: true }],
+  } as unknown as Parameters<typeof settleMarketListing>[2];
+  const fresh = {
+    entries: [],
+  } as unknown as Parameters<typeof settleMarketListing>[2];
+  // Mounted: published directly.
+  {
+    const qc = new QueryClient();
+    const g = createMountGuard();
+    assert.equal(settleMarketListing(qc, g, listing, false), "published");
+    assert.deepEqual(qc.getQueryData(["marketplace"]), listing);
+    qc.clear();
+  }
+  // Unmounted background poll: ignored, never published.
+  {
+    const qc = new QueryClient();
+    const g = createMountGuard();
+    g.unmount();
+    assert.equal(settleMarketListing(qc, g, listing, false), "ignored");
+    assert.equal(qc.getQueryData(["marketplace"]), undefined);
+    qc.clear();
+  }
+  // Unmounted (navigated away during the mutation or its reload): the badge
+  // query is invalidated and refetches the post-mutation listing.
+  {
+    const qc = new QueryClient();
+    let calls = 0;
+    const obs = new QueryObserver(qc, {
+      queryKey: ["marketplace"],
+      queryFn: async () => {
+        calls += 1;
+        return calls === 1 ? listing : fresh;
+      },
+      retry: false,
+    });
+    const unsub = obs.subscribe(() => {});
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(calls, 1);
+    const g = createMountGuard();
+    g.unmount();
+    assert.equal(settleMarketListing(qc, g, listing, true), "invalidated");
+    for (let i = 0; i < 5 && calls < 2; i++) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    assert.equal(calls, 2);
+    assert.deepEqual(qc.getQueryData(["marketplace"]), fresh);
+    unsub();
+    qc.clear();
+  }
 });
