@@ -716,15 +716,28 @@ function typescript() {
   return tsModule;
 }
 
-/** True when the file holds a Playwright module handle other than named imports (#3076). */
+/**
+ * True when a module may expose the shared `devices` registry: the trusted
+ * modules plus `playwright` / `playwright-core` (where the registry lives) and
+ * any of their subpaths (#3076).
+ */
+export function aliasesDeviceRegistry(spec) {
+  return PLAYWRIGHT_MODULES.has(spec) || /^(?:@playwright\/test|playwright|playwright-core)(?:\/.*)?$/.test(spec);
+}
+
+/**
+ * True when the file holds a handle on the device registry other than a
+ * trusted named import from an exact Playwright module (#3076).
+ */
 function playwrightModuleHandle(ts, sf) {
   let found = false;
-  const isPw = (a) => !a || !ts.isStringLiteralLike(a) || PLAYWRIGHT_MODULES.has(a.text);
+  const isPw = (a) => !a || !ts.isStringLiteralLike(a) || aliasesDeviceRegistry(a.text);
   const visit = (n) => {
     if (found) return;
-    if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier) && PLAYWRIGHT_MODULES.has(n.moduleSpecifier.text)) {
+    if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier) && aliasesDeviceRegistry(n.moduleSpecifier.text)) {
       const c = n.importClause;
-      if (c && !c.isTypeOnly && (c.name || (c.namedBindings && ts.isNamespaceImport(c.namedBindings)))) found = true;
+      const trustedModule = PLAYWRIGHT_MODULES.has(n.moduleSpecifier.text);
+      if (c && !c.isTypeOnly && (c.name || (c.namedBindings && (ts.isNamespaceImport(c.namedBindings) || !trustedModule)))) found = true;
     } else if (ts.isImportEqualsDeclaration(n) && !n.isTypeOnly) {
       const r = n.moduleReference;
       if (ts.isExternalModuleReference(r) && isPw(r.expression)) found = true;
