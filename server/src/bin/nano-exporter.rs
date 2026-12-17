@@ -522,6 +522,10 @@ struct ArchiveDir {
     dir: std::path::PathBuf,
     writers:
         std::sync::Mutex<std::collections::BTreeMap<u64, Arc<std::sync::Mutex<PartitionSlot>>>>,
+    /// Fault injection: simulate a crash after the content is durable but
+    /// before the watermark is written.
+    #[cfg(test)]
+    crash_before_watermark: std::sync::atomic::AtomicBool,
 }
 
 /// One partition's writer (opened lazily) and newest appended archive time.
@@ -614,7 +618,7 @@ fn dedupe_append(
     lines: &[String],
     node_stamped: bool,
     write: impl FnOnce(&[String]) -> std::io::Result<()>,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     let digest = batch_digest(lines);
     // A stored copy satisfies a retry only if its timestamp provenance is
     // at least as authoritative as the retry's.
@@ -622,7 +626,7 @@ fn dedupe_append(
         .iter()
         .any(|(d, _, stamped)| *d == digest && (*stamped || !node_stamped))
     {
-        return Ok(());
+        return Ok(false);
     }
     let keys = batch_instance_keys(lines);
     // This write supersedes (or, on a partial failure, may supersede) every
@@ -636,7 +640,7 @@ fn dedupe_append(
             held = held.saturating_sub(entry_keys(&k));
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Why [`ArchiveDir::append`] wrote nothing. Every variant is answered as a
@@ -678,6 +682,8 @@ impl ArchiveDir {
         Self {
             dir,
             writers: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(test)]
+            crash_before_watermark: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -716,7 +722,13 @@ impl ArchiveDir {
             // must still reject a batch older than one already durable from
             // a previous run.
             let w = DirArchive::open(&self.dir, partition, DEFAULT_SEGMENT_BYTES)?;
-            slot.newest = durable_newest(&self.dir, partition)?;
+            // Crash-safe order: content is fsynced before the watermark, so a
+            // watermark past the newest durable manifest entry was never
+            // acknowledged with its content; it is clamped back on recovery.
+            slot.newest = recovered_watermark(
+                durable_newest(&self.dir, partition)?,
+                durable_content_newest(&self.dir, partition)?,
+            );
             slot.writer = Some(w);
         }
         if let (Some(at), Some(seen)) = (archived_at, slot.newest)
@@ -729,10 +741,22 @@ impl ArchiveDir {
                 "archive writer not open",
             )));
         };
-        dedupe_append(&mut slot.recent, lines, archived_at.is_some(), |l| {
+        let wrote = dedupe_append(&mut slot.recent, lines, archived_at.is_some(), |l| {
             writer.append(l, at)
         })?;
-        if archived_at.is_some() && slot.newest.is_none_or(|seen| at > seen) {
+        #[cfg(test)]
+        if self
+            .crash_before_watermark
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(AppendError::Io(std::io::Error::other(
+                "injected crash before the watermark write",
+            )));
+        }
+        // The watermark only ever names a time whose content was made durable
+        // here (a deduplicated retry wrote nothing at `at`), so it never
+        // points past durable content.
+        if wrote && archived_at.is_some() && slot.newest.is_none_or(|seen| at > seen) {
             // Fail closed: if the watermark cannot be made durable the batch
             // is not acknowledged (the node retries; `at == seen` is allowed).
             persist_newest(&self.dir, partition, at)?;
@@ -767,6 +791,41 @@ fn durable_newest(dir: &std::path::Path, partition: u64) -> std::io::Result<Opti
             format!("{}: malformed node watermark", path.display()),
         )
     })
+}
+
+/// The watermark a reopened partition applies: the stored one, but never
+/// past the newest durable archive time. A stored watermark ahead of every
+/// durable manifest entry (content lost or never written) was not
+/// acknowledged with its content, so it is not honoured.
+fn recovered_watermark(stored: Option<u64>, durable: Option<u64>) -> Option<u64> {
+    match (stored, durable) {
+        (Some(s), Some(d)) => Some(s.min(d)),
+        _ => None,
+    }
+}
+
+/// The newest `archivedAtMs` among the partition's durable manifest entries
+/// (`None` when there are none). Streams the manifest line by line; a torn
+/// or unparseable line is not durable content and is skipped.
+fn durable_content_newest(dir: &std::path::Path, partition: u64) -> std::io::Result<Option<u64>> {
+    use std::io::BufRead;
+    let path = dir.join(format!("manifest-p{partition}.ndjson"));
+    let file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut newest: Option<u64> = None;
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line?;
+        let at = serde_json::from_str::<Value>(&line)
+            .ok()
+            .and_then(|v| v.get("archivedAtMs").and_then(Value::as_u64));
+        if let Some(at) = at {
+            newest = Some(newest.map_or(at, |n| n.max(at)));
+        }
+    }
+    Ok(newest)
 }
 
 /// Durably records `at` as the node-time watermark (temp file, `fsync`,
@@ -1924,11 +1983,14 @@ mod tests {
         assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10]);
         // A batch identical to a recent one is a retry (even with another
         // batch in between: a split batch's chunks alternate) and kept once;
-        // the newer stamp still advances the watermark.
+        // a deduplicated retry wrote nothing, so it does not advance the
+        // watermark past durable content.
         let other = vec![serde_json::json!({"instanceKey": 2}).to_string()];
         ad.append(3, &other, Some(NODE_MS + 10)).unwrap();
         ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
         assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10, NODE_MS + 10]);
+        let other = vec![serde_json::json!({"instanceKey": 3}).to_string()];
+        ad.append(3, &other, Some(NODE_MS + 20)).unwrap();
         // The watermark survives an exporter restart (#2678): a reopened
         // partition still rejects a batch older than one durable on disk.
         drop(ad);
@@ -1938,7 +2000,61 @@ mod tests {
             Err(AppendError::Superseded { seen, .. }) if seen == NODE_MS + 20
         ));
         ad.append(3, &line, Some(NODE_MS + 20)).unwrap();
-        assert_eq!(manifest_times(dir.path()).len(), 3);
+        assert_eq!(manifest_times(dir.path()).len(), 4);
+    }
+
+    /// #2678 durability: a crash between the content write and the watermark
+    /// write loses no acknowledged record and does not wedge the partition:
+    /// the crashed batch was not acknowledged, its retry is accepted, and
+    /// every acknowledged record is still in the archive after recovery.
+    #[test]
+    fn a_crash_between_content_and_watermark_loses_no_acknowledged_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let a = vec![serde_json::json!({"format": 1, "instanceKey": 1, "tables": {"process_instances": [{"key": 1, "state": 1}]}}).to_string()];
+        let b = vec![serde_json::json!({"format": 1, "instanceKey": 2, "tables": {"process_instances": [{"key": 2, "state": 1}]}}).to_string()];
+        ad.append(3, &a, Some(NODE_MS)).unwrap();
+        ad.crash_before_watermark
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(ad.append(3, &b, Some(NODE_MS + 10)).is_err(), "not acked");
+        drop(ad); // the simulated crash
+        assert_eq!(durable_newest(dir.path(), 3).unwrap(), Some(NODE_MS));
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        ad.append(3, &b, Some(NODE_MS + 10)).unwrap(); // the node's retry
+        for key in [1, 2] {
+            let (hit, _) = nano_server_storage::history_cold::find_instance(
+                dir.path(),
+                &|_| true,
+                key,
+                &nano_server_storage::history_cold::ColdBudget::default(),
+            );
+            assert!(hit.is_some(), "acknowledged record {key} lost");
+        }
+        assert_eq!(durable_newest(dir.path(), 3).unwrap(), Some(NODE_MS + 10));
+    }
+
+    /// #2678 durability: a watermark that points past durable content (its
+    /// content was lost or never made durable) is not honoured on recovery,
+    /// so it cannot reject the node's retry of the unacknowledged batch.
+    #[test]
+    fn a_watermark_past_durable_content_is_not_acknowledged_on_recovery() {
+        assert_eq!(recovered_watermark(Some(9), Some(5)), Some(5));
+        assert_eq!(recovered_watermark(Some(5), Some(9)), Some(5));
+        assert_eq!(recovered_watermark(Some(9), None), None);
+        assert_eq!(recovered_watermark(None, Some(9)), None);
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let a = vec![serde_json::json!({"instanceKey": 1}).to_string()];
+        ad.append(3, &a, Some(NODE_MS)).unwrap();
+        drop(ad);
+        persist_newest(dir.path(), 3, NODE_MS + 100).unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let b = vec![serde_json::json!({"instanceKey": 2}).to_string()];
+        ad.append(3, &b, Some(NODE_MS + 50)).unwrap();
+        assert!(matches!(
+            ad.append(3, &a, Some(NODE_MS + 10)),
+            Err(AppendError::Superseded { seen, .. }) if seen == NODE_MS + 50
+        ));
     }
 
     /// #2678: a headerless (legacy, exporter-clock) batch never raises the
