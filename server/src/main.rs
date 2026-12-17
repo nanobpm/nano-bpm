@@ -18131,15 +18131,48 @@ impl ServerImpl {
         decision_evaluation_key: u64,
         operation_reference: Option<i64>,
     ) -> Result<(), (u16, String)> {
+        self.delete_decision_instance_resolving(decision_evaluation_key, operation_reference, true)
+            .await
+    }
+
+    /// [`Self::delete_decision_instance_core`] with explicit control of the
+    /// by-key miss (#3140). With `fan_out`, a gateway holding no row of the
+    /// evaluation first forwards to the key's partition owner and, when that
+    /// owner answers 404, asks every peer to resolve the exact key from its
+    /// own archive-aware read model — a legacy (pre-#1292)
+    /// archived evaluation key is a root decision-definition key minted on the
+    /// deployment partition, so `read_route` names the wrong node. Every
+    /// forward it sends carries `no_fan_out`, and a receiver of such a frame
+    /// (and every inbound by-key frame, marker or not, since an older peer
+    /// ignores the marker) calls this with `fan_out = false`: it resolves from its own read model
+    /// and answers 404 on a miss, so the fan-out is never recursive.
+    pub(crate) async fn delete_decision_instance_resolving(
+        &self,
+        decision_evaluation_key: u64,
+        operation_reference: Option<i64>,
+        fan_out: bool,
+    ) -> Result<(), (u16, String)> {
         // Resolve the owning process instance from the read model so the deletion
         // event is journaled on the shard that holds the rows. No rows => 404.
         // An indexed lookup (#2478), never a decision-table scan; archive-aware
         // (#2478 review) so an evaluation of a retention-pruned instance is
         // still deletable. An unreadable archive is a 503, never a 404.
-        let rows = self
-            .store
-            .try_decision_instances_by_evaluation_key(decision_evaluation_key)
-            .map_err(|e| (503, format!("terminal archive unreadable: {e}")))?;
+        let read = || {
+            self.store
+                .try_decision_instances_by_evaluation_key(decision_evaluation_key)
+                .map_err(|e| (503, format!("terminal archive unreadable: {e}")))
+        };
+        // #3140 review: a lookup is only complete once every owned partition
+        // is applied through a leader-confirmed position and projected — else
+        // committed but unprojected history reads as a 404 (a miss) or, for a
+        // legacy key shared by several instances, as a partial owner set whose
+        // deletion reports success while another instance's history survives.
+        // So fence before EVERY read, hit or miss; a failed fence is a 503.
+        self.raft_fenced_read_model_projection(
+            self.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT),
+        )
+        .await?;
+        let rows = read()?;
         // #2478 review: legacy (pre-#1292) archived rows of several process
         // instances can share one root-definition-keyed evaluation key, so
         // delete the evaluation under EVERY owning instance, never only the
@@ -18149,25 +18182,89 @@ impl ServerImpl {
         instance_keys.sort_unstable();
         instance_keys.dedup();
         if instance_keys.is_empty() {
+            let not_found = || {
+                (
+                    404,
+                    format!("No decision instance for evaluation key '{decision_evaluation_key}'."),
+                )
+            };
+            if !fan_out {
+                return Err(not_found());
+            }
             // #2478 review: only a partition's static owner projects its rows,
             // so a gateway that does not host the evaluation's partition (the
             // evaluation key is minted on it) has none. Forward the by-key
-            // deletion there, letting the owner resolve the instance from its
-            // own read model, rather than answering a false 404.
-            if let Some(node) = self.read_route(decision_evaluation_key) {
-                return self
+            // deletion there first — the common, modern-key case, one hop.
+            let routed = self.read_route(decision_evaluation_key);
+            let mut deleted = false;
+            // The routed probe's own success, kept apart from `deleted` so a
+            // peer's success never suppresses the routed node's retry.
+            let mut routed_deleted = false;
+            if let Some(node) = routed {
+                match self
                     .forward_decision_instance_deletion(
                         node,
                         None,
                         decision_evaluation_key,
                         operation_reference,
                     )
-                    .await;
+                    .await
+                {
+                    Ok(()) => {
+                        deleted = true;
+                        routed_deleted = true;
+                    }
+                    Err((404, _)) => {}
+                    Err(e) => return Err(e),
+                }
             }
-            return Err((
-                404,
-                format!("No decision instance for evaluation key '{decision_evaluation_key}'."),
-            ));
+            if self.engine.peer_nodes().is_empty() {
+                return if deleted { Ok(()) } else { Err(not_found()) };
+            }
+            // #3140: a legacy archived key routes to the deployment partition,
+            // not the evaluation's owner. Ask EVERY peer (the routed one
+            // included: its read model may have projected the row since the
+            // probe) to resolve the exact key from its own archive-aware read
+            // model. No listing is used: the filtered-batch listing never
+            // selects a root-key alias, which is exactly a legacy key. Each
+            // forward carries `no_fan_out`, so no receiver fans out again.
+            // Discovery continues even after a routed success (#3140 review):
+            // a legacy key can be held by SEVERAL nodes, and one holder's
+            // deletion is scoped to its own owning instances. The routed
+            // node is skipped only when ITS OWN probe deleted — never because
+            // another peer did.
+            for node in self.engine.peer_nodes() {
+                if skip_routed_retry(routed_deleted, Some(node) == routed) {
+                    continue;
+                }
+                match self
+                    .forward_decision_instance_deletion(
+                        node,
+                        None,
+                        decision_evaluation_key,
+                        operation_reference,
+                    )
+                    .await
+                {
+                    Ok(()) => deleted = true,
+                    Err((404, _)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            // A local row may have been projected after the miss; legacy
+            // keys can be held on several nodes, so delete it here too.
+            match Box::pin(self.delete_decision_instance_resolving(
+                decision_evaluation_key,
+                operation_reference,
+                false,
+            ))
+            .await
+            {
+                Ok(()) => deleted = true,
+                Err((404, _)) => {}
+                Err(e) => return Err(e),
+            }
+            return if deleted { Ok(()) } else { Err(not_found()) };
         }
         for instance_key in instance_keys {
             self.delete_decision_instance_of(
@@ -18246,11 +18343,29 @@ impl ServerImpl {
                 ),
             ));
         }
+        // #3140 review: a by-key probe's 404 is trusted only from a peer that
+        // fences its miss; an older peer's unfenced miss could hide history.
+        if instance_key.is_none()
+            && !link.supports(
+                nano_falcon_protocol::cluster_join::FEATURE_FENCED_DECISION_KEY_RESOLUTION,
+            )
+        {
+            return Err((
+                503,
+                format!(
+                    "decision-instance deletion unavailable: node {node} cannot resolve an \
+                     evaluation key behind a read fence yet (rolling upgrade in progress)"
+                ),
+            ));
+        }
         match link
             .delete_decision_instance(
                 decision_evaluation_key.to_string(),
                 instance_key.map(|k| k.to_string()).unwrap_or_default(),
                 operation_reference,
+                // #3140: a forwarded deletion never fans out again on the
+                // receiver; only the gateway that took the REST call does.
+                true,
             )
             .await
         {
@@ -22309,8 +22424,10 @@ impl ServerImpl {
         };
         for holder in holders {
             let res = match holder {
+                // The holder set was enumerated cluster-wide: resolve locally
+                // only, never re-discover (#3140).
                 None => {
-                    self.delete_decision_instance_core(key, operation_reference)
+                    self.delete_decision_instance_resolving(key, operation_reference, false)
                         .await
                 }
                 Some(node) => {
@@ -45386,5 +45503,28 @@ mod create_placement_tests {
         assert!(!CreatePlacement::Local.pinned_to(Some(2)).may_forward());
         assert!(CreatePlacement::Cluster.pinned_to(None).may_forward());
         assert!(!CreatePlacement::Local.pinned_to(None).may_forward());
+    }
+}
+
+/// #3140 review: during rowless by-key discovery, the routed node is skipped
+/// only when ITS OWN routed probe deleted. A peer's success must never
+/// suppress the routed node's retry: a row projected there after the first
+/// probe would otherwise survive a 204.
+fn skip_routed_retry(routed_probe_deleted: bool, is_routed_node: bool) -> bool {
+    routed_probe_deleted && is_routed_node
+}
+
+#[cfg(test)]
+mod skip_routed_retry_tests {
+    use super::skip_routed_retry;
+
+    #[test]
+    fn routed_node_is_retried_unless_its_own_probe_deleted() {
+        // Routed probe 404'd (a peer may have succeeded): retry it.
+        assert!(!skip_routed_retry(false, true));
+        // Routed probe deleted: skip only the routed node.
+        assert!(skip_routed_retry(true, true));
+        assert!(!skip_routed_retry(true, false));
+        assert!(!skip_routed_retry(false, false));
     }
 }
