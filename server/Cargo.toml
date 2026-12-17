@@ -1,6 +1,6 @@
 [package]
 name = "nanobpm-gateway-rest-server"
-version = "0.23.0"
+version = "0.24.0"
 edition = "2024"
 publish = false
 description = "NanoBPM gateway: stub server for the generated Camunda 8 Orchestration Cluster v2 REST layer, wired to the embedded nanobpmn engine."
@@ -40,6 +40,7 @@ nano-server-storage = { path = "crates/nano-server-storage" }
 # pagination, generated result models).
 nanobpmn-search = { path = "crates/nano-search" }
 nanobpmn-agent-command = { path = "crates/nano-agent-command" }
+nanobpmn-document-store = { path = "crates/nano-document-store" }
 nanobpmn-request-diagnostics = { path = "crates/nano-request-diagnostics" }
 # Falcon protocol wire types (ADR 0064 Phase 2). The falcon handlers/dispatcher
 # stay in this binary (`src/falcon.rs`), which re-exports the frames at that

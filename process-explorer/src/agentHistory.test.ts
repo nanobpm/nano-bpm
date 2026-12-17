@@ -14,6 +14,8 @@ import {
   isAgentActive,
   historyMayChange,
   needsFinalRefresh,
+  initialSeenStatus,
+  observeStatus,
   AGENT_HISTORY_KEY,
   refreshFinalHistory,
   onHistoryChanged,
@@ -469,6 +471,11 @@ test("needsFinalRefresh: refetch once when a run's status turns final (nano-bpm#
   assert.equal(needsFinalRefresh("THINKING", "IDLE"), false);
   // First observation: the history's first fetch already follows this status.
   assert.equal(needsFinalRefresh(undefined, "COMPLETED"), false);
+  // Remount (nano-bpm#3261): a fetch started before the unmount is reused on
+  // mount and may predate completion, so it is replaced once.
+  assert.equal(needsFinalRefresh(undefined, "COMPLETED", true), true);
+  assert.equal(needsFinalRefresh(undefined, "THINKING", true), false);
+  assert.equal(needsFinalRefresh("COMPLETED", "COMPLETED", true), false);
 });
 
 test("refreshFinalHistory: a pending first fetch is cancelled, not reused, when the run turns final (nano-bpm#3255)", async () => {
@@ -500,4 +507,24 @@ test("refreshFinalHistory: a pending first fetch is cancelled, not reused, when 
     unsubscribe();
     qc.clear();
   }
+});
+
+test("observeStatus: a remount onto an already-COMPLETED run refreshes an inherited in-flight fetch (nano-bpm#3261)", () => {
+  // The mount seeds NO observed status, even though the run is already final.
+  const seen = initialSeenStatus("a1");
+  assert.equal(seen.status, undefined);
+  assert.equal(observeStatus(seen, "a1", "COMPLETED", true).refresh, true);
+  // Nothing in flight: the mount's own first fetch follows completion.
+  assert.equal(observeStatus(seen, "a1", "COMPLETED", false).refresh, false);
+  // After the first observation, final→final is a no-op.
+  const after = observeStatus(seen, "a1", "COMPLETED", true).seen;
+  assert.equal(observeStatus(after, "a1", "COMPLETED", true).refresh, false);
+  // A live run turning final refreshes; a key change is a first observation.
+  const running = observeStatus(seen, "a1", "THINKING", false).seen;
+  assert.equal(observeStatus(running, "a1", "COMPLETED", false).refresh, true);
+  assert.equal(observeStatus(running, "a2", "COMPLETED", false).refresh, false);
+  assert.equal(
+    observeStatus(running, undefined, "COMPLETED", true).refresh,
+    false,
+  );
 });

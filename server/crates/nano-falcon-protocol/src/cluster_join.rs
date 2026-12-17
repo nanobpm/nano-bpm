@@ -237,6 +237,14 @@ pub const FEATURE_PROCESS_INSTANCE_HISTORY_DELETION: &str = "process-instance-hi
 pub const FEATURE_DECISION_INSTANCE_DELETION_FORWARD: &str =
     "decision-instance-deletion-forward-v1";
 
+/// Fenced by-key decision-evaluation resolution (#3140 review): on a
+/// by-key `DeleteDecisionInstance` miss this binary proves its owned
+/// partitions are applied through a leader-confirmed Raft position and its
+/// read model is projected before answering 404. A gateway discovering the
+/// holders of a rowless key asks a peer only while it advertises this; an
+/// older peer's unfenced 404 could hide committed history, so it is a 503.
+pub const FEATURE_FENCED_DECISION_KEY_RESOLUTION: &str = "fenced-decision-key-resolution-v1";
+
 /// Process-definition suspension forwarding (#2179): this binary decodes the
 /// intra-cluster `SetProcessDefinitionSuspension` frame, so a gateway that does
 /// not own the deploy partition forwards a definition suspend/resume to the
@@ -390,6 +398,12 @@ pub const FEATURE_IDENTITY_REVISION: &str = "identity-revision-v1";
 /// this probe; a leader that does not advertise it is never probed, so the
 /// follower fails closed (reports that partition as unconfirmed).
 pub const FEATURE_LEADER_QUORUM_PROBE: &str = "leader-quorum-probe-v1";
+/// Sliced deployment installs (#3166): this binary reassembles the
+/// intra-cluster `InstallDeploymentSlice` frames of an `InstallDeployment`
+/// too large for one cluster WebSocket frame (the identity whole-state
+/// sync). An oversized install is sliced only to a peer advertising this;
+/// to any other it fails closed (the sender retries), never truncated.
+pub const FEATURE_INSTALL_DEPLOYMENT_TRANSFER: &str = "install-deployment-transfer-v1";
 
 /// Receive tasks (#2751): this binary decodes `ElementKind::ReceiveTask` in a
 /// deployed process definition (deploy commands, `ProcessDeployed` install
@@ -418,6 +432,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_MESSAGE_CORRELATION_ACK_V2,
     FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
     FEATURE_DECISION_INSTANCE_DELETION_FORWARD,
+    FEATURE_FENCED_DECISION_KEY_RESOLUTION,
     FEATURE_EVENT_GATEWAY_RUNTIME,
     FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD,
     FEATURE_DEFINITION_INSTANCE_LISTING,
@@ -444,6 +459,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_IDENTITY_REVISION,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
     FEATURE_LEADER_QUORUM_PROBE,
+    FEATURE_INSTALL_DEPLOYMENT_TRANSFER,
     FEATURE_ADHOC_SCRIPT_TOOLS,
     FEATURE_RECEIVE_TASK,
     FEATURE_FANOUT_BYTE_BOUNDS,

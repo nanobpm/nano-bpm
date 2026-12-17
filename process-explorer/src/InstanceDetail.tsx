@@ -16,6 +16,12 @@ import type {
 } from "./gen";
 import { useExplorerData, useLiveInvalidation } from "./dataSource.tsx";
 import {
+  ANCESTOR_CHAIN_QUERY_KEY,
+  INSTANCE_QUERY_KEY,
+  PROCESS_XML_QUERY_KEY,
+  TRACE_QUERY_KEY,
+} from "./queryKeys.ts";
+import {
   isCancellable,
   isResumable,
   isSuspendable,
@@ -105,7 +111,12 @@ export default function InstanceDetail({
   // (nano-bpm#3255). Its status still refreshes via AGENT_INSTANCES_KEY, so a
   // resumed run becomes live again on the next edge.
   useLiveInvalidation(
-    ["instance", "trace", AGENT_INSTANCES_KEY, AGENT_HISTORY_KEY],
+    [
+      INSTANCE_QUERY_KEY,
+      TRACE_QUERY_KEY,
+      AGENT_INSTANCES_KEY,
+      AGENT_HISTORY_KEY,
+    ],
     (queryKey) => historyMayChange(queryKey, agentInstances),
   );
   const qc = useQueryClient();
@@ -150,13 +161,13 @@ export default function InstanceDetail({
   });
 
   const { data, isLoading, error } = useQuery({
-    queryKey: ["instance", instanceKey],
+    queryKey: [INSTANCE_QUERY_KEY, instanceKey],
     queryFn: () => source.getInstance(instanceKey),
   });
 
   const defKey = data?.instance.process_definition_key;
   const { data: xml } = useQuery({
-    queryKey: ["process-xml", defKey],
+    queryKey: [PROCESS_XML_QUERY_KEY, defKey],
     queryFn: () => source.getProcessXml(defKey!),
     enabled: !!defKey,
     staleTime: Infinity,
@@ -166,24 +177,27 @@ export default function InstanceDetail({
   // call activity (`parent_process_instance_key` is non-null — the snake_case
   // wire field from #1113), climb the parent linkage hop-by-hop to the root and
   // render a clickable path. Each parent's summary comes from the same
-  // `["instance", key]` query the detail pane uses, so the climb reuses cache
+  // `[INSTANCE_QUERY_KEY, key]` query the detail pane uses, so the climb reuses cache
   // and dedupes. Gated on the current instance having a parent so a top-level
   // instance issues no extra request.
   const hasParent = data?.instance.parent_process_instance_key != null;
   const { data: ancestors } = useQuery({
-    queryKey: ["ancestor-chain", instanceKey],
+    queryKey: [ANCESTOR_CHAIN_QUERY_KEY, instanceKey],
     queryFn: () =>
       buildAncestorChain(instanceKey, async (key) => {
-        // Reuse the detail-pane cache: the base `["instance", key]` query has
+        // Reuse the detail-pane cache: the base `[INSTANCE_QUERY_KEY, key]` query has
         // no `staleTime`, so `fetchQuery` would treat every cached entry as
         // stale and refetch each hop (including the currently viewed
         // instance). Read the cache first and only hit the network for hops we
         // haven't loaded yet, so the climb dedupes as intended.
-        const cached = qc.getQueryData<InstanceDetailData>(["instance", key]);
+        const cached = qc.getQueryData<InstanceDetailData>([
+          INSTANCE_QUERY_KEY,
+          key,
+        ]);
         const detail =
           cached ??
           (await qc.fetchQuery({
-            queryKey: ["instance", key],
+            queryKey: [INSTANCE_QUERY_KEY, key],
             queryFn: () => source.getInstance(key),
           }));
         return detail?.instance ?? null;
@@ -207,7 +221,7 @@ export default function InstanceDetail({
     isLoading: traceLoading,
     error: traceError,
   } = useQuery({
-    queryKey: ["trace", instanceKey],
+    queryKey: [TRACE_QUERY_KEY, instanceKey],
     queryFn: () => source.getTrace(instanceKey),
     enabled: !!instanceKey,
     retry: false,
@@ -217,8 +231,8 @@ export default function InstanceDetail({
   // incident list, the variables and the Process Trace section all reflect the
   // new engine state right away rather than waiting for the next SSE signal.
   const refresh = () => {
-    qc.invalidateQueries({ queryKey: ["instance", instanceKey] });
-    qc.invalidateQueries({ queryKey: ["trace", instanceKey] });
+    qc.invalidateQueries({ queryKey: [INSTANCE_QUERY_KEY, instanceKey] });
+    qc.invalidateQueries({ queryKey: [TRACE_QUERY_KEY, instanceKey] });
   };
 
   const onResolve = (incidentKey: string) => {

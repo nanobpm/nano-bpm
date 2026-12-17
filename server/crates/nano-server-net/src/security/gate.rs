@@ -255,6 +255,10 @@ async fn gate_layer(
         .extensions()
         .get::<ConnectInfo<PeerAddr>>()
         .map(|ConnectInfo(p)| p.0.ip());
+    let client_cert = req
+        .extensions()
+        .get::<crate::ClientCertificate>()
+        .map(|c| std::sync::Arc::clone(&c.0));
     let instance = req.uri().path().to_owned();
     let expensive = {
         let parts = RequestParts::new(
@@ -264,6 +268,7 @@ async fn gate_layer(
             req.uri().authority().map(|a| a.as_str()),
         )
         .with_method(req.method());
+        let parts = with_cert(parts, client_cert.as_deref());
         gate.is_expensive(&parts)
     };
     let verdict = if expensive {
@@ -285,6 +290,7 @@ async fn gate_layer(
             let _permit = permit;
             let parts =
                 RequestParts::new(&headers, peer, &path, authority.as_deref()).with_method(&method);
+            let parts = with_cert(parts, client_cert.as_deref());
             g.check(&method, &parts)
         })
         .await;
@@ -301,6 +307,7 @@ async fn gate_layer(
             req.uri().authority().map(|a| a.as_str()),
         )
         .with_method(req.method());
+        let parts = with_cert(parts, client_cert.as_deref());
         gate.check(req.method(), &parts)
     };
     match verdict {
@@ -313,6 +320,14 @@ async fn gate_layer(
             StatusCode::FORBIDDEN => forbidden(&instance),
             _ => unauthorized(&gate.challenges(), &instance),
         },
+    }
+}
+
+/// `parts` carrying `cert` when the connection verified one.
+fn with_cert<'a>(parts: RequestParts<'a>, cert: Option<&'a [u8]>) -> RequestParts<'a> {
+    match cert {
+        Some(der) => parts.with_client_cert(der),
+        None => parts,
     }
 }
 

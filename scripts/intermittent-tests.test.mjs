@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   e2eSubjectDirs,
+  e2eSuiteCrate,
   rustPathDepDirs,
   playwrightTestDirs,
   __setTypescriptModuleForTest,
@@ -1307,6 +1308,36 @@ test("classify: a change to the app or a bundled file: package ties its Playwrig
   assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, (p) => (p.endsWith("playwright.config.ts") ? cfg : null)), ["console"]);
   // An unreadable config fails safe: the lookup throws (to failSafe: a real red).
   assert.throws(() => e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", repoFiles, () => null), /cannot determine/);
+  // A named config variant (playwright.<name>.config.*) is recognized too (#2855).
+  {
+    const files = [...repoFiles, "console/playwright.tls.config.ts", "console/e2e-tls/login.spec.ts"];
+    const tlsCfg = `import { defineConfig } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e-tls" });`;
+    const r = (p) => (p === "console/playwright.tls.config.ts" ? tlsCfg : read(p));
+    assert.deepEqual(e2eSubjectDirs("console/e2e-tls/login.spec.ts", files, r), ["console", "process-explorer", "engine-wasm/pkg"]);
+    assert.deepEqual(e2eSubjectDirs("console/e2e/call-activity-nav.spec.ts", files, r), ["console", "process-explorer", "engine-wasm/pkg"]);
+    assert.throws(() => e2eSubjectDirs("console/e2e-tls/login.spec.ts", files, (p) => (p === "console/playwright.tls.config.ts" ? null : read(p))), /cannot determine/);
+  }
+  // The TLS suite drives the Rust gateway: a gateway (or path-dep) source change is related (#2855).
+  {
+    // The tie is declared in the e2e package's own manifest (#3445).
+    const m = JSON.stringify({ nanobpm: { e2eCrates: { "e2e-tls": "nanobpm-gateway-rest-server" } } });
+    const rm = (p) => (p === "console/package.json" ? m : null);
+    assert.equal(e2eSuiteCrate("console/e2e-tls/console-login.spec.ts", repoFiles, rm), "nanobpm-gateway-rest-server");
+    assert.equal(e2eSuiteCrate("console/e2e/call-activity-nav.spec.ts", repoFiles, rm), undefined);
+    assert.equal(e2eSuiteCrate("console/e2e-tlsx/a.spec.ts", repoFiles, rm), undefined);
+    const cargo = {
+      "server/Cargo.toml": `[package]\nname = "nanobpm-gateway-rest-server"\n[dependencies]\nnano-server-net = { path = "crates/nano-server-net" }\n`,
+      "server/crates/nano-server-net/Cargo.toml": `[package]\nname = "nano-server-net"\n`,
+      "website/Cargo.toml": `[package]\nname = "unrelated"\n`,
+    };
+    const files = [...repoFiles, ...Object.keys(cargo), "console/e2e-tls/console-login.spec.ts"];
+    const crateDirs = rustPathDepDirs(e2eSuiteCrate("console/e2e-tls/console-login.spec.ts", repoFiles, rm), files, (p) => cargo[p] ?? null);
+    const tls = { name: "console-login.spec.ts > login", framework: "junit", file: "console/e2e-tls/console-login.spec.ts" };
+    const c = { repoFiles: files, subjectDirs: ["console"], crateDirs };
+    assert.equal(classify(tls, ["server/src/security_gate.rs"], c).intermittent, false);
+    assert.equal(classify(tls, ["server/crates/nano-server-net/src/security/session.rs"], c).intermittent, false);
+    assert.equal(classify(tls, ["website/src/index.ts"], c).intermittent, true);
+  }
   // A same-package non-browser junit test (node:test outside testDir) is not tied.
   assert.deepEqual(e2eSubjectDirs("console/src/lib/chunkReload.test.ts", repoFiles, read), []);
   const unit = { name: "chunkReload.test.ts > x", framework: "junit", file: "console/src/lib/chunkReload.test.ts" };
@@ -1336,7 +1367,8 @@ export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
     "const re = (x) => { return /[\"'`]/g.test(x) };\nexport default { testDir: \"./e2e\" };",
     `export default {\n  testDir: "./e2e"\n};`,
     `module.exports = { testDir: "./e2e" };`,
-    `import { defineConfig, devices } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e", projects: [{ name: "c", use: { ...devices["Desktop Chrome"] } }] });`,
+    `import { defineConfig, devices } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e", projects: [{ name: "c", use: { ...devices["Desktop Chrome"] } }] });`,    // Review of PR 3323: a project named "require" is data, not a loader access.
+    `import { defineConfig, devices } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e", projects: [{ name: "require", use: { ...devices["Desktop Chrome"] } }] });`,
   ];
   for (const c of tiedOnly) {
     assert.deepEqual(e2eSubjectDirs(spec, repoFiles, withCfg(c)), ["console"], c);
@@ -1350,6 +1382,12 @@ export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
   // Fail safe: a config whose testDir provenance is uncertain ties nothing,
   // so the failure is still reported (never suppressed as the change's own).
   const unknown = [
+    // A device descriptor reached through a nested spread stays opaque (#3076).
+    `import { devices } from "@playwright/test";\nconst base = { ...devices["Pixel 5"] };\nexport default { testDir: "./src", projects: [{ ...base }].filter((p) => !p.isMobile) };`,
+    `import { devices } from "@playwright/test";\nexport default { testDir: "./src", projects: [{ ...{ ...devices["Pixel 5"] } }].filter((p) => !p.isMobile) };`,
+    // An earlier literal is overwritten by a later device spread (direct and nested) (#3076).
+    `import { devices } from "@playwright/test";\nexport default { testDir: "./src", projects: [{ isMobile: "", ...devices["Pixel 5"] }].filter((p) => !p.isMobile) };`,
+    `import { devices } from "@playwright/test";\nconst base = { ...devices["Pixel 5"] };\nexport default { testDir: "./src", projects: [{ isMobile: "", ...base }].filter((p) => !p.isMobile) };`,
     // Review of PR 2920: a literal testDir overridden by a later imported spread.
     `import { defineConfig } from "@playwright/test";\nimport shared from "./shared.config";\nexport default defineConfig({ testDir: "./e2e", ...shared });`,
     `import { base } from "./base";\nexport default { ...base, testDir: "./e2e" };`, // base may carry projects[].testDir
@@ -1411,6 +1449,44 @@ export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
     `export default { ...{ get metadata() { this.testDir = "./e2e"; return {}; }, testDir: "./src" } };`,
     `export default { projects: [{ get name() { this.testDir = "./e2e"; return "x"; }, testDir: "./src" }].filter((p) => p.name) };`,
     `export default { set metadata(v) {}, testDir: "./src" };`,
+    // #3076: prototype getters, mutated device descriptors, empty project lists.
+    `export default { __proto__: { get testDir() { return "./e2e"; } }, name: "x" };`,
+    `const proto = { projects: [{ testDir: "./e2e" }] };\nexport default { __proto__: proto };`,
+    `export default { projects: [{ __proto__: { testDir: "./e2e" } }] };`,
+    `export default { ["__proto__"]: { testDir: "./e2e" } };`,
+    `import { devices } from "@playwright/test";\ndevices["Desktop Chrome"].testDir = "./e2e";\nexport default { ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nObject.assign(devices["Desktop Chrome"], { testDir: "./e2e" });\nexport default { ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nconst d = devices;\nd["Desktop Chrome"].projects = [{ testDir: "./e2e" }];\nexport default { ...devices["Desktop Chrome"], testDir: "./src" };`,
+    `import { devices } from "@playwright/test";\nimport * as pw from "@playwright/test";\npw.devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import pw, { devices } from "@playwright/test";\npw.devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nrequire("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nimport("@playwright/test").then((m) => { m.devices["Desktop Chrome"].testDir = "./e2e"; });\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nimport pw = require("@playwright/test");\npw.devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nrequire("playwright-core").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nrequire("playwright").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nimport * as pw from "playwright";\npw.devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nimport { devices as d2 } from "playwright-core";\nd2["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nimport pc from "playwright-core/lib/server";\npc.devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { default as pw, devices } from "@playwright/test";\npw.devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\n(require)("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nconst load = require;\nload("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nimport { createRequire } from "node:module";\ncreateRequire(import.meta.url)("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nimport { "createRequire" as mk } from "node:module";\nmk(import.meta.url)("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`, // string-named import (#3413)
+    `import { devices } from "@playwright/test";\nimport { 'createRequire' as mk } from "module";\nmk(import.meta.url)("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`, // string-named import (#3413)
+    `import { devices } from "@playwright/test";\nexport { "createRequire" as mk } from "node:module";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`, // string-named re-export (#3413)
+    `import { devices } from "@playwright/test";\nmodule.require("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nmodule["require"]("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nprocess.mainModule["require"]("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nmodule.constructor._load("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nmodule[\`require\`]("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nconst k = "require";\nmodule[k]("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nimport("playwright").then((m) => { m.devices["Desktop Chrome"].testDir = "./e2e"; });\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices as dv } from "@playwright/test";\nmutate(dv);\nexport default { projects: [{ ...dv["Pixel 5"], testDir: "./src" }] };`,
+    `import { devices } from "@playwright/test";\nexport default { testDir: "./src", projects: [{ ...devices["Pixel 5"] }].filter((p) => !p.isMobile) };`, // descriptor may supply the key
+    `export default { testDir: "./src", projects: [] };`,
+    `const ps = [];\nexport default { testDir: "./src", projects: ps };`,
+    `export default { testDir: "./src", projects: [].filter((p) => p.name) };`,
+    `export default { testDir: "./src", projects: [...[]] };`,
   ];
   for (const c of unknown) {
     assert.equal(playwrightTestDirs(c), null, c);
@@ -2039,4 +2115,46 @@ test("a missing parser module fails loudly with the npm ci hint, not an uncertai
     __setTypescriptModuleForTest(null);
   }
   assert.deepEqual(playwrightTestDirs(`import { defineConfig } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e" });`), ["./e2e"]);
+});
+
+test("e2eSuiteCrate: an e2e package declares the Rust crate it drives in package.json (#3445)", () => {
+  const files = ["e2e/security-basic/package.json", "e2e/security-basic/playwright.config.ts", "e2e/security-basic/basic.spec.ts", "e2e/other/package.json", "e2e/other/a.spec.ts"];
+  const whole = JSON.stringify({ nanobpm: { e2eCrates: { ".": "nanobpm-gateway-rest-server" } } });
+  const read = (p) => (p === "e2e/security-basic/package.json" ? whole : p === "e2e/other/package.json" ? "{}" : null);
+  assert.equal(e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, read), "nanobpm-gateway-rest-server");
+  // No declaration, or no package at all: no crate tie.
+  assert.equal(e2eSuiteCrate("e2e/other/a.spec.ts", files, read), undefined);
+  assert.equal(e2eSuiteCrate("nowhere/a.spec.ts", files, read), undefined);
+  assert.equal(e2eSuiteCrate(undefined, files, read), undefined);
+  // The deepest matching testDir wins.
+  const nested = JSON.stringify({ nanobpm: { e2eCrates: { ".": "a", "e2e/deep": "b" } } });
+  const fs2 = ["pkg/package.json", "pkg/e2e/deep/x.spec.ts", "pkg/e2e/y.spec.ts"];
+  assert.equal(e2eSuiteCrate("pkg/e2e/deep/x.spec.ts", fs2, () => nested), "b");
+  assert.equal(e2eSuiteCrate("pkg/e2e/y.spec.ts", fs2, () => nested), "a");
+  // Uncertainty fails safe (a real red), never drops the tie silently.
+  assert.throws(() => e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, () => null), /cannot read/);
+  assert.throws(() => e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, () => "{"), /cannot parse/);
+  assert.throws(() => e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, () => JSON.stringify({ nanobpm: { e2eCrates: ["x"] } })), /must be an object/);
+  assert.throws(() => e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, () => JSON.stringify({ nanobpm: { e2eCrates: { ".": 3 } } })), /crate name/);
+  assert.throws(() => e2eSuiteCrate("e2e/security-basic/basic.spec.ts", files, () => JSON.stringify({ nanobpm: { e2eCrates: { "../../..": "x" } } })), /leaves the repository/);
+  // A gateway-only change is attributed to the suite through the crate's closure.
+  const cargo = {
+    "server/Cargo.toml": `[package]\nname = "nanobpm-gateway-rest-server"\n[dependencies]\nnano-server-net = { path = "crates/nano-server-net" }\n`,
+    "server/crates/nano-server-net/Cargo.toml": `[package]\nname = "nano-server-net"\n`,
+  };
+  const all = [...files, ...Object.keys(cargo)];
+  const crateDirs = rustPathDepDirs(e2eSuiteCrate("e2e/security-basic/basic.spec.ts", all, read), all, (p) => cargo[p] ?? null);
+  const t = { name: "basic.spec.ts > login", framework: "playwright", file: "e2e/security-basic/basic.spec.ts" };
+  const ctx = { repoFiles: all, subjectDirs: ["e2e/security-basic"], crateDirs };
+  assert.equal(classify(t, ["server/crates/nano-server-net/src/security/basic.rs"], ctx).intermittent, false);
+  assert.equal(classify(t, ["website/src/index.ts"], ctx).intermittent, true);
+});
+
+test("e2eSuiteCrate: the console declares its TLS suite's crate in its real manifest (#3445)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const root = new URL("../", import.meta.url);
+  const read = (p) => readFileSync(new URL(p, root), "utf8");
+  const files = ["console/package.json"];
+  assert.equal(e2eSuiteCrate("console/e2e-tls/console-login.spec.ts", files, read), "nanobpm-gateway-rest-server");
+  assert.equal(e2eSuiteCrate("console/e2e/call-activity-nav.spec.ts", files, read), undefined);
 });

@@ -103,9 +103,22 @@ impl SecurityGate {
         )?;
         let exempt = inputs.exempt;
         let login = built.console_login.is_some();
+        // A verified client certificate is a gateway credential only when the
+        // `client-cert` identity provider is in the chain (#2630). With
+        // transport-only mTLS the certificate authenticates nothing here, so
+        // it must not suppress a self-authenticating exemption (an agentic
+        // upgrade the app checks itself would otherwise become a 401).
+        let cert_identity = file
+            .security
+            .provider_order()
+            .contains(&nano_server_net::security::config::ProviderName::ClientCert);
         let mut providers: Vec<Arc<dyn AuthProvider>> = vec![Arc::new(ExemptPaths {
             exempt: Box::new(move |req: &RequestParts<'_>| {
-                exempt(req) || (login && console_login::is_auth_path(req.path))
+                let mut seen = *req;
+                if !cert_identity {
+                    seen.client_cert = None;
+                }
+                exempt(&seen) || (login && console_login::is_auth_path(req.path))
             }),
         })];
         if let Some(secrets) = inputs.cluster_secrets {
@@ -492,6 +505,37 @@ mod tests {
 
     const SYSTEM_READ: &str = "[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"static:default\"\nresource-type = \"SYSTEM\"\nresource-ids = [\"*\"]\npermissions = [\"READ\"]\n";
     const JOB_WORK: &str = "[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"static:default\"\nresource-type = \"JOB\"\nresource-ids = [\"*\"]\npermissions = [\"WORK\"]\n";
+
+    /// #2630 review: with transport-only mTLS (`client-cert` not in
+    /// `security.providers`) a presented certificate is no gateway credential,
+    /// so an app's agentic upgrade stays exempt (the SECURE-mode app checks its
+    /// own token) instead of a 401. With the `client-cert` provider enabled the
+    /// certificate is verified by the chain instead (pinned by
+    /// `local_operator::tests::certificate_only_agentic_upgrade_is_not_exempt`).
+    #[cfg(feature = "console")]
+    #[test]
+    fn transport_only_mtls_keeps_agentic_upgrade_exempt() {
+        use axum::http::{HeaderMap, header};
+        let mut headers = HeaderMap::new();
+        headers.insert(header::UPGRADE, "websocket".parse().unwrap());
+        headers.insert(header::CONNECTION, "Upgrade".parse().unwrap());
+        let remote: IpAddr = [203, 0, 113, 7].into();
+        let der = [0u8; 4];
+        let path = "/console/app-view/acme/agentic";
+        let gate = SecurityGate::build(
+            &parse("[security]\nproviders = [\"static-tokens\"]\n"),
+            &WatchedFileFactory::default(),
+            inputs(Some(TOKEN)),
+        )
+        .unwrap();
+        let req = RequestParts::new(&headers, Some(remote), path, None)
+            .with_method(&Method::GET)
+            .with_client_cert(&der);
+        assert!(matches!(
+            gate.check(&Method::GET, &req),
+            GateVerdict::Allow(_)
+        ));
+    }
 
     #[test]
     fn public_status_and_license_are_neither_authenticated_nor_authorized() {

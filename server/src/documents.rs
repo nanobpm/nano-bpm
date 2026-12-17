@@ -23,41 +23,34 @@
 //! holding the URL may download the document until the link expires, and nobody
 //! can forge or extend one without the link secret.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use axum::body::Body;
 use axum::extract::Multipart;
 use axum::http::{Response, StatusCode, header};
-use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use nanobpm_gateway_rest::{apis, models, types};
+use nanobpmn_document_store::MULTIPART_OVERHEAD_BYTES;
+use nanobpmn_document_store::{
+    BATCH_METADATA_HEADER, BatchFile, MemoryDocuments, batch_document, batch_failure, batch_names,
+    link_expiry, new_document, parse_metadata, parse_metadata_list, reference,
+    validate_document_id,
+};
+pub use nanobpmn_document_store::{
+    DEFAULT_MAX_SIZE_BYTES, DocumentError, IN_MEMORY_STORE_ID, LINK_PREFIX, MAX_BATCH_DOCUMENTS,
+    NewDocument, StoredMetadata,
+};
+#[cfg(test)]
+use nanobpmn_document_store::{MAX_DOCUMENT_ID_LEN, content_hash};
+#[cfg(test)]
+use nanobpmn_document_store::{link_scheme, link_url_for};
 use nanobpmn_engine_core::ProblemKind;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::{ServerImpl, problem, rejection};
 
-/// The path prefix of signed document links (gate-exempt, see module docs).
-pub const LINK_PREFIX: &str = "/document-links/";
-/// Store id of the in-memory backend (Camunda's default store id).
-pub const IN_MEMORY_STORE_ID: &str = "in-memory";
 /// Store id of the local-filesystem backend.
 pub const LOCAL_STORE_ID: &str = "local";
-/// Camunda's `camunda.document-type` discriminator on a document reference.
-pub const CAMUNDA_DOCUMENT_TYPE: &str = "camunda";
-/// Default maximum size of one document (10 MiB).
-pub const DEFAULT_MAX_SIZE_BYTES: u64 = 10 * 1024 * 1024;
-/// Default link lifetime when the request omits `timeToLive` (1 hour, as Camunda).
-pub const DEFAULT_LINK_TTL_MS: i64 = 3_600_000;
-/// Headroom over the per-document limit for multipart framing and metadata.
-const MULTIPART_OVERHEAD_BYTES: u64 = 1024 * 1024;
-/// Most documents a single batch request may carry (bounds its body limit).
-pub const MAX_BATCH_DOCUMENTS: u64 = 16;
-/// Per-part header carrying a batch file's metadata (Camunda's wire contract).
-const BATCH_METADATA_HEADER: &str = "X-Document-Metadata";
-const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -214,139 +207,23 @@ fn random_secret() -> Vec<u8> {
 // Store
 // ---------------------------------------------------------------------------
 
-/// A document's metadata as stored (and answered as `DocumentMetadataResponse`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StoredMetadata {
-    pub content_type: String,
-    pub file_name: String,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub size: i64,
-    pub process_definition_id: Option<String>,
-    pub process_instance_key: Option<String>,
-    pub custom_properties: serde_json::Map<String, serde_json::Value>,
-    pub content_hash: String,
-}
-
-impl StoredMetadata {
-    fn expired(&self, now: DateTime<Utc>) -> bool {
-        self.expires_at.is_some_and(|at| at <= now)
-    }
-}
-
-/// Why a store operation failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DocumentError {
-    InvalidInput(String),
-    AlreadyExists(String),
-    NotFound(String),
-    HashMismatch(String),
-    TooLarge { size: u64, max: u64 },
-    StoreNotFound(String),
-    Io(String),
-}
-
-impl DocumentError {
-    fn detail(&self) -> String {
-        match self {
-            Self::InvalidInput(d) => d.clone(),
-            Self::AlreadyExists(id) => format!("Document with id '{id}' already exists."),
-            Self::NotFound(id) => format!("Document with id '{id}' not found."),
-            Self::HashMismatch(id) => {
-                format!("The content hash of document '{id}' does not match the provided hash.")
-            }
-            Self::TooLarge { size, max } => format!(
-                "The document is {size} bytes, larger than the maximum document size of {max} bytes."
-            ),
-            Self::StoreNotFound(s) => format!("Document store with id '{s}' does not exist."),
-            Self::Io(e) => format!("The document store failed: {e}."),
-        }
-    }
-
-    /// The problem for an endpoint that only knows 400 (create/link).
-    fn bad_request(&self) -> models::ProblemDetail {
-        match self {
-            Self::Io(_) => problem("Internal Server Error", 500, self.detail()),
-            _ => rejection(ProblemKind::InvalidArgument, self.detail()),
-        }
+/// The problem for an endpoint that only knows 400 (create/link).
+fn bad_request(e: &DocumentError) -> models::ProblemDetail {
+    match e {
+        DocumentError::Io(_) => problem("Internal Server Error", 500, e.detail()),
+        _ => rejection(ProblemKind::InvalidArgument, e.detail()),
     }
 }
 
 /// The document store: one backend plus the limits that govern it.
 pub struct DocumentStore {
     config: DocumentConfig,
-    memory: Mutex<HashMap<String, (StoredMetadata, Vec<u8>)>>,
+    memory: Mutex<MemoryDocuments>,
 }
 
 /// Name of the `local` store's lock file. It starts with `.`, which no
 /// document id may, so it can never collide with a document's files.
 const LOCAL_LOCK_FILE: &str = ".store.lock";
-
-/// Longest accepted document id. The `local` store names files `<id>.json` /
-/// `<id>.bin` (temporary files use an id-independent name), so this keeps every
-/// file name within the common 255-byte filesystem limit.
-pub const MAX_DOCUMENT_ID_LEN: usize = 250;
-
-/// Content hash: lowercase hex SHA-256 of the content.
-pub fn content_hash(content: &[u8]) -> String {
-    hex_lower(&Sha256::digest(content))
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        let _ = write!(s, "{b:02x}");
-    }
-    s
-}
-
-/// A document id must be a safe single path segment (it names a file in the
-/// `local` store and appears in URLs).
-fn validate_document_id(id: &str) -> Result<(), DocumentError> {
-    if is_reserved_document_id(id) {
-        return Err(DocumentError::InvalidInput(format!(
-            "Document id '{id}' is reserved: it names a documents API route."
-        )));
-    }
-    let ok = !id.is_empty()
-        && id.len() <= MAX_DOCUMENT_ID_LEN
-        && !id.starts_with('.')
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-    if ok {
-        Ok(())
-    } else {
-        Err(DocumentError::InvalidInput(format!(
-            "Document id '{id}' is invalid: use 1-{MAX_DOCUMENT_ID_LEN} characters of \
-             [A-Za-z0-9._-], not starting with '.'."
-        )))
-    }
-}
-
-/// Ids that name a fixed segment of the documents API (`/documents/batch`), so
-/// a document stored under one could be shadowed by, or shadow, that route.
-/// Compared case-insensitively: they are refused at upload and never resolve.
-pub const RESERVED_DOCUMENT_IDS: &[&str] = &["batch"];
-
-fn is_reserved_document_id(id: &str) -> bool {
-    RESERVED_DOCUMENT_IDS
-        .iter()
-        .any(|r| r.eq_ignore_ascii_case(id))
-}
-
-/// Input for [`DocumentStore::create`].
-#[derive(Debug, Default, Clone)]
-pub struct NewDocument {
-    pub document_id: Option<String>,
-    pub content: Vec<u8>,
-    pub content_type: Option<String>,
-    pub file_name: Option<String>,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub process_definition_id: Option<String>,
-    pub process_instance_key: Option<String>,
-    pub custom_properties: serde_json::Map<String, serde_json::Value>,
-}
 
 impl DocumentStore {
     pub fn new(config: DocumentConfig) -> Result<Self, String> {
@@ -360,7 +237,7 @@ impl DocumentStore {
         }
         Ok(Self {
             config,
-            memory: Mutex::new(HashMap::new()),
+            memory: Mutex::new(MemoryDocuments::default()),
         })
     }
 
@@ -420,76 +297,33 @@ impl DocumentStore {
         doc: NewDocument,
         now: DateTime<Utc>,
     ) -> Result<(String, StoredMetadata), DocumentError> {
-        let size = doc.content.len() as u64;
-        if size > self.config.max_size_bytes {
-            return Err(DocumentError::TooLarge {
-                size,
-                max: self.config.max_size_bytes,
-            });
-        }
-        if let Some(at) = doc.expires_at
-            && at <= now
-        {
-            return Err(DocumentError::InvalidInput(
-                "The document expiration date must be in the future.".to_string(),
-            ));
-        }
-        let id = match doc.document_id {
-            Some(id) => {
-                validate_document_id(&id)?;
-                id
-            }
-            None => uuid::Uuid::new_v4().to_string(),
-        };
-        let content_type = doc
-            .content_type
-            .filter(|c| !c.is_empty())
-            .unwrap_or_else(|| DEFAULT_CONTENT_TYPE.to_string());
-        // Stored content types are served back as a header: reject one that
-        // is not a valid header value / media type, or the document could
-        // never be downloaded.
-        if axum::http::HeaderValue::from_str(&content_type).is_err() {
-            return Err(DocumentError::InvalidInput(format!(
-                "The content type '{}' is not a valid header value.",
-                content_type.escape_debug()
-            )));
-        }
-        let meta = StoredMetadata {
-            content_type,
-            file_name: doc.file_name.unwrap_or_else(|| id.clone()),
-            expires_at: doc.expires_at,
-            size: i64::try_from(size).unwrap_or(i64::MAX),
-            process_definition_id: doc.process_definition_id,
-            process_instance_key: doc.process_instance_key,
-            custom_properties: doc.custom_properties,
-            content_hash: content_hash(&doc.content),
-        };
+        let doc = nanobpmn_document_store::prepare(doc, self.config.max_size_bytes, now, || {
+            uuid::Uuid::new_v4().to_string()
+        })?;
         match &self.config.backend {
-            Backend::InMemory => {
-                let mut map = self.memory.lock().unwrap_or_else(|e| e.into_inner());
-                if map.get(&id).is_some_and(|(m, _)| !m.expired(now)) {
-                    return Err(DocumentError::AlreadyExists(id));
-                }
-                map.insert(id.clone(), (meta.clone(), doc.content));
-            }
+            Backend::InMemory => self
+                .memory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(doc, now),
             Backend::Local(dir) => {
                 let _lock = Self::lock_local(dir, true)?;
-                let (bin, json) = Self::paths(dir, &id);
+                let (bin, json) = Self::paths(dir, &doc.id);
                 match self.read_local_meta(&json) {
                     Ok(Some(existing)) if !existing.expired(now) => {
-                        return Err(DocumentError::AlreadyExists(id));
+                        return Err(DocumentError::AlreadyExists(doc.id));
                     }
                     Err(e) => return Err(e),
                     _ => {}
                 }
                 // Content first, metadata last: a document is visible only once
                 // its metadata exists, so a torn write never serves partial data.
-                let encoded = serde_json::to_vec(&meta).map_err(Self::io)?;
+                let encoded = serde_json::to_vec(&doc.meta).map_err(Self::io)?;
                 publish_local(&bin, &json, &doc.content, &encoded, write_atomic)
                     .map_err(Self::io)?;
+                Ok((doc.id, doc.meta))
             }
         }
-        Ok((id, meta))
     }
 
     fn read_local_meta(&self, json: &Path) -> Result<Option<StoredMetadata>, DocumentError> {
@@ -538,33 +372,19 @@ impl DocumentStore {
         // Every check (existence, expiry, hash) runs on the metadata alone,
         // BEFORE the content is read: an invalid request never reads or
         // buffers a possibly large payload.
-        let check = |meta: &StoredMetadata| -> Result<(), DocumentError> {
-            if meta.expired(now) {
-                return Err(not_found());
-            }
-            if let Some(h) = expected_hash.filter(|h| !h.is_empty())
-                && !h.eq_ignore_ascii_case(&meta.content_hash)
-            {
-                return Err(DocumentError::HashMismatch(id.to_string()));
-            }
-            Ok(())
-        };
         match &self.config.backend {
-            Backend::InMemory => {
-                let map = self.memory.lock().unwrap_or_else(|e| e.into_inner());
-                let Some((m, c)) = map.get(id) else {
-                    return Err(not_found());
-                };
-                check(m)?;
-                Ok((m.clone(), with_content.then(|| c.clone())))
-            }
+            Backend::InMemory => self
+                .memory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lookup(id, expected_hash, now, with_content),
             Backend::Local(dir) => {
                 let _lock = Self::lock_local(dir, false)?;
                 let (bin, json) = Self::paths(dir, id);
                 let Some(meta) = self.read_local_meta(&json)? else {
                     return Err(not_found());
                 };
-                check(&meta)?;
+                meta.check(id, expected_hash, now)?;
                 let content = if with_content {
                     std::fs::read(&bin).map(Some)
                 } else {
@@ -585,13 +405,11 @@ impl DocumentStore {
             return Err(DocumentError::NotFound(id.to_string()));
         }
         match &self.config.backend {
-            Backend::InMemory => {
-                let mut map = self.memory.lock().unwrap_or_else(|e| e.into_inner());
-                match map.remove(id) {
-                    Some((m, _)) if !m.expired(now) => Ok(()),
-                    _ => Err(DocumentError::NotFound(id.to_string())),
-                }
-            }
+            Backend::InMemory => self
+                .memory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .delete(id, now),
             Backend::Local(dir) => {
                 let _lock = Self::lock_local(dir, true)?;
                 let (bin, json) = Self::paths(dir, id);
@@ -619,12 +437,11 @@ impl DocumentStore {
     /// Removes every expired document; returns how many were removed.
     pub fn sweep(&self, now: DateTime<Utc>) -> usize {
         match &self.config.backend {
-            Backend::InMemory => {
-                let mut map = self.memory.lock().unwrap_or_else(|e| e.into_inner());
-                let before = map.len();
-                map.retain(|_, (m, _)| !m.expired(now));
-                before - map.len()
-            }
+            Backend::InMemory => self
+                .memory
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sweep(now),
             Backend::Local(dir) => {
                 let entries = match std::fs::read_dir(dir) {
                     Ok(entries) => entries,
@@ -708,10 +525,6 @@ impl DocumentStore {
 
     // -- links ---------------------------------------------------------------
 
-    fn sign(&self, payload: &[u8]) -> Vec<u8> {
-        hmac_sha256(&self.config.link_secret, payload).to_vec()
-    }
-
     /// Creates the signed link token for a document (after checking it exists
     /// and matches `expected_hash`). Returns the token and its expiry.
     pub fn create_link(
@@ -721,33 +534,17 @@ impl DocumentStore {
         ttl_ms: Option<i64>,
         now: DateTime<Utc>,
     ) -> Result<(String, DateTime<Utc>), DocumentError> {
-        let ttl = ttl_ms.unwrap_or(DEFAULT_LINK_TTL_MS);
-        if ttl <= 0 {
-            return Err(DocumentError::InvalidInput(format!(
-                "The link timeToLive must be a positive number of milliseconds, got {ttl}."
-            )));
-        }
+        // The ttl is validated before the lookup, as Camunda does.
+        link_expiry(ttl_ms, None, now)?;
         let meta = self.metadata(id, expected_hash, now)?;
-        let mut expires = now
-            .checked_add_signed(chrono::TimeDelta::milliseconds(ttl))
-            .unwrap_or(DateTime::<Utc>::MAX_UTC);
-        // A link never outlives its document.
-        if let Some(doc_expiry) = meta.expires_at {
-            expires = expires.min(doc_expiry);
-        }
-        let claims = LinkClaims {
+        let expires = link_expiry(ttl_ms, meta.expires_at, now)?;
+        let claims = nanobpmn_document_store::LinkClaims {
             s: self.store_id().to_string(),
             d: id.to_string(),
             h: meta.content_hash,
             e: expires.timestamp_millis(),
         };
-        let payload = serde_json::to_vec(&claims).map_err(Self::io)?;
-        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let token = format!(
-            "{}.{}",
-            b64.encode(&payload),
-            b64.encode(self.sign(&payload))
-        );
+        let token = nanobpmn_document_store::sign_link(&self.config.link_secret, &claims)?;
         Ok((token, expires))
     }
 
@@ -757,32 +554,15 @@ impl DocumentStore {
         token: &str,
         now: DateTime<Utc>,
     ) -> Result<(StoredMetadata, Vec<u8>), DocumentError> {
-        let invalid = || DocumentError::NotFound("<link>".to_string());
-        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let (p, s) = token.split_once('.').ok_or_else(invalid)?;
-        let payload = b64.decode(p).map_err(|_| invalid())?;
-        let sig = b64.decode(s).map_err(|_| invalid())?;
-        if !nano_server_net::secret_eq(&sig, &self.sign(&payload)) {
-            return Err(invalid());
-        }
-        let claims: LinkClaims = serde_json::from_slice(&payload).map_err(|_| invalid())?;
-        if claims.s != self.store_id() || claims.e <= now.timestamp_millis() {
-            return Err(invalid());
-        }
+        let claims = nanobpmn_document_store::verify_link(
+            &self.config.link_secret,
+            token,
+            self.store_id(),
+            now,
+        )
+        .ok_or_else(|| DocumentError::NotFound("<link>".to_string()))?;
         self.get(&claims.d, Some(&claims.h), now)
     }
-}
-
-#[derive(Serialize, Deserialize)]
-struct LinkClaims {
-    /// Store id.
-    s: String,
-    /// Document id.
-    d: String,
-    /// Content hash at link time (a replaced document invalidates the link).
-    h: String,
-    /// Expiry, epoch milliseconds.
-    e: i64,
 }
 
 const STAGING_PREFIX: &str = ".tmp-";
@@ -839,23 +619,6 @@ fn remove_if_present(path: &Path) -> std::io::Result<()> {
     }
 }
 
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    const BLOCK: usize = 64;
-    let mut k = [0u8; BLOCK];
-    if key.len() > BLOCK {
-        k[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Sha256::new();
-    inner.update(k.map(|b| b ^ 0x36));
-    inner.update(msg);
-    let mut outer = Sha256::new();
-    outer.update(k.map(|b| b ^ 0x5c));
-    outer.update(inner.finalize());
-    outer.finalize().into()
-}
-
 // ---------------------------------------------------------------------------
 // Process-wide store
 // ---------------------------------------------------------------------------
@@ -869,7 +632,7 @@ static LINK_SCHEME: OnceLock<&'static str> = OnceLock::new();
 pub fn store() -> &'static DocumentStore {
     STORE.get_or_init(|| DocumentStore {
         config: DocumentConfig::in_memory(),
-        memory: Mutex::new(HashMap::new()),
+        memory: Mutex::new(MemoryDocuments::default()),
     })
 }
 
@@ -923,10 +686,8 @@ pub fn upload_body_limit(method: &axum::http::Method, path: &str) -> Option<usiz
     }
     let max = store().config.max_size_bytes;
     let limit = match path.trim_end_matches('/') {
-        "/v2/documents" => max.saturating_add(MULTIPART_OVERHEAD_BYTES),
-        "/v2/documents/batch" => max
-            .saturating_mul(MAX_BATCH_DOCUMENTS)
-            .saturating_add(MULTIPART_OVERHEAD_BYTES),
+        "/v2/documents" => nanobpmn_document_store::upload_body_limit(max, false),
+        "/v2/documents/batch" => nanobpmn_document_store::upload_body_limit(max, true),
         _ => return None,
     };
     Some(usize::try_from(limit).unwrap_or(usize::MAX))
@@ -1001,29 +762,18 @@ pub async fn link_handler(
         Err(DocumentError::Io(e)) => plain(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(_) => plain(
             StatusCode::NOT_FOUND,
-            "The document link is invalid or has expired.".to_string(),
+            nanobpmn_document_store::INVALID_LINK_DETAIL.to_string(),
         ),
     }
 }
 
 fn content_response(meta: &StoredMetadata, content: Vec<u8>) -> axum::response::Response {
-    let file_name: String = meta
-        .file_name
-        .chars()
-        .map(|c| {
-            if c == '"' || c == '\\' || c.is_control() {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, meta.content_type.as_str())
         .header(
             header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{file_name}\""),
+            nanobpmn_document_store::content_disposition(&meta.file_name),
         )
         .body(Body::from(content))
         .unwrap_or_else(|_| {
@@ -1044,170 +794,10 @@ fn plain(status: StatusCode, detail: String) -> axum::response::Response {
 // REST handlers (delegated from the generated `Document` trait)
 // ---------------------------------------------------------------------------
 
-/// One `files` part of a batch upload, read but not yet stored.
-struct BatchFile {
-    content: Result<Vec<u8>, DocumentError>,
-    content_type: Option<String>,
-    file_name: Option<String>,
-    header_meta: Option<Vec<u8>>,
-}
-
-/// `metadata` as sent by clients (`DocumentMetadata`). Parsed leniently from the
-/// JSON part so unknown fields from newer clients do not fail an upload.
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct MetadataIn {
-    content_type: Option<String>,
-    file_name: Option<String>,
-    expires_at: Option<DateTime<Utc>>,
-    #[allow(
-        dead_code,
-        reason = "accepted for parity; the stored size is the real one"
-    )]
-    size: Option<i64>,
-    process_definition_id: Option<String>,
-    process_instance_key: Option<serde_json::Value>,
-    custom_properties: Option<serde_json::Map<String, serde_json::Value>>,
-}
-
-fn parse_metadata(bytes: &[u8]) -> Result<MetadataIn, DocumentError> {
-    if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok(MetadataIn::default());
-    }
-    serde_json::from_slice(bytes).map_err(|e| {
-        DocumentError::InvalidInput(format!("The document metadata is not valid JSON: {e}."))
-    })
-}
-
-fn new_document(
-    document_id: Option<String>,
-    content: Vec<u8>,
-    part_content_type: Option<String>,
-    part_file_name: Option<String>,
-    meta: MetadataIn,
-) -> Result<NewDocument, DocumentError> {
-    let process_instance_key = match meta.process_instance_key {
-        None | Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(s)) => Some(s),
-        Some(serde_json::Value::Number(n)) => Some(n.to_string()),
-        Some(other) => {
-            return Err(DocumentError::InvalidInput(format!(
-                "processInstanceKey must be a key, got {other}."
-            )));
-        }
-    };
-    if let Some(declared) = meta.size
-        && u64::try_from(declared).ok() != Some(content.len() as u64)
-    {
-        return Err(DocumentError::InvalidInput(format!(
-            "The declared document size {declared} does not match the uploaded {} bytes.",
-            content.len()
-        )));
-    }
-    if let Some(k) = &process_instance_key
-        && k.parse::<i64>().is_err()
-    {
-        return Err(DocumentError::InvalidInput(format!(
-            "processInstanceKey '{k}' is not a valid key."
-        )));
-    }
-    if let Some(id) = &meta.process_definition_id
-        && !is_process_definition_id(id)
-    {
-        return Err(DocumentError::InvalidInput(format!(
-            "processDefinitionId '{id}' is not a valid process definition id."
-        )));
-    }
-    Ok(NewDocument {
-        document_id,
-        content,
-        content_type: meta.content_type.or(part_content_type),
-        file_name: meta.file_name.or(part_file_name),
-        expires_at: meta.expires_at,
-        process_definition_id: meta.process_definition_id,
-        process_instance_key,
-        custom_properties: meta.custom_properties.unwrap_or_default(),
-    })
-}
-
-/// `ProcessDefinitionId` (spec/identifiers.yaml): `^[\p{L}_][\p{L}\p{N}_\-\.]*$`.
-fn is_process_definition_id(id: &str) -> bool {
-    let mut chars = id.chars();
-    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
-        && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
-}
-
-/// The `DocumentReference` answered for a stored document.
-fn reference(store_id: &str, id: String, meta: StoredMetadata) -> models::DocumentReference {
-    let opt = |o: Option<String>| o.map_or(types::Nullable::Null, types::Nullable::Present);
-    models::DocumentReference::new(
-        CAMUNDA_DOCUMENT_TYPE.to_string(),
-        store_id.to_string(),
-        id,
-        types::Nullable::Present(meta.content_hash),
-        models::DocumentMetadataResponse::new(
-            meta.content_type,
-            meta.file_name,
-            meta.expires_at
-                .map_or(types::Nullable::Null, types::Nullable::Present),
-            meta.size,
-            opt(meta.process_definition_id),
-            meta.process_instance_key
-                .map(models::ProcessInstanceKey)
-                .map_or(types::Nullable::Null, types::Nullable::Present),
-            meta.custom_properties
-                .into_iter()
-                .map(|(k, v)| (k, types::Object(v)))
-                .collect(),
-        ),
-    )
-}
-
 /// The link URL for `token`, on the host the client addressed.
 fn link_url(host: &str, token: &str) -> String {
     let tls = LINK_SCHEME.get().copied() == Some("https");
-    link_url_for(store().config.link_base_url.as_deref(), host, tls, token)
-}
-
-/// [`link_url`] over explicit inputs: an operator-configured base URL wins
-/// (TLS terminated at a proxy); otherwise the request host and listener.
-fn link_url_for(base: Option<&str>, host: &str, public_tls: bool, token: &str) -> String {
-    match base {
-        Some(base) => format!("{base}{LINK_PREFIX}{token}"),
-        None => format!(
-            "{}://{host}{LINK_PREFIX}{token}",
-            link_scheme(host, public_tls)
-        ),
-    }
-}
-
-/// The scheme a link on `host` is advertised with. Every loopback listener
-/// (the plaintext loopback companion, and the TLS listener's loopback
-/// plaintext path) serves `http`, so a client that addressed a loopback host
-/// always gets `http`; only remote hosts get `https` when public TLS is on.
-fn link_scheme(host: &str, public_tls: bool) -> &'static str {
-    if public_tls && !is_loopback_host(host) {
-        "https"
-    } else {
-        "http"
-    }
-}
-
-/// Whether a `Host` header value (`name[:port]`, `[v6]:port`) names loopback.
-fn is_loopback_host(host: &str) -> bool {
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else if host.matches(':').count() > 1 {
-        host
-    } else {
-        host.rsplit_once(':').map_or(host, |(h, _)| h)
-    };
-    let name = name.trim_end_matches('.');
-    if name.eq_ignore_ascii_case("localhost") || name.to_ascii_lowercase().ends_with(".localhost") {
-        return true;
-    }
-    name.parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.to_canonical().is_loopback())
+    nanobpmn_document_store::link_url_for(store().config.link_base_url.as_deref(), host, tls, token)
 }
 
 /// Reads one multipart part fully, enforcing the document size limit.
@@ -1229,9 +819,7 @@ async fn read_part(
             }
             Ok(None) => return Ok(out),
             Err(e) => {
-                return Err(DocumentError::InvalidInput(format!(
-                    "Could not read the multipart request: {e}."
-                )));
+                return Err(DocumentError::unreadable_part(e));
             }
         }
     }
@@ -1254,11 +842,11 @@ impl ServerImpl {
         use apis::document::CreateDocumentResponse as Resp;
         let store = store();
         if let Err(e) = store.check_store_id(query_params.store_id.as_deref()) {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(e.bad_request()));
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(bad_request(&e)));
         }
         let max = store.config.max_size_bytes;
         let mut file: Option<(Vec<u8>, Option<String>, Option<String>)> = None;
-        let mut metadata = MetadataIn::default();
+        let mut metadata = nanobpmn_document_store::MetadataIn::default();
         loop {
             match body.next_field().await {
                 Ok(Some(mut field)) => {
@@ -1266,11 +854,8 @@ impl ServerImpl {
                     match name.as_str() {
                         "file" => {
                             if file.is_some() {
-                                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                                    ProblemKind::InvalidArgument,
-                                    "Exactly one `file` part is allowed; use \
-                                         /v2/documents/batch for several documents."
-                                        .to_string(),
+                                return Ok(Resp::Status400_TheProvidedDataIsNotValid(bad_request(
+                                    &DocumentError::multiple_file_parts(),
                                 )));
                             }
                             let content_type = field.content_type().map(str::to_string);
@@ -1279,7 +864,7 @@ impl ServerImpl {
                                 Ok(bytes) => file = Some((bytes, content_type, file_name)),
                                 Err(e) => {
                                     return Ok(Resp::Status400_TheProvidedDataIsNotValid(
-                                        e.bad_request(),
+                                        bad_request(&e),
                                     ));
                                 }
                             }
@@ -1292,7 +877,7 @@ impl ServerImpl {
                                 Ok(m) => m,
                                 Err(e) => {
                                     return Ok(Resp::Status400_TheProvidedDataIsNotValid(
-                                        e.bad_request(),
+                                        bad_request(&e),
                                     ));
                                 }
                             };
@@ -1304,17 +889,15 @@ impl ServerImpl {
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                        ProblemKind::InvalidArgument,
-                        format!("Malformed multipart request: {e}."),
+                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(bad_request(
+                        &DocumentError::malformed_multipart(e),
                     )));
                 }
             }
         }
         let Some((content, content_type, file_name)) = file else {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                "The multipart request has no `file` part.".to_string(),
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(bad_request(
+                &DocumentError::no_file_part(),
             )));
         };
         let doc = match new_document(
@@ -1325,13 +908,13 @@ impl ServerImpl {
             metadata,
         ) {
             Ok(d) => d,
-            Err(e) => return Ok(Resp::Status400_TheProvidedDataIsNotValid(e.bad_request())),
+            Err(e) => return Ok(Resp::Status400_TheProvidedDataIsNotValid(bad_request(&e))),
         };
         match run_blocking(move || store.create(doc, Utc::now())).await {
             Ok((id, meta)) => Ok(Resp::Status201_TheDocumentWasUploadedSuccessfully(
                 reference(store.store_id(), id, meta),
             )),
-            Err(e) => Ok(Resp::Status400_TheProvidedDataIsNotValid(e.bad_request())),
+            Err(e) => Ok(Resp::Status400_TheProvidedDataIsNotValid(bad_request(&e))),
         }
     }
 
@@ -1341,7 +924,7 @@ impl ServerImpl {
         mut body: Multipart,
     ) -> Result<apis::document::CreateDocumentsResponse, ()> {
         use apis::document::CreateDocumentsResponse as Resp;
-        let bad = |e: DocumentError| Ok(Resp::Status400_TheProvidedDataIsNotValid(e.bad_request()));
+        let bad = |e: DocumentError| Ok(Resp::Status400_TheProvidedDataIsNotValid(bad_request(&e)));
         let store = store();
         if let Err(e) = store.check_store_id(query_params.store_id.as_deref()) {
             return bad(e);
@@ -1356,9 +939,7 @@ impl ServerImpl {
                 Ok(Some(mut field)) => match field.name() {
                     Some("files") => {
                         if files.len() as u64 >= MAX_BATCH_DOCUMENTS {
-                            return bad(DocumentError::InvalidInput(format!(
-                                "A batch may carry at most {MAX_BATCH_DOCUMENTS} documents."
-                            )));
+                            return bad(DocumentError::too_many_batch_documents());
                         }
                         let content_type = field.content_type().map(str::to_string);
                         let file_name = field.file_name().map(str::to_string);
@@ -1387,13 +968,7 @@ impl ServerImpl {
                     Some("metadataList") => {
                         let parsed = read_part(&mut field, MULTIPART_OVERHEAD_BYTES)
                             .await
-                            .and_then(|b| {
-                                serde_json::from_slice::<Vec<serde_json::Value>>(&b).map_err(|e| {
-                                    DocumentError::InvalidInput(format!(
-                                        "metadataList is not a JSON array of document metadata: {e}."
-                                    ))
-                                })
-                            });
+                            .and_then(|b| parse_metadata_list(&b));
                         match parsed {
                             Ok(list) => metadata_list = Some(list),
                             Err(e) => return bad(e),
@@ -1403,86 +978,29 @@ impl ServerImpl {
                 },
                 Ok(None) => break,
                 Err(e) => {
-                    return bad(DocumentError::InvalidInput(format!(
-                        "Malformed multipart request: {e}."
-                    )));
+                    return bad(DocumentError::malformed_multipart(e));
                 }
             }
         }
-        if files.is_empty() {
-            return bad(DocumentError::InvalidInput(
-                "The multipart request has no `files` part.".to_string(),
-            ));
-        }
-        if let Some(list) = &metadata_list
-            && list.len() != files.len()
-        {
-            return bad(DocumentError::InvalidInput(format!(
-                "metadataList has {} entries but the request carries {} files; \
-                 they must align by index.",
-                list.len(),
-                files.len()
-            )));
-        }
-        // Every file must be named (spec: the name identifies a failed file
-        // in a 207), so an unnamed one rejects the batch before anything is
-        // stored. The metadata's fileName takes precedence, as on success.
-        let mut names = Vec::with_capacity(files.len());
-        for (i, file) in files.iter().enumerate() {
-            let listed = metadata_list.as_ref().and_then(|l| l.get(i));
-            let name = match listed {
-                Some(v) => v
-                    .get("fileName")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string),
-                None => file
-                    .header_meta
-                    .as_deref()
-                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
-                    .and_then(|v| v.get("fileName")?.as_str().map(str::to_string)),
-            }
-            .or_else(|| file.file_name.clone())
-            .filter(|n| !n.is_empty());
-            match name {
-                Some(n) => names.push(n),
-                None => {
-                    return bad(DocumentError::InvalidInput(format!(
-                        "File {i} of the batch has no name: give it a Content-Disposition \
-                         filename or a metadata fileName."
-                    )));
-                }
-            }
-        }
+        let names = match batch_names(&files, metadata_list.as_deref()) {
+            Ok(n) => n,
+            Err(e) => return bad(e),
+        };
         let mut list = metadata_list.map(Vec::into_iter);
         let mut created = Vec::new();
         let mut failed = Vec::new();
         for (file, display_name) in files.into_iter().zip(names) {
             let listed = list.as_mut().and_then(Iterator::next);
             let outcome = async {
-                let meta = match (listed, file.header_meta) {
-                    (Some(v), _) => serde_json::from_value::<MetadataIn>(v).map_err(|e| {
-                        DocumentError::InvalidInput(format!(
-                            "A metadataList entry is not valid document metadata: {e}."
-                        ))
-                    })?,
-                    (None, Some(b)) => parse_metadata(&b)?,
-                    (None, None) => MetadataIn::default(),
-                };
-                let doc =
-                    new_document(None, file.content?, file.content_type, file.file_name, meta)?;
+                let doc = batch_document(file, listed)?;
                 run_blocking(move || store.create(doc, Utc::now())).await
             }
             .await;
             match outcome {
                 Ok((id, meta)) => created.push(reference(store.store_id(), id, meta)),
                 Err(e) => {
-                    let p = e.bad_request();
-                    failed.push(models::DocumentCreationFailureDetail::new(
-                        display_name,
-                        i32::from(p.status),
-                        p.title,
-                        p.detail,
-                    ));
+                    let p = bad_request(&e);
+                    failed.push(batch_failure(display_name, p.status, p.title, p.detail));
                 }
             }
         }
@@ -1564,7 +1082,7 @@ impl ServerImpl {
         use apis::document::CreateDocumentLinkResponse as Resp;
         let store = store();
         if let Err(e) = store.check_store_id(query_params.store_id.as_deref()) {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(e.bad_request()));
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(bad_request(&e)));
         }
         let id = path_params.document_id.clone();
         let hash = query_params.content_hash.clone();
@@ -1573,7 +1091,7 @@ impl ServerImpl {
             Ok((token, expires_at)) => Ok(Resp::Status201_TheDocumentLinkWasCreatedSuccessfully(
                 models::DocumentLink::new(link_url(&host.to_string(), &token), expires_at),
             )),
-            Err(e) => Ok(Resp::Status400_TheProvidedDataIsNotValid(e.bad_request())),
+            Err(e) => Ok(Resp::Status400_TheProvidedDataIsNotValid(bad_request(&e))),
         }
     }
 }

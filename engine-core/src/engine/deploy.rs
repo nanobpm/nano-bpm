@@ -308,7 +308,9 @@ impl Engine {
         self.state
             .processes
             .get(&process.id)
-            .is_some_and(|existing| existing.definition == *process)
+            .is_some_and(|existing| {
+                definitions_equal_modulo_legacy_flow_ids(&existing.definition, process)
+            })
     }
 
     pub(super) fn is_duplicate_drg(&self, drg: &crate::dmn::DecisionRequirementsGraph) -> bool {
@@ -824,4 +826,41 @@ pub(super) enum ResolvedStart {
 fn next_version_above(latest: Option<i32>, deleted: impl Iterator<Item = i32>) -> i32 {
     let high = deleted.fold(latest.unwrap_or(0), i32::max);
     high.saturating_add(1)
+}
+
+/// Definition equality for the idempotent-redeploy check, tolerating a
+/// definition persisted before sequence-flow ids were recorded (#3241): where
+/// the EXISTING flow carries no id (`None`, the serde default for a legacy
+/// journal/snapshot), the submitted flow's id is ignored. Every other field —
+/// and any id the existing definition does carry — must still match, so a
+/// genuine model change is never masked.
+pub(super) fn definitions_equal_modulo_legacy_flow_ids(
+    existing: &crate::model::ProcessDefinition,
+    submitted: &crate::model::ProcessDefinition,
+) -> bool {
+    if existing == submitted {
+        return true;
+    }
+    let mut normalized = submitted.clone();
+    for (id, el) in normalized.elements.iter_mut() {
+        let Some(old) = existing.elements.get(id) else {
+            return false;
+        };
+        for (i, flow) in el.outgoing.iter_mut().enumerate() {
+            if old.outgoing.get(i).is_some_and(|f| f.id.is_none()) {
+                flow.id = None;
+            }
+        }
+    }
+    for (i, def) in normalized.adhoc.iter_mut().enumerate() {
+        let Some(old) = existing.adhoc.get(i) else {
+            return false;
+        };
+        for (j, flow) in def.inner_flows.iter_mut().enumerate() {
+            if old.inner_flows.get(j).is_some_and(|f| f.id.is_none()) {
+                flow.id = None;
+            }
+        }
+    }
+    *existing == normalized
 }

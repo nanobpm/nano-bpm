@@ -3835,6 +3835,23 @@ impl Engine {
                 }
             }
 
+            Command::CompleteDeferredHistoryCleanup { resource_key } => {
+                // Gather (#3273) and decide through the pure kernel: the
+                // deferral completes only once every partition finalized.
+                if self.state.deferred_history_cleanup_step(resource_key)
+                    == resource_deletion::DeferredCleanupStep::Complete
+                {
+                    self.emit(
+                        &mut log,
+                        Event::HistoryCleanupDeferral {
+                            partition: self.partition_id,
+                            resource_key,
+                            pending: false,
+                        },
+                    );
+                }
+            }
+
             Command::FinalizeResourceDeletion { resource_key } => {
                 // Gather (#3209): the tombstone, the drain and, only while
                 // draining, the live instances of the definition at this log
@@ -4133,6 +4150,19 @@ impl Engine {
                                     resource_key,
                                     kind,
                                     delete_history,
+                                },
+                            );
+                        }
+                        // #3273: a drain-stamped `deleteHistory` deletion
+                        // defers its history cleanup until every partition
+                        // has finalized the drain, durably with the decision.
+                        if resource_deletion::defers_history_cleanup(kind, delete_history, drain) {
+                            self.emit(
+                                &mut log,
+                                Event::HistoryCleanupDeferral {
+                                    partition: self.partition_id,
+                                    resource_key,
+                                    pending: true,
                                 },
                             );
                         }
@@ -7558,6 +7588,7 @@ impl Engine {
         let ended = event.terminal_instance_key();
         let verify_spill_index = self.spill_index_test_baseline();
         let scope_watch = self.scope_watch_before(&event);
+        self.stranded_before_apply(&event);
         state::apply(&mut self.state, &event);
         if let Some(before) = scope_watch {
             self.scope_watch_after(before);
@@ -7567,10 +7598,7 @@ impl Engine {
         if verify_spill_index {
             self.refresh_spill_index();
         }
-        if let Some(instance_key) = event.instance_key() {
-            self.stranded_watch
-                .touch(instance_key, &self.state.instances);
-        }
+        self.stranded_after_apply(&event);
         log.push(event);
         if let Some(instance_key) = ended {
             self.release_message_start_lock_of(log, instance_key);

@@ -5847,17 +5847,30 @@ fn serve_cluster_node(server: ServerImpl, listener: tokio::net::TcpListener) {
 /// Two real in-process nodes (4 partitions, RF1) serving each other's
 /// intra-cluster falcon endpoint.
 pub(super) async fn two_node_cluster() -> (ServerImpl, ServerImpl) {
-    let l0 = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind node 0");
-    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind node 1");
-    let urls: Vec<String> = [&l0, &l1]
+    let mut nodes = n_node_cluster(2).await.into_iter();
+    match (nodes.next(), nodes.next()) {
+        (Some(n0), Some(n1)) => (n0, n1),
+        _ => panic!("n_node_cluster(2) builds two nodes"),
+    }
+}
+
+/// `count` real in-process nodes (4 partitions, RF1) serving each other's
+/// intra-cluster falcon endpoint.
+pub(super) async fn n_node_cluster(count: u32) -> Vec<ServerImpl> {
+    let mut listeners = Vec::new();
+    for i in 0..count {
+        listeners.push(
+            tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap_or_else(|e| panic!("bind node {i}: {e}")),
+        );
+    }
+    let urls: Vec<String> = listeners
         .iter()
         .map(|l| crate::test_peer_url::peer_url(l.local_addr().expect("addr").port()))
         .collect();
-    let node = |node_id: u32| {
+    let mut nodes = Vec::new();
+    for (node_id, listener) in (0..count).zip(listeners) {
         let topology = cluster::Topology {
             node_id,
             peers: urls.clone(),
@@ -5869,12 +5882,11 @@ pub(super) async fn two_node_cluster() -> (ServerImpl, ServerImpl) {
             .iter()
             .map(|p| Journal::in_memory_partition(*p))
             .collect();
-        build_server_in_memory(journals, topology)
-    };
-    let (n0, n1) = (node(0), node(1));
-    serve_cluster_node(n0.clone(), l0);
-    serve_cluster_node(n1.clone(), l1);
-    (n0, n1)
+        let server = build_server_in_memory(journals, topology);
+        serve_cluster_node(server.clone(), listener);
+        nodes.push(server);
+    }
+    nodes
 }
 
 pub(super) const STRAIGHT_THROUGH_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -6864,6 +6876,263 @@ async fn decision_instance_deletion_without_local_rows_forwards_to_the_owner() {
         .await
         .expect_err("an evaluation the owner does not know is not found");
     assert_eq!(err.0, 404, "{err:?}");
+}
+
+/// A real legacy (pre-#1292) archived row: its evaluation key IS its root
+/// decision-definition key `legacy` (the alias a filtered batch listing
+/// deliberately never selects), owned by process instance `instance`.
+fn legacy_evaluation_row(legacy: u64, instance: u64) -> Event {
+    match standalone_evaluation(legacy) {
+        Event::DecisionEvaluated {
+            decision_id,
+            decision_output,
+            evaluated_decisions,
+            evaluated_at,
+            decision_evaluation_key,
+            failure,
+            decision_requirements_key,
+            decision_requirements_id,
+            ..
+        } => Event::DecisionEvaluated {
+            instance_key: instance,
+            element_instance_key: instance + 1,
+            element_id: "brt".to_string(),
+            decision_key: legacy,
+            decision_id,
+            decision_output,
+            evaluated_decisions,
+            evaluated_at,
+            decision_evaluation_key,
+            failure,
+            decision_requirements_key,
+            decision_requirements_id,
+        },
+        other => other,
+    }
+}
+
+/// #3140 review: an OLDER peer ignores `no_fan_out` and, on a miss, routes
+/// the by-key probe back to the key's owner WITHOUT the marker. An inbound
+/// by-key frame must therefore be resolved locally only, marker or not —
+/// else the owner fans out again and the probes recurse until they time out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inbound_by_key_decision_deletion_never_fans_out_without_the_marker() {
+    let (n0, n1) = two_node_cluster().await;
+    let p0 = n0.engine.topology().local_partitions()[0];
+    let p1 = n1.engine.topology().local_partitions()[0];
+    let legacy = nanobpmn_engine_core::compose_key(p0, 4_700);
+    let instance = nanobpmn_engine_core::compose_key(p1, 4_701);
+    n1.store
+        .shard_for_partition(p1)
+        .expect("holder shard")
+        .export(&[&legacy_evaluation_row(legacy, instance)])
+        .expect("holder rows");
+    let n0_id = n1.engine.peer_nodes()[0];
+    let link = n1.peer_link(n0_id).await.expect("link to node 0");
+    // The frame an older peer sends: by key, no `no_fan_out` marker.
+    let reply = link
+        .delete_decision_instance(legacy.to_string(), String::new(), None, false)
+        .await
+        .expect("node 0 answers");
+    assert_eq!(reply.status, 404, "an inbound by-key miss must not fan out");
+    assert!(
+        !n1.store
+            .decision_instances_by_evaluation_key(legacy)
+            .is_empty(),
+        "no recursive fan-out reached the holder"
+    );
+}
+
+/// #3140 review: a by-key miss is authoritative only behind the read fence.
+/// A node whose owned partitions cannot prove a leader-applied, projected
+/// position (committed history may still be unprojected) answers 503 —
+/// locally and to a peer's discovery probe — never a 404 that would let a
+/// peer's success report a 204 while this node's history survives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn by_key_decision_miss_is_fenced_before_answering_not_found() {
+    let (n0, n1) = two_node_cluster().await;
+    let p0 = n0.engine.topology().local_partitions()[0];
+    let unknown = nanobpmn_engine_core::compose_key(p0, 4_900);
+    n1.owned_partitions_raft_fence_fault
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = n1
+        .delete_decision_instance_resolving(unknown, None, false)
+        .await
+        .expect_err("an unfenced local miss is not authoritative");
+    assert_eq!(err.0, 503, "{err:?}");
+    let err = n0
+        .delete_decision_instance_core(unknown, None)
+        .await
+        .expect_err("a lagging peer's miss must not read as not found");
+    assert_eq!(err.0, 503, "{err:?}");
+    n1.owned_partitions_raft_fence_fault
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let err = n0
+        .delete_decision_instance_core(unknown, None)
+        .await
+        .expect_err("fenced misses everywhere are not found");
+    assert_eq!(err.0, 404, "{err:?}");
+}
+
+/// #3140 review: a nonempty lookup can be a partial owner set (one instance
+/// of a legacy key projected, another committed but unprojected), so a hit is
+/// fenced too: an unfenceable node answers 503, never a partial deletion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn by_key_decision_hit_is_fenced_before_collecting_owners() {
+    let (_n0, n1) = two_node_cluster().await;
+    let p1 = n1.engine.topology().local_partitions()[0];
+    let legacy = nanobpmn_engine_core::compose_key(p1, 4_950);
+    let instance = nanobpmn_engine_core::compose_key(p1, 4_951);
+    let row = legacy_evaluation_row(legacy, instance);
+    n1.store
+        .shard_for_partition(p1)
+        .expect("holder shard")
+        .export(&[&row])
+        .expect("holder rows");
+    n1.owned_partitions_raft_fence_fault
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = n1
+        .delete_decision_instance_resolving(legacy, None, false)
+        .await
+        .expect_err("an unfenced hit may be a partial owner set");
+    assert_eq!(err.0, 503, "{err:?}");
+    assert!(
+        !n1.store
+            .decision_instances_by_evaluation_key(legacy)
+            .is_empty(),
+        "nothing is deleted from an unfenced lookup"
+    );
+}
+
+/// #3140 review: an older peer answers a by-key miss without the read
+/// fence, so discovery must not trust its 404: 503 instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn by_key_decision_discovery_requires_fenced_peers() {
+    let (n0, n1) = two_node_cluster().await;
+    n1.withheld_cluster_features
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(nano_falcon_protocol::cluster_join::FEATURE_FENCED_DECISION_KEY_RESOLUTION);
+    let p0 = n0.engine.topology().local_partitions()[0];
+    let unknown = nanobpmn_engine_core::compose_key(p0, 4_901);
+    let err = n0
+        .delete_decision_instance_core(unknown, None)
+        .await
+        .expect_err("an unfenced peer must not be probed");
+    assert_eq!(err.0, 503, "{err:?}");
+}
+
+/// #3140: a legacy (pre-#1292) archived evaluation key is a root
+/// decision-definition key minted on the DEPLOYMENT partition, not on the
+/// evaluation's instance partition. A gateway holding no row must not route
+/// it by the key's partition alone (that is the gateway itself here, so it
+/// used to answer a false 404 while the archive lives on the peer): it
+/// discovers the holders cluster-wide and deletes there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rowless_gateway_deletes_a_legacy_archived_evaluation_on_its_holder() {
+    let (n0, n1) = two_node_cluster().await;
+    let p0 = n0.engine.topology().local_partitions()[0];
+    let p1 = n1.engine.topology().local_partitions()[0];
+    // Minted on the gateway's own (deployment) partition ...
+    let legacy = nanobpmn_engine_core::compose_key(p0, 4_600);
+    assert_eq!(n0.read_route(legacy), None, "precondition: routes locally");
+    // ... but archived under an instance on the peer's partition.
+    let instance = nanobpmn_engine_core::compose_key(p1, 4_601);
+    let row = legacy_evaluation_row(legacy, instance);
+    n1.store
+        .shard_for_partition(p1)
+        .expect("holder shard")
+        .export(&[&row])
+        .expect("holder rows");
+    assert!(
+        n0.store
+            .decision_instances_by_evaluation_key(legacy)
+            .is_empty(),
+        "precondition: the gateway holds no row"
+    );
+    // A forwarded (no-fan-out) frame on a node without rows is a plain 404,
+    // never another fan-out: no peer ping-pong.
+    let err = n0
+        .delete_decision_instance_resolving(legacy, None, false)
+        .await
+        .expect_err("a no-fan-out miss is not found");
+    assert_eq!(err.0, 404, "{err:?}");
+    n0.delete_decision_instance_core(legacy, None)
+        .await
+        .expect("the legacy archived evaluation is deleted on its holder");
+    let mut deleted = false;
+    for _ in 0..2_000 {
+        if n1
+            .store
+            .decision_instances_by_evaluation_key(legacy)
+            .is_empty()
+        {
+            deleted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(deleted, "the holder's archived history survived");
+    // Unknown everywhere: the cluster-wide discovery terminates with 404 from
+    // either gateway.
+    for gateway in [&n0, &n1] {
+        let unknown = nanobpmn_engine_core::compose_key(p0, 4_602);
+        let err = gateway
+            .delete_decision_instance_core(unknown, None)
+            .await
+            .expect_err("an evaluation no node holds is not found");
+        assert_eq!(err.0, 404, "{err:?}");
+    }
+}
+
+/// #3140 review: a legacy definition-keyed evaluation key can be held by
+/// SEVERAL nodes. A rowless gateway whose routed forward succeeds on one
+/// holder must keep discovering, else another holder's history survives a
+/// 204 (retractions are scoped to each owning instance).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rowless_gateway_deletes_a_legacy_key_on_every_holder_after_routed_success() {
+    let nodes = n_node_cluster(3).await;
+    let (n0, n1, n2) = (&nodes[0], &nodes[1], &nodes[2]);
+    let p1 = n1.engine.topology().local_partitions()[0];
+    let p2 = n2.engine.topology().local_partitions()[0];
+    // Minted on n1's partition, so the gateway routes it to n1 ...
+    let legacy = nanobpmn_engine_core::compose_key(p1, 4_800);
+    assert!(
+        n0.read_route(legacy).is_some(),
+        "precondition: routed to a peer"
+    );
+    // ... which holds one evaluation, while n2 holds another under the key.
+    for (node, partition, local) in [(n1, p1, 4_801), (n2, p2, 4_802)] {
+        let instance = nanobpmn_engine_core::compose_key(partition, local);
+        node.store
+            .shard_for_partition(partition)
+            .expect("holder shard")
+            .export(&[&legacy_evaluation_row(legacy, instance)])
+            .expect("holder rows");
+    }
+    n0.delete_decision_instance_core(legacy, None)
+        .await
+        .expect("the legacy key is deleted");
+    let mut deleted = false;
+    for _ in 0..2_000 {
+        if n1
+            .store
+            .decision_instances_by_evaluation_key(legacy)
+            .is_empty()
+            && n2
+                .store
+                .decision_instances_by_evaluation_key(legacy)
+                .is_empty()
+        {
+            deleted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        deleted,
+        "a second holder's history survived a routed success"
+    );
 }
 
 /// #2478 review: legacy archived evaluations on two nodes can share one

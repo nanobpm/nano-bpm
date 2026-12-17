@@ -369,6 +369,160 @@ impl Commit {
     }
 }
 
+/// The outcome of a **bounded** durability wait
+/// ([`Commit::wait_durable_within`], #3270).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurableWait {
+    /// The writer acknowledged the write's durability point (or it was
+    /// already durable).
+    Durable,
+    /// The writer went away without acknowledging it, or it never reached the
+    /// writer: never durable.
+    NotDurable,
+    /// No answer within the limit. The write may still become durable later;
+    /// the caller must answer with a retryable error, never a success, and
+    /// never wait unboundedly (a stranded ack waiter is the #3270 class).
+    TimedOut,
+}
+
+impl Commit {
+    /// [`wait_durable`](Self::wait_durable) bounded by `limit` (#3270): an ack
+    /// waiter is never stranded behind a writer that stopped answering. The
+    /// write itself is unaffected by a timeout — it stays queued and still
+    /// becomes durable if the writer resumes — so a retried command is
+    /// answered by the idempotent settlement replay (#1181).
+    pub async fn wait_durable_within(self, limit: Duration) -> DurableWait {
+        match tokio::time::timeout(limit, self.wait_durable()).await {
+            Ok(true) => DurableWait::Durable,
+            Ok(false) => DurableWait::NotDurable,
+            Err(_) => DurableWait::TimedOut,
+        }
+    }
+}
+
+/// What the durable journal writer is doing right now (#3270): the stage it is
+/// in and for how long. A bounded ack wait that times out logs it, so a writer
+/// wedged in a syscall (write, fsync, segment seal) is visible in the log and
+/// distinguishable from an idle writer that simply received nothing.
+///
+/// Tracked per writer thread: a multi-partition journal runs one writer per
+/// partition, and a healthy writer keeps transitioning, so a single global slot
+/// would report the healthy writer's stage instead of the wedged one. The
+/// report ([`writer_stage`]) names the writer stuck longest in a non-idle stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriterStage {
+    /// Waiting for the next request (no write in progress).
+    Idle,
+    /// Appending a group-commit batch.
+    Write,
+    /// Forcing a durability barrier (`fsync`).
+    Fsync,
+    /// Acknowledging the batch's writers and forwarding to the exporter.
+    Ack,
+    /// Sealing (rotating) the active segment.
+    Seal,
+}
+
+impl WriterStage {
+    fn code(self) -> u8 {
+        match self {
+            WriterStage::Idle => 0,
+            WriterStage::Write => 1,
+            WriterStage::Fsync => 2,
+            WriterStage::Ack => 3,
+            WriterStage::Seal => 4,
+        }
+    }
+
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => WriterStage::Write,
+            2 => WriterStage::Fsync,
+            3 => WriterStage::Ack,
+            4 => WriterStage::Seal,
+            _ => WriterStage::Idle,
+        }
+    }
+}
+
+static WRITER_EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+/// One writer thread's stage slot: `(stage code, since-ms on WRITER_EPOCH)`.
+#[derive(Default)]
+struct StageSlot {
+    stage: std::sync::atomic::AtomicU8,
+    since_ms: AtomicU64,
+}
+
+/// Every live writer's slot (weak, so an exited writer drops out).
+static WRITER_SLOTS: std::sync::LazyLock<Mutex<Vec<std::sync::Weak<StageSlot>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+thread_local! {
+    static WRITER_SLOT: Arc<StageSlot> = {
+        let slot = Arc::new(StageSlot::default());
+        let mut slots = WRITER_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots.retain(|w| w.strong_count() > 0);
+        slots.push(Arc::downgrade(&slot));
+        slot
+    };
+}
+
+fn writer_now_ms() -> u64 {
+    u64::try_from(WRITER_EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn enter_writer_stage(stage: WriterStage) {
+    let now = writer_now_ms();
+    WRITER_SLOT.with(|slot| {
+        slot.since_ms.store(now, Ordering::Relaxed);
+        slot.stage.store(stage.code(), Ordering::Relaxed);
+    });
+}
+
+/// Pure pick over `(stage, since_ms)` snapshots: the non-idle stage held the
+/// longest, else `Idle` (with the longest idle time; zero with no writers).
+fn most_stuck_stage(slots: &[(WriterStage, u64)], now_ms: u64) -> (WriterStage, Duration) {
+    let mut best: Option<(WriterStage, u64)> = None;
+    for &(stage, since) in slots {
+        let age = now_ms.saturating_sub(since);
+        let better = match best {
+            None => true,
+            Some((b, b_age)) => {
+                let busy = stage != WriterStage::Idle;
+                let b_busy = b != WriterStage::Idle;
+                (busy && !b_busy) || (busy == b_busy && age > b_age)
+            }
+        };
+        if better {
+            best = Some((stage, age));
+        }
+    }
+    let (stage, age) = best.unwrap_or((WriterStage::Idle, 0));
+    (stage, Duration::from_millis(age))
+}
+
+/// The stage of the writer stuck longest in a non-idle stage, and for how long
+/// (#3270); `Idle` when every writer is idle.
+pub fn writer_stage() -> (WriterStage, Duration) {
+    most_stuck_stage(&writer_stage_snapshots(), writer_now_ms())
+}
+
+fn writer_stage_snapshots() -> Vec<(WriterStage, u64)> {
+    {
+        let slots = WRITER_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .map(|s| {
+                (
+                    WriterStage::from_code(s.stage.load(Ordering::Relaxed)),
+                    s.since_ms.load(Ordering::Relaxed),
+                )
+            })
+            .collect()
+    }
+}
+
 thread_local! {
     // Set inside `Commit::detaching`: pending commits dropped there are detached.
     static DETACH_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1015,6 +1169,7 @@ fn snapshot_can_cascade(command: &Command, snapshot: &InstanceSnapshot) -> bool 
         | Command::ReleaseResourceDeletionFenceThrough { .. }
         | Command::AckResourceDeletionRelease { .. }
         | Command::FinalizeResourceDeletion { .. }
+        | Command::CompleteDeferredHistoryCleanup { .. }
         | Command::FenceResourceDeletion { .. } => false,
         _ => true,
     }
@@ -1126,7 +1281,9 @@ fn writer_loop(
 ) {
     loop {
         let idle_start = Instant::now();
+        enter_writer_stage(WriterStage::Idle);
         let Ok(first) = rx.recv() else { break };
+        enter_writer_stage(WriterStage::Write);
         let idle = idle_start.elapsed();
         let busy_start = Instant::now();
 
@@ -1190,7 +1347,11 @@ fn writer_loop(
             }
 
             let fsync_start = Instant::now();
-            if let Err(e) = seg.write_all(&buf, events).and_then(|()| seg.fsync()) {
+            enter_writer_stage(WriterStage::Write);
+            if let Err(e) = seg.write_all(&buf, events).and_then(|()| {
+                enter_writer_stage(WriterStage::Fsync);
+                seg.fsync()
+            }) {
                 tracing::error!(
                     "journal write failed: {e}; aborting to avoid serving non-durable state"
                 );
@@ -1206,6 +1367,7 @@ fn writer_loop(
             crate::metrics::inflight_sub(batch.len());
             crate::metrics::journal_inflight_sub(buf.len());
 
+            enter_writer_stage(WriterStage::Ack);
             for req in batch {
                 // The receiver is gone for fire-and-forget writes (the background
                 // tick and startup seeding never await their commit); that's fine.
@@ -1222,6 +1384,7 @@ fn writer_loop(
 
             // Size-based segment seal (no-op in the legacy single-file path,
             // whose threshold is infinite).
+            enter_writer_stage(WriterStage::Seal);
             if let Err(e) = seg.maybe_seal() {
                 tracing::error!("journal segment seal failed: {e}; aborting");
                 std::process::abort();
@@ -1231,6 +1394,7 @@ fn writer_loop(
         // A rotate seals the active segment at the exact boundary AFTER the
         // preceding writes are durable, then reports it to the snapshot caller.
         if let Some(reply) = pending_rotate {
+            enter_writer_stage(WriterStage::Seal);
             match seg.seal() {
                 Ok(info) => {
                     let _ = reply.send(info);
@@ -1279,6 +1443,7 @@ fn writer_loop_async(
             return;
         }
         let fsync_start = Instant::now();
+        enter_writer_stage(WriterStage::Fsync);
         if let Err(e) = seg.fsync() {
             tracing::error!(
                 "journal fsync failed: {e}; aborting to avoid serving non-durable state"
@@ -1296,6 +1461,7 @@ fn writer_loop_async(
         // bound the wait so a quiet producer can't leave it unflushed past the
         // configured interval.
         let idle_start = Instant::now();
+        enter_writer_stage(WriterStage::Idle);
         let first = if unsynced_bytes > 0 {
             let budget = flush
                 .interval
@@ -1374,6 +1540,7 @@ fn writer_loop_async(
                     deltas[req.partition as usize] += req.events as u64;
                 }
             }
+            enter_writer_stage(WriterStage::Write);
             if let Err(e) = seg.write_all(&buf, events) {
                 tracing::error!(
                     "journal write failed: {e}; aborting to avoid serving non-durable state"
@@ -1392,6 +1559,7 @@ fn writer_loop_async(
             // power-loss-durable.
             crate::metrics::inflight_sub(batch.len());
             crate::metrics::journal_inflight_sub(buf.len());
+            enter_writer_stage(WriterStage::Ack);
             for req in batch {
                 let _ = req.ack.send(());
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
@@ -1410,6 +1578,7 @@ fn writer_loop_async(
 
             // A size-based seal flushes the segment it closes (seal fsyncs), so
             // the unsynced tail is now durable; reset the window.
+            enter_writer_stage(WriterStage::Seal);
             match seg.maybe_seal() {
                 Ok(Some(_)) => {
                     unsynced_bytes = 0;
@@ -1428,6 +1597,7 @@ fn writer_loop_async(
         // fsyncs the closed segment, so the unsynced tail (now in that segment)
         // is durable; reset the window.
         if let Some(reply) = pending_rotate {
+            enter_writer_stage(WriterStage::Seal);
             match seg.seal() {
                 Ok(info) => {
                     unsynced_bytes = 0;
@@ -3186,6 +3356,7 @@ impl Journal {
             | Command::ReleaseResourceDeletionFenceThrough { .. }
             | Command::AckResourceDeletionRelease { .. }
             | Command::FinalizeResourceDeletion { .. }
+            | Command::CompleteDeferredHistoryCleanup { .. }
             | Command::FenceResourceDeletion { .. } => false,
             Command::CompleteJob { job_key, .. }
             | Command::FailJob { job_key, .. }
@@ -3591,20 +3762,7 @@ impl Journal {
                     .chain(retained)
                     .collect();
                 for key in starts {
-                    let mut hops = BTreeSet::new();
-                    let mut cur = Some(key);
-                    while let Some(k) = cur {
-                        if !hops.insert(k) {
-                            break;
-                        }
-                        keys.push(k);
-                        cur = self
-                            .engine
-                            .state()
-                            .instances
-                            .get(&k)
-                            .and_then(|i| i.parent_process_instance_key);
-                    }
+                    keys.extend(self.instance_and_ancestors(Some(key)));
                 }
                 keys
             }
@@ -3619,22 +3777,28 @@ impl Journal {
             Command::BroadcastSignal { .. } | Command::CorrelateMessage { .. } => {
                 let mut keys = Vec::new();
                 for key in self.resident_trigger_instances(command) {
-                    let mut hops = BTreeSet::new();
-                    let mut cur = Some(key);
-                    while let Some(k) = cur {
-                        if !hops.insert(k) {
-                            break;
-                        }
-                        keys.push(k);
-                        cur = self
-                            .engine
-                            .state()
-                            .instances
-                            .get(&k)
-                            .and_then(|i| i.parent_process_instance_key);
-                    }
+                    keys.extend(self.instance_and_ancestors(Some(key)));
                 }
                 keys
+            }
+            // #3397: completing work in a CHILD runs the completion cascade
+            // into its ancestors (call-activity output mappings, the parent's
+            // continuation — gateways, its next element's input mappings), so
+            // every spilled ancestor must be restored first. Restoring after
+            // the fact would let the cascade evaluate against (and write into)
+            // the empty spill placeholder.
+            //
+            // The owner is resolved through `resident_command_instance`, so a
+            // settled job, a terminal user task or a terminal owner (a retry
+            // that replays or rejects without cascading) restores nothing: an
+            // unreadable spill row must not turn its normal result into
+            // `InstanceUnavailable`.
+            Command::CompleteJob { .. }
+            | Command::FailJob { .. }
+            | Command::ThrowJobError { .. }
+            | Command::CompleteUserTask { .. } => {
+                let owner = self.resident_command_instance(command);
+                self.instance_and_ancestors(owner)
             }
             _ => return Ok(()),
         };
@@ -3642,6 +3806,26 @@ impl Journal {
             self.ensure_instance_variables_resident(instance_key)?;
         }
         Ok(())
+    }
+
+    /// `start` followed by its call-activity ancestor chain (cycle-guarded).
+    fn instance_and_ancestors(&self, start: Option<Key>) -> Vec<Key> {
+        let mut keys = Vec::new();
+        let mut hops = BTreeSet::new();
+        let mut cur = start;
+        while let Some(k) = cur {
+            if !hops.insert(k) {
+                break;
+            }
+            keys.push(k);
+            cur = self
+                .engine
+                .state()
+                .instances
+                .get(&k)
+                .and_then(|i| i.parent_process_instance_key);
+        }
+        keys
     }
 
     /// Parents of named children that carry a retained call-release record
@@ -8176,6 +8360,103 @@ mod tests {
             .expect("valid demo process")
     }
 
+    /// #3270: the bounded durability wait reports each outcome, and a write
+    /// the writer never answers (a wedged writer) resolves as `TimedOut`
+    /// instead of stranding the waiter.
+    #[tokio::test]
+    async fn bounded_durable_wait_never_strands_the_waiter() {
+        let limit = Duration::from_millis(50);
+        let (tx, rx) = oneshot::channel();
+        tx.send(()).unwrap();
+        assert_eq!(
+            Commit::from_ack(rx).wait_durable_within(limit).await,
+            DurableWait::Durable
+        );
+        assert_eq!(
+            Commit::ready().wait_durable_within(limit).await,
+            DurableWait::Durable
+        );
+        let (tx, rx) = oneshot::channel::<()>();
+        drop(tx);
+        assert_eq!(
+            Commit::from_ack(rx).wait_durable_within(limit).await,
+            DurableWait::NotDurable
+        );
+        assert_eq!(
+            Commit::failed().wait_durable_within(limit).await,
+            DurableWait::NotDurable
+        );
+        let (_held, rx) = oneshot::channel::<()>();
+        assert_eq!(
+            Commit::from_ack(rx).wait_durable_within(limit).await,
+            DurableWait::TimedOut
+        );
+    }
+
+    #[test]
+    fn most_stuck_stage_prefers_the_wedged_writer_over_a_fresh_idle_one() {
+        // Partition A wedged in fsync since t=100; partition B just went idle.
+        let slots = [(WriterStage::Fsync, 100), (WriterStage::Idle, 990)];
+        assert_eq!(
+            most_stuck_stage(&slots, 1000),
+            (WriterStage::Fsync, Duration::from_millis(900))
+        );
+        let rev = [(WriterStage::Idle, 990), (WriterStage::Fsync, 100)];
+        assert_eq!(most_stuck_stage(&rev, 1000).0, WriterStage::Fsync);
+        // Even an older idle writer does not mask a busy one.
+        let slots = [(WriterStage::Idle, 0), (WriterStage::Write, 900)];
+        assert_eq!(most_stuck_stage(&slots, 1000).0, WriterStage::Write);
+        assert_eq!(
+            most_stuck_stage(&[], 5),
+            (WriterStage::Idle, Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn writer_stage_reports_a_wedged_writer_while_another_keeps_transitioning() {
+        let (wedged_tx, wedged_rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let wedged = thread::spawn(move || {
+            enter_writer_stage(WriterStage::Fsync);
+            ready_tx.send(()).ok();
+            wedged_rx.recv().ok();
+            enter_writer_stage(WriterStage::Idle);
+        });
+        ready_rx.recv().ok();
+        thread::sleep(Duration::from_millis(5));
+        let healthy = thread::spawn(|| {
+            for _ in 0..100 {
+                enter_writer_stage(WriterStage::Write);
+                enter_writer_stage(WriterStage::Ack);
+                enter_writer_stage(WriterStage::Idle);
+            }
+        });
+        healthy.join().ok();
+        // Other tests' writers share the registry, so assert on membership:
+        // the healthy writer's transitions did not overwrite the wedged slot.
+        assert!(
+            writer_stage_snapshots()
+                .iter()
+                .any(|&(s, _)| s == WriterStage::Fsync)
+        );
+        assert_ne!(writer_stage().0, WriterStage::Idle);
+        wedged_tx.send(()).ok();
+        wedged.join().ok();
+    }
+
+    #[test]
+    fn writer_stage_round_trips_every_stage() {
+        for stage in [
+            WriterStage::Idle,
+            WriterStage::Write,
+            WriterStage::Fsync,
+            WriterStage::Ack,
+            WriterStage::Seal,
+        ] {
+            assert_eq!(WriterStage::from_code(stage.code()), stage);
+        }
+    }
+
     /// Epic #1357 failure-injection guard: a poisoned shared-exporter-cell
     /// mutex must be RECOVERED (the guard is taken from the poison), never a
     /// panic — a poisoned cell must not take down the journal write path.
@@ -11654,6 +11935,265 @@ mod tests {
             "sub-process scope-local variable folded back into the worker's view"
         );
         assert!(!journal.engine.is_variables_spilled(key), "rehydrated");
+    }
+
+    /// #3397: a call activity's output mapping written into a SPILLED parent
+    /// root scope must be visible to the parent's next job. The spilled set is
+    /// merged with post-spill writes, the newest value winning — never the
+    /// stale spilled payload.
+    #[test]
+    fn call_activity_output_into_spilled_parent_reaches_the_next_job() {
+        use nanobpmn_engine_core::{IoMapping, Mapping, ProcessBuilder, Value};
+
+        fn child() -> nanobpmn_engine_core::ProcessDefinition {
+            ProcessBuilder::new("child")
+                .start_event("c_start")
+                .service_task("c_work", "child-work")
+                .end_event("c_end")
+                .connect("c_start", "c_work")
+                .connect("c_work", "c_end")
+                .build()
+                .expect("valid child")
+        }
+        fn parent() -> nanobpmn_engine_core::ProcessDefinition {
+            ProcessBuilder::new("parent")
+                .start_event("start")
+                .call_activity_with_propagation("implement", "child", true, false)
+                .with_io(
+                    "implement",
+                    IoMapping {
+                        inputs: Vec::new(),
+                        outputs: vec![Mapping {
+                            source: "=status".to_string(),
+                            target: "status".to_string(),
+                        }],
+                    },
+                )
+                .service_task("record", "record-work")
+                .end_event("done")
+                .connect("start", "implement")
+                .connect("implement", "record")
+                .connect("record", "done")
+                .build()
+                .expect("valid parent")
+        }
+
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_spill(Arc::clone(&store), 0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(child()))
+            .unwrap();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(parent()))
+            .unwrap();
+
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("status".to_string(), Value::Null);
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let events = journal
+            .apply_synced(Command::create_instance_with("parent", vars))
+            .unwrap();
+        let parent_key = events.iter().find_map(|e| e.instance_key()).unwrap();
+
+        // Spill the parent (parked on the call activity) while the child runs.
+        // The sweep may not pick a job-less parent; shed it by hand exactly as
+        // the sweep would (the production incident had such rows on disk).
+        if !journal.engine.is_variables_spilled(parent_key) {
+            let payload = journal
+                .engine
+                .spill_variables(parent_key)
+                .expect("spillable");
+            store.put(parent_key, &payload).expect("row written");
+        }
+        assert!(
+            journal.engine.is_variables_spilled(parent_key),
+            "the call-activity-parked parent spilled its root payload"
+        );
+
+        let child_jobs = journal.activate_jobs("child-work", "w", 1, 60_000, 0);
+        assert_eq!(child_jobs.len(), 1, "the child job activates");
+        let mut out = std::collections::BTreeMap::new();
+        out.insert("status".to_string(), Value::Str("opened".to_string()));
+        let _ = journal
+            .apply_synced(Command::complete_job_with(child_jobs[0].key, out))
+            .unwrap();
+        // Re-spill whatever went resident, then activate the parent's next job.
+        journal.force_spill_scan();
+
+        let jobs = journal.activate_jobs("record-work", "w", 1, 60_000, 0);
+        assert_eq!(jobs.len(), 1, "the parent's next job activates");
+        assert_eq!(
+            jobs[0].variables.get("status"),
+            Some(&Value::Str("opened".to_string())),
+            "the child's mapped output wins over the stale spilled value"
+        );
+        assert_eq!(
+            jobs[0].variables.get("data"),
+            Some(&Value::Str("payload".to_string())),
+            "the untouched spilled variable is restored"
+        );
+    }
+
+    /// Parent `parent` calling `child` (a job `child-work`, or a user task),
+    /// propagating `status` back; after the call activity an exclusive
+    /// gateway reads the untouched root variable `data` before any job
+    /// activates, routing to `record` (job `record-work`) or `wrong`.
+    fn spilled_parent_fixture(
+        journal: &mut Journal,
+        store: &Arc<crate::varspill::VarSpillStore>,
+        child_user_task: bool,
+    ) -> Key {
+        use nanobpmn_engine_core::{IoMapping, Mapping, ProcessBuilder, Value};
+
+        let c = ProcessBuilder::new("child").start_event("c_start");
+        let c = if child_user_task {
+            c.user_task("c_work")
+        } else {
+            c.service_task("c_work", "child-work")
+        };
+        let child = c
+            .end_event("c_end")
+            .connect("c_start", "c_work")
+            .connect("c_work", "c_end")
+            .build()
+            .expect("valid child");
+        let parent = ProcessBuilder::new("parent")
+            .start_event("start")
+            .call_activity_with_propagation("implement", "child", true, false)
+            .with_io(
+                "implement",
+                IoMapping {
+                    inputs: Vec::new(),
+                    outputs: vec![Mapping {
+                        source: "=status".to_string(),
+                        target: "status".to_string(),
+                    }],
+                },
+            )
+            .exclusive_gateway("route")
+            .service_task("record", "record-work")
+            .service_task("wrong", "wrong-work")
+            .end_event("done")
+            .end_event("wrong_done")
+            .connect("start", "implement")
+            .connect("implement", "route")
+            .connect_when("route", "record", "=data = \"payload\"")
+            .connect_when("route", "wrong", "=not(data = \"payload\")")
+            .connect("record", "done")
+            .connect("wrong", "wrong_done")
+            .build()
+            .expect("valid parent");
+        let _ = journal.apply_synced(Command::DeployProcess(child)).unwrap();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(parent))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("status".to_string(), Value::Null);
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let events = journal
+            .apply_synced(Command::create_instance_with("parent", vars))
+            .unwrap();
+        let parent_key = events.iter().find_map(|e| e.instance_key()).unwrap();
+        if !journal.engine.is_variables_spilled(parent_key) {
+            let payload = journal
+                .engine
+                .spill_variables(parent_key)
+                .expect("spillable");
+            store.put(parent_key, &payload).expect("row written");
+        }
+        assert!(journal.engine.is_variables_spilled(parent_key));
+        parent_key
+    }
+
+    /// #3397 review: the parent's continuation (a gateway reading an
+    /// untouched spilled root variable) runs inside the child's completion,
+    /// before any job activates, so the activation-time merge cannot mask a
+    /// missing eager restore: without it the gateway sees `data` absent and
+    /// routes to `wrong`.
+    #[test]
+    fn spilled_parent_gateway_reads_restored_variables_during_child_completion() {
+        use nanobpmn_engine_core::Value;
+
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_spill(Arc::clone(&store), 0);
+        let _parent = spilled_parent_fixture(&mut journal, &store, false);
+
+        let child_jobs = journal.activate_jobs("child-work", "w", 1, 60_000, 0);
+        assert_eq!(child_jobs.len(), 1);
+        let mut out = std::collections::BTreeMap::new();
+        out.insert("status".to_string(), Value::Str("opened".to_string()));
+        let _ = journal
+            .apply_synced(Command::complete_job_with(child_jobs[0].key, out))
+            .unwrap();
+        assert!(
+            journal
+                .activate_jobs("wrong-work", "w", 1, 60_000, 0)
+                .is_empty(),
+            "the gateway must not evaluate against the empty spill placeholder"
+        );
+        assert_eq!(
+            journal
+                .activate_jobs("record-work", "w", 1, 60_000, 0)
+                .len(),
+            1,
+            "the gateway read the restored `data`"
+        );
+    }
+
+    /// #3397 review: a retried settlement of an already-settled job or a
+    /// terminal user task resolves without cascading, so an unreadable spill
+    /// row on its (now re-spilled) owner's ancestor must not turn the normal
+    /// replay/terminal result into `InstanceUnavailable`.
+    #[test]
+    fn settled_retry_ignores_unreadable_spill_rows_of_its_ancestors() {
+        use nanobpmn_engine_core::Value;
+
+        for user_task in [false, true] {
+            let path = restart_store_path(if user_task {
+                "retry-ut-3397"
+            } else {
+                "retry-job-3397"
+            });
+            let mut journal = Journal::in_memory();
+            let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+            journal.set_spill(Arc::clone(&store), 0);
+            let parent = spilled_parent_fixture(&mut journal, &store, user_task);
+
+            let mut out = std::collections::BTreeMap::new();
+            out.insert("status".to_string(), Value::Str("opened".to_string()));
+            let settle = if user_task {
+                let task_key = *journal
+                    .engine
+                    .state()
+                    .user_tasks
+                    .keys()
+                    .next()
+                    .expect("child user task");
+                Command::CompleteUserTask {
+                    user_task_key: task_key,
+                    variables: out,
+                }
+            } else {
+                let jobs = journal.activate_jobs("child-work", "w", 1, 60_000, 0);
+                Command::complete_job_with(jobs[0].key, out)
+            };
+            let _ = journal.apply_synced(settle.clone()).unwrap();
+
+            // Re-spill the parent, then make its row unreadable.
+            if !journal.engine.is_variables_spilled(parent) {
+                let payload = journal.engine.spill_variables(parent).expect("spillable");
+                store.put(parent, &payload).expect("row written");
+            }
+            corrupt_row(&path, "spill", "vars", parent);
+
+            if let Err(EngineError::InstanceUnavailable { .. }) = journal.apply_synced(settle) {
+                panic!(
+                    "a settled retry (user_task={user_task}) must not read its ancestors' spill rows"
+                );
+            }
+        }
     }
 
     #[test]

@@ -19,7 +19,8 @@
     "build": "npm run build:assets && vite build && node scripts/precompress.mjs dist",
     "build:observe": "npm run build:assets && VITE_CONSOLE_PROFILE=observe vite build --outDir dist-observe --emptyOutDir && node scripts/precompress.mjs dist-observe",
     "preview": "vite preview",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "test:e2e:tls": "playwright test -c playwright.tls.config.ts"
   },
   "dependencies": {
     "@bpmn-io/extract-process-variables": "^2.2.1",
@@ -67,6 +68,7 @@
     "@typescript/old": "npm:typescript@^7.0.2",
     "@vitejs/plugin-react": "^6.3.1",
     "esbuild": "^0.28.2",
+    "happy-dom": "^21.0.4",
     "js-yaml": "^4.3.2",
     "prettier": "3.9.6",
     "tailwindcss": "^4.0.0",
@@ -84,5 +86,10 @@
     "dompurify": "^3.5.1",
     "cross-spawn": "^7.1.2",
     "js-yaml": "$js-yaml"
+  },
+  "nanobpm": {
+    "e2eCrates": {
+      "e2e-tls": "nanobpm-gateway-rest-server"
+    }
   }
 }

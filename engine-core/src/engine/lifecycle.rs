@@ -3176,18 +3176,23 @@ impl Engine {
         index: usize,
         scope: Key,
     ) -> (Vec<Event>, Step) {
+        let process = self.process_of_instance(instance_key);
         #[allow(
             clippy::expect_used,
             reason = "a taken flow is an outgoing flow of `from`"
         )]
-        let (to, flow) = self
-            .process_of_instance(instance_key)
+        let (to, flow) = process
             .and_then(|p| p.incoming_flow(from, index))
             .expect("a taken flow is an outgoing flow of `from` in the instance's definition");
+        let flow_id = process
+            .and_then(|p| p.element(from))
+            .and_then(|e| e.outgoing.get(index))
+            .and_then(|f| f.id.clone());
         let mut events = vec![Event::SequenceFlowTaken {
             instance_key,
             from: from.to_string(),
             to: to.clone(),
+            flow_id,
         }];
         // Only gateways can count arrivals: gather the (whole-process)
         // incoming count only for them.

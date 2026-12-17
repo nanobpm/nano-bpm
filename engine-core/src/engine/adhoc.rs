@@ -288,15 +288,16 @@ impl Engine {
     /// scope. Camunda drives these "structured sequence" flows out-of-band — the
     /// inner elements are pruned from the executable graph — so the container's
     /// catalog is the source of truth, not the flat flow graph. Returns the
-    /// targets in document order; an empty result means the tool is a leaf of its
-    /// execution path (the container's agent job re-emits once the path drains).
+    /// targets in document order, each with the taken flow's BPMN id (#3241);
+    /// an empty result means the tool is a leaf of its execution path (the
+    /// container's agent job re-emits once the path drains).
     pub(super) fn adhoc_inner_flow_targets(
         &self,
         instance_key: Key,
         container_element_id: &str,
         tool_element_id: &str,
         child_eik: Key,
-    ) -> Vec<String> {
+    ) -> Vec<(String, Option<String>)> {
         // Borrow the container's catalog by reference (no clone of the def or its
         // tool catalog) and stream-filter its `inner_flows` — this runs on every
         // tool completion, so it stays off the hot path's allocator.
@@ -325,7 +326,7 @@ impl Engine {
                 .inner_flows
                 .iter()
                 .filter(|fl| fl.from == tool_element_id && taken(&fl.condition))
-                .map(|fl| fl.to.clone())
+                .map(|fl| (fl.to.clone(), fl.id.clone()))
                 .collect();
         }
         // Legacy representation (#632 review): a definition deployed before
@@ -344,7 +345,7 @@ impl Engine {
             .outgoing
             .iter()
             .filter(|f| def.tools.iter().any(|t| t.element_id == f.to) && taken(&f.condition))
-            .map(|f| f.to.clone())
+            .map(|f| (f.to.clone(), f.id.clone()))
             .collect()
     }
 
@@ -1940,11 +1941,12 @@ impl Engine {
             None,
         );
         let mut followups = Vec::new();
-        for target in targets {
+        for (target, flow_id) in targets {
             events.push(Event::SequenceFlowTaken {
                 instance_key,
                 from: element_id.to_string(),
                 to: target.clone(),
+                flow_id,
             });
             let (more, steps) = self.activate_adhoc_tool(
                 instance_key,
@@ -2566,7 +2568,7 @@ impl Engine {
         tool_element_id: String,
         container_key: Key,
         inner_key: Key,
-        targets: Vec<String>,
+        targets: Vec<(String, Option<String>)>,
         // The tool's output projection, ALREADY evaluated once against the real
         // completion scope (issue #1159) — carried through from
         // `complete_adhoc_tool` for a `callActivity` tool whose result was
@@ -2755,11 +2757,12 @@ impl Engine {
         // Take each outgoing inner flow and activate its target as a fresh tool
         // child of the container, continuing the execution path.
         let mut followups = Vec::new();
-        for target in targets {
+        for (target, flow_id) in targets {
             events.push(Event::SequenceFlowTaken {
                 instance_key,
                 from: tool_element_id.clone(),
                 to: target.clone(),
+                flow_id,
             });
             followups.push(Step::ActivateAdHocTool {
                 instance_key,
