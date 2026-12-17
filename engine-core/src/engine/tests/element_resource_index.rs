@@ -371,3 +371,63 @@ fn per_instance_index_returns_only_the_instances_own_records() {
     assert_eq!(st.user_tasks_of(keys[0]).count(), 0);
     st.assert_element_resource_index_consistent();
 }
+
+/// start -> work (service task + non-interrupting cycle timer boundary).
+fn ticking() -> ProcessDefinition {
+    ProcessBuilder::new("ticking")
+        .start_event("start")
+        .service_task("work", "tick-work")
+        .non_interrupting_timer_cycle_boundary_event("tick", "work", 1_000)
+        .end_event("done")
+        .end_event("ticked")
+        .connect("start", "work")
+        .connect("work", "done")
+        .connect("tick", "ticked")
+        .build()
+        .unwrap()
+}
+
+/// #3441: a repeating timer leaves one retained `Triggered` record per fire on
+/// the element it guards. The element index holds only ARMED timers, so the
+/// per-completion disarm reads the one live timer, not the whole fire history
+/// — otherwise a long-running activity with a short cycle makes each disarm
+/// `O(fires)`, slower than the global scan the index replaced.
+#[test]
+fn repeating_timer_fire_history_does_not_grow_the_element_index() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(ticking()))
+        .unwrap();
+    engine
+        .apply_command_at(Command::create_instance("ticking"), 0)
+        .unwrap();
+    let job = engine.pending_jobs()[0].clone();
+    let eik = job.element_instance_key;
+    const FIRES: u64 = 40;
+    for i in 1..=FIRES {
+        engine.trigger_timers(i * 1_000);
+    }
+    let on_work: Vec<&crate::state::Timer> = engine
+        .state()
+        .timers
+        .values()
+        .filter(|t| t.element_instance_key == eik)
+        .collect();
+    assert_eq!(on_work.len() as u64, FIRES + 1, "fire history is retained");
+    // The index reads only the armed timer.
+    let indexed: Vec<Key> = engine.state().timers_on(eik).map(|t| t.key).collect();
+    assert_eq!(indexed.len(), 1, "{indexed:?}");
+    assert_eq!(
+        engine.state().timers[&indexed[0]].state,
+        crate::state::TimerState::Created
+    );
+    let disarm = engine.disarm_boundaries_on(eik);
+    assert_eq!(disarm.len(), 1, "{disarm:?}");
+    // Completing the job disarms the live timer; the index then holds nothing
+    // on the element.
+    engine.activate_jobs("tick-work", "w", 1, 60_000, FIRES * 1_000);
+    engine
+        .apply_command(Command::complete_job(job.key))
+        .unwrap();
+    assert_eq!(engine.state().timers_on(eik).count(), 0);
+}

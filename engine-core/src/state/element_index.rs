@@ -6,8 +6,9 @@
 //! `O(total resources)` per completion, so a broadcast to N recipients was
 //! `O(N²)`. This index keys every job, timer and message / signal /
 //! conditional subscription record by its `element_instance_key` (regardless
-//! of the record's state — liveness is filtered on read, so state transitions
-//! never touch it). It changes only when a record is inserted or removed: the
+//! of the record's state — liveness is filtered on read — except timers,
+//! which are indexed only while armed so a repeating timer's fire history
+//! does not grow the disarm read, #3441). It changes only when a record is inserted or removed: the
 //! `State::put_*` writers and [`State::forget_element_resources`] are its sole
 //! maintainers, and [`State::derive_element_resource_index`] is the single
 //! derivation shared by the snapshot-restore rebuild and the test-build drift
@@ -469,6 +470,18 @@ fn derive<V: ElementOwned, I: TripleIndex + Default>(
     index
 }
 
+/// The timer index holds only armed timers (#3441): see
+/// [`State::resync_armed_timer`].
+fn derive_armed_timers(map: &crate::shared_map::SharedMap<Key, Timer>) -> ResourceIndex {
+    let mut index = ResourceIndex::default();
+    for t in map.values() {
+        if t.is_live() {
+            index.insert_triple(pair(t));
+        }
+    }
+    index
+}
+
 /// Records removed from the resource maps, to drop from the index.
 #[derive(Default)]
 pub struct RemovedResources<'a> {
@@ -500,12 +513,14 @@ impl State {
     }
     /// Inserts (or replaces) a timer record, keeping the element index in lockstep.
     pub fn put_timer(&mut self, timer: Timer) {
+        let key = timer.key;
         put(
             &mut self.timers,
             &mut self.element_resources.timers,
             &mut self.element_resources.live.timers,
             timer,
         );
+        self.resync_armed_timer(key);
     }
     /// Inserts (or replaces) a message subscription, keeping the element index in lockstep.
     pub fn put_message_subscription(&mut self, sub: MessageSubscription) {
@@ -724,6 +739,22 @@ impl State {
     /// Re-reads timer `key`'s liveness into the live index (#2821).
     pub fn resync_live_timer(&mut self, key: Key) {
         resync_live(&self.timers, &mut self.element_resources.live.timers, key);
+        self.resync_armed_timer(key);
+    }
+    /// Keeps timer `key` in the element / instance index iff it is armed
+    /// (#3441). A repeating timer retains one `Triggered` record per fire,
+    /// and every reader wants only the armed ones, so indexing the fire
+    /// history would make each per-completion disarm `O(fires)`. Liveness is
+    /// [`LiveOwned::is_live`], the rule [`derive_armed_timers`] uses too.
+    fn resync_armed_timer(&mut self, key: Key) {
+        let ix = &mut self.element_resources.timers;
+        match self.timers.get(&key) {
+            Some(t) if t.is_live() => ix.insert(pair(t)),
+            Some(t) => {
+                ix.remove(&pair(t));
+            }
+            None => {}
+        }
     }
     /// Re-reads message subscription `key`'s liveness into the live index.
     pub fn resync_live_message_subscription(&mut self, key: Key) {
@@ -962,7 +993,7 @@ impl State {
     pub fn derive_element_resource_index(&self) -> ElementResourceIndex {
         ElementResourceIndex {
             jobs: self.jobs.values().map(pair).collect(),
-            timers: derive(&self.timers),
+            timers: derive_armed_timers(&self.timers),
             message_subscriptions: derive(&self.message_subscriptions),
             signal_subscriptions: derive(&self.signal_subscriptions),
             conditional_subscriptions: derive(&self.conditional_subscriptions),
@@ -1131,7 +1162,7 @@ impl State {
         )
     }
 
-    /// Live-or-not timers owned by instance `ik`, ascending by key (#3010).
+    /// Armed timers owned by instance `ik` (#3441), ascending by key (#3010).
     pub fn timers_of(&self, ik: Key) -> impl Iterator<Item = &Timer> + '_ {
         records_of(&self.timers, &self.element_resources.timers.by_instance, ik)
     }
