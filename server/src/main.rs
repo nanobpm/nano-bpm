@@ -6256,6 +6256,47 @@ async fn bound_job_proposal<T>(
     }
 }
 
+/// The raw outcome of a direct-path (non-Raft) job command apply.
+type DirectJobOutcome = Result<(Arc<Vec<Event>>, Commit), nanobpmn_engine_core::EngineError>;
+
+/// Runs a direct-path job command's actor round-trip on a detached owner and
+/// waits for its outcome for at most `limit` (#3438). Past the deadline the
+/// caller gets the retryable `503` detail of [`crate::falcon::note_job_ack_timeout`]
+/// (WARN + counter) while the owner keeps running: whatever `round_trip`
+/// attached to the outcome (routing, effects) still runs on a late apply, and
+/// the owner settles the outcome's commit itself instead of dropping it
+/// Pending (#1855). An owner that dies before answering is a retryable `503`.
+async fn bound_direct_job_round_trip(
+    round_trip: impl std::future::Future<Output = DirectJobOutcome> + Send + 'static,
+    limit: std::time::Duration,
+) -> Result<DirectJobOutcome, &'static str> {
+    let (tx, mut rx) = tokio::sync::oneshot::channel::<DirectJobOutcome>();
+    nano_server_storage::caller_scope::spawn(async move {
+        if let Err(Ok((_, commit))) = tx.send(round_trip.await) {
+            // The caller gave up: nobody observes this write, so settle it
+            // here (its effects ride on their own durability continuation).
+            commit.wait().await;
+        }
+    });
+    match tokio::time::timeout(limit, &mut rx).await {
+        Ok(Ok(outcome)) => Ok(outcome),
+        Ok(Err(_)) => Err(JOB_COMMAND_ROUND_TRIP_FAILED),
+        Err(_) => {
+            // Close first so a racing send fails back to the owner (which then
+            // settles it); an outcome that landed before the close is used.
+            rx.close();
+            match rx.try_recv() {
+                Ok(outcome) => Ok(outcome),
+                Err(_) => Err(crate::falcon::note_job_ack_timeout(limit)),
+            }
+        }
+    }
+}
+
+/// Detail of the `503` when a direct-path job command's owner task ended
+/// without an outcome (#3438).
+const JOB_COMMAND_ROUND_TRIP_FAILED: &str = "The job command's apply did not complete; retry it.";
+
 /// The post-durability effects of a REST job command (#3270): settlement
 /// accounting and activation / long-poll notifications, given the command's
 /// events. They run on a continuation of the writer's ack, never on the
@@ -10385,59 +10426,85 @@ impl ServerImpl {
                 },
             );
         }
-        let (engine_meta, result) = self
-            .apply_job_command_direct_with(job_key, command, None, move |engine| {
-                // Capture the job's type/worker authoritatively from engine state
-                // *before* the completion drops the activation, so the
-                // job-statistics attribution is race-free (the read model is
-                // eventually consistent and may lag).
-                engine
-                    .state()
-                    .jobs
-                    .get(&job_key)
-                    .map(|j| (Some(j.job_type.clone()), j.worker.clone()))
-            })
-            .await;
-        let completed_meta = engine_meta.unwrap_or((None, None));
+        // The actor round-trip is bounded (#3438): a stalled engine actor
+        // answers the retryable 503, while the detached owner keeps the apply,
+        // its durability-gated routing and its effects.
+        let server = self.clone();
+        let result = match self
+            .apply_job_command_direct_bounded(
+                job_key,
+                command,
+                None,
+                move |engine| {
+                    // Capture the job's type/worker authoritatively from engine state
+                    // *before* the completion drops the activation, so the
+                    // job-statistics attribution is race-free (the read model is
+                    // eventually consistent and may lag).
+                    engine
+                        .state()
+                        .jobs
+                        .get(&job_key)
+                        .map(|j| (Some(j.job_type.clone()), j.worker.clone()))
+                },
+                move |engine_meta, result| {
+                    let completed_meta = engine_meta.unwrap_or((None, None));
+                    result.map(|(events, commit)| {
+                        // Completing a job may advance the token into an
+                        // off-partition message catch: route the resulting
+                        // subscription open/correlate. Routing is gated on
+                        // durability by its own detached task (#3270): a write
+                        // that turns durable after the 503 deadline still
+                        // routes (an idempotent retry emits no events, so it
+                        // could not). The completion request carries no
+                        // `operationReference` in the synced spec.
+                        let (commit, _routing) = server.route_after_durable(&events, commit, None);
+                        // Accounting and long-poll wake ride on the writer's
+                        // ack, so a write durable only after the 503 deadline
+                        // still settles (#3270).
+                        let applied = Arc::clone(&events);
+                        let commit = run_after_durable(commit, move || {
+                            let events = applied;
+                            // An idempotent settlement replay (#1181) settles
+                            // nothing: it is answered 204 but not counted twice.
+                            if settles_a_job(&events) {
+                                // Record REST job completion (drain-side; also feeds the drain guard).
+                                server.note_job_completion("rest");
+                                // Job-statistics (epic #903 / #907): a completed job, attributed
+                                // to the worker that held it (captured before the command dropped it).
+                                server.job_statistics.record_completed(
+                                    completed_meta
+                                        .0
+                                        .unwrap_or_else(|| job_completed_type_from_events(&events)),
+                                    completed_meta.1,
+                                    now_millis(),
+                                );
+                            }
+                            server.observe_job_sojourn(&events, now_millis());
+                            server.record_adhoc_events(&events);
+                            // Completing a job may advance the token onto a following service
+                            // task, creating a new activatable job: wake any long-pollers.
+                            server.signal_jobs_available();
+                        });
+                        (events, commit)
+                    })
+                },
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(detail) => {
+                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
+                    detail.to_string(),
+                )));
+            }
+        };
         match result {
-            Ok((events, commit)) => {
+            Ok((_events, commit)) => {
                 // REST API: await durability before replying. A `204` must imply
                 // a journaled event (#3189): a write whose writer vanished
                 // unacknowledged is a retryable 503, never a success. (The
                 // stream path, `falcon::job_command_reply`, holds the same rule.)
-                // Completing a job may advance the token into an off-partition
-                // message catch: route the resulting subscription open/correlate.
-                // Routing is gated on durability by its own detached task, set up
-                // BEFORE the bounded reply wait (#3270): a write that turns
-                // durable after the 503 deadline still routes (an idempotent
-                // retry emits no events, so it could not). The completion request
-                // carries no `operationReference` in the synced spec.
-                let (commit, _routing) = self.route_after_durable(&events, commit, None);
-                // Accounting and long-poll wake ride on the writer's ack, so a
-                // write durable only after the 503 deadline still settles (#3270).
-                let server = self.clone();
-                let commit = run_after_durable(commit, move || {
-                    // An idempotent settlement replay (#1181) settles nothing: it
-                    // is answered 204 but not counted twice.
-                    if settles_a_job(&events) {
-                        // Record REST job completion (drain-side; also feeds the drain guard).
-                        server.note_job_completion("rest");
-                        // Job-statistics (epic #903 / #907): a completed job, attributed
-                        // to the worker that held it (captured before the command dropped it).
-                        server.job_statistics.record_completed(
-                            completed_meta
-                                .0
-                                .unwrap_or_else(|| job_completed_type_from_events(&events)),
-                            completed_meta.1,
-                            now_millis(),
-                        );
-                    }
-                    server.observe_job_sojourn(&events, now_millis());
-                    server.record_adhoc_events(&events);
-                    // Completing a job may advance the token onto a following service
-                    // task, creating a new activatable job: wake any long-pollers.
-                    server.signal_jobs_available();
-                });
                 if let Err(problem) = await_job_command_durable(commit).await {
                     return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem));
                 }
@@ -10649,8 +10716,12 @@ impl ServerImpl {
             );
         }
 
-        let (engine_meta, result) = self
-            .apply_job_command_direct_with(
+        // The actor round-trip is bounded (#3438): a stalled engine actor
+        // answers the retryable 503, while the detached owner keeps the apply
+        // and its effects.
+        let server = self.clone();
+        let result = match self
+            .apply_job_command_direct_bounded(
                 job_key,
                 job_command_with_lease(
                     Command::fail_job_with_variables(
@@ -10670,37 +10741,52 @@ impl ServerImpl {
                         .get(&job_key)
                         .map(|j| (Some(j.job_type.clone()), j.worker.clone()))
                 },
+                move |engine_meta, result| {
+                    let failed_meta = engine_meta.unwrap_or((None, None));
+                    result.map(|(events, commit)| {
+                        let applied = Arc::clone(&events);
+                        let commit = run_after_durable(commit, move || {
+                            let events = applied;
+                            // An idempotent settlement replay (#1181) settles nothing.
+                            let settled = settles_a_job(&events);
+                            // Record REST job completion (fail also completes the job
+                            // lifecycle; drain-side, so it feeds the drain guard too).
+                            if settled {
+                                server.note_job_completion("rest");
+                            }
+                            // Job-statistics (epic #903 / #907): a failed job, attributed to
+                            // the worker that held it (captured before the command dropped it).
+                            if let Some(job_type) = failed_meta.0.filter(|_| settled) {
+                                server.job_statistics.record_failed(
+                                    job_type,
+                                    failed_meta.1,
+                                    now_millis(),
+                                );
+                            }
+                            // Failing with retries left returns the job to the activatable
+                            // pool, so wake any long-pollers — again once a `retryBackOff`
+                            // has elapsed (#933).
+                            server.signal_jobs_available();
+                            for delay in backoff_wake_delays_remaining(&events, now_millis()) {
+                                server.signal_jobs_available_in(delay);
+                            }
+                        });
+                        (events, commit)
+                    })
+                },
             )
-            .await;
-        let failed_meta = engine_meta.unwrap_or((None, None));
+            .await
+        {
+            Ok(result) => result,
+            Err(detail) => {
+                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
+                    detail.to_string(),
+                )));
+            }
+        };
         match result {
-            Ok((events, commit)) => {
-                // Accounting and long-poll wakes ride on the writer's ack, so a
-                // write durable only after the 503 deadline still settles (#3270).
-                let server = self.clone();
-                let commit = run_after_durable(commit, move || {
-                    // An idempotent settlement replay (#1181) settles nothing.
-                    let settled = settles_a_job(&events);
-                    // Record REST job completion (fail also completes the job
-                    // lifecycle; drain-side, so it feeds the drain guard too).
-                    if settled {
-                        server.note_job_completion("rest");
-                    }
-                    // Job-statistics (epic #903 / #907): a failed job, attributed to
-                    // the worker that held it (captured before the command dropped it).
-                    if let Some(job_type) = failed_meta.0.filter(|_| settled) {
-                        server
-                            .job_statistics
-                            .record_failed(job_type, failed_meta.1, now_millis());
-                    }
-                    // Failing with retries left returns the job to the activatable
-                    // pool, so wake any long-pollers — again once a `retryBackOff`
-                    // has elapsed (#933).
-                    server.signal_jobs_available();
-                    for delay in backoff_wake_delays_remaining(&events, now_millis()) {
-                        server.signal_jobs_available_in(delay);
-                    }
-                });
+            Ok((_events, commit)) => {
                 // A success reply must imply a journaled event (#3189).
                 if let Err(problem) = await_job_command_durable(commit).await {
                     return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem));
@@ -10866,8 +10952,12 @@ impl ServerImpl {
                 },
             );
         }
-        let (engine_meta, result) = self
-            .apply_job_command_direct_with(
+        // The actor round-trip is bounded (#3438): a stalled engine actor
+        // answers the retryable 503, while the detached owner keeps the apply
+        // and its effects.
+        let server = self.clone();
+        let result = match self
+            .apply_job_command_direct_bounded(
                 job_key,
                 job_command_with_lease(
                     Command::throw_job_error_with(
@@ -10886,32 +10976,46 @@ impl ServerImpl {
                         .get(&job_key)
                         .map(|j| (Some(j.job_type.clone()), j.worker.clone()))
                 },
+                move |engine_meta, result| {
+                    let error_meta = engine_meta.unwrap_or((None, None));
+                    result.map(|(events, commit)| {
+                        let applied = Arc::clone(&events);
+                        let commit = run_after_durable(commit, move || {
+                            let events = applied;
+                            // Job-statistics (epic #903 / #907): a thrown BPMN business
+                            // error, feeding `/v2/jobs/statistics/errors`, attributed to the
+                            // worker that held the job (captured before the command dropped
+                            // it). An idempotent settlement replay (#1181) settles nothing.
+                            if let Some(job_type) = error_meta.0.filter(|_| settles_a_job(&events))
+                            {
+                                server.job_statistics.record_error(
+                                    job_type,
+                                    error_meta.1,
+                                    stat_error_code,
+                                    stat_error_message,
+                                    now_millis(),
+                                );
+                            }
+                            // A caught error can route the token onto a following service
+                            // task, creating a new activatable job: wake any long-pollers.
+                            server.signal_jobs_available();
+                        });
+                        (events, commit)
+                    })
+                },
             )
-            .await;
-        let error_meta = engine_meta.unwrap_or((None, None));
+            .await
+        {
+            Ok(result) => result,
+            Err(detail) => {
+                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
+                    detail.to_string(),
+                )));
+            }
+        };
         match result {
-            Ok((events, commit)) => {
-                // Accounting and long-poll wake ride on the writer's ack, so a
-                // write durable only after the 503 deadline still settles (#3270).
-                let server = self.clone();
-                let commit = run_after_durable(commit, move || {
-                    // Job-statistics (epic #903 / #907): a thrown BPMN business
-                    // error, feeding `/v2/jobs/statistics/errors`, attributed to the
-                    // worker that held the job (captured before the command dropped
-                    // it). An idempotent settlement replay (#1181) settles nothing.
-                    if let Some(job_type) = error_meta.0.filter(|_| settles_a_job(&events)) {
-                        server.job_statistics.record_error(
-                            job_type,
-                            error_meta.1,
-                            stat_error_code,
-                            stat_error_message,
-                            now_millis(),
-                        );
-                    }
-                    // A caught error can route the token onto a following service
-                    // task, creating a new activatable job: wake any long-pollers.
-                    server.signal_jobs_available();
-                });
+            Ok((_events, commit)) => {
                 // A success reply must imply a journaled event (#3189).
                 if let Err(problem) = await_job_command_durable(commit).await {
                     return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem));
@@ -11555,9 +11659,18 @@ impl ServerImpl {
             lease_token,
         };
         let commit = if !self.raft_replicated() {
+            // The long-poll wake rides on the write's durability, so a late
+            // apply past the bounded round-trip still wakes pollers (#3438).
+            let server = self.clone();
             let result = self
-                .apply_job_command_direct_ref(job_key, command, operation_reference)
-                .await;
+                .apply_job_command_direct_ref(job_key, command, operation_reference, move |r| {
+                    r.map(|(events, commit)| {
+                        let commit =
+                            run_after_durable(commit, move || server.signal_jobs_available());
+                        (events, commit)
+                    })
+                })
+                .await?;
             Self::map_job_events(result)?.1
         } else {
             // REST job path, not stream CompleteJob: no stream diagnostic. #1306.
@@ -15472,8 +15585,8 @@ impl ServerImpl {
             return Ok(());
         }
         let result = self
-            .apply_job_command_direct_ref(job_key, command, operation_reference)
-            .await;
+            .apply_job_command_direct_ref(job_key, command, operation_reference, |r| r)
+            .await?;
         match result {
             Ok((_, commit)) => {
                 commit.wait().await;
@@ -15524,8 +15637,8 @@ impl ServerImpl {
             return Ok(());
         }
         let result = self
-            .apply_job_command_direct_ref(job_key, command, operation_reference)
-            .await;
+            .apply_job_command_direct_ref(job_key, command, operation_reference, |r| r)
+            .await?;
         match result {
             Ok((_, commit)) => {
                 commit.wait().await;
@@ -20299,43 +20412,32 @@ impl ServerImpl {
         Ok((events, Commit::ready()))
     }
 
-    /// The non-Raft (single-node) fallback for the job/stream mutation handlers:
-    /// apply `command` directly on the owning engine actor and return the raw
-    /// [`Journal::apply_command_at`] outcome. This is the ONLY place those
-    /// handlers may apply on the engine — it exists so the
-    /// `no_direct_engine_apply_guard` can confine their direct apply to this one
-    /// small, allowlisted helper instead of trusting each whole handler body.
-    /// Under Raft the handlers take the replicated `propose_*` path and never
-    /// reach here, so this fallback runs only when Raft is disabled (where a
-    /// local apply is correct and durable). #1306.
-    ///
-    /// Returns the raw outcome (no routing / sojourn / ad-hoc side effects and
-    /// no durability wait): each caller keeps its own bespoke post-apply
-    /// handling, exactly as before.
-    async fn apply_job_command_direct(
-        &self,
-        job_key: Key,
-        command: Command,
-    ) -> Result<(Arc<Vec<Event>>, Commit), nanobpmn_engine_core::EngineError> {
-        self.apply_job_command_direct_ref(job_key, command, None)
-            .await
-    }
-
-    /// [`apply_job_command_direct`](Self::apply_job_command_direct) carrying
-    /// the caller's `operationReference` (#1556).
+    /// The non-Raft (single-node) fallback for the job/stream mutation handlers,
+    /// bounded (#3438): [`apply_job_command_direct_bounded`](Self::apply_job_command_direct_bounded)
+    /// with no pre-apply hook, the caller's `operationReference` (#1556) and
+    /// `settle` attaching any routing / effects on the detached owner. A
+    /// round-trip timeout is the retryable `503`.
     async fn apply_job_command_direct_ref(
         &self,
         job_key: Key,
         command: Command,
         operation_reference: Option<i64>,
-    ) -> Result<(Arc<Vec<Event>>, Commit), nanobpmn_engine_core::EngineError> {
-        self.apply_job_command_direct_with(job_key, command, operation_reference, |_| ())
-            .await
-            .1
+        settle: impl FnOnce(DirectJobOutcome) -> DirectJobOutcome + Send + 'static,
+    ) -> Result<DirectJobOutcome, (u16, String)> {
+        self.apply_job_command_direct_bounded(
+            job_key,
+            command,
+            operation_reference,
+            |_| (),
+            move |(), result| settle(result),
+        )
+        .await
+        .map_err(|detail| (503, detail.to_string()))
     }
 
-    /// [`apply_job_command_direct`](Self::apply_job_command_direct) with a
-    /// pre-apply hook run on the engine thread just before the command applies
+    /// The raw non-Raft job-command apply (only ever reached through
+    /// [`apply_job_command_direct_bounded`](Self::apply_job_command_direct_bounded),
+    /// #3438) with a pre-apply hook run on the engine thread just before the command applies
     /// (the REST complete/fail/throw paths use it to capture the job's
     /// type/worker for statistics *before* the apply drops the activation).
     /// Keeping the apply itself inside this one helper is what lets the
@@ -20382,6 +20484,38 @@ impl ServerImpl {
                 (meta, result)
             })
             .await
+    }
+
+    /// THE bounded direct-path (non-Raft) job command (#3438): the engine-actor
+    /// round-trip of [`apply_job_command_direct_with`](Self::apply_job_command_direct_with)
+    /// runs on a detached owner, so an actor stalled on the journal writer
+    /// (snapshot, rotation) can no longer hang the settlement with no reply.
+    /// The owner keeps the eventual apply: it runs `settle` on the outcome
+    /// (durability-gated routing via [`Self::route_after_durable`], effects via
+    /// [`run_after_durable`]) however late the apply lands, and settles its own
+    /// commit when nobody is left to observe it, so no Pending `Commit` is
+    /// dropped (#1855). The caller waits at most
+    /// [`crate::falcon::job_ack_timeout`]; past that it gets `Err` with the same
+    /// retryable `503` detail, WARN and counter as a durability-ack timeout.
+    async fn apply_job_command_direct_bounded<M>(
+        &self,
+        job_key: Key,
+        command: Command,
+        operation_reference: Option<i64>,
+        pre_apply: impl FnOnce(&mut Journal) -> M + Send + 'static,
+        settle: impl FnOnce(M, DirectJobOutcome) -> DirectJobOutcome + Send + 'static,
+    ) -> Result<DirectJobOutcome, &'static str>
+    where
+        M: Send + 'static,
+    {
+        let server = self.clone();
+        let round_trip = async move {
+            let (meta, result) = server
+                .apply_job_command_direct_with(job_key, command, operation_reference, pre_apply)
+                .await;
+            settle(meta, result)
+        };
+        bound_direct_job_round_trip(round_trip, crate::falcon::job_ack_timeout()).await
     }
 
     async fn forward_agent_request<T: serde::Serialize, R: serde::de::DeserializeOwned>(
@@ -33016,13 +33150,7 @@ impl ServerImpl {
                 )
                 .await;
         }
-        let result = self.apply_job_command_direct(job_key, command).await;
-        let result = self.gate_stream_routing(result);
-        if let Ok((events, _)) = &result {
-            self.observe_job_sojourn(events, now_millis());
-            self.record_adhoc_events(events);
-        }
-        self.settle_stream_direct(Self::map_job_events(result))
+        self.stream_job_direct(job_key, command, true).await
     }
 
     /// THE post-durability effects of a stream job command (#3270): settlement
@@ -33047,15 +33175,35 @@ impl ServerImpl {
         })
     }
 
-    /// Attaches [`Self::stream_job_effects`] to a direct-path stream outcome's
-    /// commit (#3270).
-    fn settle_stream_direct(&self, outcome: JobStreamOutcome) -> JobStreamOutcome {
-        outcome.map(|(events, commit)| {
-            let effects = self.stream_job_effects();
-            let applied = Arc::clone(&events);
-            let commit = run_after_durable(commit, move || effects(&applied));
-            (events, commit)
-        })
+    /// THE direct-path (non-Raft) stream job command (#3438): the bounded
+    /// actor round-trip, with durability-gated routing
+    /// ([`Self::gate_stream_routing`]), the apply-time observations (sojourn and
+    /// ad-hoc events, `observe` — the `CompleteJob` path only) and
+    /// [`Self::stream_job_effects`] all attached on the detached owner, so a
+    /// late apply past the caller's `503` still routes and settles once.
+    async fn stream_job_direct(
+        &self,
+        job_key: Key,
+        command: Command,
+        observe: bool,
+    ) -> JobStreamOutcome {
+        let server = self.clone();
+        let result = self
+            .apply_job_command_direct_ref(job_key, command, None, move |result| {
+                let result = server.gate_stream_routing(result);
+                result.map(|(events, commit)| {
+                    if observe {
+                        server.observe_job_sojourn(&events, now_millis());
+                        server.record_adhoc_events(&events);
+                    }
+                    let effects = server.stream_job_effects();
+                    let applied = Arc::clone(&events);
+                    let commit = run_after_durable(commit, move || effects(&applied));
+                    (events, commit)
+                })
+            })
+            .await?;
+        Self::map_job_events(result)
     }
 
     /// Routes the cross-partition follow-ups of a pipelined (group-commit)
@@ -33130,8 +33278,7 @@ impl ServerImpl {
             )
             .await
         } else {
-            let result = self.apply_job_command_direct(job_key, command).await;
-            self.settle_stream_direct(Self::map_job_events(self.gate_stream_routing(result)))
+            self.stream_job_direct(job_key, command, false).await
         }
     }
 
@@ -33167,16 +33314,15 @@ impl ServerImpl {
                 )
                 .await;
         }
-        let result = self
-            .apply_job_command_direct(
-                job_key,
-                job_command_with_lease(
-                    Command::throw_job_error_with(job_key, error_code, error_message, variables),
-                    lease_token,
-                ),
-            )
-            .await;
-        self.settle_stream_direct(Self::map_job_events(self.gate_stream_routing(result)))
+        self.stream_job_direct(
+            job_key,
+            job_command_with_lease(
+                Command::throw_job_error_with(job_key, error_code, error_message, variables),
+                lease_token,
+            ),
+            false,
+        )
+        .await
     }
 
     /// Activates up to `max_jobs` of `job_type` for `worker` and returns the
