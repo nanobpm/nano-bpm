@@ -630,8 +630,29 @@ struct SealDiscovery {
 }
 
 /// Most pass-0 offered ordinals [`SealDiscovery`] records (8 bytes each,
-/// 256 KiB total), keeping discovery inside its 1 MiB memory bound.
+/// 256 KiB total), keeping discovery inside [`DISCOVERY_MEMORY_BUDGET`].
 const DISCOVERY_OFFERED_MAX: usize = 32 << 10;
+
+/// Single accounted memory budget for startup seal discovery (#3526).
+const DISCOVERY_MEMORY_BUDGET: usize = 1 << 20;
+
+/// Worst-case bytes [`SealDiscovery`] holds at once, summed from its
+/// constants: the partial-line buffer (`buf`) and its decoded copy (`line`),
+/// each at most `MANIFEST_LINE_MAX`; the typed entry parsed from the line,
+/// whose only owned field (`file`) is a substring of it; the manifest
+/// `BufReader`'s internal buffer; and the offered-ordinal list.
+const DISCOVERY_WORST_CASE_BYTES: usize = 2 * MANIFEST_LINE_MAX // buf + line
+    + MANIFEST_LINE_MAX // parsed `file` (bounded by the line)
+    + DISCOVERY_READER_BUF
+    + DISCOVERY_OFFERED_MAX * std::mem::size_of::<u64>();
+
+/// Capacity of the manifest reader's buffer (`BufReader`'s default).
+const DISCOVERY_READER_BUF: usize = 8 << 10;
+
+const _: () = assert!(
+    DISCOVERY_WORST_CASE_BYTES <= DISCOVERY_MEMORY_BUDGET,
+    "startup seal discovery exceeds its memory budget"
+);
 
 /// Segment groups one [`SealDiscovery::step`] may examine before yielding.
 const DISCOVERY_STEP_GROUPS: usize = 64;
@@ -783,7 +804,10 @@ impl SealDiscovery {
             match File::open(&self.manifest) {
                 Ok(f) => {
                     use std::io::Read as _;
-                    self.reader = Some(std::io::BufReader::new(f.take(self.limit)));
+                    self.reader = Some(std::io::BufReader::with_capacity(
+                        DISCOVERY_READER_BUF,
+                        f.take(self.limit),
+                    ));
                     self.buf.clear();
                     self.too_long = false;
                 }
@@ -894,16 +918,38 @@ fn read_line_step(
     }
 }
 
+/// The only manifest fields discovery reads. Parsed straight into this typed
+/// shape (other fields are skipped without being materialised), so a line
+/// costs at most its own bytes plus the `file` string, never a full
+/// `serde_json::Value` tree (#3526).
+#[derive(serde::Deserialize)]
+struct ManifestEntryFields {
+    file: String,
+    #[serde(default)]
+    instances: Option<LenientCount>,
+}
+
+/// `instances` as discovery reads it: a `u64`, or anything else (ignored,
+/// so the count is unknown), matching the earlier `Value::as_u64` reading.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum LenientCount {
+    Count(u64),
+    Other(serde::de::IgnoredAny),
+}
+
 /// One manifest line's segment path and record count, or `None` for a line
 /// that does not parse or names no plain file in `dir`.
 fn manifest_entry(dir: &Path, line: &str) -> Option<(PathBuf, Option<u64>)> {
-    let v = serde_json::from_str::<serde_json::Value>(line.trim_end()).ok()?;
-    let file = v.get("file").and_then(|f| f.as_str())?;
-    if file.contains(['/', '\\']) || file.is_empty() {
+    let e = serde_json::from_str::<ManifestEntryFields>(line.trim_end()).ok()?;
+    if e.file.contains(['/', '\\']) || e.file.is_empty() {
         return None;
     }
-    let n = v.get("instances").and_then(serde_json::Value::as_u64);
-    Some((dir.join(file), n))
+    let n = match e.instances {
+        Some(LenientCount::Count(n)) => Some(n),
+        Some(LenientCount::Other(_)) | None => None,
+    };
+    Some((dir.join(e.file), n))
 }
 
 /// Request header naming the shard on `POST /archive` (same as `/ingest`).
@@ -3280,6 +3326,50 @@ mod tests {
     }
 
     /// Drains `d`, returning (yields, offers).
+    /// #3526: the typed manifest parse reads exactly what the old
+    /// `serde_json::Value` reading did, for every shape of `file`/`instances`.
+    #[test]
+    fn manifest_entry_typed_parse_matches_value_reading() {
+        fn by_value(dir: &Path, line: &str) -> Option<(PathBuf, Option<u64>)> {
+            let v = serde_json::from_str::<serde_json::Value>(line.trim_end()).ok()?;
+            let file = v.get("file").and_then(|f| f.as_str())?;
+            if file.contains(['/', '\\']) || file.is_empty() {
+                return None;
+            }
+            Some((
+                dir.join(file),
+                v.get("instances").and_then(serde_json::Value::as_u64),
+            ))
+        }
+        let dir = Path::new("/d");
+        let lines = [
+            r#"{"file":"a.gz","instances":3}"#,
+            r#"{"file":"a.gz","instances":3,"extra":{"deep":[1,2,{"x":null}]}}\n"#,
+            r#"{"file":"a.gz"}"#,
+            r#"{"file":"a.gz","instances":null}"#,
+            r#"{"file":"a.gz","instances":-1}"#,
+            r#"{"file":"a.gz","instances":1.5}"#,
+            r#"{"file":"a.gz","instances":"7"}"#,
+            r#"{"file":"a.gz","instances":[1]}"#,
+            r#"{"file":"a\u0067.gz","instances":18446744073709551615}"#,
+            r#"{"file":"","instances":1}"#,
+            r#"{"file":"x/y.gz","instances":1}"#,
+            r#"{"file":"x\\y.gz","instances":1}"#,
+            r#"{"file":3,"instances":1}"#,
+            r#"{"instances":1}"#,
+            r#"[1,2]"#,
+            r#"not json"#,
+            "",
+        ];
+        for line in lines {
+            assert_eq!(
+                manifest_entry(dir, line),
+                by_value(dir, line),
+                "line {line:?}"
+            );
+        }
+    }
+
     fn drain_discovery(d: &mut SealDiscovery) -> (usize, Vec<(PathBuf, Option<u64>)>) {
         let (mut yields, mut offers) = (0, Vec::new());
         loop {
