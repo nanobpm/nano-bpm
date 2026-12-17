@@ -54,6 +54,20 @@ pub(crate) fn is_forbidden_problem(body: &[u8]) -> bool {
         && v.get("title").and_then(serde_json::Value::as_str) == Some(forbidden.title())
 }
 
+/// The status a typed adapter must answer for a problem it received under
+/// `variant_status`: a `500` carrying the engine's `FORBIDDEN` problem is
+/// `403` (the same rule as [`guard`], for transports that bypass the HTTP
+/// layer, e.g. Falcon's REST-backed create path). Anything else keeps
+/// `variant_status`.
+pub(crate) fn problem_status(variant_status: u16, problem_status: u16, title: &str) -> u16 {
+    let forbidden = ProblemKind::Forbidden;
+    if variant_status == 500 && problem_status == forbidden.status() && title == forbidden.title() {
+        forbidden.status()
+    } else {
+        variant_status
+    }
+}
+
 /// Axum middleware answering the engine's `FORBIDDEN` problem with `403`.
 pub(crate) async fn guard(req: Request, next: Next) -> Response {
     let res = next.run(req).await;
@@ -173,6 +187,14 @@ mod tests {
             call("/internal").await.status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[test]
+    fn problem_status_lifts_only_a_forbidden_500() {
+        assert_eq!(problem_status(500, 403, "FORBIDDEN"), 403);
+        assert_eq!(problem_status(500, 500, "INTERNAL"), 500);
+        assert_eq!(problem_status(500, 403, "OTHER"), 500);
+        assert_eq!(problem_status(400, 403, "FORBIDDEN"), 400);
     }
 
     /// The layer recognises exactly the body the shared engine mapping

@@ -250,18 +250,14 @@ impl Engine {
                     alternatives: user_task_alternatives(command, self_target),
                 }
             }
-            // History deletion: the owning process when the instance is
-            // resident; once evicted (replica-local) the target cannot be
-            // resolved, so fail closed to a wildcard grant.
-            Command::DeleteProcessInstanceHistory { instance_key } => {
-                match self.state.instances.get(instance_key) {
-                    Some(i) => pd(P::DeleteProcessInstance, &i.process_id),
-                    None => Req::Single(RequiredAuthorization::any(
-                        R::ProcessDefinition,
-                        P::DeleteProcessInstance,
-                    )),
-                }
-            }
+            // History deletion: instance residency is replica-local
+            // (eviction differs per replica), so resolving the owning process
+            // from `state.instances` would let the same committed command be
+            // authorized on one replica and refused on another, diverging the
+            // journals. Require a residency-independent wildcard grant.
+            Command::DeleteProcessInstanceHistory { .. } => Req::Single(
+                RequiredAuthorization::any(R::ProcessDefinition, P::DeleteProcessInstance),
+            ),
             // Decision instances are not engine state, so the decision id is
             // unresolvable here: fail closed to a wildcard grant.
             Command::DeleteDecisionInstance { .. } => Req::Single(RequiredAuthorization::any(

@@ -519,7 +519,27 @@ fn history_deletion_commands_are_checked() {
         ResourceMatcher::Id("order".into()),
         &[P::DeleteProcessInstance],
     );
+    // An id-scoped grant must NOT authorize: the decision would depend on
+    // replica-local residency (the instance may be evicted on a follower).
+    let msg = forbidden(as_user(&mut engine, "alice", del.clone()));
+    assert!(msg.contains("'DELETE_PROCESS_INSTANCE'"), "{msg}");
+    grant(
+        &mut engine,
+        "alice",
+        R::ProcessDefinition,
+        ResourceMatcher::Any,
+        &[P::DeleteProcessInstance],
+    );
     as_user(&mut engine, "alice", del).expect("granted");
+    // Resident and evicted instances get the same verdict.
+    as_user(
+        &mut engine,
+        "alice",
+        Command::DeleteProcessInstanceHistory {
+            instance_key: 999_999,
+        },
+    )
+    .expect("same verdict for a non-resident instance");
     grant(
         &mut engine,
         "alice",
