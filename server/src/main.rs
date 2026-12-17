@@ -17855,9 +17855,10 @@ impl ServerImpl {
     }
 
     /// `getProcessInstanceSequenceFlows` (#3206): the sequence flows the
-    /// instance took, projected from `SequenceFlowTaken` as `(source, target)`
-    /// pairs and resolved to flow ids from the definition XML
-    /// ([`sequence_flow_ids`]). An unknown instance yields an empty list.
+    /// instance took, projected from `SequenceFlowTaken` by flow id (#3241),
+    /// or for a legacy event without one as a `(source, target)` pair
+    /// resolved from the definition XML ([`sequence_flow_ids`]). An unknown
+    /// instance yields an empty list.
     pub(crate) async fn get_process_instance_sequence_flows_impl(
         &self,
         path_params: &models::GetProcessInstanceSequenceFlowsPathParams,
@@ -17877,7 +17878,8 @@ impl ServerImpl {
                 models::ProcessInstanceSequenceFlowsQueryResult { items: Vec::new() },
             ));
         };
-        let taken = self.store.sequence_flows_taken(key);
+        let taken_ids = self.store.sequence_flow_ids_taken(key);
+        let taken_pairs = self.store.sequence_flows_taken(key);
         let xml = instance
             .process_definition_key
             .parse::<u64>()
@@ -17887,7 +17889,7 @@ impl ServerImpl {
             .unwrap_or_default();
         let root =
             readstore::RootResolver::new(|k| self.store.process_instance(k)).root_of_row(&instance);
-        let items = sequence_flow_ids(&xml, &taken)
+        let items = sequence_flow_ids(&xml, &taken_ids, &taken_pairs)
             .into_iter()
             .map(|flow_id| models::ProcessInstanceSequenceFlowResult {
                 sequence_flow_id: flow_id.clone(),
@@ -44543,37 +44545,43 @@ fn wait_state_statistics<'a>(
         .collect()
 }
 
-/// The ids of the `sequenceFlow`s in `xml` whose `(sourceRef, targetRef)` is
-/// one of `taken`, in document order, each once (#3206). The engine journals a
-/// taken flow as its `(source, target)` element ids, so the flow id is
-/// resolved from the definition here. Unparseable XML yields no ids.
-fn sequence_flow_ids(xml: &str, taken: &[(String, String)]) -> Vec<String> {
+/// The ids of the taken `sequenceFlow`s, each once: those in `xml` recorded by
+/// id in `flow_ids` (#3241) or, for a legacy event that journaled only its
+/// endpoints, whose `(sourceRef, targetRef)` is one of `pairs` (#3206), in
+/// document order; then any recorded id the XML does not hold. Unparseable
+/// XML resolves no pairs.
+fn sequence_flow_ids(xml: &str, flow_ids: &[String], pairs: &[(String, String)]) -> Vec<String> {
     use nanobpmn_engine_core::xml;
-    let Ok(tokens) = xml::tokenize(xml) else {
-        return Vec::new();
-    };
-    let taken: std::collections::HashSet<(&str, &str)> = taken
+    let recorded: std::collections::HashSet<&str> = flow_ids.iter().map(String::as_str).collect();
+    let pairs: std::collections::HashSet<(&str, &str)> = pairs
         .iter()
         .map(|(s, t)| (s.as_str(), t.as_str()))
         .collect();
-    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut ids: Vec<String> = Vec::new();
-    for token in &tokens {
-        let xml::Token::Start { name, attrs, .. } = token else {
+    for token in xml::tokenize(xml).unwrap_or_default() {
+        let xml::Token::Start { name, attrs, .. } = &token else {
             continue;
         };
         if xml::local_name(name) != "sequenceFlow" {
             continue;
         }
-        let (Some(id), Some(source), Some(target)) = (
-            xml::attr(attrs, "id"),
-            xml::attr(attrs, "sourceRef"),
-            xml::attr(attrs, "targetRef"),
-        ) else {
+        let Some(id) = xml::attr(attrs, "id") else {
             continue;
         };
-        if taken.contains(&(source, target)) && seen.insert(id) {
+        let by_pair = matches!(
+            (xml::attr(attrs, "sourceRef"), xml::attr(attrs, "targetRef")),
+            (Some(source), Some(target)) if pairs.contains(&(source, target))
+        );
+        if (recorded.contains(id) || by_pair) && seen.insert(id.to_string()) {
             ids.push(id.to_string());
+        }
+    }
+    // A recorded id the current XML no longer holds (the instance migrated
+    // away from the definition in force when it took the flow) still counts.
+    for id in flow_ids {
+        if seen.insert(id.clone()) {
+            ids.push(id.clone());
         }
     }
     ids

@@ -21,12 +21,37 @@ fn pair(s: &str, t: &str) -> (String, String) {
 #[test]
 fn sequence_flow_ids_resolve_taken_pairs_in_document_order() {
     assert_eq!(
-        sequence_flow_ids(XML, &[pair("t", "e"), pair("s", "t")]),
+        sequence_flow_ids(XML, &[], &[pair("t", "e"), pair("s", "t")]),
         vec!["f1".to_string(), "f2".to_string()]
     );
-    assert_eq!(sequence_flow_ids(XML, &[pair("s", "t")]), vec!["f1"]);
-    assert!(sequence_flow_ids(XML, &[pair("s", "e")]).is_empty());
-    assert!(sequence_flow_ids("<not xml", &[pair("s", "t")]).is_empty());
+    assert_eq!(sequence_flow_ids(XML, &[], &[pair("s", "t")]), vec!["f1"]);
+    assert!(sequence_flow_ids(XML, &[], &[pair("s", "e")]).is_empty());
+    assert!(sequence_flow_ids("<not xml", &[], &[pair("s", "t")]).is_empty());
+}
+
+/// #3241: recorded flow ids keep two flows with the same endpoints apart,
+/// merge with legacy pairs in document order, and survive a definition that
+/// no longer holds them (an instance migrated after taking the flow).
+#[test]
+fn sequence_flow_ids_prefer_recorded_ids() {
+    const TWIN: &str = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+  <bpmn:process id="p">
+    <bpmn:sequenceFlow id="up" sourceRef="g" targetRef="j" />
+    <bpmn:sequenceFlow id="down" sourceRef="g" targetRef="j" />
+    <bpmn:sequenceFlow id="out" sourceRef="j" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#;
+    let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(sequence_flow_ids(TWIN, &ids(&["down"]), &[]), vec!["down"]);
+    assert_eq!(
+        sequence_flow_ids(TWIN, &ids(&["down"]), &[pair("j", "e")]),
+        vec!["down", "out"]
+    );
+    assert_eq!(
+        sequence_flow_ids(TWIN, &ids(&["gone", "up"]), &[]),
+        vec!["up", "gone"]
+    );
+    assert_eq!(sequence_flow_ids("<not xml", &ids(&["up"]), &[]), vec!["up"]);
 }
 
 #[test]
@@ -86,6 +111,7 @@ async fn sequence_flows_endpoint_lists_taken_flows() {
                 instance_key: 20,
                 from: "s".to_string(),
                 to: "t".to_string(),
+                flow_id: None,
             },
         ])
         .unwrap();
