@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::command::DecisionReference;
-use crate::state::{UsageLedger, USAGE_BUCKET_MS};
+use crate::state::{UsageLedger, COVERAGE_UNKNOWN, USAGE_BUCKET_MS};
 
 fn approval() -> ProcessDefinition {
     ProcessBuilder::new("approval")
@@ -197,9 +197,11 @@ fn ungated_assignment_keeps_the_legacy_shape_and_flags_the_ledger_incomplete() {
         Event::UserTaskAssigned { assigned_at, .. } if *assigned_at == 7 * USAGE_BUCKET_MS + 1
     )));
     let ledger = &engine.state().usage;
-    assert_eq!(ledger.coverage_starts_at, 8 * USAGE_BUCKET_MS);
+    // #3357 review: nothing bounds the untimed assignment's instant, so a
+    // later timed record never re-establishes coverage.
+    assert_eq!(ledger.coverage_starts_at, COVERAGE_UNKNOWN);
     let after = ledger.totals(8 * USAGE_BUCKET_MS, u64::MAX);
-    assert!(!after.incomplete);
+    assert!(after.incomplete);
     assert!(ledger
         .totals(0, u64::MAX)
         .overall()

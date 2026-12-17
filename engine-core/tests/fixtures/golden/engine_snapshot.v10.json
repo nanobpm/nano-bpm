@@ -6901,7 +6901,8 @@
           }
         }
       },
-      "coverage_starts_at": 0
+      "coverage_starts_at": 0,
+      "untimed_gap": false
     },
     "user_tasks": {
       "125": {

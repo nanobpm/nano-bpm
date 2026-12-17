@@ -23,7 +23,8 @@
 //! be counted: it was folded by a pre-#3278 release (an older snapshot carries
 //! no ledger, and recovery replays only the journal suffix after it), or it is
 //! an assignment journalled without a timestamp (`assigned_at` `0`, a legacy
-//! record or one written during a rolling upgrade). A window starting before
+//! record or one written during a rolling upgrade; its instant is unbounded,
+//! so coverage then stays unknown). A window starting before
 //! the coverage start is still answered, but flagged
 //! [`UsageTotals::incomplete`]; there is no journal backfill.
 //!
@@ -67,6 +68,10 @@ pub struct UsageLedger {
     /// forward (see the module docs).
     #[cfg_attr(feature = "serde", serde(default))]
     pub coverage_starts_at: u64,
+    /// An untimed record was folded: some usage has no known instant, so
+    /// coverage stays [`COVERAGE_UNKNOWN`] (see [`Self::record`]).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub untimed_gap: bool,
 }
 
 impl Default for UsageLedger {
@@ -76,6 +81,7 @@ impl Default for UsageLedger {
         Self {
             buckets: BTreeMap::new(),
             coverage_starts_at: 0,
+            untimed_gap: false,
         }
     }
 }
@@ -99,6 +105,7 @@ impl UsageLedger {
         Self {
             buckets: BTreeMap::new(),
             coverage_starts_at: COVERAGE_UNKNOWN,
+            untimed_gap: false,
         }
     }
 
@@ -111,18 +118,20 @@ impl UsageLedger {
     ///
     /// `at == 0` is an **untimed** record (an assignment journalled without
     /// `assigned_at`): it cannot be placed in a bucket, so it is not counted
-    /// and the coverage becomes unknown. The next timed record re-establishes
-    /// coverage after the later of its own bucket and the latest bucket already
-    /// held, so a rolled-back clock never moves coverage backwards.
+    /// and coverage becomes [`COVERAGE_UNKNOWN`] **for good** (#3357 review).
+    /// Nothing bounds when an untimed assignment happened: logical time may
+    /// roll back (`plan_command_at` permits decreasing timestamps), so neither
+    /// a later timed record nor the latest bucket held proves the missing
+    /// assignee falls before any instant. Only a ledger restored without
+    /// history ([`Self::unknown_coverage`]) re-establishes coverage, after
+    /// the later of its first timed record and the latest bucket held.
     pub fn record(&mut self, at: u64, tenant: &str, record: UsageRecord) {
         if at == 0 {
             self.coverage_starts_at = COVERAGE_UNKNOWN;
+            self.untimed_gap = true;
             return;
         }
-        if self.coverage_starts_at == COVERAGE_UNKNOWN {
-            // Never re-establish coverage before a bucket the ledger already
-            // holds (#3357 review): logical time may roll back, and the
-            // untimed record may belong to any interval recorded so far.
+        if self.coverage_starts_at == COVERAGE_UNKNOWN && !self.untimed_gap {
             let latest = self.buckets.keys().next_back().copied().unwrap_or(0);
             self.coverage_starts_at = Self::bucket_of(at)
                 .max(latest)
@@ -421,6 +430,21 @@ mod tests {
         );
     }
 
+    /// #3357 review: a timed record after a clock rollback must not mark the
+    /// untimed assignment's (unknown, possibly later) minute as complete.
+    #[test]
+    fn untimed_assignment_then_rollback_never_reports_complete() {
+        let mut ledger = UsageLedger::default();
+        ledger.record(USAGE_BUCKET_MS, "t", UsageRecord::ProcessInstance);
+        // Assigned (really) at minute 100, journalled untimed.
+        ledger.record(0, "t", UsageRecord::Assignee("ann".into()));
+        // Next timed record rolls the clock back to minute 2.
+        ledger.record(2 * USAGE_BUCKET_MS, "t", UsageRecord::ProcessInstance);
+        let minute_100 = ledger.totals(100 * USAGE_BUCKET_MS, 101 * USAGE_BUCKET_MS);
+        assert!(minute_100.incomplete, "zero assignees reported as complete");
+        assert_eq!(ledger.coverage_starts_at, COVERAGE_UNKNOWN);
+    }
+
     use super::*;
 
     /// Pages every assignee of `totals` under (`budget`, `hard`), checking
@@ -667,9 +691,9 @@ mod tests {
             "<default>",
             UsageRecord::Assignee("bob".into()),
         );
-        assert_eq!(ledger.coverage_starts_at, 4 * USAGE_BUCKET_MS);
-        assert!(ledger.totals(USAGE_BUCKET_MS, u64::MAX).incomplete);
-        assert!(!ledger.totals(4 * USAGE_BUCKET_MS, u64::MAX).incomplete);
+        // The untimed assignee's instant is unbounded: coverage stays unknown.
+        assert_eq!(ledger.coverage_starts_at, COVERAGE_UNKNOWN);
+        assert!(ledger.totals(4 * USAGE_BUCKET_MS, u64::MAX).incomplete);
     }
 
     #[test]
