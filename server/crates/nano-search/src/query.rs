@@ -422,6 +422,58 @@ pub fn match_cluster_variable_scope(
     }
 }
 
+/// Matches a `GlobalListenerSourceFilterProperty` (bare enum or advanced)
+/// against a source's wire spelling (`API`/`CONFIGURATION`, #3277).
+pub fn match_global_listener_source(
+    filter: &Option<models::GlobalListenerSourceFilterProperty>,
+    value: &str,
+) -> bool {
+    match filter {
+        None => true,
+        Some(models::GlobalListenerSourceFilterProperty::GlobalListenerSourceEnum(e)) => {
+            e.to_string() == value
+        }
+        Some(models::GlobalListenerSourceFilterProperty::AdvancedGlobalListenerSourceFilter(a)) => {
+            ops!(
+                a,
+                |e: &models::GlobalListenerSourceEnum| e.to_string(),
+                like_no_notin
+            )
+            .matches(Some(value))
+        }
+    }
+}
+
+/// Matches a global task listener's `eventTypes` filter (#3277): every
+/// filter entry (bare enum or advanced) must match at least one of the
+/// listener's event types (wire spelling, `all`/`creating`/…).
+pub fn match_global_task_listener_event_types(
+    filter: &Option<Vec<models::GlobalTaskListenerEventTypeFilterProperty>>,
+    values: &[&str],
+) -> bool {
+    let Some(entries) = filter else {
+        return true;
+    };
+    entries.iter().all(|entry| match entry {
+        models::GlobalTaskListenerEventTypeFilterProperty::GlobalTaskListenerEventTypeEnum(e) => {
+            let want = e.to_string();
+            values.iter().any(|v| *v == want)
+        }
+        models::GlobalTaskListenerEventTypeFilterProperty::AdvancedGlobalTaskListenerEventTypeFilter(a) => {
+            let ops = ops!(
+                a,
+                |e: &models::GlobalTaskListenerEventTypeEnum| e.to_string(),
+                like_no_notin
+            );
+            if values.is_empty() {
+                ops.matches(None)
+            } else {
+                values.iter().any(|v| ops.matches(Some(*v)))
+            }
+        }
+    })
+}
+
 /// Matches a `ClusterVariableKindFilterProperty` (bare enum or advanced)
 /// against a kind's wire spelling (`JSON`/`SECRET_REFERENCE`).
 pub fn match_cluster_variable_kind(

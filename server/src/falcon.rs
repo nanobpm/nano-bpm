@@ -2947,14 +2947,24 @@ async fn handle_client_frame_body(
             partition,
             command,
         } => {
-            let reply = match server
-                .apply_cluster_variable_local(partition, command)
-                .await
-            {
+            // The frame carries both replicated configuration families:
+            // cluster variables (#1657) and global listeners (#3277).
+            let applied = if crate::global_task_listeners::is_global_listener_command(&command) {
+                server
+                    .apply_global_task_listener_local(partition, command)
+                    .await
+                    .map(|record| serde_json::to_value(record).unwrap_or(Value::Null))
+            } else {
+                server
+                    .apply_cluster_variable_local(partition, command)
+                    .await
+                    .map(|record| serde_json::to_value(record).unwrap_or(Value::Null))
+            };
+            let reply = match applied {
                 Ok(record) => ServerFrame::CommandResult {
                     corr,
                     status: 200,
-                    body: Some(serde_json::to_value(record).unwrap_or(Value::Null)),
+                    body: Some(record),
                 },
                 Err((status, message)) => ServerFrame::CommandResult {
                     corr,

@@ -1940,8 +1940,11 @@ pub enum ClientFrame {
         joint_suspected: bool,
         reason: String,
     },
-    /// **Intra-cluster only.** Applies a cluster-variable command (#1657 —
-    /// `Create`/`Update`/`DeleteClusterVariable`) on global partition
+    /// **Intra-cluster only.** Applies a replicated configuration command —
+    /// a cluster-variable command (#1657 —
+    /// `Create`/`Update`/`DeleteClusterVariable`) or a global-listener command
+    /// (#3277 — `Create`/`Update`/`DeleteGlobalTaskListener`, sent only once
+    /// every peer advertises [`cluster_join::FEATURE_GLOBAL_LISTENERS`]) — on global partition
     /// `partition`, which the receiving node leads, through its replicated
     /// funnel. Sent only once every peer advertises
     /// [`cluster_join::FEATURE_CLUSTER_VARIABLES`] (ADR 0066 rolling-upgrade gate). Answered

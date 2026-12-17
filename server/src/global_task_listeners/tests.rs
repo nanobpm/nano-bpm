@@ -1,0 +1,272 @@
+//! #3277: the global task listener REST surface over the replicated engine
+//! registry — Zeebe validation, CRUD status codes, defaults, search, and the
+//! fan-out of every write to every partition.
+use super::*;
+use crate::{Journal, build_server_in_memory, cluster};
+use models::GlobalTaskListenerEventTypeEnum as Ev;
+
+fn create_body(id: &str, ty: &str, events: Vec<Ev>) -> models::CreateGlobalTaskListenerRequest {
+    models::CreateGlobalTaskListenerRequest {
+        r_type: Some(ty.to_string()),
+        retries: None,
+        after_non_global: None,
+        priority: None,
+        event_types: Some(events),
+        id: id.to_string(),
+    }
+}
+
+async fn create(
+    s: &ServerImpl,
+    body: models::CreateGlobalTaskListenerRequest,
+) -> apis::global_listener::CreateGlobalTaskListenerResponse {
+    s.create_global_task_listener_impl(&body).await.unwrap()
+}
+
+async fn create_ok(s: &ServerImpl, body: models::CreateGlobalTaskListenerRequest) {
+    assert!(matches!(
+        create(s, body).await,
+        apis::global_listener::CreateGlobalTaskListenerResponse::Status201_TheGlobalUserTaskListenerWasCreatedSuccessfully(_)
+    ));
+}
+
+#[tokio::test]
+async fn create_applies_zeebe_defaults_and_get_returns_it() {
+    use apis::global_listener::CreateGlobalTaskListenerResponse as C;
+    use apis::global_listener::GetGlobalTaskListenerResponse as G;
+    let s = ServerImpl::default();
+    match create(
+        &s,
+        create_body("audit", "audit-job", vec![Ev::Creating, Ev::Creating]),
+    )
+    .await
+    {
+        C::Status201_TheGlobalUserTaskListenerWasCreatedSuccessfully(r) => {
+            assert_eq!(r.id, "audit");
+            assert_eq!(r.r_type.as_deref(), Some("audit-job"));
+            assert_eq!(r.retries, Some(3), "default retries");
+            assert_eq!(r.priority, Some(DEFAULT_GLOBAL_LISTENER_PRIORITY));
+            assert_eq!(r.after_non_global, Some(false));
+            assert_eq!(r.event_types, Some(vec![Ev::Creating]), "deduplicated");
+            assert_eq!(r.source, models::GlobalListenerSourceEnum::Api);
+        }
+        other => panic!("expected 201, got {other:?}"),
+    }
+    let path = models::GetGlobalTaskListenerPathParams {
+        id: "audit".to_string(),
+    };
+    assert!(matches!(
+        s.get_global_task_listener_impl(&path).await.unwrap(),
+        G::Status200_TheGlobalUserTaskListenerIsSuccessfullyReturned(r) if r.id == "audit"
+    ));
+    let missing = models::GetGlobalTaskListenerPathParams {
+        id: "nope".to_string(),
+    };
+    assert!(matches!(
+        s.get_global_task_listener_impl(&missing).await.unwrap(),
+        G::Status404_TheGlobalUserTaskListenerWithTheGivenIdWasNotFound(_)
+    ));
+}
+
+#[tokio::test]
+async fn create_rejects_duplicates_and_invalid_input() {
+    use apis::global_listener::CreateGlobalTaskListenerResponse as C;
+    let s = ServerImpl::default();
+    assert!(matches!(
+        create(&s, create_body("a", "job", vec![Ev::All])).await,
+        C::Status201_TheGlobalUserTaskListenerWasCreatedSuccessfully(_)
+    ));
+    assert!(matches!(
+        create(&s, create_body("a", "other", vec![Ev::Completing])).await,
+        C::Status409_AGlobalListenerWithThisIdAlreadyExists(p) if p.status == 409
+    ));
+    // Blank type, no event types, non-positive retries: 400, nothing stored.
+    let mut blank = create_body("b", "  ", vec![Ev::All]);
+    assert!(matches!(
+        create(&s, blank.clone()).await,
+        C::Status400_TheProvidedDataIsNotValid(p) if p.status == 400
+    ));
+    blank.r_type = None;
+    assert!(matches!(
+        create(&s, blank).await,
+        C::Status400_TheProvidedDataIsNotValid(_)
+    ));
+    assert!(matches!(
+        create(&s, create_body("c", "job", vec![])).await,
+        C::Status400_TheProvidedDataIsNotValid(_)
+    ));
+    let mut zero = create_body("d", "job", vec![Ev::All]);
+    zero.retries = Some(0);
+    assert!(matches!(
+        create(&s, zero).await,
+        C::Status400_TheProvidedDataIsNotValid(_)
+    ));
+    assert_eq!(s.global_task_listener_all().await.len(), 1);
+}
+
+#[tokio::test]
+async fn update_and_delete_report_not_found_and_replace_the_definition() {
+    use apis::global_listener::DeleteGlobalTaskListenerResponse as D;
+    use apis::global_listener::UpdateGlobalTaskListenerResponse as U;
+    let s = ServerImpl::default();
+    let body = models::UpdateGlobalTaskListenerRequest {
+        r_type: "new-job".to_string(),
+        retries: Some(7),
+        after_non_global: Some(true),
+        priority: Some(-1),
+        event_types: vec![Ev::Assigning, Ev::Canceling],
+    };
+    let path = models::UpdateGlobalTaskListenerPathParams {
+        id: "x".to_string(),
+    };
+    assert!(matches!(
+        s.update_global_task_listener_impl(&path, &body)
+            .await
+            .unwrap(),
+        U::Status404_TheGlobalUserTaskListenerWasNotFound(_)
+    ));
+    create_ok(&s, create_body("x", "job", vec![Ev::All])).await;
+    match s
+        .update_global_task_listener_impl(&path, &body)
+        .await
+        .unwrap()
+    {
+        U::Status200_TheGlobalListenerWasUpdatedSuccessfully(r) => {
+            assert_eq!(r.r_type.as_deref(), Some("new-job"));
+            assert_eq!(r.retries, Some(7));
+            assert_eq!(r.after_non_global, Some(true));
+            assert_eq!(r.priority, Some(-1));
+            assert_eq!(r.event_types, Some(vec![Ev::Assigning, Ev::Canceling]));
+        }
+        other => panic!("expected 200, got {other:?}"),
+    }
+    let del = models::DeleteGlobalTaskListenerPathParams {
+        id: "x".to_string(),
+    };
+    assert!(matches!(
+        s.delete_global_task_listener_impl(&del).await.unwrap(),
+        D::Status204_TheGlobalListenerWasDeletedSuccessfully
+    ));
+    assert!(matches!(
+        s.delete_global_task_listener_impl(&del).await.unwrap(),
+        D::Status404_TheGlobalUserTaskListenerWasNotFound(_)
+    ));
+    assert!(s.global_task_listener_all().await.is_empty());
+}
+
+#[tokio::test]
+async fn search_filters_sorts_and_paginates() {
+    use apis::global_listener::SearchGlobalTaskListenersResponse as S;
+    let s = ServerImpl::default();
+    for (id, prio, events) in [
+        ("a", 10, vec![Ev::Creating]),
+        ("b", 30, vec![Ev::Completing, Ev::Creating]),
+        ("c", 20, vec![Ev::All]),
+    ] {
+        let mut body = create_body(id, &format!("{id}-job"), events);
+        body.priority = Some(prio);
+        create_ok(&s, body).await;
+    }
+    let search = |q: Option<models::GlobalTaskListenerSearchQueryRequest>| {
+        let s = &s;
+        async move {
+            match s.search_global_task_listeners_impl(&q).await.unwrap() {
+                S::Status200_TheGlobalUserTaskListenerSearchResult(r) => (
+                    r.items.iter().map(|i| i.id.clone()).collect::<Vec<_>>(),
+                    r.page.total_items,
+                ),
+                other => panic!("expected 200, got {other:?}"),
+            }
+        }
+    };
+    assert_eq!(
+        search(None).await,
+        (vec!["a".into(), "b".into(), "c".into()], 3)
+    );
+    let by_event = models::GlobalTaskListenerSearchQueryRequest {
+        page: None,
+        sort: Some(vec![models::GlobalTaskListenerSearchQuerySortRequest {
+            field: "priority".to_string(),
+            order: Some(models::SortOrderEnum::Desc),
+        }]),
+        filter: Some(models::GlobalTaskListenerSearchQueryFilterRequest {
+            id: None,
+            r_type: None,
+            retries: None,
+            event_types: Some(vec![
+                models::GlobalTaskListenerEventTypeFilterProperty::GlobalTaskListenerEventTypeEnum(
+                    Ev::Creating,
+                ),
+            ]),
+            after_non_global: None,
+            priority: None,
+            source: Some(
+                models::GlobalListenerSourceFilterProperty::GlobalListenerSourceEnum(
+                    models::GlobalListenerSourceEnum::Api,
+                ),
+            ),
+        }),
+    };
+    assert_eq!(
+        search(Some(by_event)).await,
+        (vec!["b".into(), "a".into()], 2),
+        "filtered on eventTypes, sorted by priority desc"
+    );
+}
+
+/// Every write is a replicated command on EVERY partition (authoritative
+/// partition 0 plus a distributed copy), so each partition's user-task
+/// listener chains read the same registry.
+#[tokio::test]
+async fn writes_land_in_every_partition_engine_state() {
+    let s = build_server_in_memory(
+        vec![
+            Journal::in_memory_partition(0),
+            Journal::in_memory_partition(1),
+        ],
+        cluster::Topology::single(2),
+    );
+    create_ok(&s, create_body("g", "job", vec![Ev::All])).await;
+    let path = models::UpdateGlobalTaskListenerPathParams {
+        id: "g".to_string(),
+    };
+    let body = models::UpdateGlobalTaskListenerRequest {
+        r_type: "job2".to_string(),
+        retries: None,
+        after_non_global: None,
+        priority: None,
+        event_types: vec![Ev::Completing],
+    };
+    assert!(matches!(
+        s.update_global_task_listener_impl(&path, &body).await.unwrap(),
+        apis::global_listener::UpdateGlobalTaskListenerResponse::Status200_TheGlobalListenerWasUpdatedSuccessfully(_)
+    ));
+    let states: Vec<Option<GlobalTaskListener>> = futures_util::future::join_all(
+        s.engine
+            .all()
+            .iter()
+            .map(|h| h.with(|j| j.engine().global_task_listeners().get("g").cloned())),
+    )
+    .await;
+    assert_eq!(states.len(), 2);
+    for st in &states {
+        let l = st.as_ref().expect("fanned out to every partition");
+        assert_eq!(l.job_type, "job2");
+        assert_eq!(l.event_types, vec![GlobalTaskListenerEventType::Completing]);
+    }
+    let del = models::DeleteGlobalTaskListenerPathParams {
+        id: "g".to_string(),
+    };
+    assert!(matches!(
+        s.delete_global_task_listener_impl(&del).await.unwrap(),
+        apis::global_listener::DeleteGlobalTaskListenerResponse::Status204_TheGlobalListenerWasDeletedSuccessfully
+    ));
+    let states: Vec<bool> = futures_util::future::join_all(
+        s.engine
+            .all()
+            .iter()
+            .map(|h| h.with(|j| j.engine().global_task_listeners().get("g").is_some())),
+    )
+    .await;
+    assert_eq!(states, vec![false, false], "a delete clears every copy");
+}

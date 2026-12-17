@@ -138,6 +138,12 @@ OVERRIDES: dict[tuple[str, str], str] = {
     ("cluster_variable", "delete_global_cluster_variable"): "self.delete_global_cluster_variable_impl(path_params).await",
     ("cluster_variable", "delete_tenant_cluster_variable"): "self.delete_tenant_cluster_variable_impl(path_params).await",
     ("cluster_variable", "search_cluster_variables"): "self.search_cluster_variables_impl(query_params, body).await",
+    # #3277: global user-task listeners (replicated engine state).
+    ("global_listener", "create_global_task_listener"): "self.create_global_task_listener_impl(body).await",
+    ("global_listener", "get_global_task_listener"): "self.get_global_task_listener_impl(path_params).await",
+    ("global_listener", "update_global_task_listener"): "self.update_global_task_listener_impl(path_params, body).await",
+    ("global_listener", "delete_global_task_listener"): "self.delete_global_task_listener_impl(path_params).await",
+    ("global_listener", "search_global_task_listeners"): "self.search_global_task_listeners_impl(body).await",
     # --- END issue-906 cluster-variables delegations ---
     # --- BEGIN issue-984 agent-instances (S5) delegations ---
     ("agent_instance", "create_agent_instance"): "self.create_agent_instance_impl(body).await",
