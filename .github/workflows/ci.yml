@@ -1782,7 +1782,8 @@ jobs:
     name: server (clippy)
     runs-on: ubuntu-24.04
     needs: changes
-    if: *code_gate
+    # Also on the console login TLS e2e suite's files (#2855), so `server (clippy + test)` gates every member unconditionally.
+    if: &console_tls_gate ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.consoletls == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
@@ -1883,7 +1884,7 @@ jobs:
     runs-on: ubuntu-24.04
     needs: changes
     # Also on the console login TLS e2e suite's own files (#2855): it runs the binary built here.
-    if: &console_tls_gate ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.consoletls == 'true' }}
+    if: *console_tls_gate
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
@@ -1989,7 +1990,8 @@ jobs:
     name: server (test)
     runs-on: ubuntu-24.04
     needs: [changes, server-build]
-    if: *code_gate
+    # Also on the console login TLS e2e suite's files (#2855), so `server (clippy + test)` gates every member unconditionally.
+    if: *console_tls_gate
     env:
       # Pinned MinIO module version for the S3 archive end-to-end tests.
       MINIO_VERSION: v0.0.0-20260212201848-7aac2a2c5b7c
@@ -2223,15 +2225,7 @@ jobs:
         # Self-tested by scripts/ci-needs-gate.test.mjs.
         env:
           NEEDS: ${{ toJSON(needs) }}
-          # Full member set unless this is a TLS-suite-only change, where
-          # server-clippy/server-test are skipped by design (`code` false).
-          FULL: ${{ needs.changes.result != 'success' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' }}
-        run: |
-          if [ "$FULL" = "true" ]; then
-            node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test console-login-e2e
-          else
-            node scripts/ci-needs-gate.mjs changes server-build console-login-e2e
-          fi
+        run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test console-login-e2e
 
   console:
     name: console (typecheck + test)
