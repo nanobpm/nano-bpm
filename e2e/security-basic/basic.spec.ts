@@ -14,7 +14,7 @@
 
 import { expect, test, type Browser, type BrowserContext } from "@playwright/test";
 
-import { startStack, type Seen, type Stack } from "./harness";
+import { startStack, statusLineReader, type Seen, type Stack } from "./harness";
 
 const ALICE = { username: "alice", password: "alice-password-1" };
 const ALICE_NEW = "alice-password-2";
@@ -163,6 +163,12 @@ test("same-origin console sign-in works, cross-site use of the session does not,
   expect(post.status).toBeLessThanOrEqual(403);
   await evil.goto(`${stack.evilOrigin}/ws`);
   await expect(evil).toHaveTitle("ws-error");
+  // `ws-error` alone could be a transport fault: require the gateway's refusal.
+  const wsHit = await seenRequest(
+    (s) => stack.seen.indexOf(s) >= before && s.upgrade && s.origin === stack.evilOrigin,
+  );
+  expect(wsHit.status).toBeGreaterThanOrEqual(401);
+  expect(wsHit.status).toBeLessThanOrEqual(403);
   await evil.close();
 
   // Logout (same-origin POST) ends the session.
@@ -198,4 +204,21 @@ test("a credential change in the users file takes effect without a restart", asy
     .toBe(401);
   await old.close();
   await fresh.close();
+});
+
+test("the proxy parses an upgrade status line split across TCP chunks", () => {
+  for (const [parts, want] of [
+    [["HTTP/1.1 ", "101 Switching Protocols\r\n\r\n"], 101],
+    [["HTTP/1.1 4", "01 Unauthorized\r", "\n\r\n"], 401],
+    [["HTTP/1.1 101 Switching Protocols\r\n"], 101],
+  ] as const) {
+    const r = statusLineReader();
+    let got: { status: number; buffered: Buffer } | undefined;
+    for (const p of parts) {
+      expect(got).toBeUndefined();
+      got = r.push(Buffer.from(p, "latin1"));
+    }
+    expect(got?.status).toBe(want);
+    expect(got?.buffered.toString("latin1")).toBe(parts.join(""));
+  }
 });

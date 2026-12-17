@@ -183,6 +183,25 @@ ws.onerror = () => (document.title = "ws-error");
   }
 }
 
+/**
+ * Accumulates an upstream response until its status line (through the first
+ * CRLF) is complete. `push` returns `undefined` until then, and afterwards the
+ * parsed status (0 if the line is not `HTTP/1.x NNN`) with every byte seen so far.
+ */
+export function statusLineReader(): { push(chunk: Buffer): { status: number; buffered: Buffer } | undefined } {
+  let buf = Buffer.alloc(0);
+  return {
+    push(chunk) {
+      buf = Buffer.concat([buf, chunk]);
+      const eol = buf.indexOf("\r\n");
+      if (eol < 0) return undefined;
+      const line = buf.subarray(0, eol).toString("latin1");
+      const status = Number(/^HTTP\/1\.[01] (\d{3})(?: |$)/.exec(line)?.[1] ?? 0);
+      return { status, buffered: buf };
+    },
+  };
+}
+
 export async function startStack(users: Record<string, string>): Promise<Stack> {
   if (!BIN) {
     throw new Error(
@@ -205,6 +224,9 @@ export async function startStack(users: Record<string, string>): Promise<Stack> 
   const tls = selfSignedCert(dir);
   const gw = await bootGateway(dir);
   const seen: Seen[] = [];
+  // Upgraded (WebSocket) sockets: `closeAllConnections()` does not see them,
+  // so `stop()` destroys them itself or `proxy.close()` would never resolve.
+  const upgraded = new Set<net.Socket>();
 
   const proxy = https.createServer(tls, (req, res) => {
     const up = http.request(
@@ -229,14 +251,24 @@ export async function startStack(users: Record<string, string>): Promise<Stack> 
       }
       upstream.write(`${lines.join("\r\n")}\r\n\r\n`);
       if (head.length) upstream.write(head);
-      upstream.once("data", (chunk: Buffer) => {
-        const status = Number(/^HTTP\/1\.1 (\d{3})/.exec(chunk.toString("latin1"))?.[1] ?? 0);
-        seen.push(record(req, true, status));
-        client.write(chunk);
+      // A TCP chunk need not hold the whole status line: buffer through the
+      // first CRLF before parsing, so a split line never records status 0.
+      const reader = statusLineReader();
+      const onData = (chunk: Buffer) => {
+        const got = reader.push(chunk);
+        if (got === undefined) return;
+        upstream.off("data", onData);
+        seen.push(record(req, true, got.status));
+        client.write(got.buffered);
         upstream.pipe(client);
         client.pipe(upstream);
-      });
+      };
+      upstream.on("data", onData);
     });
+    upgraded.add(client);
+    upgraded.add(upstream);
+    client.once("close", () => upgraded.delete(client));
+    upstream.once("close", () => upgraded.delete(upstream));
     const close = () => {
       upstream.destroy();
       client.destroy();
@@ -263,6 +295,8 @@ export async function startStack(users: Record<string, string>): Promise<Stack> 
     seen,
     setUsers,
     async stop() {
+      for (const s of upgraded) s.destroy();
+      upgraded.clear();
       proxy.closeAllConnections();
       evil.closeAllConnections();
       await Promise.all([
