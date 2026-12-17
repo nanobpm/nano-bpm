@@ -130,8 +130,10 @@ const DECISION_EVENT_POSITION_SCHEMA_VERSION: i64 = 40;
 /// starts with no taken-flow history while its warm cursor keeps the
 /// already-projected `SequenceFlowTaken` events below it, so the migration
 /// flags a backfill from the surviving journal ([`SEQUENCE_FLOWS_BACKFILL_KEY`],
-/// #3241).
-const SEQUENCE_FLOWS_SCHEMA_VERSION: i64 = 39;
+/// #3241). The boundary is v40, not v39: a v38 store already upgraded by the
+/// v39 binary has the tables but still lacks the flows projected before that
+/// upgrade, so it is repaired too.
+const SEQUENCE_FLOWS_BACKFILL_SCHEMA_VERSION: i64 = 40;
 /// `meta` key flagging that the taken-flow tables await a backfill from the
 /// surviving journal at boot (see [`ReadStore::backfill_sequence_flows`]).
 const SEQUENCE_FLOWS_BACKFILL_KEY: &str = "sequence_flows_backfill_pending";
@@ -2760,15 +2762,33 @@ fn project_taken_flow(
     to: &str,
     flow_id: Option<&str>,
 ) -> rusqlite::Result<()> {
+    project_taken_flow_into(conn, "main", instance_key, from, to, flow_id)
+}
+
+/// [`project_taken_flow`] into the database attached as `schema` (`main`,
+/// or `terminal_archive` for the upgrade backfill of an archive-only
+/// instance). `schema` is always one of those two literals.
+fn project_taken_flow_into(
+    conn: &Connection,
+    schema: &str,
+    instance_key: Key,
+    from: &str,
+    to: &str,
+    flow_id: Option<&str>,
+) -> rusqlite::Result<()> {
     match flow_id {
         Some(id) => conn.cexecute(
-            "INSERT OR IGNORE INTO sequence_flow_ids_taken (instance_key, flow_id) \
-             VALUES (?1, ?2)",
+            &format!(
+                "INSERT OR IGNORE INTO {schema}.sequence_flow_ids_taken (instance_key, flow_id) \
+                 VALUES (?1, ?2)"
+            ),
             params![instance_key as i64, id],
         )?,
         None => conn.cexecute(
-            "INSERT OR IGNORE INTO sequence_flows_taken \
-             (instance_key, source_element_id, target_element_id) VALUES (?1, ?2, ?3)",
+            &format!(
+                "INSERT OR IGNORE INTO {schema}.sequence_flows_taken \
+                 (instance_key, source_element_id, target_element_id) VALUES (?1, ?2, ?3)"
+            ),
             params![instance_key as i64, from, to],
         )?,
     };
@@ -5307,7 +5327,7 @@ impl ReadStore {
         // #3241: a store from before `sequence_flows_taken` already projected
         // its `SequenceFlowTaken` events below the warm cursor without the
         // table, so flag a backfill from the surviving journal at boot.
-        if stored_version.is_none_or(|v| v < SEQUENCE_FLOWS_SCHEMA_VERSION) {
+        if stored_version.is_none_or(|v| v < SEQUENCE_FLOWS_BACKFILL_SCHEMA_VERSION) {
             conn.execute(
                 "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
                 params![SEQUENCE_FLOWS_BACKFILL_KEY],
@@ -5809,10 +5829,12 @@ impl ReadStore {
     }
 
     /// Backfills the taken-flow tables of a store migrated from before
-    /// [`SEQUENCE_FLOWS_SCHEMA_VERSION`] (#3241) from `events`, the surviving
+    /// [`SEQUENCE_FLOWS_BACKFILL_SCHEMA_VERSION`] (#3241) from `events`, the surviving
     /// journal, when [`SEQUENCE_FLOWS_BACKFILL_KEY`] is set; clears the flag.
-    /// Only instances still in this store and never history-deleted are
-    /// backfilled, so a deleted instance's flows are not resurrected. Flows
+    /// Only instances still in this store, or already pruned into the
+    /// terminal archive (whose flows are written to the archive directly),
+    /// and never history-deleted are backfilled, so a deleted instance's
+    /// flows are not resurrected. Flows
     /// below the compaction floor are gone from the journal and stay
     /// unknown. Idempotent; returns whether a backfill ran.
     pub fn backfill_sequence_flows<'a>(
@@ -5832,6 +5854,36 @@ impl ReadStore {
         if !pending {
             return Ok(false);
         }
+        // #3241 review: an instance retention already pruned into the
+        // archive is not in `process_instances`, so its flows go to the
+        // archive. Retractions are drained first so a queued deletion is not
+        // mistaken for a live archived instance.
+        let archived = match &self.archive_path {
+            Some(archive) if archive_present(archive)? => {
+                drain_archive_retractions(&conn, Some(archive))?;
+                attach_archive(&conn, archive)?;
+                true
+            }
+            _ => false,
+        };
+        let result = Self::backfill_sequence_flows_locked(&conn, archived, events);
+        if archived {
+            let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+        }
+        result?;
+        drop(conn);
+        drop(_write);
+        self.backfill_terminal_archive();
+        Ok(true)
+    }
+
+    /// The transactional body of [`Self::backfill_sequence_flows`]; when
+    /// `archived`, the archive is attached as `terminal_archive`.
+    fn backfill_sequence_flows_locked<'a>(
+        conn: &Connection,
+        archived: bool,
+        events: impl IntoIterator<Item = &'a Event>,
+    ) -> rusqlite::Result<()> {
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let body = (|| -> rusqlite::Result<()> {
             for event in events {
@@ -5851,7 +5903,28 @@ impl ReadStore {
                     |r| r.get(0),
                 )?;
                 if live {
-                    project_taken_flow(&conn, *instance_key, from, to, flow_id.as_deref())?;
+                    project_taken_flow(conn, *instance_key, from, to, flow_id.as_deref())?;
+                    continue;
+                }
+                if !archived {
+                    continue;
+                }
+                let in_archive: bool = conn.cquery_row(
+                    "SELECT EXISTS (SELECT 1 FROM terminal_archive.process_instances WHERE key = ?1) \
+                     AND NOT EXISTS (SELECT 1 FROM main.process_instances WHERE key = ?1) \
+                     AND NOT EXISTS (SELECT 1 FROM deleted_process_instances WHERE key = ?1)",
+                    params![*instance_key as i64],
+                    |r| r.get(0),
+                )?;
+                if in_archive {
+                    project_taken_flow_into(
+                        conn,
+                        "terminal_archive",
+                        *instance_key,
+                        from,
+                        to,
+                        flow_id.as_deref(),
+                    )?;
                 }
             }
             conn.execute(
@@ -5868,11 +5941,7 @@ impl ReadStore {
             )?;
             Ok(())
         })();
-        commit_or_rollback(&conn, body)?;
-        drop(conn);
-        drop(_write);
-        self.backfill_terminal_archive();
-        Ok(true)
+        commit_or_rollback(conn, body)
     }
 
     /// Replays the durable terminal-audit archive (issue #831) into this shard,
@@ -30686,6 +30755,107 @@ mod history_deletion_tests {
         assert!(store.sequence_flow_ids_taken(5).is_empty());
         store.replay_terminal_archive().unwrap();
         assert_eq!(store.sequence_flow_ids_taken(5), vec!["f1".to_string()]);
+        drop(store);
+        cleanup(&path);
+        cleanup(&archive);
+    }
+
+    /// #3241 review: a v38 store the v39 binary already upgraded has the
+    /// taken-flow tables but none of the flows projected before that
+    /// upgrade, so the v40 open still flags and runs the backfill.
+    #[test]
+    fn v39_store_still_backfills_sequence_flows() {
+        let path =
+            std::env::temp_dir().join(format!("nanobpm-3241-v39-{}.sqlite", std::process::id()));
+        let cleanup = |p: &std::path::Path| {
+            for ext in ["sqlite", "sqlite-wal", "sqlite-shm"] {
+                let _ = std::fs::remove_file(p.with_extension(ext));
+            }
+        };
+        cleanup(&path);
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "UPDATE meta SET v = 39 WHERE k = 'schema_version'; \
+                 INSERT INTO process_instances \
+                 (key, process_id, process_definition_id, process_definition_key, \
+                  version, state, start_date_ms, has_incident, tags, business_id) \
+                 VALUES (5, 'p', 'p', '1', 1, 0, 0, 0, '[]', NULL);",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let journal = [Event::SequenceFlowTaken {
+            instance_key: 5,
+            from: "s".to_string(),
+            to: "e".to_string(),
+            flow_id: Some("f1".to_string()),
+        }];
+        assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
+        assert_eq!(store.sequence_flow_ids_taken(5), vec!["f1".to_string()]);
+        drop(store);
+        cleanup(&path);
+    }
+
+    /// #3241 review: an instance pruned into the terminal archive before the
+    /// upgrade is no longer in `process_instances`; its surviving journal
+    /// flows are backfilled into the archive, so archive replay restores
+    /// them. A history-deleted archived instance is not resurrected.
+    #[test]
+    fn v38_backfill_repairs_instances_already_in_the_archive() {
+        let path =
+            std::env::temp_dir().join(format!("nanobpm-3241-pruned-{}.sqlite", std::process::id()));
+        let cleanup = |p: &std::path::Path| {
+            for ext in ["sqlite", "sqlite-wal", "sqlite-shm"] {
+                let _ = std::fs::remove_file(p.with_extension(ext));
+            }
+        };
+        cleanup(&path);
+        let archive;
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            archive = store.archive_path.clone().unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO process_instances \
+                 (key, process_id, process_definition_id, process_definition_key, \
+                  version, state, start_date_ms, has_incident, tags, business_id) \
+                 VALUES (5, 'p', 'p', '1', 1, 1, 0, 0, '[]', NULL), \
+                        (6, 'p', 'p', '1', 1, 1, 0, 0, '[]', NULL);",
+            )
+            .unwrap();
+            crate::store::attach_archive(&conn, &archive).unwrap();
+            let cols = crate::store::shared_column_list(
+                &conn,
+                "main",
+                "terminal_archive",
+                "process_instances",
+            )
+            .unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO terminal_archive.process_instances ({cols}) \
+                 SELECT {cols} FROM main.process_instances; \
+                 DETACH DATABASE terminal_archive; \
+                 DELETE FROM process_instances; \
+                 INSERT INTO deleted_process_instances (key, deleted_at_ms) VALUES (6, 1); \
+                 UPDATE meta SET v = 38 WHERE k = 'schema_version';"
+            ))
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let flow = |instance_key| Event::SequenceFlowTaken {
+            instance_key,
+            from: "s".to_string(),
+            to: "e".to_string(),
+            flow_id: Some("f1".to_string()),
+        };
+        let journal = [flow(5), flow(6)];
+        assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
+        store.reset().unwrap();
+        store.replay_terminal_archive().unwrap();
+        assert_eq!(store.sequence_flow_ids_taken(5), vec!["f1".to_string()]);
+        assert!(store.sequence_flow_ids_taken(6).is_empty());
         drop(store);
         cleanup(&path);
         cleanup(&archive);
