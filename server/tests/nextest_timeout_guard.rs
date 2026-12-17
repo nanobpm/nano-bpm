@@ -125,7 +125,11 @@ fn ci_workflow_server_gate_is_split_and_aggregated() {
         .nth(1)
         .and_then(|rest| rest.split("\n\n  ").next())
         .expect("aggregate server job present");
-    assert!(agg.contains("needs: [changes, server-clippy, server-build, server-test, console-login-e2e]"));
+    assert!(
+        agg.contains(
+            "needs: [changes, server-clippy, server-build, server-test, console-login-e2e]"
+        )
+    );
     assert!(agg.contains("if: ${{ always() && "));
     // The fail-closed check lives in scripts/ci-needs-gate.mjs: it must see
     // every member's result (the whole `needs` context) and name each member.
