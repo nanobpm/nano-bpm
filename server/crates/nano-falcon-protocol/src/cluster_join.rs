@@ -237,6 +237,14 @@ pub const FEATURE_PROCESS_INSTANCE_HISTORY_DELETION: &str = "process-instance-hi
 pub const FEATURE_DECISION_INSTANCE_DELETION_FORWARD: &str =
     "decision-instance-deletion-forward-v1";
 
+/// Fenced by-key decision-evaluation resolution (#3140 review): on a
+/// by-key `DeleteDecisionInstance` miss this binary proves its owned
+/// partitions are applied through a leader-confirmed Raft position and its
+/// read model is projected before answering 404. A gateway discovering the
+/// holders of a rowless key asks a peer only while it advertises this; an
+/// older peer's unfenced 404 could hide committed history, so it is a 503.
+pub const FEATURE_FENCED_DECISION_KEY_RESOLUTION: &str = "fenced-decision-key-resolution-v1";
+
 /// Process-definition suspension forwarding (#2179): this binary decodes the
 /// intra-cluster `SetProcessDefinitionSuspension` frame, so a gateway that does
 /// not own the deploy partition forwards a definition suspend/resume to the
@@ -418,6 +426,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_MESSAGE_CORRELATION_ACK_V2,
     FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
     FEATURE_DECISION_INSTANCE_DELETION_FORWARD,
+    FEATURE_FENCED_DECISION_KEY_RESOLUTION,
     FEATURE_EVENT_GATEWAY_RUNTIME,
     FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD,
     FEATURE_DEFINITION_INSTANCE_LISTING,

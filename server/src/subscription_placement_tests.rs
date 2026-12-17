@@ -6943,6 +6943,55 @@ async fn inbound_by_key_decision_deletion_never_fans_out_without_the_marker() {
     );
 }
 
+/// #3140 review: a by-key miss is authoritative only behind the read fence.
+/// A node whose owned partitions cannot prove a leader-applied, projected
+/// position (committed history may still be unprojected) answers 503 —
+/// locally and to a peer's discovery probe — never a 404 that would let a
+/// peer's success report a 204 while this node's history survives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn by_key_decision_miss_is_fenced_before_answering_not_found() {
+    let (n0, n1) = two_node_cluster().await;
+    let p0 = n0.engine.topology().local_partitions()[0];
+    let unknown = nanobpmn_engine_core::compose_key(p0, 4_900);
+    n1.owned_partitions_raft_fence_fault
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = n1
+        .delete_decision_instance_resolving(unknown, None, false)
+        .await
+        .expect_err("an unfenced local miss is not authoritative");
+    assert_eq!(err.0, 503, "{err:?}");
+    let err = n0
+        .delete_decision_instance_core(unknown, None)
+        .await
+        .expect_err("a lagging peer's miss must not read as not found");
+    assert_eq!(err.0, 503, "{err:?}");
+    n1.owned_partitions_raft_fence_fault
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let err = n0
+        .delete_decision_instance_core(unknown, None)
+        .await
+        .expect_err("fenced misses everywhere are not found");
+    assert_eq!(err.0, 404, "{err:?}");
+}
+
+/// #3140 review: an older peer answers a by-key miss without the read
+/// fence, so discovery must not trust its 404: 503 instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn by_key_decision_discovery_requires_fenced_peers() {
+    let (n0, n1) = two_node_cluster().await;
+    n1.withheld_cluster_features
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(nano_falcon_protocol::cluster_join::FEATURE_FENCED_DECISION_KEY_RESOLUTION);
+    let p0 = n0.engine.topology().local_partitions()[0];
+    let unknown = nanobpmn_engine_core::compose_key(p0, 4_901);
+    let err = n0
+        .delete_decision_instance_core(unknown, None)
+        .await
+        .expect_err("an unfenced peer must not be probed");
+    assert_eq!(err.0, 503, "{err:?}");
+}
+
 /// #3140: a legacy (pre-#1292) archived evaluation key is a root
 /// decision-definition key minted on the DEPLOYMENT partition, not on the
 /// evaluation's instance partition. A gateway holding no row must not route

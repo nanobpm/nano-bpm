@@ -18036,10 +18036,25 @@ impl ServerImpl {
         // An indexed lookup (#2478), never a decision-table scan; archive-aware
         // (#2478 review) so an evaluation of a retention-pruned instance is
         // still deletable. An unreadable archive is a 503, never a 404.
-        let rows = self
-            .store
-            .try_decision_instances_by_evaluation_key(decision_evaluation_key)
-            .map_err(|e| (503, format!("terminal archive unreadable: {e}")))?;
+        let read = || {
+            self.store
+                .try_decision_instances_by_evaluation_key(decision_evaluation_key)
+                .map_err(|e| (503, format!("terminal archive unreadable: {e}")))
+        };
+        let mut rows = read()?;
+        if rows.is_empty() {
+            // #3140 review: a miss is only authoritative once every owned
+            // partition is applied through a leader-confirmed position and
+            // projected — else committed but unprojected history reads as a
+            // 404 and survives a 204 a peer's success produced. Fenced only
+            // on a miss, the same barrier `local_decision_evaluation_keys`
+            // runs; a failed fence is a 503, never a 404.
+            self.raft_fenced_read_model_projection(
+                self.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT),
+            )
+            .await?;
+            rows = read()?;
+        }
         // #2478 review: legacy (pre-#1292) archived rows of several process
         // instances can share one root-definition-keyed evaluation key, so
         // delete the evaluation under EVERY owning instance, never only the
@@ -18207,6 +18222,21 @@ impl ServerImpl {
                     "decision-instance deletion unavailable: the owning partition's leader \
                      (node {node}) cannot accept a forwarded deletion yet (rolling upgrade \
                      in progress)"
+                ),
+            ));
+        }
+        // #3140 review: a by-key probe's 404 is trusted only from a peer that
+        // fences its miss; an older peer's unfenced miss could hide history.
+        if instance_key.is_none()
+            && !link.supports(
+                nano_falcon_protocol::cluster_join::FEATURE_FENCED_DECISION_KEY_RESOLUTION,
+            )
+        {
+            return Err((
+                503,
+                format!(
+                    "decision-instance deletion unavailable: node {node} cannot resolve an \
+                     evaluation key behind a read fence yet (rolling upgrade in progress)"
                 ),
             ));
         }
