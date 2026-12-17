@@ -6866,6 +6866,96 @@ async fn decision_instance_deletion_without_local_rows_forwards_to_the_owner() {
     assert_eq!(err.0, 404, "{err:?}");
 }
 
+/// #3140: a legacy (pre-#1292) archived evaluation key is a root
+/// decision-definition key minted on the DEPLOYMENT partition, not on the
+/// evaluation's instance partition. A gateway holding no row must not route
+/// it by the key's partition alone (that is the gateway itself here, so it
+/// used to answer a false 404 while the archive lives on the peer): it
+/// discovers the holders cluster-wide and deletes there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rowless_gateway_deletes_a_legacy_archived_evaluation_on_its_holder() {
+    let (n0, n1) = two_node_cluster().await;
+    let p0 = n0.engine.topology().local_partitions()[0];
+    let p1 = n1.engine.topology().local_partitions()[0];
+    // Minted on the gateway's own (deployment) partition ...
+    let legacy = nanobpmn_engine_core::compose_key(p0, 4_600);
+    assert_eq!(n0.read_route(legacy), None, "precondition: routes locally");
+    // ... but archived under an instance on the peer's partition.
+    let instance = nanobpmn_engine_core::compose_key(p1, 4_601);
+    let row = match standalone_evaluation(legacy) {
+        Event::DecisionEvaluated {
+            decision_key,
+            decision_id,
+            decision_output,
+            evaluated_decisions,
+            evaluated_at,
+            decision_evaluation_key,
+            failure,
+            decision_requirements_key,
+            decision_requirements_id,
+            ..
+        } => Event::DecisionEvaluated {
+            instance_key: instance,
+            element_instance_key: instance + 1,
+            element_id: "brt".to_string(),
+            decision_key,
+            decision_id,
+            decision_output,
+            evaluated_decisions,
+            evaluated_at,
+            decision_evaluation_key,
+            failure,
+            decision_requirements_key,
+            decision_requirements_id,
+        },
+        other => other,
+    };
+    n1.store
+        .shard_for_partition(p1)
+        .expect("holder shard")
+        .export(&[&row])
+        .expect("holder rows");
+    assert!(
+        n0.store
+            .decision_instances_by_evaluation_key(legacy)
+            .is_empty(),
+        "precondition: the gateway holds no row"
+    );
+    // A forwarded (no-fan-out) frame on a node without rows is a plain 404,
+    // never another fan-out: no peer ping-pong.
+    let err = n0
+        .delete_decision_instance_resolving(legacy, None, false)
+        .await
+        .expect_err("a no-fan-out miss is not found");
+    assert_eq!(err.0, 404, "{err:?}");
+    n0.delete_decision_instance_core(legacy, None)
+        .await
+        .expect("the legacy archived evaluation is deleted on its holder");
+    let mut deleted = false;
+    for _ in 0..2_000 {
+        if n1
+            .store
+            .decision_instances_by_evaluation_key(legacy)
+            .is_empty()
+        {
+            deleted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(deleted, "the holder's archived history survived");
+    // Unknown everywhere: the cluster-wide discovery terminates with 404 from
+    // either gateway.
+    for gateway in [&n0, &n1] {
+        let unknown = nanobpmn_engine_core::compose_key(p0, 4_602);
+        let err = gateway
+            .delete_decision_instance_core(unknown, None)
+            .await
+            .expect_err("an evaluation no node holds is not found");
+        assert_eq!(err.0, 404, "{err:?}");
+    }
+}
+
 /// #2478 review: legacy archived evaluations on two nodes can share one
 /// definition-keyed evaluation key. The batch collapses them to one item, so
 /// the item step must delete the key on EVERY node that listed it — a gateway

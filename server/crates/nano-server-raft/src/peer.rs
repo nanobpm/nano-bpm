@@ -1375,6 +1375,7 @@ impl PeerLink {
         decision_evaluation_key: String,
         instance_key: String,
         operation_reference: Option<i64>,
+        no_fan_out: bool,
     ) -> Result<PeerResult, PeerError> {
         self.request_within(fast_forward_timeout(), |corr| {
             ClientFrame::DeleteDecisionInstance {
@@ -1382,6 +1383,7 @@ impl PeerLink {
                 decision_evaluation_key,
                 instance_key,
                 operation_reference,
+                no_fan_out,
             }
         })
         .await

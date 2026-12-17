@@ -2649,6 +2649,7 @@ async fn handle_client_frame(
             decision_evaluation_key,
             instance_key,
             operation_reference,
+            no_fan_out,
         } => {
             // An empty `instance_key` (#2478 review): the gateway holds no row
             // of the evaluation, so this owner resolves it from its read
@@ -2658,7 +2659,11 @@ async fn handle_client_frame(
                 match instance_key {
                     None => {
                         server
-                            .delete_decision_instance_core(key, operation_reference)
+                            .delete_decision_instance_resolving(
+                                key,
+                                operation_reference,
+                                !no_fan_out,
+                            )
                             .await
                     }
                     Some(parsed) => {

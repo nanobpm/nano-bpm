@@ -1321,6 +1321,13 @@ pub enum ClientFrame {
         /// The REST request's `operationReference` (#1606).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_reference: Option<i64>,
+        /// #3140: the receiver must resolve the evaluation from its OWN read
+        /// model only and answer 404 on a miss, never fan the deletion out to
+        /// its peers again — set by a gateway's archive-aware holder
+        /// discovery so two rowless nodes cannot ping-pong the frame. Absent
+        /// (`false`) from an older gateway, which never fans out.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_fan_out: bool,
     },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a process-definition suspend (`suspended = true`)

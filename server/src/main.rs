@@ -18010,6 +18010,26 @@ impl ServerImpl {
         decision_evaluation_key: u64,
         operation_reference: Option<i64>,
     ) -> Result<(), (u16, String)> {
+        self.delete_decision_instance_resolving(decision_evaluation_key, operation_reference, true)
+            .await
+    }
+
+    /// [`Self::delete_decision_instance_core`] with explicit control of the
+    /// by-key miss (#3140). With `fan_out`, a gateway holding no row of the
+    /// evaluation first forwards to the key's partition owner and, when that
+    /// owner answers 404, discovers the holders cluster-wide (archive-aware,
+    /// [`Self::cluster_decision_evaluation_holders`]) — a legacy (pre-#1292)
+    /// archived evaluation key is a root decision-definition key minted on the
+    /// deployment partition, so `read_route` names the wrong node. Every
+    /// forward it sends carries `no_fan_out`, and a receiver of such a frame
+    /// calls this with `fan_out = false`: it resolves from its own read model
+    /// and answers 404 on a miss, so the fan-out is never recursive.
+    pub(crate) async fn delete_decision_instance_resolving(
+        &self,
+        decision_evaluation_key: u64,
+        operation_reference: Option<i64>,
+        fan_out: bool,
+    ) -> Result<(), (u16, String)> {
         // Resolve the owning process instance from the read model so the deletion
         // event is journaled on the shard that holds the rows. No rows => 404.
         // An indexed lookup (#2478), never a decision-table scan; archive-aware
@@ -18028,25 +18048,75 @@ impl ServerImpl {
         instance_keys.sort_unstable();
         instance_keys.dedup();
         if instance_keys.is_empty() {
+            let not_found = || {
+                (
+                    404,
+                    format!("No decision instance for evaluation key '{decision_evaluation_key}'."),
+                )
+            };
+            if !fan_out {
+                return Err(not_found());
+            }
             // #2478 review: only a partition's static owner projects its rows,
             // so a gateway that does not host the evaluation's partition (the
             // evaluation key is minted on it) has none. Forward the by-key
-            // deletion there, letting the owner resolve the instance from its
-            // own read model, rather than answering a false 404.
-            if let Some(node) = self.read_route(decision_evaluation_key) {
-                return self
+            // deletion there first — the common, modern-key case, one hop.
+            let routed = self.read_route(decision_evaluation_key);
+            if let Some(node) = routed {
+                match self
                     .forward_decision_instance_deletion(
                         node,
                         None,
                         decision_evaluation_key,
                         operation_reference,
                     )
-                    .await;
+                    .await
+                {
+                    Err((404, _)) => {}
+                    other => return other,
+                }
             }
-            return Err((
-                404,
-                format!("No decision instance for evaluation key '{decision_evaluation_key}'."),
+            if self.engine.peer_nodes().is_empty() {
+                return Err(not_found());
+            }
+            // #3140: a legacy archived key routes to the deployment partition,
+            // not the evaluation's owner. Discover every holder cluster-wide
+            // and delete on each (none of them fans out again).
+            let mut filter = models::DecisionInstanceFilter::new();
+            filter.decision_evaluation_key = Some(models::DecisionEvaluationKey(
+                decision_evaluation_key.to_string(),
             ));
+            let holders = self.cluster_decision_evaluation_holders(&filter).await?;
+            let mut deleted = false;
+            for holder in holders.get(&decision_evaluation_key).into_iter().flatten() {
+                let res = match holder {
+                    // A local row appeared after the miss: resolve it here.
+                    None => {
+                        Box::pin(self.delete_decision_instance_resolving(
+                            decision_evaluation_key,
+                            operation_reference,
+                            false,
+                        ))
+                        .await
+                    }
+                    Some(node) if Some(*node) == routed => continue,
+                    Some(node) => {
+                        self.forward_decision_instance_deletion(
+                            *node,
+                            None,
+                            decision_evaluation_key,
+                            operation_reference,
+                        )
+                        .await
+                    }
+                };
+                match res {
+                    Ok(()) => deleted = true,
+                    Err((404, _)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            return if deleted { Ok(()) } else { Err(not_found()) };
         }
         for instance_key in instance_keys {
             self.delete_decision_instance_of(
@@ -18130,6 +18200,9 @@ impl ServerImpl {
                 decision_evaluation_key.to_string(),
                 instance_key.map(|k| k.to_string()).unwrap_or_default(),
                 operation_reference,
+                // #3140: a forwarded deletion never fans out again on the
+                // receiver; only the gateway that took the REST call does.
+                true,
             )
             .await
         {
@@ -22185,8 +22258,10 @@ impl ServerImpl {
         }
         for holder in holders {
             let res = match holder {
+                // The holder set was enumerated cluster-wide: resolve locally
+                // only, never re-discover (#3140).
                 None => {
-                    self.delete_decision_instance_core(key, operation_reference)
+                    self.delete_decision_instance_resolving(key, operation_reference, false)
                         .await
                 }
                 Some(node) => {
