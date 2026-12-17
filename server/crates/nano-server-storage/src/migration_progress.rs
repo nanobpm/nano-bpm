@@ -139,6 +139,17 @@ impl MigrationProgress {
     }
 }
 
+/// Logs that a migration is being prepared (reading and verifying the cold
+/// archive) before the per-partition replay reporters start, so a long
+/// preparation phase is never silent.
+pub fn announce_preparation(kind: &'static str, reason: &str) {
+    emit(format!(
+        "{kind} preparing: {reason}; reading the cold archive before replay \
+         (this build's snapshot format v{})",
+        nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION
+    ));
+}
+
 fn emit(line: String) {
     tracing::info!("{line}");
     #[cfg(test)]
@@ -210,6 +221,15 @@ mod tests {
         assert!(lines[2].contains("events/s, ETA"));
         assert!(lines[5].contains("finished in"));
         assert!(lines[5].contains("4 events replayed, new snapshot written"));
+    }
+
+    #[test]
+    fn announce_preparation_emits_one_line() {
+        let ((), lines) = test_capture::capture(Duration::ZERO, || {
+            announce_preparation("cold-archive reconstruction", "why");
+        });
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].contains("cold-archive reconstruction preparing: why"));
     }
 
     #[test]

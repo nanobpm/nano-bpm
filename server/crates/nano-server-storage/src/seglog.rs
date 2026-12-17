@@ -3445,6 +3445,10 @@ fn recover_multi_scoped_unchecked(
         // unreadable snapshot.
         Ok(None) if first_index == 0 => false,
         Ok(None) => {
+            crate::migration_progress::announce_preparation(
+                "cold-archive reconstruction",
+                &format!("no multi snapshot but the journal starts at {first_index}"),
+            );
             match full_cold_prefix_tagged(
                 dir,
                 num_partitions,
@@ -3481,6 +3485,10 @@ fn recover_multi_scoped_unchecked(
             {
                 return Err(e);
             }
+            crate::migration_progress::announce_preparation(
+                "snapshot-format migration",
+                &format!("multi snapshot unreadable ({e})"),
+            );
             match full_cold_prefix_tagged(
                 dir,
                 num_partitions,
@@ -10553,6 +10561,14 @@ mod tests {
                 recover_multi(&dir, &[0, 1], 2, None)
             });
         let recovery = recovery.expect("migrating reopen multi");
+        // Review #3420: the migration is announced before the cold archive is
+        // read, so the preparation phase is never silent.
+        assert!(
+            lines
+                .first()
+                .is_some_and(|l| l.starts_with("snapshot-format migration preparing:")),
+            "{lines:#?}"
+        );
         for p in [0, 1] {
             let tag = format!("snapshot-format migration (partition {p})");
             assert!(
