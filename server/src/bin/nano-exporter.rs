@@ -648,6 +648,9 @@ struct PartitionSlot {
     /// copy of each of their instances, oldest first, at most
     /// [`MAX_REMEMBERED`] (#3507).
     remembered: std::collections::VecDeque<Remembered>,
+    /// Total [`Remembered::weight`] of `remembered`, at most
+    /// [`MAX_REMEMBERED`]: the cache bounds retained keys, not batches.
+    remembered_weight: usize,
     writer: Option<nano_server_storage::history_archive::DirArchive>,
     /// The durable watermark: the newest generation accepted (persisted
     /// before its content is written).
@@ -675,6 +678,11 @@ struct Remembered {
 }
 
 impl Remembered {
+    /// Cache slots this entry is charged: its key count, at least one.
+    fn weight(&self) -> usize {
+        self.keys.as_ref().map_or(1, |k| k.len().max(1))
+    }
+
     fn overlaps(&self, keys: Option<&std::collections::BTreeSet<u64>>) -> bool {
         match (&self.keys, keys) {
             (Some(mine), Some(theirs)) => mine.iter().any(|k| theirs.contains(k)),
@@ -683,9 +691,10 @@ impl Remembered {
     }
 }
 
-/// Most batches a partition remembers for reuse: one node eviction sends at
-/// most this many requests, so every chunk of a split eviction stays
-/// remembered across its retries.
+/// Most instance keys (a keyless batch counts as one) a partition remembers
+/// for reuse: one node eviction archives at most this many records, so every
+/// chunk of a split eviction stays remembered across its retries while the
+/// retained keys stay bounded to one eviction's budget.
 const MAX_REMEMBERED: usize = nano_server_storage::history_archive::MAX_EVICTION_RECORDS;
 
 /// The instance keys of a batch, or `None` when a line has none.
@@ -902,14 +911,14 @@ impl ArchiveDir {
         // A crashed process forgets what it committed.
         self.maybe_crash(CrashPoint::AfterContent)?;
         slot.committed = Some((generation, digest));
-        if slot.remembered.len() >= MAX_REMEMBERED {
-            slot.remembered.pop_front();
-        }
-        slot.remembered.push_back(Remembered {
-            digest,
-            keys: keys.map(|k| k.into_iter().collect()),
-            node_stamped,
-        });
+        Self::remember(
+            slot,
+            Remembered {
+                digest,
+                keys: keys.map(|k| k.into_iter().collect()),
+                node_stamped,
+            },
+        );
         Ok(())
     }
 
@@ -942,6 +951,9 @@ impl ArchiveDir {
             &epoch.to_string(),
         )?;
         slot.fence = epoch;
+        // A new writer may run under a different deletion-coverage floor:
+        // never let it reuse a copy the previous owner wrote.
+        Self::forget_all(slot);
         Ok(epoch)
     }
 
@@ -958,7 +970,7 @@ impl ArchiveDir {
             slot.newest = durable_newest(&self.dir, partition)?;
             slot.fence = durable_fence(&self.dir, partition)?;
             slot.committed = None;
-            slot.remembered.clear();
+            Self::forget_all(slot);
             slot.writer = Some(w);
         }
         Ok(())
@@ -977,6 +989,34 @@ impl ArchiveDir {
         keys: Option<&std::collections::BTreeSet<u64>>,
     ) {
         slot.remembered.retain(|r| !r.overlaps(keys));
+        slot.remembered_weight = slot.remembered.iter().map(Remembered::weight).sum();
+    }
+
+    fn forget_all(slot: &mut PartitionSlot) {
+        slot.remembered.clear();
+        slot.remembered_weight = 0;
+    }
+
+    /// Remembers `entry`, evicting the oldest entries until the retained
+    /// keys fit [`MAX_REMEMBERED`]; an entry larger than that is not kept.
+    fn remember(slot: &mut PartitionSlot, entry: Remembered) {
+        let w = entry.weight();
+        if w > MAX_REMEMBERED {
+            return;
+        }
+        while slot.remembered_weight.saturating_add(w) > MAX_REMEMBERED {
+            match slot.remembered.pop_front() {
+                Some(old) => {
+                    slot.remembered_weight = slot.remembered_weight.saturating_sub(old.weight())
+                }
+                None => {
+                    slot.remembered_weight = 0;
+                    break;
+                }
+            }
+        }
+        slot.remembered_weight = slot.remembered_weight.saturating_add(w);
+        slot.remembered.push_back(entry);
     }
 }
 
@@ -2550,6 +2590,44 @@ mod tests {
             ad.append(3, &rec(1, "a"), Some(NODE_MS), g(1, 3)).unwrap();
             assert_eq!(manifest_times(dir.path()).len(), before + 1, "{point:?}");
         }
+    }
+
+    /// #3507: a new writer reservation forgets every copy the previous
+    /// owner wrote, so its first append is written under its own coverage.
+    #[test]
+    fn a_reservation_forgets_remembered_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let old = ad.reserve_epoch(3, None).unwrap();
+        ad.append(3, &rec(1, "a"), Some(NODE_MS), g(old, 1))
+            .unwrap();
+        let new = ad.reserve_epoch(3, None).unwrap();
+        ad.append(3, &rec(1, "a"), Some(NODE_MS + 9), g(new, 1))
+            .unwrap();
+        assert_eq!(manifest_times(dir.path()).len(), 2);
+    }
+
+    /// #3507: the reuse cache bounds retained keys, not batches: full-size
+    /// disjoint batches keep at most one eviction's keys.
+    #[test]
+    fn the_reuse_cache_bounds_retained_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let full = |base: u64| -> Vec<String> {
+            (0..MAX_REMEMBERED as u64)
+                .map(|k| serde_json::json!({"instanceKey": base + k}).to_string())
+                .collect()
+        };
+        for i in 0..3u64 {
+            ad.append(3, &full(i * 1_000_000), Some(NODE_MS), g(1, i + 1))
+                .unwrap();
+        }
+        let slot = ad.slot(3);
+        let slot = slot.lock().unwrap();
+        assert_eq!(slot.remembered.len(), 1);
+        assert_eq!(slot.remembered_weight, MAX_REMEMBERED);
+        let total: usize = slot.remembered.iter().map(Remembered::weight).sum();
+        assert!(total <= MAX_REMEMBERED);
     }
 
     /// #3507: a node-stamped batch never reuses a copy stamped with this
