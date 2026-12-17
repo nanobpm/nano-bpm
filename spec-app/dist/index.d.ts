@@ -590,7 +590,56 @@ export declare function isLayoutMobileVariant(value: unknown): value is LayoutMo
 export interface PageLayout {
 	/** The Tier-2 mobile layout variant (see {@link LAYOUT_MOBILE_VARIANTS}). */
 	mobile?: LayoutMobileVariant;
+	/**
+	 * The page-width cap (see {@link PAGE_WIDTHS}); omitted → the app-wide
+	 * `surfaces.pages.pageWidth`, else {@link PAGE_WIDTH_DEFAULT}.
+	 */
+	width?: PageWidth;
 }
+/**
+ * The page-width caps (`page.layout.width`, and the app-wide default
+ * `surfaces.pages.pageWidth` in the manifest schema — nanobpm/nano-ide#699):
+ *   - `"narrow"` — 64rem (the default);
+ *   - `"wide"` — 96rem;
+ *   - `"full"` — uncapped.
+ */
+export declare const PAGE_WIDTHS: readonly [
+	"narrow",
+	"wide",
+	"full"
+];
+/** A page-width cap — one of {@link PAGE_WIDTHS}. */
+export type PageWidth = (typeof PAGE_WIDTHS)[number];
+/** The default page width — the 64rem cap. */
+export declare const PAGE_WIDTH_DEFAULT: PageWidth;
+/** Narrowing guard: is `value` a known page width? */
+export declare function isPageWidth(value: unknown): value is PageWidth;
+/** The `appView` `height` value that sizes the frame to its embed's content. */
+export declare const APP_VIEW_HEIGHT_CONTENT: "content";
+/**
+ * A fixed CSS length accepted for `appView.height` (e.g. `"32rem"`, `"480px"`,
+ * `"60vh"`). Percentages are rejected: the appView section has no definite
+ * height, so a `%` height would resolve to `auto` and collapse the frame.
+ */
+export declare const APP_VIEW_HEIGHT_LENGTH: RegExp;
+/**
+ * Is `value` a valid `appView.height` — {@link APP_VIEW_HEIGHT_CONTENT} or a
+ * CSS length matching {@link APP_VIEW_HEIGHT_LENGTH}?
+ */
+export declare function isAppViewHeight(value: unknown): value is string;
+/** One page-layout validation finding: a path into the document and a message. */
+export interface PageLayoutIssue {
+	path: string;
+	message: string;
+}
+/**
+ * Validate the layout knobs of one parsed `*.page.json` document:
+ * `layout.width` and every `appView` node's `height` (and its mutual exclusion
+ * with `fill` — `fill` wins at runtime, so setting both is an authoring error),
+ * in both `nodes` and the Tier-2 `mobile.nodes` variant. `at` prefixes every
+ * issue path (e.g. the page file). Mirrors nano-ide `core/page-layout.ts`.
+ */
+export declare function collectPageLayoutIssues(doc: unknown, at: string): PageLayoutIssue[];
 /**
  * GENERATED — do not edit by hand.
  *
@@ -1016,6 +1065,10 @@ export interface PagesSurface {
 	 * How every dataGrid lays out (nanobpm/nano-ide#572). "auto": a table, flipping to a stacked card list below the mobile breakpoint. "cards": the card list at every width, so wide grids are never clipped by a fixed-max-width shell.
 	 */
 	gridLayout?: "auto" | "cards";
+	/**
+	 * App-wide default page-width cap (nanobpm/nano-ide#699); a page overrides it with `layout.width`. "narrow": 64rem (the default). "wide": 96rem. "full": uncapped. Same vocabulary as PAGE_WIDTHS in @nanobpm/nano-app-schema.
+	 */
+	pageWidth?: "narrow" | "wide" | "full";
 }
 /**
  * An app-authored action handler override (ADR 0055 §3): binds a route to a handler module that default-exports an ActionHandler.
