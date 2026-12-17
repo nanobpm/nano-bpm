@@ -533,10 +533,19 @@ struct ArchiveDir {
     dir: std::path::PathBuf,
     writers:
         std::sync::Mutex<std::collections::BTreeMap<u64, Arc<std::sync::Mutex<PartitionSlot>>>>,
-    /// Fault injection: simulate a crash after the content is durable but
-    /// before the watermark is written.
+    /// Fault injection: simulate a crash at one step of an append.
     #[cfg(test)]
-    crash_before_watermark: std::sync::atomic::AtomicBool,
+    crash: std::sync::Mutex<Option<CrashPoint>>,
+}
+
+/// A step of [`ArchiveDir::append`] a test can crash at.
+#[cfg_attr(not(test), allow(dead_code, reason = "constructed only by tests"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CrashPoint {
+    /// The watermark is durable, the content is not written.
+    AfterWatermark,
+    /// Watermark and content are durable, the ack is not sent.
+    AfterContent,
 }
 
 /// One partition's writer (opened lazily) and newest appended archive time.
@@ -708,8 +717,26 @@ impl ArchiveDir {
             dir,
             writers: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             #[cfg(test)]
-            crash_before_watermark: std::sync::atomic::AtomicBool::new(false),
+            crash: std::sync::Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    fn crash_at(&self, point: Option<CrashPoint>) {
+        *self.crash.lock().unwrap_or_else(|e| e.into_inner()) = point;
+    }
+
+    /// Fault injection: fail as if the process crashed at `point`.
+    #[allow(clippy::unused_self, reason = "no-op outside tests")]
+    fn maybe_crash(&self, point: CrashPoint) -> Result<(), AppendError> {
+        #[cfg(test)]
+        if *self.crash.lock().unwrap_or_else(|e| e.into_inner()) == Some(point) {
+            return Err(AppendError::Io(std::io::Error::other(format!(
+                "injected crash {point:?}"
+            ))));
+        }
+        let _ = point;
+        Ok(())
     }
 
     /// The partition's slot; the map lock is released on return.
@@ -718,27 +745,22 @@ impl ArchiveDir {
         Arc::clone(writers.entry(partition).or_default())
     }
 
-    /// Persists the node-time watermark after a content write; `Some(at)`
-    /// when it advanced. The watermark only ever names a time whose content
-    /// was made durable here (a deduplicated retry wrote nothing at `at`).
+    /// Persists the node-time watermark **before** the content write;
+    /// `Some(at)` when it advanced. Write-ahead order: content is never
+    /// durable at a node time newer than the durable watermark, so a crash
+    /// between the two can never let a delayed older snapshot land after a
+    /// durable newer one. A watermark ahead of durable content (a crash
+    /// before the content write) is clamped back on recovery
+    /// ([`recovered_watermark`]). Only a batch that will be written reaches
+    /// here: a retry the cache holds is answered before.
     fn persist_watermark(
         &self,
         partition: u64,
         at: u64,
         archived_at: Option<u64>,
-        wrote: bool,
         newest: Option<u64>,
     ) -> Result<Option<u64>, AppendError> {
-        #[cfg(test)]
-        if self
-            .crash_before_watermark
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(AppendError::Io(std::io::Error::other(
-                "injected crash before the watermark write",
-            )));
-        }
-        if wrote && archived_at.is_some() && newest.is_none_or(|seen| at > seen) {
+        if archived_at.is_some() && newest.is_none_or(|seen| at > seen) {
             // Fail closed: if the watermark cannot be made durable the batch
             // is not acknowledged (the node retries; `at == seen` is allowed).
             persist_newest(&self.dir, partition, at)?;
@@ -776,9 +798,10 @@ impl ArchiveDir {
             // must still reject a batch older than one already durable from
             // a previous run.
             let w = DirArchive::open(&self.dir, partition, DEFAULT_SEGMENT_BYTES)?;
-            // Crash-safe order: content is fsynced before the watermark, so a
-            // watermark past the newest durable manifest entry was never
-            // acknowledged with its content; it is clamped back on recovery.
+            // Crash-safe order: the watermark is fsynced before the content,
+            // so a watermark past the newest durable manifest entry names a
+            // batch that never became durable (and was never acknowledged);
+            // it is clamped back on recovery.
             slot.newest = recovered_watermark(
                 durable_newest(&self.dir, partition)?,
                 durable_content_newest(&self.dir, partition)?,
@@ -812,20 +835,19 @@ impl ArchiveDir {
                 "archive writer not open",
             )));
         };
-        let wrote = dedupe_append(&mut slot.recent, lines, archived_at, |l| {
+        if !holds_retry(&slot.recent, &batch_digest(lines), archived_at)
+            && let Some(new) = self.persist_watermark(partition, at, archived_at, slot.newest)?
+        {
+            slot.newest = Some(new);
+        }
+        self.maybe_crash(CrashPoint::AfterWatermark)?;
+        dedupe_append(&mut slot.recent, lines, archived_at, |l| {
             writer.append(l, at)
         })?;
-        // Any failure after the content write must drop the cached digests:
-        // otherwise the node's retry dedupes against this batch, skips the
-        // watermark write and is acknowledged with the old watermark in force.
-        let persisted = self.persist_watermark(partition, at, archived_at, wrote, slot.newest);
-        match persisted {
-            Ok(Some(new)) => slot.newest = Some(new),
-            Ok(None) => {}
-            Err(e) => {
-                slot.recent.clear();
-                return Err(e);
-            }
+        if let Err(e) = self.maybe_crash(CrashPoint::AfterContent) {
+            // A crashed process forgets its cache.
+            slot.recent.clear();
+            return Err(e);
         }
         Ok(())
     }
@@ -2090,40 +2112,90 @@ mod tests {
         assert_eq!(manifest_times(dir.path()).len(), 5);
     }
 
-    /// #2678 durability: a crash between the content write and the watermark
-    /// write loses no acknowledged record and does not wedge the partition:
-    /// the crashed batch was not acknowledged, its retry is accepted, and
-    /// every acknowledged record is still in the archive after recovery.
+    /// #2678 durability (crash-ordering): a crash at each point of the
+    /// acknowledgement protocol, then recovery. Whatever the crash point, no
+    /// acknowledged record is lost, the unacknowledged batch's retry is
+    /// accepted, and a delayed older snapshot of the same instance never
+    /// lands after (and so shadows) a newer one that reached the disk.
     #[test]
-    fn a_crash_between_content_and_watermark_loses_no_acknowledged_record() {
-        let dir = tempfile::tempdir().unwrap();
-        let ad = ArchiveDir::new(dir.path().to_path_buf());
-        let a = vec![serde_json::json!({"format": 1, "instanceKey": 1, "tables": {"process_instances": [{"key": 1, "state": 1}]}}).to_string()];
-        let b = vec![serde_json::json!({"format": 1, "instanceKey": 2, "tables": {"process_instances": [{"key": 2, "state": 1}]}}).to_string()];
-        ad.append(3, &a, Some(NODE_MS)).unwrap();
-        ad.crash_before_watermark
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(ad.append(3, &b, Some(NODE_MS + 10)).is_err(), "not acked");
-        drop(ad); // the simulated crash
-        assert_eq!(durable_newest(dir.path(), 3).unwrap(), Some(NODE_MS));
-        let ad = ArchiveDir::new(dir.path().to_path_buf());
-        ad.append(3, &b, Some(NODE_MS + 10)).unwrap(); // the node's retry
-        for key in [1, 2] {
+    fn a_crash_at_any_ack_step_loses_nothing_and_never_lets_an_older_snapshot_win() {
+        for point in [CrashPoint::AfterWatermark, CrashPoint::AfterContent] {
+            let dir = tempfile::tempdir().unwrap();
+            let snap = |v: &str| {
+                vec![serde_json::json!({"format": 1, "instanceKey": 1, "v": v, "tables": {"process_instances": [{"key": 1, "state": 1}]}}).to_string()]
+            };
+            let ad = ArchiveDir::new(dir.path().to_path_buf());
+            ad.append(3, &snap("acked"), Some(NODE_MS)).unwrap();
+            ad.crash_at(Some(point));
+            assert!(
+                ad.append(3, &snap("newest"), Some(NODE_MS + 10)).is_err(),
+                "{point:?}: not acked"
+            );
+            drop(ad); // the simulated crash
+            let ad = ArchiveDir::new(dir.path().to_path_buf());
+            // A delayed older snapshot (e.g. a timed-out request outliving
+            // its retry) must not land after a newer copy on disk.
+            let older = ad.append(3, &snap("older"), Some(NODE_MS + 5));
+            let newest_on_disk = manifest_times(dir.path()).contains(&(NODE_MS + 10));
+            if newest_on_disk {
+                assert!(
+                    matches!(older, Err(AppendError::Superseded { .. })),
+                    "{point:?}: an older snapshot landed after a durable newer one: {older:?}"
+                );
+            }
+            // The node's retry of the unacknowledged batch is accepted.
+            ad.append(3, &snap("newest"), Some(NODE_MS + 10)).unwrap();
             let (hit, _) = nano_server_storage::history_cold::find_instance(
                 dir.path(),
                 &|_| true,
-                key,
+                1,
                 &nano_server_storage::history_cold::ColdBudget::default(),
             );
-            assert!(hit.is_some(), "acknowledged record {key} lost");
+            let (rec, at) = hit.expect("acknowledged record lost");
+            assert_eq!(at.archived_at_ms, NODE_MS + 10, "{point:?}: {rec:?}");
+            assert_eq!(durable_newest(dir.path(), 3).unwrap(), Some(NODE_MS + 10));
+            assert!(matches!(
+                ad.append(3, &snap("older"), Some(NODE_MS + 5)),
+                Err(AppendError::Superseded { .. })
+            ));
         }
-        assert_eq!(durable_newest(dir.path(), 3).unwrap(), Some(NODE_MS + 10));
     }
 
-    /// #2678 durability: a failed watermark write after the content write
-    /// succeeded must not leave the batch cached, or the retry (same process,
-    /// no restart) dedupes, skips the watermark and is acknowledged with the
-    /// old watermark still in force, letting a delayed older snapshot in.
+    /// #2678 durability: partition ownership fails over while an ack is in
+    /// flight. The old owner's batch is durable but its ack is lost; the new
+    /// owner (clock behind) re-sends the instance and is told 409, not acked;
+    /// it re-stamps fresh and is stored; the old owner's delayed retry is then
+    /// superseded, never acknowledged, and never shadows the new owner's copy.
+    #[test]
+    fn an_ownership_failover_mid_ack_loses_nothing_and_keeps_the_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let snap = |v: &str| vec![serde_json::json!({"instanceKey": 1, "v": v}).to_string()];
+        ad.append(3, &snap("old-owner"), Some(NODE_MS + 10))
+            .unwrap(); // ack lost
+        assert!(matches!(
+            ad.append(3, &snap("new-owner"), Some(NODE_MS + 8)),
+            Err(AppendError::Superseded { .. })
+        ));
+        ad.append(3, &snap("new-owner"), Some(NODE_MS + 12))
+            .unwrap();
+        assert!(matches!(
+            ad.append(3, &snap("old-owner"), Some(NODE_MS + 10)),
+            Err(AppendError::Superseded { .. })
+        ));
+        // Same after an exporter restart (the retry cache is gone).
+        drop(ad);
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        assert!(matches!(
+            ad.append(3, &snap("old-owner"), Some(NODE_MS + 10)),
+            Err(AppendError::Superseded { .. })
+        ));
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS + 10, NODE_MS + 12]);
+    }
+
+    /// #2678 durability: a failure after the content write must not leave a
+    /// stale cache that lets a delayed older snapshot in: the retry (same
+    /// process, no restart) is acknowledged with the new watermark in force.
     #[test]
     fn a_failed_watermark_write_forces_the_retry_to_persist_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -2131,11 +2203,9 @@ mod tests {
         let a = vec![serde_json::json!({"instanceKey": 1, "v": "a"}).to_string()];
         let b = vec![serde_json::json!({"instanceKey": 1, "v": "b"}).to_string()];
         ad.append(3, &a, Some(NODE_MS)).unwrap();
-        ad.crash_before_watermark
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        ad.crash_at(Some(CrashPoint::AfterContent));
         assert!(ad.append(3, &b, Some(NODE_MS + 10)).is_err(), "not acked");
-        ad.crash_before_watermark
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        ad.crash_at(None);
         ad.append(3, &b, Some(NODE_MS + 10)).unwrap(); // the node's retry
         assert_eq!(durable_newest(dir.path(), 3).unwrap(), Some(NODE_MS + 10));
         assert!(matches!(
