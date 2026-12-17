@@ -634,7 +634,7 @@ pub struct Journal {
     /// row, is *definitively absent* from a readable store. Its payload is
     /// irrecoverably lost, so the snapshot fold proceeds without it instead of
     /// failing closed forever (which blocked every snapshot — and so all
-    /// compaction — for 23 days on merlin). Held only to log each orphan once
+    /// compaction — for 23 days on the engine host). Held only to log each orphan once
     /// rather than on every snapshot tick.
     quarantined: Mutex<BTreeSet<Key>>,
     /// Count of off-heap rehydration reads that failed as **unreadable**
@@ -16085,7 +16085,7 @@ mod tests {
     // #1383: a spilled instance whose variable row is DEFINITIVELY absent (the
     // store reads fine, the row is gone) must not block snapshots forever — its
     // variables are already lost, and failing closed only stalled compaction for
-    // every other instance (23 days, 5.5 GiB on merlin). The fold quarantines
+    // every other instance (23 days, 5.5 GiB on the engine host). The fold quarantines
     // it: snapshotted resident with an empty variable set; every other spilled
     // instance keeps its payload.
     #[test]

@@ -37,6 +37,7 @@ const ALLOWED: &[&str] = &[
     "ServerImpl::spawn_leader_durable_recovery",
     "ServerImpl::spawn_pressure_gossip",
     "ServerImpl::spawn_background_reconcilers",
+    "ServerImpl::spawn_background_reconcilers_with",
     "ServerImpl::spawn_release_retry_loop",
     "ServerImpl::signal_jobs_available_in",
     "spawn_storage_usage_sampler",

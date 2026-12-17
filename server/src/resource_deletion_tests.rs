@@ -187,6 +187,18 @@ async fn deletion_drains_a_live_instance_on_another_partition_until_it_ends() {
             .expect("a repeat while another partition drains succeeds"),
         nanobpmn_engine_core::DeletedResourceKind::Process
     );
+    // #3284: the retried deletion asking for history deletion conflicts
+    // (409, as Zeebe and spec/deployments.yaml) while ANY partition still
+    // drains, exactly as when partition 0 itself drains, never a 404 for
+    // the tombstone partition 0 already holds.
+    let retried = server
+        .delete_resource_local(def, None, true)
+        .await
+        .expect_err("a history repeat while another partition drains conflicts");
+    assert_eq!(
+        retried.0, 409,
+        "cross-partition history repeat: {retried:?}"
+    );
     assert_eq!(
         state_of(1).await,
         (false, true, false, false),
@@ -1445,4 +1457,116 @@ async fn drd_delete_history_fails_closed_on_a_lagging_raft_fence() {
     );
     assert_eq!(settled.operations_failed_count, 0);
     eventually("the DRD's history is gone", || instances() == 0).await;
+}
+
+/// #3284: a stalled deployment-log reconcile pass (parked forever on a lost
+/// quorum or a stalled journal) must not delay the finalize of a drained
+/// deletion. The production registration runs the deletion reconcile on its
+/// own loop, so the drain completes within one bounded pass.
+#[tokio::test]
+async fn stalled_deployment_reconcile_does_not_delay_drained_deletion_finalize() {
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://n0".into()],
+        num_partitions: 2,
+        replication_factor: 1,
+    };
+    let journals: Vec<Journal> = topology
+        .local_partitions()
+        .iter()
+        .map(|p| Journal::in_memory_partition(*p))
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    deploy(&server, model("stalled", true, "e")).await;
+    let def = definition_key(&server, "stalled", 1).await;
+    let p1 = nanobpmn_engine_core::compose_key(1, 0);
+    let events = server
+        .apply_partition_command_ref(
+            p1,
+            Command::CreateInstance {
+                process_id: String::new(),
+                variables: Default::default(),
+                tags: Vec::new(),
+                business_id: None,
+                process_definition_key: Some(def),
+                version: None,
+            },
+            None,
+        )
+        .await
+        .expect("a live instance on partition 1");
+    let instance_key = events
+        .0
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+            _ => None,
+        })
+        .expect("created");
+    server
+        .delete_resource_local(def, None, false)
+        .await
+        .expect("accepted while partition 1 drains");
+    server
+        .apply_partition_command_ref(
+            p1,
+            Command::CancelInstance {
+                instance_key,
+                terminate_suspended: false,
+            },
+            None,
+        )
+        .await
+        .map(|_| ())
+        .expect("the running instance ends");
+    let handle = server.engine_handle_for(1).expect("single node hosts all");
+    let draining = || {
+        let handle = handle.clone();
+        async move {
+            handle
+                .with(move |j| {
+                    j.engine()
+                        .state()
+                        .draining_resource_deletions
+                        .contains_key(&def)
+                })
+                .await
+        }
+    };
+    assert!(draining().await, "drained but not yet finalized");
+
+    // A deployment-log pass that never completes.
+    let loops = server.spawn_background_reconcilers_with(
+        std::time::Duration::from_millis(10),
+        Some(|_: ServerImpl| std::future::pending::<()>()),
+    );
+    let finalized = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while draining().await {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    for l in &loops {
+        l.abort();
+    }
+    assert!(
+        finalized.is_ok(),
+        "a stalled deployment-log reconcile must not delay the finalize"
+    );
+}
+
+/// #3284: the stall warning bounds the wait it reports, never the work: a
+/// pass past its bound is reported stalled and still runs to completion.
+#[tokio::test]
+async fn warn_if_stalled_reports_the_bound_and_still_completes() {
+    let (out, stalled) = warn_if_stalled(std::time::Duration::from_millis(5), "test", async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        7
+    })
+    .await;
+    assert_eq!((out, stalled), (7, true));
+    assert_eq!(
+        warn_if_stalled(std::time::Duration::from_secs(5), "test", async { 3 }).await,
+        (3, false)
+    );
 }

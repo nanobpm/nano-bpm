@@ -179,6 +179,7 @@ impl Engine {
             start_admission_shed: false,
             buffer_candidates: std::collections::BTreeMap::new(),
             sweep_from: 0,
+            drain_watch: Default::default(),
             raft_applied: snapshot.raft_applied,
         }
     }
@@ -314,6 +315,7 @@ impl Engine {
             }
             event.advance_allocator(self.partition_id, &mut self.next_local);
             state::apply(&mut self.state, &event);
+            self.drain_watch.forget_counts();
             self.spill_index
                 .note_event(&event, self.state.instances.len());
             if let Some(instance_key) = event.instance_key() {
@@ -1378,6 +1380,12 @@ impl Engine {
         for sub in &snapshot.conditional_subscriptions {
             self.spill_index.touch_token(sub.key);
         }
+        // Rehydration re-inserts conditional subscriptions with their ORIGINAL
+        // (old) keys, below a retained conditional index's watermark, where
+        // `absorb_fresh` would never see them (#3340 review r4955217494). Any
+        // path that adds subscriptions outside key-minting order must drop the
+        // index so the next evaluation rebuilds it from the full state.
+        self.conditional_index = None;
         let key = snapshot.instance.key;
         state::restore_instance_snapshot(&mut self.state, snapshot);
         // #3237: rehydration records tokens without an event; bound them.

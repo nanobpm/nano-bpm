@@ -18,6 +18,7 @@
 #[cfg(test)]
 mod boundary_ledger;
 pub mod cluster_join;
+pub mod install_transfer;
 
 use nanobpmn_engine_core::{Event, InstallStage};
 use serde::{Deserialize, Serialize};
@@ -1164,6 +1165,36 @@ pub enum ClientFrame {
         #[schemars(with = "Option<serde_json::Value>")]
         fragment: Option<nanobpmn_engine_core::InstallFragment>,
     },
+    /// **Intra-cluster only.** One slice of an [`ClientFrame::InstallDeployment`]
+    /// too large for one cluster WebSocket frame (#3166): the identity
+    /// whole-state sync travels as ONE `IdentityChanged` record, which no
+    /// event batching can split. The sender serializes the install's event
+    /// vector to JSON and cuts it into slices ([`install_transfer`]); the
+    /// receiver appends slice `seq` of `transfer` (strictly in order, from
+    /// `seq` 0) and, on the `last` one, decodes the whole vector and installs
+    /// it exactly like `InstallDeployment`, atomically. Nothing is installed
+    /// before the last slice, so an interrupted transfer leaves no partial
+    /// state; a retry starts a fresh `transfer`. A distinct frame type, sent
+    /// only to a peer advertising
+    /// [`cluster_join::FEATURE_INSTALL_DEPLOYMENT_TRANSFER`]: an older peer
+    /// cannot decode the tag and rejects it rather than acknowledging it.
+    #[serde(rename_all = "camelCase")]
+    InstallDeploymentSlice {
+        corr: u64,
+        /// The transfer's id, fresh per attempt.
+        transfer: u64,
+        /// The slice's position in its transfer, from 0.
+        seq: u64,
+        /// A slice of the event vector's serialized JSON, cut on a char
+        /// boundary.
+        bytes: String,
+        /// Whether this slice completes the transfer.
+        #[serde(default)]
+        last: bool,
+        /// As on [`ClientFrame::InstallDeployment`]; read from the last slice.
+        #[serde(default)]
+        operation_reference: Option<i64>,
+    },
     /// **Intra-cluster only.** A gateway fans a published message out to this peer
     /// so it correlates the message against the subscriptions on *its* owned
     /// partitions (open message subscriptions are spread across the cluster with
@@ -2009,6 +2040,7 @@ impl ClientFrame {
             Self::Deploy { corr, .. } => *corr,
             Self::InstallDeployment { corr, .. } => *corr,
             Self::InstallDeploymentIntoPartition { corr, .. } => *corr,
+            Self::InstallDeploymentSlice { corr, .. } => *corr,
             Self::PublishMessage { corr, .. } => *corr,
             Self::BroadcastSignal { corr, .. } => *corr,
             Self::CancelInstance { corr, .. } => *corr,

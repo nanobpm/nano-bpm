@@ -250,7 +250,7 @@ fn is_webhook_ingress(path: &str) -> bool {
 /// [`crate::TRUSTED_PROXIES_ENV`] for a same-host reverse proxy.
 pub const FORBIDDEN_DETAIL: &str = "Open the console on this machine \
      (http://localhost:<port>/console), or set NANOBPM_CONSOLE_REMOTE=on to allow remote \
-     peers. Behind a same-host reverse proxy (tailscale serve, nginx) that adds \
+     peers. Behind a same-host reverse proxy (nginx, Caddy) that adds \
      X-Forwarded-*/Forwarded headers, list the proxy's address in NANOBPM_TRUSTED_PROXIES \
      (e.g. 127.0.0.1,::1).";
 

@@ -8932,3 +8932,45 @@ fn adhoc_boundary_fanout_script_tool_outputs_match_other_activation_paths() {
         );
     }
 }
+
+/// #3082: a tool's path seed is dropped when its `#innerInstance` ends, not
+/// by an O(n) sweep of every seed on each `AdHocToolCompleted`; draining n
+/// seeded tools therefore costs O(n log n), and the teardown alone clears it.
+#[test]
+fn adhoc_path_seed_dropped_at_inner_instance_teardown() {
+    let mut engine = Engine::new();
+    let inst = start_ai_agent_turn(
+        &mut engine,
+        ai_agent_seeded_chain_process(
+            r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+                 <zeebe:taskDefinition type="toolA" /></bpmn:extensionElements></bpmn:serviceTask>"#,
+        ),
+        "Head",
+    );
+    let seeds = |e: &Engine| -> Vec<Key> {
+        e.state().instances[&inst]
+            .adhoc_instances
+            .values()
+            .flat_map(|a| a.path_seeds.keys().copied())
+            .collect()
+    };
+    let inner = seeds(&engine);
+    assert_eq!(inner.len(), 1, "the seeded tool records one path seed");
+    let element_id = engine.state().instances[&inst]
+        .active
+        .get(&inner[0])
+        .cloned()
+        .expect("inner instance is live");
+    crate::state::apply(
+        engine.state_mut(),
+        &Event::ElementCompleted {
+            instance_key: inst,
+            element_instance_key: inner[0],
+            element_id,
+        },
+    );
+    assert!(
+        seeds(&engine).is_empty(),
+        "the inner instance's teardown drops its seed"
+    );
+}
