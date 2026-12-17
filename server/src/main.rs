@@ -2675,6 +2675,12 @@ pub struct ServerImpl {
     /// Batch-operations read model (#905). Empty until that slice fills it.
     #[allow(dead_code)]
     batch_operations: BatchOperationStore,
+    /// Deferred `deleteHistory` cleanups (#3407) whose history batch is
+    /// running on this node: the deferral is completed only once that batch
+    /// deleted every item, so the reconcile tick must not re-drive it while
+    /// it runs. In memory on purpose: after a restart the deferral is still
+    /// pending (replicated state), so the batch is simply re-driven.
+    deferred_history_cleanups_in_flight: Arc<std::sync::Mutex<std::collections::BTreeSet<Key>>>,
     /// Serializes this gateway's cluster-variable writes (#1657) so the
     /// authoritative apply and its per-partition fan-out of one write never
     /// interleave with another's. The state itself lives in the engine.
@@ -3372,6 +3378,7 @@ impl ServerImpl {
             peer_pressure: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             placement_swrr: Arc::new(std::sync::Mutex::new(Vec::new())),
             batch_operations: BatchOperationStore::default(),
+            deferred_history_cleanups_in_flight: Arc::default(),
             cluster_variable_writes: Arc::new(tokio::sync::Mutex::new(())),
             secret_store: secrets::store_from_env(),
             resource_deletion_proposal_limit: write_forward_timeout(),
@@ -30649,12 +30656,11 @@ impl ServerImpl {
     /// Schedules, on the deployment-partition leader, the history batch of
     /// every deferred `deleteHistory` cleanup (#3273) whose drain every
     /// partition has finalized (`State::deferred_history_cleanups_ready`),
-    /// then completes it with `Command::CompleteDeferredHistoryCleanup`
-    /// (#3407; Zeebe deletes the history once the definition is fully
-    /// deleted). The batch is scheduled BEFORE the completion is proposed,
-    /// so a crash, leader change or failed proposal in between re-drives
-    /// the batch on the next tick (deleting history is idempotent) instead
-    /// of losing it. The deferral is replicated state, so a new leader or a
+    /// and completes it with `Command::CompleteDeferredHistoryCleanup` only
+    /// once that batch deleted EVERY item (#3407; Zeebe deletes the history
+    /// once the definition is fully deleted). A crash, leader change, failed
+    /// item or failed proposal leaves the deferral pending, so the batch is
+    /// re-driven (deleting history is idempotent) instead of lost. The deferral is replicated state, so a new leader or a
     /// restarted node picks it up. A failed enumeration is retried next
     /// tick, never degraded into a partial batch. Returns the number of
     /// cleanups completed.
@@ -30682,11 +30688,21 @@ impl ServerImpl {
         .ok()
         .flatten()
         .unwrap_or_default();
-        let mut completed = 0;
+        let mut scheduled = 0;
         for resource_key in ready {
+            if !self
+                .deferred_history_cleanups_in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(resource_key)
+            {
+                // Its batch is still running; it completes the deferral.
+                continue;
+            }
             let items = match self.definition_history_batch_items(resource_key).await {
                 Ok(items) => items,
                 Err((status, detail)) => {
+                    self.release_deferred_history_cleanup(resource_key);
                     tracing::warn!(
                         resource_key,
                         status,
@@ -30695,33 +30711,70 @@ impl ServerImpl {
                     continue;
                 }
             };
-            self.drive_process_instance_batch(
+            let (_, done) = self.drive_process_instance_batch_tracked(
                 models::BatchOperationTypeEnum::DeleteProcessInstance,
                 items,
                 move |server, instance| async move {
                     server.delete_history_batch_item(instance, None).await
                 },
             );
-            let proposal = tokio::time::timeout(
-                self.resource_deletion_proposal_limit,
-                self.apply_partition_command_durable_ref(
-                    nanobpmn_engine_core::compose_key(0, 0),
-                    Command::CompleteDeferredHistoryCleanup { resource_key },
-                    None,
-                ),
-            )
-            .await
-            .unwrap_or_else(|_| Err((504, "completion proposal timed out".to_string())));
-            match proposal {
-                Ok(_) => completed += 1,
-                Err((status, detail)) => tracing::warn!(
+            let server = self.clone();
+            nano_server_storage::caller_scope::spawn(async move {
+                // The deferral stays pending (and is re-driven by a later
+                // tick, or after a restart) unless EVERY item's history was
+                // deleted: a failed, cancelled or interrupted batch must not
+                // complete it and strand history (#3407 review).
+                if matches!(done.await, Ok(true)) {
+                    server
+                        .propose_deferred_history_cleanup_completion(resource_key)
+                        .await;
+                } else {
+                    tracing::warn!(
+                        resource_key,
+                        "deferred history cleanup batch did not delete every item; retrying"
+                    );
+                }
+                server.release_deferred_history_cleanup(resource_key);
+            });
+            scheduled += 1;
+        }
+        scheduled
+    }
+
+    /// Drops `resource_key` from the in-flight deferred-cleanup set (#3407).
+    fn release_deferred_history_cleanup(&self, resource_key: Key) {
+        self.deferred_history_cleanups_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&resource_key);
+    }
+
+    /// Proposes `Command::CompleteDeferredHistoryCleanup` once the cleanup's
+    /// history batch deleted every item (#3407). Returns whether it committed;
+    /// a failure leaves the deferral pending, so a later tick re-drives the
+    /// (idempotent) batch and retries.
+    async fn propose_deferred_history_cleanup_completion(&self, resource_key: Key) -> bool {
+        let proposal = tokio::time::timeout(
+            self.resource_deletion_proposal_limit,
+            self.apply_partition_command_durable_ref(
+                nanobpmn_engine_core::compose_key(0, 0),
+                Command::CompleteDeferredHistoryCleanup { resource_key },
+                None,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| Err((504, "completion proposal timed out".to_string())));
+        match proposal {
+            Ok(_) => true,
+            Err((status, detail)) => {
+                tracing::warn!(
                     resource_key,
                     status,
                     "deferred history cleanup not yet completed; retrying: {detail}"
-                ),
+                );
+                false
             }
         }
-        completed
     }
 
     /// The kind of `resource_key`'s deletion while it is still draining
@@ -35241,9 +35294,28 @@ impl ServerImpl {
         F: Fn(ServerImpl, u64) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
     {
+        self.drive_process_instance_batch_tracked(op_type, items, apply)
+            .0
+    }
+
+    /// [`Self::drive_process_instance_batch`], also returning the executor's
+    /// handle, which resolves to whether EVERY item was applied successfully
+    /// (`false` on a failed item or a cancelled batch). For callers whose
+    /// durable bookkeeping must wait for the batch's work (#3407).
+    fn drive_process_instance_batch_tracked<F, Fut>(
+        &self,
+        op_type: models::BatchOperationTypeEnum,
+        items: Vec<BatchItem>,
+        apply: F,
+    ) -> (u64, tokio::task::JoinHandle<bool>)
+    where
+        F: Fn(ServerImpl, u64) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
+    {
         let key = self.batch_operations.create(op_type, items.clone());
         let server = self.clone();
-        nano_server_storage::caller_scope::spawn(async move {
+        let done = nano_server_storage::caller_scope::spawn(async move {
+            let mut all_ok = true;
             for BatchItem { item_key: item, .. } in items {
                 loop {
                     match server.batch_operations.state(key) {
@@ -35252,15 +35324,17 @@ impl ServerImpl {
                         }
                         Some(models::BatchOperationStateEnum::Active) => break,
                         // Canceled (or otherwise terminal / gone): stop driving.
-                        _ => return,
+                        _ => return false,
                     }
                 }
                 let outcome = apply(server.clone(), item).await;
+                all_ok &= outcome.is_ok();
                 server.batch_operations.record_item(key, item, outcome);
             }
             server.batch_operations.finish(key);
+            all_ok
         });
-        key
+        (key, done)
     }
 
     /// `POST /v2/process-instances/migration` — mint a

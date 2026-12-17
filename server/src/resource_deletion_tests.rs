@@ -684,6 +684,53 @@ async fn delete_history_drains_and_cleans_up_once_the_drain_finishes() {
     .await;
 }
 
+/// #3407 review: the deferral is completed only by the history batch that
+/// deleted every item, never merely by scheduling it. While a cleanup's batch
+/// is in flight (here: pinned in flight), the reconciler neither re-drives
+/// nor completes it, so a failed or interrupted batch leaves it pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deferred_history_cleanup_stays_pending_until_its_batch_succeeds() {
+    let server = ServerImpl::default();
+    deploy(&server, model("pinned", true, "e")).await;
+    let def = definition_key(&server, "pinned", 1).await;
+    let live = create(&server, "pinned").await;
+    eventually("instance projects", || {
+        server.store.process_instance(live).is_some()
+    })
+    .await;
+    assert!(matches!(
+        delete(&server, &def.to_string(), true).await,
+        Resp::Status200_TheResourceIsDeleted(_)
+    ));
+    server
+        .deferred_history_cleanups_in_flight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(def);
+    assert!(matches!(
+        server.cancel_instance_core(live, None).await,
+        CancelInstanceOutcome::Canceled
+    ));
+    for _ in 0..50 {
+        server.drain_resource_deletion_release_outbox().await;
+        server.resource_deletion_reconcile_tick().await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        deferred_cleanups(&server).await.0,
+        vec![def],
+        "no batch completed, so the deferral must stay pending"
+    );
+    // Once the in-flight batch is gone (e.g. it failed), the reconciler
+    // re-drives it and completes the deferral only after it succeeds.
+    server.release_deferred_history_cleanup(def);
+    run_deferred_cleanups(&server).await;
+    eventually("the history is gone", || {
+        server.store.process_instance(live).is_none()
+    })
+    .await;
+}
+
 /// Deleting the latest version re-resolves `latest` to the previous one:
 /// a create by id then starts the older version.
 #[tokio::test]
