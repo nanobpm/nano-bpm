@@ -502,7 +502,8 @@ pub const FEATURE_PAGED_COLLECTION: &str = "paged-collection-v1";
 /// `QueryUsageMetrics` frame with the usage-ledger totals of the partitions it
 /// owns. An older binary decodes no such frame, so a gateway serves
 /// `getUsageMetrics` only while every peer advertises this; otherwise it fails
-/// closed (503) rather than reporting a partial count.
+/// closed (500 — the Camunda `getUsageMetrics` contract defines no 503) rather
+/// than reporting a partial count.
 pub const FEATURE_USAGE_METRICS: &str = "usage-metrics-v1";
 
 /// Every replicated-command feature this binary supports — the single source
