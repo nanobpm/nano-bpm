@@ -12,6 +12,7 @@ import {
   publishMarketplace,
   serialisedFetch,
   watchMarketplaceListing,
+  awaitSupersedingListing,
 } from "./marketplaceQuery.ts";
 import { MARKETPLACE_POLL_MS } from "./marketplace.ts";
 
@@ -335,6 +336,34 @@ test("a view listing started before an invalidation never cancels the badge's po
   // The view ends on the post-action listing, not the superseded one.
   assert.deepEqual(viewShown, listing(0));
   unwatch();
+  unsub();
+  qc.clear();
+});
+
+test("a superseded post-mutation reload awaits the pending replacement listing (#3261)", async () => {
+  let serverUpdates = 1;
+  const releases: Array<() => void> = [];
+  let gated = false;
+  const get = (): Promise<never> => {
+    const snapshot = serverUpdates;
+    if (!gated) return Promise.resolve(listing(snapshot));
+    return new Promise<never>((r) => releases.push(() => r(listing(snapshot))));
+  };
+  const { qc, unsub } = await badge(get);
+  gated = true;
+  serverUpdates = 0;
+  void invalidateMarketplace(qc);
+  let settled: unknown = "pending";
+  const wait = awaitSupersedingListing(qc).then((d) => (settled = d));
+  for (let i = 0; i < 3; i++) await new Promise((r) => setTimeout(r, 0));
+  // The replacement fetch is held pending: the reload must not resolve yet.
+  assert.equal(settled, "pending");
+  for (let i = 0; i < 4; i++) {
+    await new Promise((r) => setTimeout(r, 0));
+    releases.splice(0).forEach((r) => r());
+  }
+  await wait;
+  assert.deepEqual(settled, listing(0));
   unsub();
   qc.clear();
 });

@@ -140,10 +140,34 @@ export function publishMarketplace(
  * result is discarded, and the one final refetch waits behind
  * `serialisedFetch`'s wire gate, so the HTTP requests never overlap.
  */
-export async function invalidateMarketplace(qc: QueryClient): Promise<void> {
+export function invalidateMarketplace(qc: QueryClient): Promise<void> {
   invalidationGen += 1;
-  await qc.cancelQueries({ queryKey: MARKETPLACE_QUERY_KEY });
-  await qc.invalidateQueries({ queryKey: MARKETPLACE_QUERY_KEY });
+  const run = (async () => {
+    await qc.cancelQueries({ queryKey: MARKETPLACE_QUERY_KEY });
+    await qc.invalidateQueries({ queryKey: MARKETPLACE_QUERY_KEY });
+  })();
+  latestInvalidation = run.catch(() => undefined);
+  return run;
+}
+
+let latestInvalidation: Promise<void> = Promise.resolve();
+
+/**
+ * Wait for the post-action refetch that superseded a view listing (#3261),
+ * including any invalidation issued while waiting, and return the shared
+ * listing it settled on. A post-mutation reload must not resolve before the
+ * replacement lands: its caller re-enables Install/Update on resolve, and the
+ * view would still hold the pre-action listing, permitting a duplicate action.
+ */
+export async function awaitSupersedingListing(
+  qc: QueryClient,
+): Promise<GetMarketplaceResponse | undefined> {
+  let gen: number;
+  do {
+    gen = invalidationGen;
+    await latestInvalidation;
+  } while (gen !== invalidationGen);
+  return qc.getQueryData<GetMarketplaceResponse>(MARKETPLACE_QUERY_KEY);
 }
 
 /**
