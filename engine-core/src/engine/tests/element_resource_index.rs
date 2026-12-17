@@ -100,6 +100,26 @@ fn boundary_and_esp_disarm_read_the_element_index_not_the_global_maps() {
     let mut decoy_timer = st.timers[&real_timer].clone();
     decoy_timer.key = 3;
     st.timers.insert(3, decoy_timer);
+    // Message and conditional boundaries too: the disarm reads all four
+    // trigger families from the index, so a decoy in each must stay invisible.
+    let real_msg = st
+        .message_subscriptions
+        .values()
+        .find(|s| s.element_instance_key == eik)
+        .unwrap()
+        .clone();
+    let mut decoy_msg = real_msg;
+    decoy_msg.key = 4;
+    st.message_subscriptions.insert(4, decoy_msg);
+    let real_cond = st
+        .conditional_subscriptions
+        .values()
+        .find(|s| s.element_instance_key == eik)
+        .unwrap()
+        .clone();
+    let mut decoy_cond = real_cond;
+    decoy_cond.key = 5;
+    st.conditional_subscriptions.insert(5, decoy_cond);
 
     assert_eq!(engine.active_job_on(eik), Some(job.key));
     assert_eq!(engine.disarm_boundaries_on(eik), disarm);
@@ -112,6 +132,79 @@ fn boundary_and_esp_disarm_read_the_element_index_not_the_global_maps() {
     engine.active_job_on(eik);
     engine.disarm_event_subprocess_events(job.instance_key, eik);
     assert_eq!(engine.resource_scan_count.get(), scans);
+}
+
+/// A root-scope event sub-process trigger (a signal start) plus a work task.
+fn with_root_esp() -> ProcessDefinition {
+    ProcessBuilder::new("esp-root")
+        .start_event("start")
+        .service_task("work", "do-work")
+        .end_event("done")
+        .connect("start", "work")
+        .connect("work", "done")
+        .event_sub_process(
+            "esp",
+            "esp_start",
+            crate::model::EventSubProcessTrigger::Signal {
+                signal_name: "esp-signal".into(),
+            },
+            true,
+        )
+        .start_event("esp_start")
+        .end_event("esp_end")
+        .connect("esp_start", "esp_end")
+        .contained_in("esp_start", "esp")
+        .contained_in("esp_end", "esp")
+        .build()
+        .unwrap()
+}
+
+/// The event sub-process disarm reads the element index too: with a real,
+/// indexed root-scope ESP trigger and an unindexed decoy on the same scope,
+/// disarm cancels exactly the indexed trigger.
+#[test]
+fn event_subprocess_disarm_reads_the_element_index_not_the_global_maps() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(with_root_esp()))
+        .unwrap();
+    for _ in 0..3 {
+        engine
+            .apply_command_at(Command::create_instance("esp-root"), 0)
+            .unwrap();
+    }
+    let instance_key = engine.pending_jobs()[0].instance_key;
+    let real = engine
+        .state()
+        .signal_subscriptions
+        .values()
+        .find(|s| s.instance_key == instance_key)
+        .unwrap()
+        .clone();
+    let scope_eik = real.element_instance_key;
+    let cancelled = |events: &[Event]| -> Vec<Key> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::SignalSubscriptionCanceled {
+                    subscription_key, ..
+                } => Some(*subscription_key),
+                _ => None,
+            })
+            .collect()
+    };
+    let before = engine.disarm_event_subprocess_events(instance_key, scope_eik);
+    assert_eq!(cancelled(&before), vec![real.key]);
+
+    let mut decoy = real.clone();
+    decoy.key = 1;
+    engine.state.signal_subscriptions.insert(1, decoy);
+
+    let scans = engine.resource_scan_count.get();
+    let after = engine.disarm_event_subprocess_events(instance_key, scope_eik);
+    assert_eq!(engine.resource_scan_count.get(), scans);
+    assert_eq!(cancelled(&after), vec![real.key]);
+    assert_eq!(after, before);
 }
 
 /// Drift (#3349): the index tracks every write path — create, complete,

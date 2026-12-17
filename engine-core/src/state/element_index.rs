@@ -181,7 +181,12 @@ impl State {
     }
 
     /// Re-derives the serde-skipped element index (snapshot restore).
+    ///
+    /// The old index is dropped BEFORE the new one is derived, so a restore
+    /// that already built it incrementally (streaming assembly through
+    /// `restore_instance_snapshot`) never holds two full copies at once.
     pub fn rebuild_element_resource_index(&mut self) {
+        self.element_resources = ElementResourceIndex::default();
         self.element_resources = self.derive_element_resource_index();
     }
 
