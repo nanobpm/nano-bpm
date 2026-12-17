@@ -12,7 +12,7 @@ pub(super) fn node_id(node: &ServerImpl) -> u32 {
 pub(super) fn leader_view(node: &ServerImpl, p: u64) -> Option<u64> {
     node.raft_registry()
         .get(p)
-        .and_then(|part| part.raft.metrics().borrow().current_leader)
+        .and_then(|part| part.raft.metrics().borrow_watched().current_leader)
 }
 
 /// Symmetric network cut of `x` from every other node (Raft included).
@@ -73,7 +73,7 @@ pub(super) async fn applied_barrier(alive: &[&ServerImpl]) {
             .expect("leader hosts the partition")
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .last_log_index;
         for n in alive {
             n.raft_registry()

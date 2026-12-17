@@ -68,7 +68,11 @@ async fn boot_group(
     }
     parts[0].initialize(members).await.expect("form group");
     assert!(
-        wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+        wait_until(3_000, || parts[0]
+            .raft
+            .metrics()
+            .borrow_watched()
+            .current_leader
             == Some(0))
         .await,
         "node 0 should win the initial election of partition {partition}"
@@ -186,7 +190,7 @@ async fn mixed_version_partition_zero_failover_never_rewinds_identity() {
     p0[0].raft.shutdown().await.ok();
     assert!(
         wait_until(10_000, || {
-            let l = p0[1].raft.metrics().borrow().current_leader;
+            let l = p0[1].raft.metrics().borrow_watched().current_leader;
             l == Some(1) || l == Some(2)
         })
         .await,
@@ -195,7 +199,7 @@ async fn mixed_version_partition_zero_failover_never_rewinds_identity() {
     let leader_id = p0[1]
         .raft
         .metrics()
-        .borrow()
+        .borrow_watched()
         .current_leader
         .expect("leader");
     let leader = &p0[leader_id as usize];
@@ -330,7 +334,7 @@ async fn snapshot_only_recovery_keeps_identity_admission() {
         wait_until(10_000, || fresh
             .raft
             .metrics()
-            .borrow()
+            .borrow_watched()
             .snapshot
             .is_some_and(|s| s.index >= applied))
         .await,

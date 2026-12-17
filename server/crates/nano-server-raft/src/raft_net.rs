@@ -32,11 +32,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use openraft::BasicNode;
-use openraft::error::{NetworkError, PayloadTooLarge, RPCError, RaftError, Unreachable};
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
-use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+use openraft::error::{NetworkError, RPCError, RaftError, Unreachable};
+use openraft::network::{RPCOption, RaftNetworkFactory};
+use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
+use openraft_legacy::network_v1::{
+    Adapter, AppendEntriesResponse, ChunkedSnapshotReceiver, InstallSnapshotError,
+    InstallSnapshotRequest, InstallSnapshotResponse, RaftNetwork,
 };
 use serde::{Deserialize, Serialize};
 
@@ -53,16 +54,16 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[derive(Debug, Serialize, Deserialize)]
 pub enum RaftRpcRequest {
     AppendEntries(AppendEntriesRequest<RaftConfig>),
-    Vote(VoteRequest<NodeId>),
+    Vote(VoteRequest<RaftConfig>),
     InstallSnapshot(InstallSnapshotRequest<RaftConfig>),
 }
 
 /// The matching response to a [`RaftRpcRequest`].
 #[derive(Debug, Serialize, Deserialize)]
 pub enum RaftRpcResponse {
-    AppendEntries(AppendEntriesResponse<NodeId>),
-    Vote(VoteResponse<NodeId>),
-    InstallSnapshot(InstallSnapshotResponse<NodeId>),
+    AppendEntries(AppendEntriesResponse<RaftConfig>),
+    Vote(VoteResponse<RaftConfig>),
+    InstallSnapshot(InstallSnapshotResponse<RaftConfig>),
 }
 
 /// Serialized-JSON size (bytes) at or above which a Raft RPC payload is
@@ -325,8 +326,12 @@ fn serialized_json_len(req: &RaftRpcRequest) -> Result<u64, String> {
 }
 
 /// Checks a multi-entry AppendEntries against the decoded-RPC cap before it
-/// is sent; returns the request back when it fits, or the split hint.
-fn check_append_entries_size(req: RaftRpcRequest, cap: usize) -> Result<RaftRpcRequest, u64> {
+/// is sent; returns the request back when it fits, or the split hint together
+/// with the request (so the sender can split it, #3399).
+fn check_append_entries_size(
+    req: RaftRpcRequest,
+    cap: usize,
+) -> Result<RaftRpcRequest, Box<(u64, RaftRpcRequest)>> {
     let entries = match &req {
         RaftRpcRequest::AppendEntries(r) => u64::try_from(r.entries.len()).unwrap_or(u64::MAX),
         _ => return Ok(req),
@@ -336,12 +341,40 @@ fn check_append_entries_size(req: RaftRpcRequest, cap: usize) -> Result<RaftRpcR
     }
     match serialized_json_len(&req) {
         Ok(len) => match append_entries_split_hint(len, cap, entries) {
-            Some(hint) => Err(hint),
+            Some(hint) => Err(Box::new((hint, req))),
             None => Ok(req),
         },
         // Serialization failure surfaces from the real encode path.
         Err(_) => Ok(req),
     }
+}
+
+/// Splits an AppendEntries after its first `head` entries (#3399). openraft
+/// 0.10 removed `RPCError::PayloadTooLarge` and its automatic retry, so the
+/// network splits an oversized request itself: the head keeps the original
+/// `prev_log_id`, and the tail continues from the head's last log id. Both keep
+/// the leader's vote and commit (a receiver applies only up to the last entry
+/// it has accepted). Returns `None` when there is nothing to split.
+pub(crate) fn split_append_entries(
+    mut req: AppendEntriesRequest<RaftConfig>,
+    head: u64,
+) -> Option<(
+    AppendEntriesRequest<RaftConfig>,
+    AppendEntriesRequest<RaftConfig>,
+)> {
+    let head = usize::try_from(head).ok()?;
+    if head == 0 || head >= req.entries.len() {
+        return None;
+    }
+    let tail_entries = req.entries.split_off(head);
+    let tail_prev = req.entries.last().map(|e| e.log_id);
+    let tail = AppendEntriesRequest {
+        vote: req.vote,
+        prev_log_id: tail_prev,
+        entries: tail_entries,
+        leader_commit: req.leader_commit,
+    };
+    Some((req, tail))
 }
 
 /// Reverses [`encode_rpc_payload`]: returns the raw JSON, decompressing iff
@@ -510,17 +543,17 @@ pub trait RaftTransport: Send + Sync + 'static {
 /// receiving half of any transport — the falcon server handler will call
 /// this with the partition's hosted Raft once leader routing mounts the groups.
 pub async fn dispatch(
-    raft: &openraft::Raft<RaftConfig>,
+    raft: &crate::oraft::Raft,
     req: RaftRpcRequest,
 ) -> anyhow::Result<RaftRpcResponse> {
     Ok(match req {
-        RaftRpcRequest::AppendEntries(r) => {
-            RaftRpcResponse::AppendEntries(raft.append_entries(r).await?)
-        }
+        RaftRpcRequest::AppendEntries(r) => RaftRpcResponse::AppendEntries(
+            AppendEntriesResponse::from(raft.append_entries(r).await?),
+        ),
         RaftRpcRequest::Vote(r) => RaftRpcResponse::Vote(raft.vote(r).await?),
-        RaftRpcRequest::InstallSnapshot(r) => {
-            RaftRpcResponse::InstallSnapshot(raft.install_snapshot(r).await?)
-        }
+        RaftRpcRequest::InstallSnapshot(r) => RaftRpcResponse::InstallSnapshot(
+            ChunkedSnapshotReceiver::install_snapshot(raft, r).await?,
+        ),
     })
 }
 
@@ -604,17 +637,27 @@ impl PartitionNetwork {
 }
 
 impl RaftNetworkFactory<RaftConfig> for PartitionNetwork {
-    type Network = PartitionConnection;
+    /// The v1 (chunked `InstallSnapshot`) connection behind openraft-legacy's
+    /// v2 adapter, so the wire stays the 0.9 RPC set (#3399 step a1).
+    type Network = Adapter<RaftConfig, PartitionConnection, crate::raft::SnapshotFile>;
 
     async fn new_client(&mut self, target: NodeId, _node: &BasicNode) -> Self::Network {
-        PartitionConnection {
+        Adapter::new(PartitionConnection {
             transport: self.transport.clone(),
             partition: self.partition,
             target,
             snapshot_progress: self.snapshot_progress.clone(),
             outbound_open: self.outbound_open.clone(),
-        }
+        })
     }
+}
+
+/// Why [`PartitionConnection::send`] produced no response.
+enum SendFailure {
+    /// The transport failed: the target is unreachable.
+    Transport(TransportError),
+    /// The outbound gate stayed held past the RPC's ttl.
+    Parked(TransportError),
 }
 
 /// A connection to one target replica of one partition.
@@ -634,31 +677,148 @@ impl PartitionConnection {
     /// replication stream into backoff, which drops the data events queued
     /// meanwhile and can leave the target's in-flight replication stuck, so
     /// the released member would never resume shipping to it.
-    async fn send(&self, req: RaftRpcRequest) -> Result<RaftRpcResponse, TransportError> {
-        while !self.outbound_open.load(Ordering::SeqCst) {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    ///
+    /// openraft 0.10 has no `append_entries_timeout` to cancel a parked RPC
+    /// (#3399), and a replication request still in flight holds back log
+    /// purge (`try_purge_log`). So the park is bounded here by the RPC's
+    /// `hard_ttl`: past it the RPC fails with a `Network` error, which (like
+    /// 0.9's timeout) clears the in-flight request without forcing backoff.
+    async fn send(
+        &self,
+        req: RaftRpcRequest,
+        option: &RPCOption,
+    ) -> Result<RaftRpcResponse, SendFailure> {
+        let ttl = option.hard_ttl();
+        let parked = async {
+            while !self.outbound_open.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        if tokio::time::timeout(ttl, parked).await.is_err() {
+            return Err(SendFailure::Parked(TransportError(format!(
+                "raft outbound held past the rpc ttl ({ttl:?}) (partition {}, target {})",
+                self.partition, self.target
+            ))));
         }
-        self.transport.send(self.target, self.partition, req).await
+        self.transport
+            .send(self.target, self.partition, req)
+            .await
+            .map_err(SendFailure::Transport)
+    }
+
+    /// Maps a [`SendFailure`] to the openraft error it surfaces as.
+    fn failed<E: std::error::Error + 'static>(
+        &self,
+        f: SendFailure,
+    ) -> RPCError<RaftConfig, RaftError<RaftConfig, E>> {
+        match f {
+            SendFailure::Transport(e) => self.unreachable(e),
+            SendFailure::Parked(e) => RPCError::Network(NetworkError::<RaftConfig>::new(&e)),
+        }
     }
 
     /// Maps a transport failure to a retryable openraft [`Unreachable`] error.
     fn unreachable<E: std::error::Error + 'static>(
         &self,
         e: TransportError,
-    ) -> RPCError<NodeId, BasicNode, RaftError<NodeId, E>> {
-        RPCError::Unreachable(Unreachable::new(&NetworkError::new(&e)))
+    ) -> RPCError<RaftConfig, RaftError<RaftConfig, E>> {
+        RPCError::Unreachable(Unreachable::new(&NetworkError::<RaftConfig>::new(&e)))
     }
 
     /// A response of the wrong RPC kind is a protocol bug; surface it as a
     /// retryable network error rather than panicking the raft core.
     fn mismatch<E: std::error::Error + 'static>(
         &self,
-    ) -> RPCError<NodeId, BasicNode, RaftError<NodeId, E>> {
+    ) -> RPCError<RaftConfig, RaftError<RaftConfig, E>> {
         let e = TransportError(format!(
             "raft transport returned a mismatched response kind (partition {}, target {})",
             self.partition, self.target
         ));
-        RPCError::Unreachable(Unreachable::new(&NetworkError::new(&e)))
+        RPCError::Unreachable(Unreachable::new(&NetworkError::<RaftConfig>::new(&e)))
+    }
+}
+
+impl PartitionConnection {
+    /// Sends an AppendEntries within the decoded-RPC byte `cap` (#2302 review,
+    /// #3399). openraft 0.10 removed the `PayloadTooLarge` retry, so an
+    /// oversized request is shrunk here to its largest fitting prefix and ONLY
+    /// that prefix is sent; the follower's answer is reported against what it
+    /// received (see [`prefix_response`]), so a success acknowledges just the
+    /// prefix and openraft sends the remainder as a fresh request. Never
+    /// sending a tail fragment means no response can refer to a `prev_log_id`
+    /// other than the original request's (a tail's `Conflict` forwarded for a
+    /// request with `prev_log_id = None` panics openraft-legacy's adapter).
+    /// The size check runs on the blocking pool (it walks the whole payload,
+    /// like the codec, #1933).
+    async fn append_entries_capped(
+        &self,
+        req: AppendEntriesRequest<RaftConfig>,
+        option: &RPCOption,
+        cap: usize,
+    ) -> Result<AppendEntriesResponse<RaftConfig>, RPCError<RaftConfig, RaftError<RaftConfig>>>
+    {
+        let mut next = req;
+        // `Some(last)` once `next` is a strict prefix of the original request.
+        let mut truncated: Option<Option<crate::oraft::LogId>> = None;
+        let rpc = loop {
+            let rpc = RaftRpcRequest::AppendEntries(next);
+            let checked = if rpc.heavy_codec() {
+                tokio::task::spawn_blocking(move || check_append_entries_size(rpc, cap))
+                    .await
+                    .map_err(|e| {
+                        self.unreachable::<openraft::error::Infallible>(TransportError(format!(
+                            "raft rpc size task: {e}"
+                        )))
+                    })?
+            } else {
+                Ok(rpc)
+            };
+            match checked.map_err(|b| *b) {
+                Ok(rpc) => break rpc,
+                Err((hint, RaftRpcRequest::AppendEntries(oversized))) => {
+                    match split_append_entries(oversized, hint) {
+                        Some((head, _tail)) => {
+                            truncated = Some(head.entries.last().map(|e| e.log_id));
+                            next = head;
+                        }
+                        None => {
+                            return Err(self.unreachable::<openraft::error::Infallible>(
+                                TransportError(
+                                    "raft append-entries split produced no smaller request".into(),
+                                ),
+                            ));
+                        }
+                    }
+                }
+                Err((_, _)) => return Err(self.mismatch::<openraft::error::Infallible>()),
+            }
+        };
+        let resp = self
+            .send(rpc, option)
+            .await
+            .map_err(|e| self.failed::<openraft::error::Infallible>(e))?;
+        match resp {
+            RaftRpcResponse::AppendEntries(r) => Ok(prefix_response(r, truncated)),
+            _ => Err(self.mismatch::<openraft::error::Infallible>()),
+        }
+    }
+}
+
+/// Maps the follower's answer to a (possibly truncated) AppendEntries back to
+/// the response for the ORIGINAL request (#3399). `truncated` is `None` when
+/// the whole request was sent, else `Some(last log id of the sent prefix)`.
+/// A full success on a prefix acknowledges only that prefix
+/// (`PartialSuccess`), so openraft re-sends the rest. Every other answer is
+/// forwarded unchanged: the prefix keeps the original `prev_log_id` and vote,
+/// so a `Conflict`, `HigherVote` or `PartialSuccess` means the same for the
+/// original request.
+pub(crate) fn prefix_response(
+    resp: AppendEntriesResponse<RaftConfig>,
+    truncated: Option<Option<crate::oraft::LogId>>,
+) -> AppendEntriesResponse<RaftConfig> {
+    match (resp, truncated) {
+        (AppendEntriesResponse::Success, Some(last)) => AppendEntriesResponse::PartialSuccess(last),
+        (r, _) => r,
     }
 }
 
@@ -666,45 +826,22 @@ impl RaftNetwork<RaftConfig> for PartitionConnection {
     async fn append_entries(
         &mut self,
         req: AppendEntriesRequest<RaftConfig>,
-        _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
-        // Exact byte bound before sending (#2302 review): an AppendEntries
-        // over the decoded-RPC cap is rejected by every follower, so ask
-        // openraft to retry with fewer entries instead. Measured on the
-        // blocking pool (it walks the whole payload, like the codec, #1933).
-        let cap = max_rpc_payload_bytes();
-        let req = RaftRpcRequest::AppendEntries(req);
-        let req = if req.heavy_codec() {
-            tokio::task::spawn_blocking(move || check_append_entries_size(req, cap))
-                .await
-                .map_err(|e| self.unreachable(TransportError(format!("raft rpc size task: {e}"))))?
-        } else {
-            Ok(req)
-        };
-        let req = match req {
-            Ok(r) => r,
-            Err(hint) => {
-                return Err(RPCError::PayloadTooLarge(
-                    PayloadTooLarge::new_entries_hint(hint),
-                ));
-            }
-        };
-        let resp = self.send(req).await.map_err(|e| self.unreachable(e))?;
-        match resp {
-            RaftRpcResponse::AppendEntries(r) => Ok(r),
-            _ => Err(self.mismatch()),
-        }
+        option: RPCOption,
+    ) -> Result<AppendEntriesResponse<RaftConfig>, RPCError<RaftConfig, RaftError<RaftConfig>>>
+    {
+        self.append_entries_capped(req, &option, max_rpc_payload_bytes())
+            .await
     }
 
     async fn vote(
         &mut self,
-        req: VoteRequest<NodeId>,
-        _option: RPCOption,
-    ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
+        req: VoteRequest<RaftConfig>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<RaftConfig>, RPCError<RaftConfig, RaftError<RaftConfig>>> {
         let resp = self
-            .send(RaftRpcRequest::Vote(req))
+            .send(RaftRpcRequest::Vote(req), &option)
             .await
-            .map_err(|e| self.unreachable(e))?;
+            .map_err(|e| self.failed(e))?;
         match resp {
             RaftRpcResponse::Vote(r) => Ok(r),
             _ => Err(self.mismatch()),
@@ -714,16 +851,16 @@ impl RaftNetwork<RaftConfig> for PartitionConnection {
     async fn install_snapshot(
         &mut self,
         req: InstallSnapshotRequest<RaftConfig>,
-        _option: RPCOption,
+        option: RPCOption,
     ) -> Result<
-        InstallSnapshotResponse<NodeId>,
-        RPCError<NodeId, BasicNode, RaftError<NodeId, openraft::error::InstallSnapshotError>>,
+        InstallSnapshotResponse<RaftConfig>,
+        RPCError<RaftConfig, RaftError<RaftConfig, InstallSnapshotError>>,
     > {
         let chunk_len = req.data.len();
         let resp = self
-            .send(RaftRpcRequest::InstallSnapshot(req))
+            .send(RaftRpcRequest::InstallSnapshot(req), &option)
             .await
-            .map_err(|e| self.unreachable(e))?;
+            .map_err(|e| self.failed(e))?;
         match resp {
             RaftRpcResponse::InstallSnapshot(r) => {
                 // Record the acknowledged chunk so the hand-off catch-up loop sees
@@ -761,13 +898,13 @@ impl RaftTransport for NullTransport {
 #[derive(Clone, Default)]
 pub struct LocalCluster {
     #[allow(clippy::type_complexity)]
-    nodes: Arc<Mutex<HashMap<(u64, NodeId), openraft::Raft<RaftConfig>>>>,
+    nodes: Arc<Mutex<HashMap<(u64, NodeId), crate::oraft::Raft>>>,
 }
 
 impl LocalCluster {
     /// Publishes a node's Raft handle so peers can reach it. Call once per member
     /// after `Raft::new` and before driving the group.
-    pub fn register(&self, partition: u64, node: NodeId, raft: openraft::Raft<RaftConfig>) {
+    pub fn register(&self, partition: u64, node: NodeId, raft: crate::oraft::Raft) {
         self.nodes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -937,7 +1074,7 @@ pub fn required_features_for_with(
     };
     let mut required = Vec::new();
     for entry in &r.entries {
-        let openraft::EntryPayload::Normal(batch) = &entry.payload else {
+        let crate::oraft::EntryPayload::Normal(batch) = &entry.payload else {
             continue;
         };
         for item in &batch.items {
@@ -1210,7 +1347,7 @@ mod codec_tests {
     /// floor, a reduced cap, and the default.
     #[test]
     fn snapshot_chunk_fits_rpc_cap() {
-        use openraft::{SnapshotMeta, Vote};
+        use crate::oraft::{SnapshotMeta, Vote};
         for cap in [
             64 * 1024,
             1024 * 1024,
@@ -1219,9 +1356,12 @@ mod codec_tests {
         ] {
             let chunk = usize::try_from(snapshot_chunk_bytes_for_cap(cap)).unwrap();
             assert!(chunk > 0);
-            let req = RaftRpcRequest::InstallSnapshot(openraft::raft::InstallSnapshotRequest {
+            let req = RaftRpcRequest::InstallSnapshot(InstallSnapshotRequest {
                 vote: Vote::new(u64::MAX, u64::MAX),
-                meta: SnapshotMeta::default(),
+                meta: openraft_legacy::network_v1::SnapshotMeta::new(
+                    SnapshotMeta::default(),
+                    String::new(),
+                ),
                 offset: u64::MAX,
                 data: vec![255u8; chunk],
                 done: false,
@@ -1339,15 +1479,16 @@ mod codec_tests {
     #[test]
     fn a_bounds_marked_entry_requires_stored_value_bounds() {
         use nanobpmn_engine_core::Command;
-        use openraft::{Entry, EntryPayload, LogId, Vote};
+
+        use crate::oraft::{EntryPayload, LogId, Vote};
         let req = |stored_value_bounds| {
             let mut item = crate::raft::ReplicatedCommand::new(Command::create_instance("p"), 0);
             item.stored_value_bounds = stored_value_bounds;
             RaftRpcRequest::AppendEntries(AppendEntriesRequest {
                 vote: Vote::new_committed(1, 0),
                 prev_log_id: None,
-                entries: vec![Entry::<RaftConfig> {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                entries: vec![crate::oraft::Entry {
+                    log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
                     payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
                 }],
                 leader_commit: None,
@@ -1370,7 +1511,8 @@ mod codec_tests {
             features_header_without, local_features_header, parse_features,
         };
         use nanobpmn_engine_core::{Command, ElementKind, Event, ProcessBuilder};
-        use openraft::{Entry, EntryPayload, LogId, Vote};
+
+        use crate::oraft::{EntryPayload, LogId, Vote};
         const CAP: &str = "model-test-v1";
         fn fake(kind: &ElementKind) -> Option<&'static str> {
             matches!(kind, ElementKind::Task).then_some(CAP)
@@ -1392,8 +1534,8 @@ mod codec_tests {
             RaftRpcRequest::AppendEntries(AppendEntriesRequest {
                 vote: Vote::new_committed(1, 0),
                 prev_log_id: None,
-                entries: vec![Entry::<RaftConfig> {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                entries: vec![crate::oraft::Entry {
+                    log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
                     payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![
                         crate::raft::ReplicatedCommand::new(command, 0),
                     ])),
@@ -1471,7 +1613,8 @@ mod codec_tests {
     #[test]
     fn a_fanout_marked_entry_requires_fanout_bounds() {
         use nanobpmn_engine_core::Command;
-        use openraft::{Entry, EntryPayload, LogId, Vote};
+
+        use crate::oraft::{EntryPayload, LogId, Vote};
         let req = |marked| {
             let mut item =
                 crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
@@ -1479,8 +1622,8 @@ mod codec_tests {
             RaftRpcRequest::AppendEntries(AppendEntriesRequest {
                 vote: Vote::new_committed(1, 0),
                 prev_log_id: None,
-                entries: vec![Entry::<RaftConfig> {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                entries: vec![crate::oraft::Entry {
+                    log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
                     payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
                 }],
                 leader_commit: None,
@@ -1512,7 +1655,8 @@ mod codec_tests {
     #[test]
     fn an_adhoc_script_tools_entry_requires_the_capability() {
         use nanobpmn_engine_core::Command;
-        use openraft::{Entry, EntryPayload, LogId, Vote};
+
+        use crate::oraft::{EntryPayload, LogId, Vote};
         const AST: &str = nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS;
         let req = |command: Command, marked| {
             let mut item = crate::raft::ReplicatedCommand::new(command, 0);
@@ -1520,8 +1664,8 @@ mod codec_tests {
             RaftRpcRequest::AppendEntries(AppendEntriesRequest {
                 vote: Vote::new_committed(1, 0),
                 prev_log_id: None,
-                entries: vec![Entry::<RaftConfig> {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                entries: vec![crate::oraft::Entry {
+                    log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
                     payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
                 }],
                 leader_commit: None,
@@ -1559,7 +1703,8 @@ mod codec_tests {
     #[test]
     fn an_adhoc_tool_boundaries_marked_entry_requires_the_capability() {
         use nanobpmn_engine_core::Command;
-        use openraft::{Entry, EntryPayload, LogId, Vote};
+
+        use crate::oraft::{EntryPayload, LogId, Vote};
         let req = |marked| {
             let mut item =
                 crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
@@ -1567,8 +1712,8 @@ mod codec_tests {
             RaftRpcRequest::AppendEntries(AppendEntriesRequest {
                 vote: Vote::new_committed(1, 0),
                 prev_log_id: None,
-                entries: vec![Entry::<RaftConfig> {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                entries: vec![crate::oraft::Entry {
+                    log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
                     payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
                 }],
                 leader_commit: None,
@@ -1587,7 +1732,8 @@ mod codec_tests {
     #[test]
     fn a_fanout_byte_bounds_marked_entry_requires_the_capability() {
         use nanobpmn_engine_core::Command;
-        use openraft::{Entry, EntryPayload, LogId, Vote};
+
+        use crate::oraft::{EntryPayload, LogId, Vote};
         let req = |marked| {
             let mut item =
                 crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
@@ -1595,8 +1741,8 @@ mod codec_tests {
             RaftRpcRequest::AppendEntries(AppendEntriesRequest {
                 vote: Vote::new_committed(1, 0),
                 prev_log_id: None,
-                entries: vec![Entry::<RaftConfig> {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                entries: vec![crate::oraft::Entry {
+                    log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
                     payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
                 }],
                 leader_commit: None,
@@ -1615,7 +1761,8 @@ mod codec_tests {
     #[test]
     fn a_receive_task_entry_requires_the_capability() {
         use nanobpmn_engine_core::Command;
-        use openraft::{Entry, EntryPayload, LogId, Vote};
+
+        use crate::oraft::{EntryPayload, LogId, Vote};
         let model = |message_ref: &str| {
             nanobpmn_engine_core::bpmn::parse_bpmn(&format!(
                 r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
@@ -1631,8 +1778,8 @@ mod codec_tests {
             RaftRpcRequest::AppendEntries(AppendEntriesRequest {
                 vote: Vote::new_committed(1, 0),
                 prev_log_id: None,
-                entries: vec![Entry::<RaftConfig> {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                entries: vec![crate::oraft::Entry {
+                    log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
                     payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
                 }],
                 leader_commit: None,
@@ -1652,7 +1799,8 @@ mod codec_tests {
     #[test]
     fn an_attributed_entry_requires_caller_attribution() {
         use nanobpmn_engine_core::Command;
-        use openraft::{Entry, EntryPayload, LogId, Vote};
+
+        use crate::oraft::{EntryPayload, LogId, Vote};
         let req = |attributed: bool| {
             let mut item =
                 crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
@@ -1662,8 +1810,8 @@ mod codec_tests {
             RaftRpcRequest::AppendEntries(AppendEntriesRequest {
                 vote: Vote::new_committed(1, 0),
                 prev_log_id: None,
-                entries: vec![Entry::<RaftConfig> {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                entries: vec![crate::oraft::Entry {
+                    log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
                     payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
                 }],
                 leader_commit: None,
@@ -1685,7 +1833,8 @@ mod codec_tests {
             FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
         };
         use nanobpmn_engine_core::Command;
-        use openraft::{Entry, EntryPayload, LogId, Vote};
+
+        use crate::oraft::{EntryPayload, LogId, Vote};
         let req = |v2| {
             let mut item = crate::raft::ReplicatedCommand::new(Command::create_instance("p"), 0);
             item.stored_value_bounds = true;
@@ -1693,8 +1842,8 @@ mod codec_tests {
             RaftRpcRequest::AppendEntries(AppendEntriesRequest {
                 vote: Vote::new_committed(1, 0),
                 prev_log_id: None,
-                entries: vec![Entry::<RaftConfig> {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                entries: vec![crate::oraft::Entry {
+                    log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
                     payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
                 }],
                 leader_commit: None,
@@ -1716,7 +1865,8 @@ mod codec_tests {
     #[test]
     fn a_shed_stamped_entry_requires_start_admission_shed() {
         use nanobpmn_engine_core::Command;
-        use openraft::{Entry, EntryPayload, LogId, Vote};
+
+        use crate::oraft::{EntryPayload, LogId, Vote};
         let req = |shed| {
             let mut item =
                 crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
@@ -1724,8 +1874,8 @@ mod codec_tests {
             RaftRpcRequest::AppendEntries(AppendEntriesRequest {
                 vote: Vote::new_committed(1, 0),
                 prev_log_id: None,
-                entries: vec![Entry::<RaftConfig> {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                entries: vec![crate::oraft::Entry {
+                    log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
                     payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
                 }],
                 leader_commit: None,
@@ -1744,9 +1894,10 @@ mod codec_tests {
     #[test]
     fn append_entries_carrying_lenient_command_requires_the_feature() {
         use nanobpmn_engine_core::Command;
-        use openraft::{Entry, EntryPayload, LogId, Vote};
-        let entry = |command: Command| Entry::<RaftConfig> {
-            log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+
+        use crate::oraft::{EntryPayload, LogId, Vote};
+        let entry = |command: Command| crate::oraft::Entry {
+            log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
             payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![
                 crate::raft::ReplicatedCommand {
                     command,
@@ -2432,8 +2583,8 @@ mod codec_tests {
             vec![nano_falcon_protocol::cluster_join::FEATURE_CANCEL_SUSPENDED_INSTANCE]
         );
         assert!(
-            required_features_for(&req(vec![Entry::<RaftConfig> {
-                log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+            required_features_for(&req(vec![crate::oraft::Entry {
+                log_id: LogId::new(crate::oraft::leader_id(1, 0), 1),
                 payload: EntryPayload::Blank,
             }]))
             .is_empty()
@@ -2561,7 +2712,7 @@ mod codec_tests {
         let len = serialized_json_len(&req).expect("len");
         let cap = usize::try_from(len * 2 / 3 + 1024).expect("cap");
         let hint = match check_append_entries_size(req, cap) {
-            Err(h) => h,
+            Err(b) => b.0,
             Ok(_) => panic!("an RPC over the cap must not be sent"),
         };
         assert!((1..3).contains(&hint), "hint {hint}");
@@ -2603,10 +2754,11 @@ mod codec_tests {
     /// with `n` entries carrying a `bytes`-sized string variable each.
     fn heavy_append_entries(n: u64, bytes: usize) -> RaftRpcRequest {
         use nanobpmn_engine_core::Command;
-        use openraft::{Entry, EntryPayload, LogId, Vote};
+
+        use crate::oraft::{EntryPayload, LogId, Vote};
         let entries = (1..=n)
-            .map(|i| Entry::<RaftConfig> {
-                log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), i),
+            .map(|i| crate::oraft::Entry {
+                log_id: LogId::new(crate::oraft::leader_id(1, 0), i),
                 payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![
                     crate::raft::ReplicatedCommand {
                         command: Command::UpdateClusterVariable {
@@ -2646,6 +2798,143 @@ mod codec_tests {
             entries,
             leader_commit: None,
         })
+    }
+
+    /// Records every AppendEntries it receives and answers with a fixed reply.
+    struct RecordingTransport {
+        sent: Mutex<Vec<AppendEntriesRequest<RaftConfig>>>,
+        reply: AppendEntriesResponse<RaftConfig>,
+    }
+
+    impl RaftTransport for RecordingTransport {
+        fn send<'a>(
+            &'a self,
+            _target: NodeId,
+            _partition: u64,
+            req: RaftRpcRequest,
+        ) -> BoxFuture<'a, Result<RaftRpcResponse, TransportError>> {
+            Box::pin(async move {
+                match req {
+                    RaftRpcRequest::AppendEntries(r) => {
+                        self.sent.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+                        Ok(RaftRpcResponse::AppendEntries(self.reply.clone()))
+                    }
+                    _ => Err(TransportError("unexpected rpc".into())),
+                }
+            })
+        }
+    }
+
+    fn connection(
+        reply: AppendEntriesResponse<RaftConfig>,
+    ) -> (PartitionConnection, Arc<RecordingTransport>) {
+        let t = Arc::new(RecordingTransport {
+            sent: Mutex::new(Vec::new()),
+            reply,
+        });
+        let conn = PartitionConnection {
+            transport: t.clone(),
+            partition: 0,
+            target: 2,
+            snapshot_progress: Arc::new(SnapshotSendProgress::default()),
+            outbound_open: Arc::new(AtomicBool::new(true)),
+        };
+        (conn, t)
+    }
+
+    fn ae(req: RaftRpcRequest) -> AppendEntriesRequest<RaftConfig> {
+        match req {
+            RaftRpcRequest::AppendEntries(r) => r,
+            _ => panic!("not append-entries"),
+        }
+    }
+
+    /// Sends an oversized 3-entry request (cap fits fewer) with `reply` and
+    /// returns (response, the requests that reached the wire, cap).
+    async fn send_oversized(
+        reply: AppendEntriesResponse<RaftConfig>,
+    ) -> (
+        AppendEntriesResponse<RaftConfig>,
+        Vec<AppendEntriesRequest<RaftConfig>>,
+        usize,
+    ) {
+        let req = heavy_append_entries(3, 96 * 1024);
+        let len = serialized_json_len(&req).expect("len");
+        let cap = usize::try_from(len * 2 / 3 + 1024).expect("cap");
+        let (conn, t) = connection(reply);
+        let option = RPCOption::new(std::time::Duration::from_secs(5));
+        let resp = conn
+            .append_entries_capped(ae(req), &option, cap)
+            .await
+            .expect("send");
+        let sent = std::mem::take(&mut *t.sent.lock().unwrap_or_else(|e| e.into_inner()));
+        (resp, sent, cap)
+    }
+
+    /// #3421 review: an oversized request sends ONE fitting prefix that keeps
+    /// the original `prev_log_id`, in order, and a success acknowledges only
+    /// that prefix, so openraft sends the remainder itself.
+    #[tokio::test]
+    async fn oversized_append_entries_sends_only_a_fitting_prefix() {
+        let (resp, sent, cap) = send_oversized(AppendEntriesResponse::Success).await;
+        assert_eq!(sent.len(), 1, "only the prefix reaches the wire");
+        let head = &sent[0];
+        let full = ae(heavy_append_entries(3, 96 * 1024));
+        assert_eq!(head.prev_log_id, full.prev_log_id);
+        assert!(!head.entries.is_empty() && head.entries.len() < full.entries.len());
+        for (a, b) in head.entries.iter().zip(full.entries.iter()) {
+            assert_eq!(a.log_id, b.log_id, "prefix keeps entry order");
+        }
+        let len = serialized_json_len(&RaftRpcRequest::AppendEntries(head.clone())).expect("len");
+        assert!(len <= cap as u64, "{len} > {cap}");
+        let last = head.entries.last().map(|e| e.log_id);
+        assert_eq!(resp, AppendEntriesResponse::PartialSuccess(last));
+    }
+
+    /// A conflict, higher vote or partial success on the prefix refers to the
+    /// original `prev_log_id`/vote and is forwarded unchanged; the adapter can
+    /// convert it without panicking.
+    #[tokio::test]
+    async fn oversized_append_entries_forwards_non_success_replies() {
+        let partial = AppendEntriesResponse::PartialSuccess(None);
+        let higher = AppendEntriesResponse::HigherVote(crate::oraft::Vote::new(9, 3));
+        for reply in [AppendEntriesResponse::Conflict, partial, higher] {
+            let (resp, sent, _) = send_oversized(reply.clone()).await;
+            assert_eq!(sent.len(), 1);
+            assert_eq!(resp, reply);
+        }
+    }
+
+    /// A request that fits is sent whole and its success stays a full success.
+    #[tokio::test]
+    async fn fitting_append_entries_is_sent_whole() {
+        let (conn, t) = connection(AppendEntriesResponse::Success);
+        let option = RPCOption::new(std::time::Duration::from_secs(5));
+        let resp = conn
+            .append_entries_capped(ae(heavy_append_entries(3, 64)), &option, usize::MAX)
+            .await
+            .expect("send");
+        assert_eq!(resp, AppendEntriesResponse::Success);
+        let sent = t.sent.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].entries.len(), 3);
+    }
+
+    #[test]
+    fn prefix_response_acknowledges_only_the_prefix() {
+        let id = Some(crate::oraft::LogId::new(crate::oraft::leader_id(1, 0), 2));
+        assert_eq!(
+            prefix_response(AppendEntriesResponse::Success, None),
+            AppendEntriesResponse::Success
+        );
+        assert_eq!(
+            prefix_response(AppendEntriesResponse::Success, Some(id)),
+            AppendEntriesResponse::PartialSuccess(id)
+        );
+        assert_eq!(
+            prefix_response(AppendEntriesResponse::Conflict, Some(id)),
+            AppendEntriesResponse::Conflict
+        );
     }
 
     thread_local! {
@@ -2704,7 +2993,7 @@ mod codec_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn codec_probe_counts_inline_codec() {
         let req = RaftRpcRequest::Vote(openraft::raft::VoteRequest::new(
-            openraft::Vote::new(2, 1),
+            crate::oraft::Vote::new(2, 1),
             None,
         ));
         let before = codec_on_this_thread();
@@ -2720,7 +3009,7 @@ mod codec_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn vote_codec_round_trips_inline() {
         let req = RaftRpcRequest::Vote(openraft::raft::VoteRequest::new(
-            openraft::Vote::new(2, 1),
+            crate::oraft::Vote::new(2, 1),
             None,
         ));
         assert_eq!(req.kind(), "vote");

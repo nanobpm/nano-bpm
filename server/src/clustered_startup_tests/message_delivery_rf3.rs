@@ -366,7 +366,7 @@ async fn transfer_leadership(nodes: [&ServerImpl; 3], p: u64, to: usize) {
         if leader_view(nodes[to], p) != Some(to as u64)
             && let Some(part) = nodes[to].raft_registry().get(p)
         {
-            part.raft.trigger().elect().await.ok();
+            part.raft.trigger().elect(false).await.ok();
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }

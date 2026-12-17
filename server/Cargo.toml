@@ -104,7 +104,7 @@ tokio-tungstenite = "0.29"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
-openraft = { version = "0.9.24", features = ["serde", "storage-v2"] }
+openraft = { version = "0.10.2", features = ["serde"] }
 anyhow = "1.0.102"
 
 base64 = "0.22.1"
@@ -243,17 +243,11 @@ incremental = true
 strip = false
 
 
-# Vendored openraft 0.9.24 with local correctness/robustness fixes. The first
-# was the `RaftCore::apply_to_state_machine` guard: upstream 0.9.24 (the latest
-# 0.9.x) only short-circuits the `since == end` apply window, so a transient
-# degenerate `since > end` window on rejoin indexes `entries[len - 1]` on an
-# empty slice and wedges that partition's Raft; the patch guards `since >= end`.
-# The COMPLETE delta against the crates.io release is the committed
-# third_party/openraft-0.9.24.patch, verified in CI by
-# scripts/check-vendored-openraft.sh (#2287) — read that patch, not this comment,
-# for what differs.
-[patch.crates-io]
-openraft = { path = "../third_party/openraft-0.9.24" }
+# openraft 0.10.2 comes from crates.io (#3399). The vendored 0.9.24 tree
+# (third_party/openraft-0.9.24, its patch verified by
+# scripts/check-vendored-openraft.sh) is no longer wired in on the
+# openraft-0.10 integration branch: its P3 lagging-retention fix is restored
+# or replaced before that branch merges to main (#3404).
 
 [lints.rust]
 # Project policy: warnings are banned. `cargo build`/`check` fail on any rustc
