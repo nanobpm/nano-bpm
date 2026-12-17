@@ -118,7 +118,7 @@ console.log(JSON.stringify(Object.keys(pkgs).filter((d) => dirs.includes(d)).map
 ' "$NANO_CODEGEN_STATE")
 fi
 if [ "$stubbed" != '[]' ]; then
-	# Package selectors in every cargo spelling (-p NAME, -pNAME, --package
+	# Package selectors in every cargo spelling (-p NAME, -pNAME, -p=NAME, --package
 	# NAME, --package=NAME, each optionally NAME@VERSION), and the feature
 	# flags, which change the resolve and so must reach `cargo metadata`.
 	targets=()
@@ -131,8 +131,10 @@ if [ "$stubbed" != '[]' ]; then
 		esac
 		case "$a" in
 		--package=*) targets+=("${a#--package=}") ;;
+		-p=*) targets+=("${a#-p=}") ;;
 		-p?*) targets+=("${a#-p}") ;;
 		--features=*) features+=(--features "${a#--features=}") ;;
+		-F=*) features+=(--features "${a#-F=}") ;;
 		-F?*) features+=(--features "${a#-F}") ;;
 		--all-features | --no-default-features) features+=("$a") ;;
 		esac

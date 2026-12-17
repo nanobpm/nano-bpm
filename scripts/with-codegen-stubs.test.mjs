@@ -134,7 +134,7 @@ test('feature flags reach the guard: console-enabled builds with a stubbed conso
     const w = join(dir, 'scripts', 'with-codegen-stubs.sh');
     const check = (...args) => spawnSync(w, ['cargo', 'check', ...args], { cwd: dir, encoding: 'utf8', env });
     assert.equal(check('-p', 'gw').status, 0, 'no console feature: gw does not need the console crate');
-    for (const flags of [['--features', 'console'], ['--features=console'], ['-F', 'gw/console'], ['-Fconsole'], ['--all-features']]) {
+    for (const flags of [['--features', 'console'], ['--features=console'], ['-F', 'gw/console'], ['-Fconsole'], ['-F=console'], ['--all-features']]) {
       const r = check('-p', 'gw', ...flags);
       assert.equal(r.status, 2, `${flags.join(' ')}: ${r.stderr}`);
       assert.match(r.stderr, /make generate/);
@@ -148,7 +148,7 @@ test('attached and version-qualified package selectors are guarded (#3446)', () 
   try {
     const env = fakeCargo(dir);
     const w = join(dir, 'scripts', 'with-codegen-stubs.sh');
-    for (const sel of [['-pui'], ['-p', 'ui@0.1.0'], ['-pui@0.1.0'], ['--package', 'ui@0.1.0'], ['--package=ui@0.1.0']]) {
+    for (const sel of [['-pui'], ['-p', 'ui@0.1.0'], ['-pui@0.1.0'], ['-p=ui'], ['--package', 'ui@0.1.0'], ['--package=ui@0.1.0']]) {
       const r = spawnSync(w, ['cargo', 'check', ...sel], { cwd: dir, encoding: 'utf8', env });
       assert.equal(r.status, 2, `${sel.join(' ')}: ${r.stderr}`);
       assert.match(r.stderr, /package 'ui' depends on generated code/);
