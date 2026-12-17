@@ -648,6 +648,28 @@ impl GenerationSource {
         })
     }
 
+    /// The newest generation issued (`seq` 0 when none in this epoch yet):
+    /// the floor an exporter-reserved epoch must be newer than (#3507).
+    pub fn current(&self) -> ArchiveGeneration {
+        ArchiveGeneration {
+            epoch: self.epoch,
+            seq: self.seq,
+        }
+    }
+
+    /// Durably switches to an epoch the exporter reserved for this writer
+    /// (#3507). It must be newer than the current one (the reservation was
+    /// asked with [`Self::current`] as its floor); anything else fails closed.
+    pub fn adopt(&mut self, reserved: u64) -> io::Result<()> {
+        if reserved <= self.epoch {
+            return Err(io::Error::other(format!(
+                "nano-exporter reserved archive epoch {reserved}, not newer than {}",
+                self.epoch
+            )));
+        }
+        self.set_epoch(reserved)
+    }
+
     /// Durably moves the epoch past `seen` (when it is not already), so every
     /// later [`Self::issue`] is newer than `seen`.
     pub fn advance_past(&mut self, seen: ArchiveGeneration) -> io::Result<()> {
@@ -713,9 +735,26 @@ pub struct ExporterArchive {
     timeout: std::time::Duration,
     max_body: usize,
     generations: GenerationSource,
+    fence: Fence,
     client: reqwest::Client,
     rt: tokio::runtime::Runtime,
 }
+
+/// Whether an [`ExporterArchive`] holds an exporter-reserved writer epoch
+/// (#3507).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fence {
+    /// Reserve one before the next request.
+    Unreserved,
+    /// Generations are issued in the epoch the exporter reserved.
+    Reserved,
+    /// The exporter does not reserve epochs (an older one, or one without a
+    /// readable archive): generations use the local epoch only.
+    Unsupported,
+}
+
+/// Request path, under the archive endpoint, that reserves a writer epoch.
+const EPOCH_PATH: &str = "epoch";
 
 /// Most records one node eviction pass archives (the pruner's batch). Each
 /// archive request carries at least one record, so one eviction never sends
@@ -773,6 +812,7 @@ impl ExporterArchive {
             timeout,
             max_body: DEFAULT_EXPORTER_ARCHIVE_MAX_BODY,
             generations,
+            fence: Fence::Unreserved,
             client,
             rt,
         })
@@ -801,7 +841,70 @@ impl ExporterArchive {
         Ok(())
     }
 
+    /// Reserves a writer epoch at the exporter (#3507) when this writer holds
+    /// none: `POST {endpoint}/epoch` with this partition and, as the floor,
+    /// the newest local generation. The exporter answers the epoch (newer
+    /// than every epoch it reserved or accepted, and than the floor) and
+    /// from then on rejects every batch of an older epoch, so a request
+    /// still in flight from an earlier owner of the partition can no longer
+    /// land. A 404/405/501 is an exporter that does not reserve epochs: the
+    /// local epoch is used, as before. Any other failure fails the attempt
+    /// (nothing is sent unfenced).
+    fn reserve(&mut self) -> io::Result<()> {
+        if self.fence != Fence::Unreserved {
+            return Ok(());
+        }
+        let mut url = reqwest::Url::parse(&self.endpoint)
+            .map_err(|_| io::Error::other("invalid archive endpoint URL"))?;
+        url.path_segments_mut()
+            .map_err(|()| io::Error::other("archive endpoint URL cannot take a path"))?
+            .pop_if_empty()
+            .push(EPOCH_PATH);
+        let mut req = self
+            .client
+            .post(url)
+            .timeout(self.timeout)
+            .header(PARTITION_HEADER, self.partition)
+            .header(
+                ARCHIVE_GENERATION_HEADER,
+                self.generations.current().to_string(),
+            );
+        if let Some(secret) = &self.secret {
+            req = req.header(crate::remote_sink::EXPORTER_SECRET_HEADER, secret.as_str());
+        }
+        let (status, text) = self
+            .rt
+            .block_on(async move {
+                let resp = req.send().await?;
+                let status = resp.status();
+                let text = resp.text().await?;
+                Ok::<_, reqwest::Error>((status, text))
+            })
+            .map_err(|e| io::Error::other(e.without_url()))?;
+        if status.is_success() {
+            let epoch = text.trim().parse::<u64>().map_err(|_| {
+                io::Error::other("nano-exporter answered a malformed archive epoch")
+            })?;
+            self.generations.adopt(epoch)?;
+            self.fence = Fence::Reserved;
+            Ok(())
+        } else if matches!(
+            status,
+            reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::NOT_IMPLEMENTED
+        ) {
+            self.fence = Fence::Unsupported;
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "nano-exporter archive epoch reservation returned {status}; batch not sent"
+            )))
+        }
+    }
+
     fn post(&mut self, body: String, now_ms: u64) -> io::Result<()> {
+        self.reserve()?;
         // A fresh generation per attempt, durable before it is sent.
         let generation = self.generations.issue()?;
         let mut req = self
@@ -835,6 +938,8 @@ impl ExporterArchive {
             if let Some(seen) = seen {
                 self.generations.advance_past(seen)?;
             }
+            // Fenced or superseded: reserve a new epoch before the retry.
+            self.fence = Fence::Unreserved;
             Err(io::Error::other(ArchiveGenerationSuperseded))
         } else {
             Err(io::Error::other(format!(
@@ -2149,12 +2254,39 @@ mod tests {
     fn one_shot_http(
         status_line: &'static str,
     ) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
-        use std::io::Read;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
+            // An exporter that does not reserve epochs (#3507): only the
+            // batch request is reported.
+            let (all_tx, all_rx) = std::sync::mpsc::channel();
+            scripted(
+                &listener,
+                &[("HTTP/1.1 404 Not Found", ""), (status_line, "")],
+                &all_tx,
+            );
+            drop(all_tx);
+            for req in all_rx.iter().skip(1) {
+                let _ = tx.send(req);
+            }
+        });
+        (addr, rx)
+    }
+
+    /// Serves one connection per `(status_line, body)`, in order; an epoch
+    /// reservation that is not scripted first (`404` scripted for it) is
+    /// skipped. Sends each raw request on `tx`.
+    fn scripted(
+        listener: &std::net::TcpListener,
+        script: &[(&str, &str)],
+        tx: &std::sync::mpsc::Sender<String>,
+    ) {
+        use std::io::Read;
+        for (status_line, body) in script {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
             sock.set_read_timeout(Some(std::time::Duration::from_millis(300)))
                 .unwrap();
             let mut req = Vec::new();
@@ -2166,12 +2298,112 @@ mod tests {
                 req.extend_from_slice(&buf[..n]);
             }
             let _ = sock.write_all(
-                format!("{status_line}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                    .as_bytes(),
+                format!(
+                    "{status_line}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
             );
-            tx.send(String::from_utf8_lossy(&req).into_owned()).unwrap();
+            let _ = tx.send(String::from_utf8_lossy(&req).into_owned());
+        }
+    }
+
+    /// #3507: the writer reserves an epoch at the exporter (floor: its newest
+    /// local generation) before its first request, issues its generations in
+    /// it, and reserves again after a 409 (it may have been fenced).
+    #[test]
+    fn exporter_archive_issues_generations_in_an_exporter_reserved_epoch() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            scripted(
+                &listener,
+                &[
+                    ("HTTP/1.1 200 OK", "7"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    (
+                        "HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: 9.0",
+                        "",
+                    ),
+                    ("HTTP/1.1 200 OK", "11"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    ("HTTP/1.1 200 OK", "3"),
+                ],
+                &tx,
+            );
         });
-        (addr, rx)
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            4,
+            std::time::Duration::from_secs(5),
+            gens("reserve"),
+        )
+        .unwrap();
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        a.append(&line, 0).unwrap();
+        let reserve = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(reserve.starts_with("post /archive/epoch"), "{reserve}");
+        assert!(reserve.contains("x-nano-partition: 4"), "{reserve}");
+        assert!(
+            reserve.contains("x-nano-archive-generation: 1.0"),
+            "{reserve}"
+        );
+        let post = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(post.contains("x-nano-archive-generation: 7.1"), "{post}");
+        assert!(a.append(&line, 0).is_err());
+        assert!(
+            rx.recv()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("generation: 7.2")
+        );
+        a.append(&line, 0).unwrap();
+        let again = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(again.starts_with("post /archive/epoch"), "{again}");
+        // The 409 moved the local epoch past 9.0, the floor of the reservation.
+        assert!(again.contains("x-nano-archive-generation: 10.0"), "{again}");
+        assert!(
+            rx.recv()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("generation: 11.1")
+        );
+        // A reservation not newer than the local epoch fails closed.
+        a.fence = Fence::Unreserved;
+        assert!(a.append(&line, 0).is_err());
+        assert_eq!(a.generations.current().epoch, 11);
+    }
+
+    /// #3507: an unexpected reservation failure sends nothing.
+    #[test]
+    fn a_failed_epoch_reservation_sends_no_batch() {
+        let (addr, rx) = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                scripted(&listener, &[("HTTP/1.1 503 Service Unavailable", "")], &tx);
+            });
+            (addr, rx)
+        };
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            0,
+            std::time::Duration::from_secs(5),
+            gens("reserve-fail"),
+        )
+        .unwrap();
+        assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()], 0).is_err());
+        assert!(
+            rx.recv()
+                .unwrap()
+                .to_ascii_lowercase()
+                .starts_with("post /archive/epoch")
+        );
+        assert_eq!(a.fence, Fence::Unreserved);
     }
 
     fn gens(tag: &str) -> GenerationSource {

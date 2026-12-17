@@ -255,6 +255,26 @@ target instead of a directory. If both are set, the directory wins.
   retries, so a delayed older request never lands after a newer snapshot,
   and a new partition owner with a lower epoch catches up after one rejected
   attempt. A batch without the header (an older node) is written unordered.
+- Cross-owner fencing: before its first request, and again after every
+  `409`, the node reserves a writer epoch with `POST /archive/epoch` (same
+  secret and partition header; its newest local generation in
+  `x-nano-archive-generation` as a floor). The exporter answers an epoch newer
+  than every epoch it reserved or accepted and than the floor, records it
+  durably (`.archive-epoch-p<N>`), and from then on answers `409` to every
+  batch of an older epoch, even one newer than the watermark. So a request
+  still in flight from an earlier owner of the partition cannot land after
+  the new owner reserved its epoch. An exporter without a readable directory
+  answers `501` (an older one `404`), and the node keeps its local epoch.
+- Bounded growth during an Elasticsearch outage: when the directory append
+  succeeds but Elasticsearch fails, the node retries at a fresh generation.
+  The exporter remembers, per partition, the batches it made durable whose
+  content is still the newest copy of each of their instances (up to 4096,
+  the most requests one eviction sends; dropped before any later write
+  touching one of their instances, and on restart). A retry with the same
+  content and the same time provenance moves the watermark without writing
+  the content again, so a long outage, including whole retries of a split
+  eviction, does not grow the archive. After an exporter restart a batch is
+  written at most once more.
 - If the directory is created empty while Elasticsearch is configured,
   Elasticsearch may already hold history the directory never received. The
   exporter then writes `coverage-start.json` (`{"coverageStartMs": …}`) into
