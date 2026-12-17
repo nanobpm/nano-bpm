@@ -1153,11 +1153,24 @@ impl ReadModel {
     /// never reconciled. Returns the total rows reconciled — the amount by which
     /// the in-flight gauge was over-counting. See
     /// [`ReadStore::reconcile_orphaned_active`].
-    pub fn reconcile_orphaned_active(&self, live: &std::collections::BTreeSet<Key>) -> usize {
+    pub fn reconcile_orphaned_active(
+        &self,
+        candidates: &[Key],
+        live: &std::collections::BTreeSet<Key>,
+    ) -> usize {
         self.shards
             .iter()
-            .map(|s| s.reconcile_orphaned_active(live))
+            .map(|s| s.reconcile_orphaned_active(candidates, live))
             .sum()
+    }
+
+    /// Every shard's `Active` row keys — the retire candidates for
+    /// [`Self::reconcile_orphaned_active`]; capture BEFORE the live set (#3106).
+    pub fn active_instance_candidates(&self) -> Vec<Key> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.active_instance_candidates())
+            .collect()
     }
 
     /// Sum of every shard's `exported_position`. Monotonic across all shards, so
