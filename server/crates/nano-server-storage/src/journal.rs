@@ -5223,7 +5223,9 @@ impl Journal {
         if verdict.is_err()
             && let Some(rejection) = self.audited_rejection(command, caller)
         {
-            rejection.record(self.engine.now());
+            // The host clock, as `apply_command` stamps a rejection: preflight
+            // never advances the engine clock (the last applied command's).
+            rejection.record(now_millis());
         }
         verdict
     }
@@ -8022,6 +8024,51 @@ mod tests {
                     .is_err()
             );
         });
+        let fail = store
+            .audit_logs()
+            .into_iter()
+            .find(|r| r.result == "FAIL")
+            .unwrap();
+        assert!(fail.timestamp_ms >= before, "{fail:?}");
+    }
+
+    /// #3409 review: a preflight denial is stamped with the host clock, not
+    /// the engine clock (here still zero: the last applied command's time).
+    #[test]
+    fn a_preflight_denial_carries_wall_clock_time() {
+        use nanobpmn_engine_core::CallerClaims;
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(None).unwrap());
+        let mut journal = Journal::in_memory();
+        journal.set_audit_store(Arc::clone(&store));
+        journal
+            .apply_command_at(
+                Command::Identity {
+                    command: nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(
+                        nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                            authorizations_enabled: true,
+                            multi_tenancy_checks_enabled: false,
+                        },
+                    ),
+                    local_users_enabled: false,
+                    stamp_revisions: false,
+                },
+                1,
+            )
+            .map(|_| ())
+            .unwrap();
+        let def = nanobpmn_engine_core::ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        let before = now_millis();
+        let bob = CallerClaims::user("bob");
+        assert!(
+            journal
+                .preflight_authorization_audited(&Command::DeployProcess(def), Some(&bob))
+                .is_err()
+        );
         let fail = store
             .audit_logs()
             .into_iter()
