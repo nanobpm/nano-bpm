@@ -105,7 +105,7 @@ pub(crate) fn encode_rpc_payload(json: String) -> (String, bool) {
 pub const DEFAULT_MAX_RPC_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 
 /// Floor on the decoded-RPC cap: room for one minimal AppendEntries.
-const MIN_RPC_PAYLOAD_BYTES: usize = 64 * 1024;
+pub const MIN_RPC_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// Output amplification bound (#2427): the journal events one applied Raft
 /// entry emits are ASSUMED to be at most this many times the entry's
@@ -169,15 +169,25 @@ pub fn max_rpc_payload_bytes() -> usize {
 /// to 2x) plus the JSON frame envelope. Both the `/cluster` acceptor and the
 /// peer dialer apply it so neither side buffers an unbounded frame (#2302).
 pub fn max_cluster_ws_message_bytes() -> usize {
-    ws_message_bytes_for_rpc_cap(max_rpc_payload_bytes())
+    cluster_ws_message_bytes_for_rpc_cap(max_rpc_payload_bytes())
 }
 
 /// [`max_cluster_ws_message_bytes`] for an explicit RPC cap, so a test can
 /// derive the limit a node started with a small `NANOBPMN_RAFT_MAX_RPC_BYTES`
 /// enforces without mutating the process-wide cap (#3374).
 pub fn ws_message_bytes_for_rpc_cap(rpc_cap: usize) -> usize {
-    rpc_cap.saturating_mul(2).saturating_add(64 * 1024)
+    cluster_ws_message_bytes_for_rpc_cap(rpc_cap)
 }
+
+/// The intra-cluster WebSocket message bound for a decoded-RPC `cap`.
+pub const fn cluster_ws_message_bytes_for_rpc_cap(cap: usize) -> usize {
+    cap.saturating_mul(2).saturating_add(64 * 1024)
+}
+
+/// The smallest intra-cluster WebSocket message bound any configuration
+/// allows: what a reply must fit under to reach every peer.
+pub const MIN_CLUSTER_WS_MESSAGE_BYTES: usize =
+    cluster_ws_message_bytes_for_rpc_cap(MIN_RPC_PAYLOAD_BYTES);
 
 /// Headroom reserved in a decoded InstallSnapshot RPC for everything other
 /// than the chunk bytes (vote, snapshot meta incl. membership, offset, enum

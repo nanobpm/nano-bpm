@@ -2822,6 +2822,8 @@ pub struct ServerImpl {
     /// real fsync-backed log can widen it instead of racing host fsync
     /// latency under load (#2657).
     resource_deletion_proposal_limit: std::time::Duration,
+    /// The latest `QueryUsageMetrics` paging snapshot (#3357 review).
+    usage_page_snapshot: Arc<std::sync::Mutex<Option<UsagePageSnapshot>>>,
     /// Job-statistics aggregation state (#907). Empty until that slice fills it.
     #[allow(dead_code)]
     job_statistics: JobStatisticsState,
@@ -3518,6 +3520,7 @@ impl ServerImpl {
             cluster_variable_writes: Arc::new(tokio::sync::Mutex::new(())),
             secret_store: secrets::store_from_env(),
             resource_deletion_proposal_limit: write_forward_timeout(),
+            usage_page_snapshot: Arc::default(),
             job_statistics: JobStatisticsState::default(),
             #[cfg(feature = "console")]
             trace_store: Arc::new(nano_trace_store::TraceStore::from_env()),
@@ -36120,9 +36123,45 @@ impl ServerImpl {
         end: u64,
         assignee_after: Option<(String, String)>,
     ) -> Result<UsageMetricsPage, (u16, String)> {
-        let totals = self.local_usage_totals(start, end).await?;
-        let (totals, next) =
-            totals.assignee_page(assignee_after.as_ref(), USAGE_METRICS_PAGE_BYTES);
+        // A continuation page reuses the fenced snapshot its first page
+        // took (#3357 review), so paging P pages aggregates once, not P
+        // times; a miss (expired, evicted by another window) re-reads fenced.
+        let cached = assignee_after.as_ref().and_then(|_| {
+            let slot = self
+                .usage_page_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slot.as_ref()
+                .filter(|s| {
+                    s.start == start
+                        && s.end == end
+                        && s.taken.elapsed() < USAGE_METRICS_SNAPSHOT_TTL
+                })
+                .map(|s| Arc::clone(&s.totals))
+        });
+        let totals = match cached {
+            Some(totals) => totals,
+            None => {
+                let totals = Arc::new(self.local_usage_totals(start, end).await?);
+                *self
+                    .usage_page_snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(UsagePageSnapshot {
+                    start,
+                    end,
+                    taken: std::time::Instant::now(),
+                    totals: Arc::clone(&totals),
+                });
+                totals
+            }
+        };
+        let (totals, next) = totals
+            .assignee_page(
+                assignee_after.as_ref(),
+                USAGE_METRICS_PAGE_BYTES,
+                USAGE_METRICS_PAGE_HARD_LIMIT_BYTES,
+            )
+            .map_err(|e| (500, format!("usage metrics: {e}")))?;
         Ok(UsageMetricsPage { totals, next })
     }
 
@@ -45650,6 +45689,29 @@ const USAGE_METRICS_FENCE_TIMEOUT: std::time::Duration = std::time::Duration::fr
 /// Byte budget of the assignees in one `QueryUsageMetrics` reply page (#3357
 /// review): well under the smallest peer frame limit, so a reply always fits.
 const USAGE_METRICS_PAGE_BYTES: usize = 32 * 1024;
+
+/// Hard bound on one `QueryUsageMetrics` reply page (#3357 review): a page
+/// whose first assignee alone would pass it fails explicitly. Kept well under
+/// the smallest peer frame limit so the envelope around the page still fits.
+const USAGE_METRICS_PAGE_HARD_LIMIT_BYTES: usize = 128 * 1024;
+const _: () = assert!(
+    USAGE_METRICS_PAGE_BYTES <= USAGE_METRICS_PAGE_HARD_LIMIT_BYTES
+        && USAGE_METRICS_PAGE_HARD_LIMIT_BYTES + 64 * 1024
+            <= nano_server_raft::raft_net::MIN_CLUSTER_WS_MESSAGE_BYTES
+);
+
+/// How long a paging session may reuse its first page's fenced snapshot.
+const USAGE_METRICS_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The fenced usage totals a `QueryUsageMetrics` first page read, kept for
+/// that window's continuation pages (#3357 review).
+#[derive(Debug)]
+pub(crate) struct UsagePageSnapshot {
+    start: u64,
+    end: u64,
+    taken: std::time::Instant,
+    totals: Arc<nanobpmn_engine_core::UsageTotals>,
+}
 
 /// One `QueryUsageMetrics` reply (#3357 review): a page of the peer's usage
 /// totals ([`nanobpmn_engine_core::UsageTotals::assignee_page`]) and the

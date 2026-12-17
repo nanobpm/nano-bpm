@@ -232,48 +232,83 @@ impl UsageTotals {
     /// One page of these totals for a transport-bounded peer reply (#3357
     /// review). The first page (`after == None`) carries every tenant's counts
     /// plus the coverage flags; every page carries the assignees strictly
-    /// after the `(tenant, assignee)` cursor, in order, until their encoded
-    /// size would pass `budget_bytes` (at least one per page, so paging always
-    /// progresses). Returns the page and the cursor of the next one (`None`
-    /// once every assignee was sent). [`Self::merge`]-ing every page in order
-    /// rebuilds `self` exactly: later pages add no counts, and the coverage
-    /// fields merge idempotently.
+    /// after the `(tenant, assignee)` cursor, in order.
+    ///
+    /// The budget is charged with the **complete encoded page**: the exact
+    /// JSON-escaped size of every string ([`json_str_len`]), the per-tenant
+    /// and envelope overhead, and the cursor the page will return. A page
+    /// fills up to `budget_bytes`; its first assignee may take it up to
+    /// `hard_limit_bytes` (so paging always progresses), and a page that
+    /// cannot carry even one item within `hard_limit_bytes` is an
+    /// [`OversizedUsagePage`] error, never an oversized reply. Skipping the
+    /// already-sent prefix is a B-tree range seek, not a rescan.
+    ///
+    /// Returns the page and the cursor of the next one (`None` once every
+    /// assignee was sent). [`Self::merge`]-ing every page in order rebuilds
+    /// `self` exactly: later pages add no counts, and the coverage fields
+    /// merge idempotently.
     pub fn assignee_page(
         &self,
         after: Option<&(String, String)>,
         budget_bytes: usize,
-    ) -> (UsageTotals, Option<(String, String)>) {
+        hard_limit_bytes: usize,
+    ) -> Result<(UsageTotals, Option<(String, String)>), OversizedUsagePage> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
         let mut page = UsageTotals {
             tenants: BTreeMap::new(),
             incomplete: self.incomplete,
             coverage_starts_at: self.coverage_starts_at,
         };
+        let mut used = PAGE_ENVELOPE_BYTES;
         if after.is_none() {
             for (tenant, bucket) in &self.tenants {
+                used = used.saturating_add(tenant_entry_cost(tenant));
                 let into = page.tenants.entry(tenant.clone()).or_default();
                 into.process_instances = bucket.process_instances;
                 into.decision_instances = bucket.decision_instances;
             }
         }
-        let mut used = 0usize;
+        if used > hard_limit_bytes {
+            return Err(OversizedUsagePage { bytes: used });
+        }
+        let mut sent_any = false;
         let mut last: Option<(String, String)> = None;
-        for (tenant, bucket) in &self.tenants {
-            if after.is_some_and(|(t, _)| tenant < t) {
-                continue;
-            }
-            for assignee in &bucket.assignees {
-                if after.is_some_and(|(t, a)| tenant == t && assignee <= a) {
-                    continue;
+        let tenant_lo = match after {
+            Some((t, _)) => Included(t.as_str()),
+            None => Unbounded,
+        };
+        for (tenant, bucket) in self.tenants.range::<str, _>((tenant_lo, Unbounded)) {
+            let assignees = match after {
+                Some((t, a)) if t == tenant => bucket
+                    .assignees
+                    .range::<str, _>((Excluded(a.as_str()), Unbounded)),
+                _ => bucket.assignees.range::<str, _>((Unbounded, Unbounded)),
+            };
+            for assignee in assignees {
+                // The tenant key this assignee may open, its own string plus
+                // a separator, and the cursor this page returns if it ends here.
+                let opens_tenant = !page.tenants.contains_key(tenant);
+                let mut cost = json_str_len(assignee).saturating_add(1);
+                if opens_tenant {
+                    cost = cost.saturating_add(tenant_entry_cost(tenant));
                 }
-                // JSON quoting + separator, and the tenant key it may open.
-                let cost = assignee
-                    .len()
-                    .saturating_add(tenant.len())
-                    .saturating_add(16);
-                if last.is_some() && used.saturating_add(cost) > budget_bytes {
-                    return (page, last);
+                let cursor = json_str_len(tenant)
+                    .saturating_add(json_str_len(assignee))
+                    .saturating_add(CURSOR_OVERHEAD_BYTES);
+                let total = used.saturating_add(cost).saturating_add(cursor);
+                let limit = if sent_any {
+                    budget_bytes
+                } else {
+                    hard_limit_bytes
+                };
+                if total > limit {
+                    if !sent_any {
+                        return Err(OversizedUsagePage { bytes: total });
+                    }
+                    return Ok((page, last));
                 }
                 used = used.saturating_add(cost);
+                sent_any = true;
                 page.tenants
                     .entry(tenant.clone())
                     .or_default()
@@ -282,16 +317,97 @@ impl UsageTotals {
                 last = Some((tenant.clone(), assignee.clone()));
             }
         }
-        (page, None)
+        Ok((page, None))
     }
+}
+
+/// A usage page that cannot carry even one item within the transport's hard
+/// limit (#3357 review): reported as an error, never sent oversized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OversizedUsagePage {
+    /// The encoded size the smallest possible page would have had.
+    pub bytes: usize,
+}
+
+impl std::fmt::Display for OversizedUsagePage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a usage page needs {} encoded bytes, over the transport limit",
+            self.bytes
+        )
+    }
+}
+
+/// Encoded bytes of a page outside its tenants: the `tenants` / `incomplete`
+/// / `coverage_starts_at` keys and values, the `next` key, braces.
+const PAGE_ENVELOPE_BYTES: usize = 128;
+/// Encoded bytes of the cursor around its two strings (`[ , ]`, `null`).
+const CURSOR_OVERHEAD_BYTES: usize = 8;
+
+/// Encoded bytes of one tenant entry around its assignees: the key, the
+/// `process_instances` / `decision_instances` keys with 20-digit values, the
+/// `assignees` key and the brackets and separators.
+fn tenant_entry_cost(tenant: &str) -> usize {
+    json_str_len(tenant).saturating_add(128)
+}
+
+/// The exact length of `s` as a JSON string literal, quotes included, under
+/// serde_json's escaping: `"` `\\` and the short escapes take 2 bytes, every
+/// other control character `\u00XX` 6, anything else its UTF-8 length.
+pub fn json_str_len(s: &str) -> usize {
+    let mut n = 2usize;
+    for c in s.chars() {
+        let w = match c {
+            '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+        n = n.saturating_add(w);
+    }
+    n
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Pages every assignee of `totals` under (`budget`, `hard`), checking
+    /// each page progresses and fits, and returns the merge of every page.
+    fn page_all(totals: &UsageTotals, budget: usize, hard: usize) -> UsageTotals {
+        let mut merged = UsageTotals::default();
+        let mut after: Option<(String, String)> = None;
+        let mut pages = 0;
+        loop {
+            let (page, next) = totals
+                .assignee_page(after.as_ref(), budget, hard)
+                .expect("every assignee fits the hard limit");
+            if pages > 0 {
+                assert_eq!(page.overall().process_instances, 0);
+                assert_eq!(page.overall().decision_instances, 0);
+            }
+            let sent = page.overall().assignees.len();
+            assert!(sent >= 1 || next.is_none(), "every page progresses");
+            #[cfg(feature = "serde")]
+            {
+                // The complete encoded frame (page + cursor) fits the limit.
+                let wire = serde_json::json!({ "totals": page, "next": next });
+                let bytes = serde_json::to_string(&wire).expect("encodes").len();
+                let limit = if sent <= 1 { hard } else { budget };
+                assert!(bytes <= limit, "page of {bytes} bytes over {limit}");
+            }
+            merged.merge(&page);
+            pages += 1;
+            assert!(pages <= 2000, "paging terminates");
+            match next {
+                Some(c) => after = Some(c),
+                None => return merged,
+            }
+        }
+    }
+
     /// #3357 review: paging the assignees under a byte budget, then merging
-    /// every page, rebuilds the totals exactly; each page stays near the
+    /// every page, rebuilds the totals exactly; each page stays within the
     /// budget and only the first carries counts.
     #[test]
     fn assignee_pages_merge_back_to_the_totals() {
@@ -304,27 +420,65 @@ mod tests {
         ledger.record(1, "t1", UsageRecord::DecisionInstance);
         let totals = ledger.totals(0, u64::MAX);
         for budget in [0usize, 1, 40, 1000, 1 << 20] {
-            let mut merged = UsageTotals::default();
-            let mut after = None;
-            let mut pages = 0;
-            loop {
-                let (page, next) = totals.assignee_page(after.as_ref(), budget);
-                if pages > 0 {
-                    assert_eq!(page.overall().process_instances, 0);
-                    assert_eq!(page.overall().decision_instances, 0);
-                }
-                let sent = page.overall().assignees.len();
-                assert!(sent >= 1 || next.is_none(), "every page progresses");
-                assert!(sent <= 1 || sent * 27 <= budget, "page stays in budget");
-                merged.merge(&page);
-                pages += 1;
-                assert!(pages <= 501, "paging terminates");
-                match next {
-                    Some(c) => after = Some(c),
-                    None => break,
-                }
-            }
-            assert_eq!(merged, totals, "budget {budget}");
+            assert_eq!(
+                page_all(&totals, budget, 1 << 20),
+                totals,
+                "budget {budget}"
+            );
+        }
+    }
+
+    /// #3357 review: the budget charges the JSON-escaped size, not the raw
+    /// length — control characters expand six-fold — and the cursor.
+    #[test]
+    fn escaped_assignees_are_budgeted_by_encoded_size() {
+        let mut ledger = UsageLedger::default();
+        for i in 0..3 {
+            let name = format!("{}{i}", "\u{1}".repeat(2000));
+            ledger.record(1, "<default>", UsageRecord::Assignee(name));
+            ledger.record(1, "t\"\\", UsageRecord::Assignee(format!("q\"{i}\\\n")));
+        }
+        let totals = ledger.totals(0, u64::MAX);
+        for budget in [0usize, 4096, 12_500, 30_000, 1 << 20] {
+            assert_eq!(page_all(&totals, budget, 40_000), totals, "budget {budget}");
+        }
+    }
+
+    /// #3357 review: an assignee too large for the hard limit fails the page
+    /// explicitly instead of producing an oversized reply.
+    #[test]
+    fn an_oversized_assignee_is_an_error_not_an_oversized_page() {
+        let mut ledger = UsageLedger::default();
+        ledger.record(1, "<default>", UsageRecord::Assignee("a".into()));
+        ledger.record(
+            1,
+            "<default>",
+            UsageRecord::Assignee(format!("b{}", "\u{1}".repeat(1000))),
+        );
+        let totals = ledger.totals(0, u64::MAX);
+        let (first, next) = totals.assignee_page(None, 0, 4000).expect("small first");
+        assert_eq!(first.overall().assignees.len(), 1);
+        let err = totals
+            .assignee_page(next.as_ref(), 0, 4000)
+            .expect_err("6 KB escaped assignee over a 4 KB limit");
+        assert!(err.bytes > 4000);
+    }
+
+    #[test]
+    fn json_str_len_matches_serde_json() {
+        for s in [
+            "",
+            "plain",
+            "\"\\",
+            "\u{1}\u{1f}\u{8}\u{c}\n\r\t",
+            "é€😀",
+            "\u{7f}",
+        ] {
+            assert_eq!(
+                json_str_len(s),
+                serde_json::to_string(s).expect("encodes").len(),
+                "{s:?}"
+            );
         }
     }
 
