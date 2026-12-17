@@ -335,8 +335,11 @@ impl TestEngine {
                 })
             }
             DocumentOp::CreateLink => {
-                check_store().map_err(|e| bad_request(&e))?;
+                // The JSON body is decoded before the store is checked, as
+                // the native route extracts it before its handler runs
+                // (#3433): a malformed body wins over an unknown store.
                 let req = required_body::<models::DocumentLinkRequest>(raw)?;
+                check_store().map_err(|e| bad_request(&e))?;
                 let now = self.document_now();
                 let ttl = req.time_to_live;
                 let link = docs::link_expiry(ttl, None, now)
