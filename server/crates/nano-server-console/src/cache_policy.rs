@@ -12,7 +12,9 @@
 //! - `/console/api/**` — `no-store` (live state reads; never reuse).
 //! - SPA HTML (the shell at `/console`, client-side deep links, and any HTML
 //!   fallback) — `no-cache`, so a redeploy's new asset hashes are picked up.
-//! - Content-hashed `/console/assets/*` — `public, max-age=31536000, immutable`.
+//! - Content-hashed `/console/assets/*` — `public, max-age=31536000, immutable`,
+//!   only for a successful (2xx) non-HTML response; an asset error (401/403/
+//!   404/503, …) is `no-store` so a transient failure is never pinned.
 //! - Other `/console/*` static files (favicon, …) — `no-cache` (not hashed).
 //!
 //! A handler that set its own `Cache-Control` keeps it (explicit opt-out).
@@ -34,7 +36,11 @@ pub const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 /// The `Cache-Control` the console applies to a response for `path` with the
 /// given `Content-Type`, or `None` when the path is outside the console's SPA
 /// and API surface (the layer then leaves the response untouched).
-pub fn cache_control_for(path: &str, content_type: Option<&str>) -> Option<&'static str> {
+pub fn cache_control_for(
+    path: &str,
+    status: axum::http::StatusCode,
+    content_type: Option<&str>,
+) -> Option<&'static str> {
     if path == "/console/api" || path.starts_with("/console/api/") {
         return Some(NO_STORE);
     }
@@ -56,7 +62,13 @@ pub fn cache_control_for(path: &str, content_type: Option<&str>) -> Option<&'sta
     // A missing hashed asset falls back to `index.html`; that HTML must never be
     // pinned as immutable under the asset URL.
     if path.starts_with("/console/assets/") && !is_html {
-        return Some(IMMUTABLE);
+        // Only a real asset may be pinned; an error under an asset URL (a
+        // rejected or temporarily unavailable request) must not outlive recovery.
+        return Some(if status.is_success() {
+            IMMUTABLE
+        } else {
+            NO_STORE
+        });
     }
     Some(NO_CACHE)
 }
@@ -69,11 +81,12 @@ pub async fn cache_control_layer(req: Request, next: Next) -> Response {
     if resp.headers().contains_key(header::CACHE_CONTROL) {
         return resp;
     }
+    let status = resp.status();
     let ct = resp
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok());
-    if let Some(cc) = cache_control_for(&path, ct) {
+    if let Some(cc) = cache_control_for(&path, status, ct) {
         resp.headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
     }
@@ -218,29 +231,59 @@ mod tests {
     #[test]
     fn policy_classes() {
         assert_eq!(
-            cache_control_for("/console/api/extensions/marketplace", None),
+            cache_control_for("/console/api/extensions/marketplace", StatusCode::OK, None),
             Some(NO_STORE)
         );
         assert_eq!(
-            cache_control_for("/console/extensions", Some("text/html; charset=utf-8")),
+            cache_control_for(
+                "/console/extensions",
+                StatusCode::OK,
+                Some("text/html; charset=utf-8")
+            ),
             Some(NO_CACHE)
         );
         assert_eq!(
-            cache_control_for("/console", Some("text/html")),
+            cache_control_for("/console", StatusCode::OK, Some("text/html")),
             Some(NO_CACHE)
         );
         assert_eq!(
-            cache_control_for("/console/assets/index-abc123.js", Some("text/javascript")),
+            cache_control_for(
+                "/console/assets/index-abc123.js",
+                StatusCode::OK,
+                Some("text/javascript")
+            ),
             Some(IMMUTABLE)
         );
         // SPA fallback HTML served for a missing asset is never pinned.
         assert_eq!(
-            cache_control_for("/console/assets/gone-123.js", Some("text/html")),
+            cache_control_for(
+                "/console/assets/gone-123.js",
+                StatusCode::OK,
+                Some("text/html")
+            ),
             Some(NO_CACHE)
         );
-        assert_eq!(cache_control_for("/console/app-view/app/x", None), None);
-        assert_eq!(cache_control_for("/v2/topology", None), None);
-        assert_eq!(cache_control_for("/consoleX", None), None);
+        for code in [401u16, 403, 404, 503] {
+            let st = StatusCode::from_u16(code).unwrap();
+            assert_eq!(
+                cache_control_for(
+                    "/console/assets/index-abc123.js",
+                    st,
+                    Some("application/json")
+                ),
+                Some(NO_STORE),
+                "{code}"
+            );
+        }
+        assert_eq!(
+            cache_control_for("/console/app-view/app/x", StatusCode::OK, None),
+            None
+        );
+        assert_eq!(
+            cache_control_for("/v2/topology", StatusCode::OK, None),
+            None
+        );
+        assert_eq!(cache_control_for("/consoleX", StatusCode::OK, None), None);
     }
 
     #[tokio::test]
@@ -270,6 +313,25 @@ mod tests {
             status.is_client_error(),
             "guard should reject a peerless request, got {status}"
         );
+        assert_eq!(cc.as_deref(), Some(NO_STORE));
+    }
+
+    /// A rejected `/console/assets/*` request (non-HTML 403 from the guard
+    /// layer) is `no-store`, never the immutable asset policy.
+    #[tokio::test]
+    async fn rejected_asset_request_is_not_immutable() {
+        let app = apply_cache_policy(Router::new().route(
+            "/console/assets/{f}",
+            any(|| async {
+                (
+                    StatusCode::FORBIDDEN,
+                    [(header::CONTENT_TYPE, "application/json")],
+                    "{}",
+                )
+            }),
+        ));
+        let (status, cc) = cache_control(app, "/console/assets/index-abc.js").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(cc.as_deref(), Some(NO_STORE));
     }
 
