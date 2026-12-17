@@ -6245,6 +6245,22 @@ impl ReadStore {
         (counted, scanned.max(0) as usize)
     }
 
+    /// Keys of every `Active` (`state = 0`) row — the only rows a following
+    /// [`Self::reconcile_orphaned_active`] may retire. Capture this BEFORE the
+    /// engine live set (#3106). Empty on a read error (retires nothing).
+    pub fn active_instance_candidates(&self) -> Vec<Key> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = match conn.prepare("SELECT key FROM process_instances WHERE state = 0") {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([], |r| r.get::<_, i64>(0)) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        rows.filter_map(|r| r.ok()).map(|k| k as Key).collect()
+    }
+
     /// Reconciles orphaned `Active` rows against authoritative engine state.
     ///
     /// A read row can be stranded in `Active` (`state = 0`) when its CREATE was
@@ -6266,29 +6282,28 @@ impl ReadStore {
     /// transitions the row, the other is a no-op, so the instance is counted
     /// exactly once. Returns the number of rows reconciled — the amount by which
     /// the in-flight gauge was over-counting.
-    pub fn reconcile_orphaned_active(&self, live: &std::collections::BTreeSet<Key>) -> usize {
-        // Lock order write lock → `conn` (#2921 review): never write on the
-        // main connection outside the shared write gate.
-        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let active: Vec<i64> = {
-            let mut stmt = match conn.prepare("SELECT key FROM process_instances WHERE state = 0") {
-                Ok(s) => s,
-                Err(_) => return 0,
-            };
-            let rows = match stmt.query_map([], |r| r.get::<_, i64>(0)) {
-                Ok(r) => r,
-                Err(_) => return 0,
-            };
-            rows.filter_map(|r| r.ok()).collect()
-        };
-        let orphans: Vec<i64> = active
-            .into_iter()
-            .filter(|k| !live.contains(&(*k as Key)))
+    /// `candidates` must come from [`Self::active_instance_candidates`],
+    /// captured **before** `live` was collected (#3106): only those keys may
+    /// be retired, so a row inserted after the capture (e.g. by a concurrent
+    /// snapshot-adoption reconcile that projects a new running instance) is
+    /// never mistaken for an orphan merely because it postdates `live`.
+    pub fn reconcile_orphaned_active(
+        &self,
+        candidates: &[Key],
+        live: &std::collections::BTreeSet<Key>,
+    ) -> usize {
+        let orphans: Vec<i64> = candidates
+            .iter()
+            .filter(|k| !live.contains(k))
+            .map(|k| *k as i64)
             .collect();
         if orphans.is_empty() {
             return 0;
         }
+        // Lock order write lock → `conn` (#2921 review): never write on the
+        // main connection outside the shared write gate.
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = match conn.transaction() {
             Ok(t) => t,
             Err(_) => return 0,
@@ -17214,6 +17229,31 @@ mod definition_xml_tests {
     }
 
     #[test]
+    fn reconcile_orphaned_active_never_retires_rows_inserted_after_candidate_capture() {
+        // #3106: the sweep captures candidates, then the engine live set; an
+        // adoption reconcile inserting a running instance in between must not
+        // see it retired just because it is absent from the older live set.
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(10)]).unwrap();
+        let candidates = store.active_instance_candidates();
+        // Live set collected (10 is an orphan) ...
+        let live = std::collections::BTreeSet::new();
+        // ... then a concurrent adoption projects a new running instance 20.
+        store.export(&[&created_event(20)]).unwrap();
+        assert_eq!(store.reconcile_orphaned_active(&candidates, &live), 1);
+        assert_eq!(
+            store.process_instance(20).map(|r| r.state),
+            Some(ProcessInstanceState::Active)
+        );
+        assert_eq!(
+            store.process_instance(10).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(store.active_instance_count(), 1);
+    }
+
+    #[test]
     fn reconcile_orphaned_active_retires_rows_absent_from_the_live_set() {
         use nanobpmn_engine_core::ProcessInstanceState;
         let store = ReadStore::open(None).unwrap();
@@ -17229,7 +17269,8 @@ mod definition_xml_tests {
         let mut live = std::collections::BTreeSet::new();
         live.insert(11u64);
 
-        let reconciled = store.reconcile_orphaned_active(&live);
+        let reconciled =
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
         assert_eq!(reconciled, 2, "10 and 12 are retired; 11 is live");
         assert_eq!(store.active_instance_count(), 1);
         // The live instance is untouched and still Active; the orphans are now
@@ -17244,7 +17285,10 @@ mod definition_xml_tests {
         );
 
         // Idempotent: a second sweep with the same live set retires nothing.
-        assert_eq!(store.reconcile_orphaned_active(&live), 0);
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+            0
+        );
 
         // A late genuine completion re-delivery for an already-reconciled orphan
         // is inert (the `WHERE state = 0` guard), so the gauge never double-counts.
@@ -31293,7 +31337,7 @@ mod active_counter_tests {
             .unwrap();
         assert_eq!(store.active_count_pair(), (17, 17));
         let live: std::collections::BTreeSet<u64> = (4..=10).collect();
-        store.reconcile_orphaned_active(&live);
+        store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
         assert_eq!(store.active_count_pair(), (7, 7));
         assert_eq!(store.total_count_pair(), (20, 20));
     }
@@ -31382,7 +31426,10 @@ mod active_counter_tests {
             assert_eq!(store.active_instance_count_nonblocking(), 5);
         }
         let live: std::collections::BTreeSet<u64> = [1, 2].into_iter().collect();
-        assert_eq!(store.reconcile_orphaned_active(&live), 3);
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+            3
+        );
         let _held = store.conn.lock().unwrap();
         assert_eq!(store.active_instance_count_nonblocking(), 2);
         drop(_held);

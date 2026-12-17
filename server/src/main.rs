@@ -2897,6 +2897,7 @@ impl ServerImpl {
         // set (hot ∪ cold across every replayed partition) and mark every Active
         // read row absent from it as Completed, then seed the gauge from the
         // reconciled (true) count.
+        let reconcile_candidates = store.active_instance_candidates();
         let mut live_keys: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
         for journal in journals.iter() {
             journal.collect_live_instance_keys(&mut live_keys);
@@ -2914,7 +2915,7 @@ impl ServerImpl {
         let recovered_pending_opens =
             boot_pending_subscription_opens(&journals, topology.num_partitions, raft_enabled());
         let recovered_gate_guard = publication_gate.register(&recovered_pending_opens);
-        let reconciled = store.reconcile_orphaned_active(&live_keys);
+        let reconciled = store.reconcile_orphaned_active(&reconcile_candidates, &live_keys);
         if reconciled > 0 {
             tracing::info!(
                 reconciled,
@@ -29012,6 +29013,10 @@ impl ServerImpl {
         // Resident keys only matter to a remote index: skip collecting them
         // (a full B-tree per sweep, on each engine actor) in sqlite/tee mode.
         let want_resident = !remote_indexes.is_empty();
+        // #3106: likewise capture the SQLite Active candidates BEFORE the live
+        // set, so a row a concurrent snapshot-adoption reconcile inserts after
+        // this point (a new running instance) is never retired as an orphan.
+        let sqlite_candidates = self.store.active_instance_candidates();
         let num = self.engine.topology().num_partitions;
         let mut live: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
         // Every instance the engine still holds in any state (live plus
@@ -29057,7 +29062,9 @@ impl ServerImpl {
                  (terminal never exported, e.g. dropped by an adopted snapshot)"
             );
         }
-        let reconciled = self.store.reconcile_orphaned_active(&live);
+        let reconciled = self
+            .store
+            .reconcile_orphaned_active(&sqlite_candidates, &live);
         if reconciled > 0 {
             let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
             inflight_saturating_add_signed(
