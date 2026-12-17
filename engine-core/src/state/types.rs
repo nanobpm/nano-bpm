@@ -515,6 +515,14 @@ pub enum JobState {
     Completed,
 }
 
+impl JobState {
+    /// Whether the job is still live (not terminal): `Created`, `Activated`
+    /// or `Failed` (parked on an incident).
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Created | Self::Activated | Self::Failed)
+    }
+}
+
 /// What a job represents. Ordinary service-task jobs are [`JobKind::BpmnElement`]
 /// (the default, so records serialized before this field existed load as such);
 /// [`JobKind::ExecutionListener`] jobs are the sequential execution-listener
@@ -1218,6 +1226,215 @@ pub struct ProcessInstance {
     /// `agent_instances`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub agent_history: BTreeMap<Key, Vec<crate::agent::AgentHistoryRecord>>,
+    /// Migration provenance (#3391): one entry per `ProcessInstanceMigrated`
+    /// applied to this instance, oldest first. Each entry lists the dependent
+    /// rows that migration re-homed, exactly as the event projection does:
+    /// the ACTIVE element instances, and every job, user task and incident of
+    /// the instance (any state) whose element the migration maps, each with
+    /// its mapped element id. A snapshot-adopting read model then re-homes a
+    /// row exactly where replaying the events would — see
+    /// [`ProcessInstance::migrated_identity_of`].
+    ///
+    /// Bounded: a key still live at a later migration is dropped from every
+    /// earlier entry (the latest entry naming it decides), and an earlier
+    /// entry left empty is dropped. So each row key is stored at most once,
+    /// in the last migration it was live for, and the log never outgrows
+    /// the rows the instance ever had live across its migrations.
+    ///
+    /// Additive: `serde(default)` and omitted when empty, so snapshots written
+    /// before #3391 (and instances never migrated) decode with an empty log
+    /// and serialize byte-identically. An empty log means "no provenance":
+    /// consumers fall back to the pre-#3391 behaviour.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub migrations: Vec<InstanceMigrationRecord>,
+}
+
+/// One entry of [`ProcessInstance::migrations`] (#3391).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InstanceMigrationRecord {
+    /// The process id the migration moved the instance to.
+    pub target_process_id: String,
+    /// The definition key the migration moved the instance to.
+    pub target_process_definition_key: Key,
+    /// The rows this migration re-homed and not re-homed by any later one,
+    /// sorted by key, each with the element id it carries AFTER this
+    /// migration's remap (a renamed element names its target id).
+    pub carried: Vec<CarriedRow>,
+    /// The process id the instance had BEFORE this migration (#3391 review).
+    /// Empty in a record written before the field existed.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub source_process_id: String,
+    /// The definition key the instance had BEFORE this migration.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub source_process_definition_key: Key,
+    /// The jobs, user tasks and incidents of the instance this migration did
+    /// NOT re-home (their element is unmapped), sorted by key, each with its
+    /// unchanged element id: replay keeps them on the source identity, so a
+    /// snapshot-adopting read model that never saw them must not seed them
+    /// under the instance's later identity (#3391 review). Pruned like
+    /// `carried`: the latest entry naming a key decides.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub kept: Vec<CarriedRow>,
+}
+
+/// One dependent row a logged migration re-homed (#3391).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CarriedRow {
+    /// The row's key (element instance, job, user task or incident).
+    pub key: Key,
+    /// The row's element id after the migration's remap.
+    pub element_id: ElementId,
+}
+
+/// What [`ProcessInstance::migrated_identity_of`] reports for a row: the
+/// identity and element id the latest logged migration that re-homed it gave
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MigratedIdentity<'a> {
+    /// The target process id.
+    pub process_id: &'a str,
+    /// The target definition key.
+    pub definition_key: Key,
+    /// The row's element id after that migration's remap.
+    pub element_id: &'a str,
+    /// `true` when the entry is a `kept` row (left on the source identity,
+    /// not moved): its provenance only seeds a row that carries the
+    /// instance's current identity, never overwrites a known one (#3391 review).
+    pub kept: bool,
+}
+
+impl ProcessInstance {
+    /// Records a migration from the instance's CURRENT identity to
+    /// `(target_process_id, target_definition_key)` that re-homed the `rows`
+    /// `(key, mapped element id)` and left the `kept` rows `(key, element id)`
+    /// on the source identity (#3391), pruning those keys from every earlier
+    /// entry and dropping earlier entries left empty. A duplicate key keeps
+    /// its first element id; a key in both lists counts as re-homed.
+    ///
+    /// A `kept` row an earlier entry already names keeps that earlier
+    /// provenance: the migration did not move it, so replay leaves it where
+    /// the earlier entry put it (#3391 review). `source_process_definition_key`
+    /// is the instance's RESOLVED current definition key (a legacy unpinned
+    /// instance stores `0`); when it is `0` (unresolvable) the new `kept`
+    /// rows are not logged, so snapshot adoption never overwrites a row's
+    /// known source key with `0`.
+    pub fn record_migration(
+        &mut self,
+        target_process_id: &str,
+        target_process_definition_key: Key,
+        source_process_definition_key: Key,
+        rows: Vec<(Key, ElementId)>,
+        kept: Vec<(Key, ElementId)>,
+    ) {
+        let sorted = |rows: Vec<(Key, ElementId)>| {
+            let mut v: Vec<CarriedRow> = rows
+                .into_iter()
+                .map(|(key, element_id)| CarriedRow { key, element_id })
+                .collect();
+            v.sort_by_key(|r| r.key);
+            v.dedup_by_key(|r| r.key);
+            v
+        };
+        let carried = sorted(rows);
+        let mut kept = sorted(kept);
+        let named = |v: &[CarriedRow], k: Key| v.binary_search_by_key(&k, |c| c.key).is_ok();
+        // Every key an earlier entry names, collected once (#3391 review): a
+        // per-row scan of the log is quadratic in the number of migrations.
+        let earlier: std::collections::BTreeSet<Key> = self
+            .migrations
+            .iter()
+            .flat_map(|e| e.carried.iter().chain(e.kept.iter()).map(|r| r.key))
+            .collect();
+        kept.retain(|r| {
+            source_process_definition_key != 0
+                && !named(&carried, r.key)
+                && !earlier.contains(&r.key)
+        });
+        for entry in &mut self.migrations {
+            entry.carried.retain(|r| !named(&carried, r.key));
+            entry.kept.retain(|r| !named(&carried, r.key));
+        }
+        self.migrations
+            .retain(|e| !e.carried.is_empty() || !e.kept.is_empty());
+        self.migrations.push(InstanceMigrationRecord {
+            target_process_id: target_process_id.to_string(),
+            target_process_definition_key,
+            carried,
+            source_process_id: self.process_id.clone(),
+            source_process_definition_key,
+            kept,
+        });
+    }
+
+    /// Every row the migration log names, with the identity it takes
+    /// (#3391): built in one pass, oldest entry first so the latest entry
+    /// naming a key wins. Use this instead of repeated
+    /// [`Self::migrated_identity_of`] calls when resolving many rows.
+    pub fn migrated_identities(&self) -> BTreeMap<Key, MigratedIdentity<'_>> {
+        let mut out = BTreeMap::new();
+        for e in &self.migrations {
+            for c in &e.carried {
+                out.insert(
+                    c.key,
+                    MigratedIdentity {
+                        process_id: e.target_process_id.as_str(),
+                        definition_key: e.target_process_definition_key,
+                        element_id: c.element_id.as_str(),
+                        kept: false,
+                    },
+                );
+            }
+            for c in &e.kept {
+                out.insert(
+                    c.key,
+                    MigratedIdentity {
+                        process_id: e.source_process_id.as_str(),
+                        definition_key: e.source_process_definition_key,
+                        element_id: c.element_id.as_str(),
+                        kept: true,
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    /// The identity a dependent row `key` takes per the migration log
+    /// (#3391): that of the latest migration that re-homed it, with the
+    /// element id that migration mapped it to; `None` when no logged
+    /// migration re-homed it (or the log is empty).
+    pub fn migrated_identity_of(&self, key: Key) -> Option<MigratedIdentity<'_>> {
+        fn find(v: &[CarriedRow], key: Key) -> Option<&CarriedRow> {
+            v.binary_search_by_key(&key, |c| c.key)
+                .ok()
+                .and_then(|i| v.get(i))
+        }
+        self.migrations.iter().rev().find_map(|e| {
+            find(&e.carried, key)
+                .map(|c| MigratedIdentity {
+                    process_id: e.target_process_id.as_str(),
+                    definition_key: e.target_process_definition_key,
+                    element_id: c.element_id.as_str(),
+                    kept: false,
+                })
+                .or_else(|| {
+                    find(&e.kept, key).map(|c| MigratedIdentity {
+                        process_id: e.source_process_id.as_str(),
+                        definition_key: e.source_process_definition_key,
+                        element_id: c.element_id.as_str(),
+                        kept: true,
+                    })
+                })
+        })
+    }
 }
 
 /// An instance's compensable subscriptions, in completion order (oldest
@@ -5400,6 +5617,19 @@ impl State {
     /// instance was created on, even after a newer version is redeployed (Zeebe
     /// parity). Falls back to the latest-by-id index for instances (or snapshots)
     /// created before version pinning, whose `process_definition_key` is `0`.
+    /// The source definition key a migration logs for `instance` (#3391):
+    /// the pinned key whenever it is nonzero — even when that definition was
+    /// deleted, so a later version is never logged as the source — and the
+    /// latest deployment by process id only for a legacy unpinned instance.
+    pub fn migration_source_key(&self, instance: &ProcessInstance) -> Key {
+        if instance.process_definition_key != 0 {
+            return instance.process_definition_key;
+        }
+        self.processes
+            .get(&instance.process_id)
+            .map_or(0, |d| d.key)
+    }
+
     pub fn definition_for(&self, instance: &ProcessInstance) -> Option<&DeployedProcess> {
         if instance.process_definition_key != 0 {
             if let Some(deployed) = self.process_versions.get(&instance.process_definition_key) {

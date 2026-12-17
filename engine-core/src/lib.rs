@@ -181,13 +181,13 @@ pub use problem::{EngineProblem, ProblemKind};
 pub use read_query::ReadQuery;
 pub use state::{
     compose_key, local_of, partition_of, restore_instance_snapshot, stable_hash,
-    subscription_partition, AwaitingAck, BufferedMessage, ConditionalSubscription, DeployedProcess,
-    DeployedResource, FanoutContinuation, Incident, IncidentKind, IncidentState, InstanceSnapshot,
-    IoMappingRedrive, Job, JobKind, JobSettlement, JobSettlementOutcome, JobState, JobTerminalEnd,
-    JoinKey, Key, MessageStartSubscription, MessageSubscription, MessageSubscriptionKind,
-    MessageSubscriptionState, ProcessInstance, ProcessInstanceState, SecretProvenance,
-    SignalSubscription, StartTimer, State, Timer, TimerKind, TimerState, UserTask, UserTaskState,
-    VariablesLostTombstone, DEFAULT_JOB_PRIORITY, DEFAULT_JOB_RETRIES, LOCAL_BITS, LOCAL_MASK,
-    MAX_PARTITION_ID, PARTITION_BITS, ROUTED_DELIVERY_LEDGER_CAP, SETTLED_JOB_LEDGER_CAP,
-    SETTLED_TOKENS_PER_JOB_CAP,
+    subscription_partition, AwaitingAck, BufferedMessage, CarriedRow, ConditionalSubscription,
+    DeployedProcess, DeployedResource, FanoutContinuation, Incident, IncidentKind, IncidentState,
+    InstanceMigrationRecord, InstanceSnapshot, IoMappingRedrive, Job, JobKind, JobSettlement,
+    JobSettlementOutcome, JobState, JobTerminalEnd, JoinKey, Key, MessageStartSubscription,
+    MessageSubscription, MessageSubscriptionKind, MessageSubscriptionState, MigratedIdentity,
+    ProcessInstance, ProcessInstanceState, SecretProvenance, SignalSubscription, StartTimer, State,
+    Timer, TimerKind, TimerState, UserTask, UserTaskState, VariablesLostTombstone,
+    DEFAULT_JOB_PRIORITY, DEFAULT_JOB_RETRIES, LOCAL_BITS, LOCAL_MASK, MAX_PARTITION_ID,
+    PARTITION_BITS, ROUTED_DELIVERY_LEDGER_CAP, SETTLED_JOB_LEDGER_CAP, SETTLED_TOKENS_PER_JOB_CAP,
 };

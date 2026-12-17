@@ -161,6 +161,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 compensation_waits: BTreeMap::new(),
                 agent_instances: BTreeMap::new(),
                 agent_history: BTreeMap::new(),
+                migrations: Vec::new(),
             });
         }
 
@@ -568,7 +569,64 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             } else {
                 Vec::new()
             };
+            // #3391: migration provenance — the rows this migration re-homes,
+            // with their mapped element ids, exactly as the event projection
+            // re-homes them: active element instances, and every job, user
+            // task and incident of the instance (any state) on a mapped
+            // element. Gathered before the remap and the mutable borrow.
+            let mapped = |id: &str| remap.get(id).map(|t| (*t).to_string());
+            type Rows = Vec<(Key, ElementId)>;
+            let (carried, kept): (Rows, Rows) = state
+                .instances
+                .get(instance_key)
+                .map(|i| {
+                    let mut rows: Vec<(Key, ElementId)> = i
+                        .active
+                        .iter()
+                        .map(|(k, id)| (*k, mapped(id).unwrap_or_else(|| id.clone())))
+                        .collect();
+                    // A job / task / incident on an UNMAPPED element stays on
+                    // the source identity under replay: log it as kept.
+                    let mut kept: Vec<(Key, ElementId)> = Vec::new();
+                    let mut sort = |k: Key, ik: Key, id: &str| {
+                        if ik != *instance_key {
+                            return;
+                        }
+                        match mapped(id) {
+                            Some(t) => rows.push((k, t)),
+                            None => kept.push((k, id.to_string())),
+                        }
+                    };
+                    for j in state.jobs.values() {
+                        sort(j.key, j.instance_key, &j.element_id);
+                    }
+                    for t in state.user_tasks.values() {
+                        sort(t.key, t.instance_key, &t.element_id);
+                    }
+                    for inc in state.incidents.values() {
+                        sort(inc.key, inc.instance_key, &inc.element_id);
+                    }
+                    (rows, kept)
+                })
+                .unwrap_or_default();
+            // The source definition resolved before the identity changes,
+            // as the migration planner does: a legacy unpinned instance
+            // (`process_definition_key == 0`) resolves by process id.
+            // A pinned instance keeps its pinned key even when that
+            // definition was deleted: falling back to the latest version by
+            // process id would log the wrong source identity.
+            let source_key = state
+                .instances
+                .get(instance_key)
+                .map_or(0, |i| state.migration_source_key(i));
             if let Some(instance) = state.instances.get_mut(instance_key) {
+                instance.record_migration(
+                    target_process_id,
+                    *target_process_definition_key,
+                    source_key,
+                    carried,
+                    kept,
+                );
                 instance.latched_activations.extend(newly_latched);
                 for mi in instance.multi_instances.values_mut() {
                     remap_id(&mut mi.element_id);

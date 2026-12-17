@@ -312,12 +312,19 @@ mixed_binary_split() {
   # task the previous release completed or canceled carries none on the
   # upgraded replica. It is erased from user-task state only; the terminal
   # events (and their instants) stay compared strictly.
+  # Likewise a pre-#3391 binary never records an instance's migration log
+  # (`migrations`): a migration the previous release applied before the
+  # handoff is absent from the upgraded replica's log. The log only steers
+  # read-model snapshot adoption (an empty log falls back to the legacy
+  # re-home), so it is erased from instance state only; the migration
+  # events themselves stay compared strictly.
   local inert='(if .state.state.user_tasks then
       .state.state.user_tasks |= map_values(del(.terminal_at))
     else . end)
     | if .state.state.instances then
       .state.state.instances |= map_values(
         del(.start_message_key)
+        | del(.migrations)
         | if (.active // {}) != {} then del(.last_root_completed) else . end)
     else . end'
   jq -c "$inert" "$out/mixed-boundary.jsonl" >"$out/mixed-boundary.norm.jsonl"
