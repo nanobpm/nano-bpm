@@ -57,6 +57,26 @@ fn digest(id: &str) -> [u8; 32] {
     Sha256::digest(id.as_bytes()).into()
 }
 
+/// A console session's internal key: the digest of its cookie value, as the
+/// store keys it. Tables that refer to a console session (app sessions,
+/// handoffs, connection handles) hold this, never the cookie value, so a dump
+/// of them exposes no live credential. `Debug` prints nothing of it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SessionKey([u8; 32]);
+
+impl SessionKey {
+    /// The key of the session whose cookie value is `id`.
+    pub fn of(id: &str) -> Self {
+        Self(digest(id))
+    }
+}
+
+impl std::fmt::Debug for SessionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SessionKey(..)")
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Session {
     principal: Principal,
@@ -143,7 +163,12 @@ impl SessionStore {
     /// The principal of the live session `id` as of `now`; an expired session
     /// is removed.
     pub fn lookup_at(&self, id: &str, now: u64) -> Option<Principal> {
-        let key = digest(id);
+        self.lookup_key_at(&SessionKey::of(id), now)
+    }
+
+    /// [`Self::lookup_at`] by the session's internal key.
+    pub fn lookup_key_at(&self, key: &SessionKey, now: u64) -> Option<Principal> {
+        let key = key.0;
         let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         match map.get(&key) {
             Some(s) if s.expires_at > now => Some(s.principal.clone()),
@@ -197,7 +222,7 @@ impl SessionStore {
 #[derive(Debug, Clone)]
 pub struct SessionHandle {
     store: std::sync::Arc<SessionStore>,
-    id: String,
+    key: SessionKey,
     principal: Principal,
 }
 
@@ -205,10 +230,19 @@ impl SessionHandle {
     /// A handle on session `id` in `store` as of `now`: `None` unless it is
     /// live then.
     pub fn capture_at(store: std::sync::Arc<SessionStore>, id: &str, now: u64) -> Option<Self> {
-        let principal = store.lookup_at(id, now)?;
+        Self::capture_key_at(store, SessionKey::of(id), now)
+    }
+
+    /// [`Self::capture_at`] by the session's internal key.
+    pub fn capture_key_at(
+        store: std::sync::Arc<SessionStore>,
+        key: SessionKey,
+        now: u64,
+    ) -> Option<Self> {
+        let principal = store.lookup_key_at(&key, now)?;
         Some(Self {
             store,
-            id: id.to_owned(),
+            key,
             principal,
         })
     }
@@ -218,6 +252,11 @@ impl SessionHandle {
         Self::capture_at(store, id, now_secs())
     }
 
+    /// [`Self::capture_key_at`] now.
+    pub fn capture_key(store: std::sync::Arc<SessionStore>, key: SessionKey) -> Option<Self> {
+        Self::capture_key_at(store, key, now_secs())
+    }
+
     /// The session's principal when it was captured.
     pub fn principal(&self) -> &Principal {
         &self.principal
@@ -225,7 +264,7 @@ impl SessionHandle {
 
     /// Whether the session is still live as of `now`.
     pub fn is_live_at(&self, now: u64) -> bool {
-        self.store.lookup_at(&self.id, now).is_some()
+        self.store.lookup_key_at(&self.key, now).is_some()
     }
 
     /// [`Self::is_live_at`] now.

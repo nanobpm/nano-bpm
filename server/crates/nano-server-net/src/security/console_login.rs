@@ -1137,8 +1137,8 @@ pub async fn login_redirect(
     // connection reads this handle instead of re-discovering its session
     // after admission (see `SessionHandle`).
     // On the app origin (#2854) the session is the one behind the app cookie.
-    let session_id = cookie_value(req.headers(), SESSION_COOKIE)
-        .map(str::to_string)
+    let session_key = cookie_value(req.headers(), SESSION_COOKIE)
+        .map(super::session::SessionKey::of)
         .or_else(|| {
             login.apps.as_ref().and_then(|a| {
                 a.console_session_of(
@@ -1148,8 +1148,8 @@ pub async fn login_redirect(
                 )
             })
         });
-    let handle = session_id
-        .and_then(|id| super::session::SessionHandle::capture(login.sessions.clone(), &id));
+    let handle = session_key
+        .and_then(|k| super::session::SessionHandle::capture_key(login.sessions.clone(), k));
     let in_session = handle.is_some();
     if let Some(h) = handle {
         req.extensions_mut().insert(h);

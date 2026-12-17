@@ -565,10 +565,7 @@ fn repeated_handoffs_do_not_exhaust_the_store() {
     for i in 0..(MAX_APP_SESSIONS_PER_APP * 4) {
         let t = apps.mint_at(&n.id, "acme", 1_000).unwrap();
         ids.push(apps.redeem_at(&t, "acme", 1_000).unwrap());
-        assert!(
-            apps.sessions.lock().unwrap().len() <= MAX_APP_SESSIONS_PER_APP,
-            "{i}"
-        );
+        assert!(apps.sizes().1 <= MAX_APP_SESSIONS_PER_APP, "{i}");
     }
     // The newest (concurrent tabs) stay valid; the oldest were dropped.
     for id in &ids[ids.len() - MAX_APP_SESSIONS_PER_APP..] {
@@ -696,12 +693,12 @@ fn one_console_session_cannot_exhaust_the_shared_stores() {
         let t = apps.mint_at(&greedy.id, &format!("app{i}"), 1_000).unwrap();
         apps.redeem_at(&t, &format!("app{i}"), 1_000).unwrap();
     }
-    assert!(apps.sessions.lock().unwrap().len() <= MAX_APP_SESSIONS_PER_SESSION);
+    assert!(apps.sizes().1 <= MAX_APP_SESSIONS_PER_SESSION);
     // Unredeemed handoffs: bounded per session.
     for i in 0..(MAX_HANDOFFS_PER_SESSION * 3) {
         apps.mint_at(&greedy.id, &format!("x{i}"), 1_000).unwrap();
     }
-    assert!(apps.handoffs.lock().unwrap().len() <= MAX_HANDOFFS_PER_SESSION);
+    assert!(apps.sizes().0 <= MAX_HANDOFFS_PER_SESSION);
     // Another user is unaffected.
     let other = console.create_at(alice(), None, 1_000).unwrap();
     let t = apps.mint_at(&other.id, "acme", 1_000).unwrap();
@@ -712,4 +709,66 @@ fn one_console_session_cannot_exhaust_the_shared_stores() {
         )
     };
     const { assert!(MAX_HANDOFFS >= super::super::session::MAX_SESSIONS * MAX_HANDOFFS_PER_SESSION) };
+}
+
+#[test]
+fn tables_never_hold_the_console_cookie() {
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(1_000)));
+    let apps = AppSessions::new(
+        AppOrigin::parse("https://apps.example.com").unwrap(),
+        Arc::clone(&console),
+    );
+    let n = console.create_at(alice(), None, 1_000).unwrap();
+    let pending = apps.mint_at(&n.id, "acme", 1_000).unwrap();
+    let t = apps.mint_at(&n.id, "acme", 1_000).unwrap();
+    let id = apps.redeem_at(&t, "acme", 1_000).unwrap();
+    let dump = format!("{apps:?}");
+    assert!(!dump.contains(&n.id), "console cookie in app tables");
+    let (_, key) = apps.lookup_at(&id, "acme", 1_000).unwrap();
+    assert_eq!(key, session::SessionKey::of(&n.id));
+    assert!(!format!("{key:?}").contains(&n.id));
+    let h = session::SessionHandle::capture_key_at(Arc::clone(&console), key, 1_000).unwrap();
+    assert!(
+        !format!("{h:?}").contains(&n.id),
+        "console cookie in handle"
+    );
+    assert!(h.is_live_at(1_000));
+    console.remove(&n.id);
+    assert!(!h.is_live_at(1_000), "logout revokes the key-based handle");
+    assert!(apps.redeem_at(&pending, "acme", 1_000).is_none());
+}
+
+#[test]
+fn indexes_are_released_with_their_entries() {
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(10_000)));
+    let apps = AppSessions::new(
+        AppOrigin::parse("https://apps.example.com").unwrap(),
+        Arc::clone(&console),
+    );
+    let n = console.create_at(alice(), None, 1_000).unwrap();
+    // Redeemed and expired handoffs leave no per-session index behind.
+    for _ in 0..MAX_APP_SESSIONS_PER_SESSION {
+        let t = apps.mint_at(&n.id, "acme", 1_000).unwrap();
+        apps.redeem_at(&t, "acme", 1_000).unwrap();
+    }
+    let _ = apps.mint_at(&n.id, "acme", 1_000).unwrap();
+    assert!(
+        apps.mint_at(&n.id, "acme", 1_000 + HANDOFF_TTL_SECS + 1)
+            .is_some()
+    );
+    {
+        let h = apps.handoffs.lock().unwrap();
+        assert_eq!(h.by_token.len(), 1, "expired handoff swept");
+        assert_eq!(h.by_session.len(), 1);
+        assert_eq!(h.by_session.values().map(VecDeque::len).sum::<usize>(), 1);
+    }
+    // Dropping app sessions releases their per-session index.
+    let (_, s) = apps.sizes();
+    assert!(s > 0);
+    let mut s = apps.sessions.lock().unwrap();
+    let keys: Vec<[u8; 32]> = s.by_id.keys().copied().collect();
+    for k in keys {
+        s.remove(&k);
+    }
+    assert!(s.by_session.is_empty(), "per-session index released");
 }

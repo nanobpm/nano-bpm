@@ -25,7 +25,7 @@
 //! Unset, behaviour is unchanged (same origin), and the gateway logs a startup
 //! warning that isolation is off.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, Query, State};
@@ -34,7 +34,9 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::session::{SESSION_COOKIE, SessionStore, cookie_value, now_secs, random_token};
+use super::session::{
+    SESSION_COOKIE, SessionKey, SessionStore, cookie_value, now_secs, random_token,
+};
 use super::{AuthError, AuthFailureReason, AuthProvider, ConfigError, Principal, RequestParts};
 
 /// The chain provider name of an app session.
@@ -181,18 +183,123 @@ fn digest(id: &str) -> [u8; 32] {
 
 #[derive(Debug)]
 struct Handoff {
-    session_id: String,
+    /// The console session it was minted from (its key, never its cookie).
+    session: SessionKey,
     app: String,
     expires_at: u64,
 }
 
+/// Pending handoffs, indexed so minting and redeeming touch only the minting
+/// session's entries and the expired front of the queue, never the whole
+/// table.
+#[derive(Debug, Default)]
+struct Handoffs {
+    by_token: HashMap<[u8; 32], Handoff>,
+    /// Each session's pending tokens, oldest first (at most
+    /// [`MAX_HANDOFFS_PER_SESSION`]).
+    by_session: HashMap<SessionKey, VecDeque<[u8; 32]>>,
+    /// Every minted token in expiry order (the TTL is constant). Entries
+    /// already redeemed or evicted are skipped when they reach the front.
+    expiry: VecDeque<(u64, [u8; 32])>,
+}
+
+impl Handoffs {
+    fn remove(&mut self, token: &[u8; 32]) -> Option<Handoff> {
+        let h = self.by_token.remove(token)?;
+        if let Some(q) = self.by_session.get_mut(&h.session) {
+            q.retain(|t| t != token);
+            if q.is_empty() {
+                self.by_session.remove(&h.session);
+            }
+        }
+        Some(h)
+    }
+
+    /// Drops expired tokens: amortised O(1) per minted token.
+    fn sweep(&mut self, now: u64) {
+        while let Some(&(at, t)) = self.expiry.front() {
+            if at > now {
+                break;
+            }
+            self.expiry.pop_front();
+            self.remove(&t);
+        }
+        // Redeemed tokens linger in `expiry` until they would have expired;
+        // compact when they dominate so the queue stays bounded.
+        if self.expiry.len() > 2 * MAX_HANDOFFS.max(self.by_token.len()) {
+            let live = &self.by_token;
+            self.expiry.retain(|(_, t)| live.contains_key(t));
+        }
+    }
+}
+
 #[derive(Debug)]
 struct AppSession {
-    /// The console session it was minted from: it lives only as long.
-    session_id: String,
+    /// The console session it was minted from (its key, never its cookie):
+    /// it lives only as long.
+    session: SessionKey,
     app: String,
-    /// Mint order, to drop the oldest of one session's credentials for an app.
-    seq: u64,
+}
+
+/// App sessions, indexed by console session so the per-session and per-app
+/// budgets are enforced over that session's own (bounded) entries.
+#[derive(Debug, Default)]
+struct Apps {
+    by_id: HashMap<[u8; 32], AppSession>,
+    /// Each console session's app credentials, oldest first (at most
+    /// [`MAX_APP_SESSIONS_PER_SESSION`]).
+    by_session: HashMap<SessionKey, VecDeque<([u8; 32], String)>>,
+}
+
+impl Apps {
+    fn remove(&mut self, id: &[u8; 32]) {
+        let Some(e) = self.by_id.remove(id) else {
+            return;
+        };
+        if let Some(q) = self.by_session.get_mut(&e.session) {
+            q.retain(|(i, _)| i != id);
+            if q.is_empty() {
+                self.by_session.remove(&e.session);
+            }
+        }
+    }
+
+    /// Drops every credential of console session `key`.
+    fn remove_session(&mut self, key: &SessionKey) {
+        for (id, _) in self.by_session.remove(key).unwrap_or_default() {
+            self.by_id.remove(&id);
+        }
+    }
+
+    /// Makes room for one more credential of `key` for `app`: drops the
+    /// session's oldest for `app` beyond the per-app budget, then its oldest
+    /// overall beyond the per-session budget.
+    fn make_room(&mut self, key: &SessionKey, app: &str) {
+        let Some(q) = self.by_session.get_mut(key) else {
+            return;
+        };
+        let mut dropped = Vec::new();
+        while q.iter().filter(|(_, a)| a == app).count() >= MAX_APP_SESSIONS_PER_APP {
+            let Some(i) = q.iter().position(|(_, a)| a == app) else {
+                break;
+            };
+            if let Some((id, _)) = q.remove(i) {
+                dropped.push(id);
+            }
+        }
+        while q.len() >= MAX_APP_SESSIONS_PER_SESSION {
+            let Some((id, _)) = q.pop_front() else {
+                break;
+            };
+            dropped.push(id);
+        }
+        if q.is_empty() {
+            self.by_session.remove(key);
+        }
+        for id in dropped {
+            self.by_id.remove(&id);
+        }
+    }
 }
 
 /// Handoff tokens and app sessions, keyed by digest (like [`SessionStore`]).
@@ -200,9 +307,8 @@ struct AppSession {
 pub struct AppSessions {
     origin: AppOrigin,
     console: Arc<SessionStore>,
-    handoffs: Mutex<HashMap<[u8; 32], Handoff>>,
-    sessions: Mutex<HashMap<[u8; 32], AppSession>>,
-    seq: std::sync::atomic::AtomicU64,
+    handoffs: Mutex<Handoffs>,
+    sessions: Mutex<Apps>,
 }
 
 impl AppSessions {
@@ -211,9 +317,8 @@ impl AppSessions {
         Self {
             origin,
             console,
-            handoffs: Mutex::new(HashMap::new()),
-            sessions: Mutex::new(HashMap::new()),
-            seq: std::sync::atomic::AtomicU64::new(0),
+            handoffs: Mutex::new(Handoffs::default()),
+            sessions: Mutex::new(Apps::default()),
         }
     }
 
@@ -226,24 +331,37 @@ impl AppSessions {
     /// app `app`, or `None` when the session is not live or too many are in
     /// flight.
     pub fn mint_at(&self, session_id: &str, app: &str, now: u64) -> Option<String> {
-        self.console.lookup_at(session_id, now)?;
+        let key = SessionKey::of(session_id);
+        self.console.lookup_key_at(&key, now)?;
         let token = random_token(32)?;
         let mut h = self.handoffs.lock().unwrap_or_else(|e| e.into_inner());
-        h.retain(|_, v| v.expires_at > now);
-        evict_oldest_beyond(&mut h, MAX_HANDOFFS_PER_SESSION - 1, |v| {
-            (v.session_id == session_id).then_some(v.expires_at)
-        });
-        if h.len() >= MAX_HANDOFFS {
+        h.sweep(now);
+        // Drop this session's oldest beyond its budget.
+        while h
+            .by_session
+            .get(&key)
+            .is_some_and(|q| q.len() >= MAX_HANDOFFS_PER_SESSION)
+        {
+            let Some(oldest) = h.by_session.get(&key).and_then(|q| q.front().copied()) else {
+                break;
+            };
+            h.remove(&oldest);
+        }
+        if h.by_token.len() >= MAX_HANDOFFS {
             return None;
         }
-        h.insert(
-            digest(&token),
+        let t = digest(&token);
+        let expires_at = now.saturating_add(HANDOFF_TTL_SECS);
+        h.by_token.insert(
+            t,
             Handoff {
-                session_id: session_id.to_string(),
+                session: key,
                 app: app.to_string(),
-                expires_at: now.saturating_add(HANDOFF_TTL_SECS),
+                expires_at,
             },
         );
+        h.by_session.entry(key).or_default().push_back(t);
+        h.expiry.push_back((expires_at, t));
         Some(token)
     }
 
@@ -259,55 +377,66 @@ impl AppSessions {
         if handoff.expires_at <= now || handoff.app != app {
             return None;
         }
-        self.console.lookup_at(&handoff.session_id, now)?;
+        let key = handoff.session;
+        self.console.lookup_key_at(&key, now)?;
         let id = random_token(32)?;
         let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let sid = handoff.session_id.as_str();
-        evict_oldest_beyond(&mut s, MAX_APP_SESSIONS_PER_APP - 1, |v| {
-            (v.session_id == sid && v.app == app).then_some(v.seq)
-        });
-        evict_oldest_beyond(&mut s, MAX_APP_SESSIONS_PER_SESSION - 1, |v| {
-            (v.session_id == sid).then_some(v.seq)
-        });
-        if s.len() >= MAX_APP_SESSIONS {
+        s.make_room(&key, app);
+        if s.by_id.len() >= MAX_APP_SESSIONS {
+            // Only reachable when more console sessions hold credentials
+            // than can be live: drop those of ended sessions (one liveness
+            // check per console session, not per credential).
             let console = &self.console;
-            s.retain(|_, v| console.lookup_at(&v.session_id, now).is_some());
-            if s.len() >= MAX_APP_SESSIONS {
+            let dead: Vec<SessionKey> = s
+                .by_session
+                .keys()
+                .filter(|k| console.lookup_key_at(k, now).is_none())
+                .copied()
+                .collect();
+            for k in &dead {
+                s.remove_session(k);
+            }
+            if s.by_id.len() >= MAX_APP_SESSIONS {
                 return None;
             }
         }
-        s.insert(
-            digest(&id),
+        let d = digest(&id);
+        s.by_id.insert(
+            d,
             AppSession {
-                session_id: handoff.session_id,
+                session: key,
                 app: app.to_string(),
-                seq: self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             },
         );
+        s.by_session
+            .entry(key)
+            .or_default()
+            .push_back((d, app.to_string()));
         Some(id)
     }
 
-    /// The principal and console session id of app session `id` for app
+    /// The principal and console session key of app session `id` for app
     /// `app`, or `None` when unknown, for another app, or its console session
     /// has ended (the entry is then dropped).
-    pub fn lookup_at(&self, id: &str, app: &str, now: u64) -> Option<(Principal, String)> {
-        let key = digest(id);
+    pub fn lookup_at(&self, id: &str, app: &str, now: u64) -> Option<(Principal, SessionKey)> {
+        let d = digest(id);
         let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = s.get(&key)?;
+        let entry = s.by_id.get(&d)?;
         if entry.app != app {
             return None;
         }
-        match self.console.lookup_at(&entry.session_id, now) {
-            Some(p) => Some((p, entry.session_id.clone())),
+        let key = entry.session;
+        match self.console.lookup_key_at(&key, now) {
+            Some(p) => Some((p, key)),
             None => {
-                s.remove(&key);
+                s.remove(&d);
                 None
             }
         }
     }
 
     /// [`Self::lookup_at`] now.
-    pub fn lookup(&self, id: &str, app: &str) -> Option<(Principal, String)> {
+    pub fn lookup(&self, id: &str, app: &str) -> Option<(Principal, SessionKey)> {
         self.lookup_at(id, app, now_secs())
     }
 
@@ -318,34 +447,21 @@ impl AppSessions {
         headers: &HeaderMap,
         path: &str,
         uri_authority: Option<&str>,
-    ) -> Option<String> {
+    ) -> Option<SessionKey> {
         if !self.origin.matches(headers, uri_authority) {
             return None;
         }
         let app = app_of_path(path)?;
         let id = cookie_value(headers, APP_COOKIE)?;
-        self.lookup(id, app).map(|(_, sid)| sid)
+        self.lookup(id, app).map(|(_, key)| key)
     }
-}
 
-/// Drops the oldest entries `rank` selects (`Some(age)`; smaller is older)
-/// until at most `keep` remain.
-fn evict_oldest_beyond<V>(
-    map: &mut HashMap<[u8; 32], V>,
-    keep: usize,
-    rank: impl Fn(&V) -> Option<u64>,
-) {
-    let mut mine: Vec<(u64, [u8; 32])> = map
-        .iter()
-        .filter_map(|(k, v)| rank(v).map(|r| (r, *k)))
-        .collect();
-    if mine.len() <= keep {
-        return;
-    }
-    mine.sort_unstable();
-    let excess = mine.len() - keep;
-    for (_, k) in mine.into_iter().take(excess) {
-        map.remove(&k);
+    /// Pending handoffs and app sessions (tests).
+    #[cfg(test)]
+    fn sizes(&self) -> (usize, usize) {
+        let h = self.handoffs.lock().unwrap_or_else(|e| e.into_inner());
+        let s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        (h.by_token.len(), s.by_id.len())
     }
 }
 
