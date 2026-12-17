@@ -65,12 +65,14 @@ use nano_server_storage::digest::{ChainDigest, EntryDigest, entry_digest_of};
 use nanobpmn_engine_core::{Command, Event};
 use openraft::error::{ClientWriteError, RaftError};
 use openraft::storage::{
-    LogFlushed, LogState, RaftLogReader, RaftLogStorage, RaftStateMachine, Snapshot,
+    EntryResponder, IOFlushed, LogState, RaftLogReader, RaftLogStorage, RaftStateMachine,
 };
-use openraft::{
-    BasicNode, Config, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, Membership,
-    OptionalSend, RaftSnapshotBuilder, SnapshotMeta, StorageError, StorageIOError,
-    StoredMembership, Vote,
+use openraft::async_runtime::WatchReceiver;
+use openraft::{BasicNode, Config, ErrorSubject, ErrorVerb, OptionalSend, RaftSnapshotBuilder};
+
+use crate::oraft::{
+    Entry, EntryPayload, LogId, Membership, SnapshotMeta, StorageError,
+    Snapshot, StoredMembership, Vote, err_source,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1461,12 +1463,20 @@ impl std::error::Error for ProposeError {}
 impl ProposeError {
     /// Classifies an openraft `client_write` error, preserving the leadership
     /// distinction the batcher would otherwise stringify away.
-    fn from_client_write(e: RaftError<NodeId, ClientWriteError<NodeId, BasicNode>>) -> Self {
+    fn from_client_write(e: RaftError<RaftConfig, ClientWriteError<RaftConfig>>) -> Self {
         if e.forward_to_leader().is_some() {
             ProposeError::Leader
         } else {
             ProposeError::Other(e.to_string())
         }
+    }
+}
+
+/// openraft 0.10 requires `AppData: Display` (it logs entries by `Display`):
+/// a compact summary, never the command bodies.
+impl std::fmt::Display for ReplicatedBatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ReplicatedBatch({} commands)", self.items.len())
     }
 }
 
@@ -1538,10 +1548,10 @@ pub struct MemLogStore {
 
 #[derive(Default)]
 struct MemLogInner {
-    log: BTreeMap<u64, Entry<RaftConfig>>,
-    last_purged: Option<LogId<NodeId>>,
-    committed: Option<LogId<NodeId>>,
-    vote: Option<Vote<NodeId>>,
+    log: BTreeMap<u64, Entry>,
+    last_purged: Option<LogId>,
+    committed: Option<LogId>,
+    vote: Option<Vote>,
 }
 
 /// Normalize an openraft log-entry range request into an inclusive `lo..=hi`,
@@ -1579,7 +1589,7 @@ impl RaftLogReader<RaftConfig> for MemLogStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<RaftConfig>>, StorageError<NodeId>> {
+    ) -> Result<Vec<Entry>, std::io::Error> {
         // Guard against a degenerate (inverted/empty) range before touching the
         // BTreeMap, which would otherwise panic and unwind this partition's raft
         // task (losing the partition on this node). See `clamp_log_range`.
@@ -1589,12 +1599,16 @@ impl RaftLogReader<RaftConfig> for MemLogStore {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok(inner.log.range(bounds).map(|(_, e)| e.clone()).collect())
     }
+
+    async fn read_vote(&mut self) -> Result<Option<Vote>, std::io::Error> {
+        Ok(self.inner.lock().unwrap_or_else(|e| e.into_inner()).vote)
+    }
 }
 
 impl RaftLogStorage<RaftConfig> for MemLogStore {
     type LogReader = Self;
 
-    async fn get_log_state(&mut self) -> Result<LogState<RaftConfig>, StorageError<NodeId>> {
+    async fn get_log_state(&mut self) -> Result<LogState<RaftConfig>, std::io::Error> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let last_log_id = inner
             .log
@@ -1612,22 +1626,18 @@ impl RaftLogStorage<RaftConfig> for MemLogStore {
         self.clone()
     }
 
-    async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn save_vote(&mut self, vote: &Vote) -> Result<(), std::io::Error> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).vote = Some(*vote);
         Ok(())
-    }
-
-    async fn read_vote(&mut self) -> Result<Option<Vote<NodeId>>, StorageError<NodeId>> {
-        Ok(self.inner.lock().unwrap_or_else(|e| e.into_inner()).vote)
     }
 
     async fn append<I>(
         &mut self,
         entries: I,
-        callback: LogFlushed<RaftConfig>,
-    ) -> Result<(), StorageError<NodeId>>
+        callback: IOFlushed<RaftConfig>,
+    ) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = Entry<RaftConfig>> + OptionalSend,
+        I: IntoIterator<Item = Entry> + OptionalSend,
         I::IntoIter: OptionalSend,
     {
         {
@@ -1637,18 +1647,19 @@ impl RaftLogStorage<RaftConfig> for MemLogStore {
             }
         }
         // In-memory: the write is immediately "durable", so report completion now.
-        callback.log_io_completed(Ok(()));
+        callback.io_completed(Ok(()));
         Ok(())
     }
 
-    async fn truncate(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
-        // Remove everything from `log_id.index` onward (inclusive).
+    async fn truncate_after(&mut self, last_log_id: Option<LogId>) -> Result<(), std::io::Error> {
+        // Remove everything after `last_log_id` (exclusive); `None` removes all.
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let _removed = inner.log.split_off(&log_id.index);
+        let keep_through = last_log_id.map_or(0, |id| id.index.saturating_add(1));
+        let _removed = inner.log.split_off(&keep_through);
         Ok(())
     }
 
-    async fn purge(&mut self, log_id: LogId<NodeId>) -> Result<(), StorageError<NodeId>> {
+    async fn purge(&mut self, log_id: LogId) -> Result<(), std::io::Error> {
         // Drop everything up to and including `log_id.index`, keep the rest.
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.last_purged = Some(log_id);
@@ -1658,8 +1669,8 @@ impl RaftLogStorage<RaftConfig> for MemLogStore {
 
     async fn save_committed(
         &mut self,
-        committed: Option<LogId<NodeId>>,
-    ) -> Result<(), StorageError<NodeId>> {
+        committed: Option<LogId>,
+    ) -> Result<(), std::io::Error> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1667,7 +1678,7 @@ impl RaftLogStorage<RaftConfig> for MemLogStore {
         Ok(())
     }
 
-    async fn read_committed(&mut self) -> Result<Option<LogId<NodeId>>, StorageError<NodeId>> {
+    async fn read_committed(&mut self) -> Result<Option<LogId>, std::io::Error> {
         Ok(self
             .inner
             .lock()
@@ -1746,7 +1757,7 @@ impl tokio::io::AsyncSeek for SnapshotFile {
 /// of the state in RAM.
 #[derive(Debug, Clone)]
 struct StoredSnapshot {
-    meta: SnapshotMeta<NodeId, BasicNode>,
+    meta: SnapshotMeta,
     path: PathBuf,
 }
 
@@ -1774,9 +1785,22 @@ struct PersistedSnapshotPtr {
     /// File name (not the full path) of the current snapshot `.bin`, resolved
     /// against the snapshot dir so the pointer survives a data-dir move.
     file: String,
-    last_log_id: Option<LogId<NodeId>>,
-    last_membership: StoredMembership<NodeId, BasicNode>,
+    last_log_id: Option<LogId>,
+    last_membership: StoredMembership,
+    /// Informational only since openraft 0.10 dropped `SnapshotMeta::snapshot_id`
+    /// (#3399): still written so a pointer stays readable by an older build,
+    /// never read back.
+    #[serde(default)]
     snapshot_id: String,
+}
+
+/// The informational snapshot id recorded in the pointer: `<leader>-<index>`,
+/// or `--` for an empty snapshot (the pre-0.10 id minus its build counter).
+fn snapshot_id_of(meta: &SnapshotMeta) -> String {
+    match meta.last_log_id {
+        Some(last) => format!("{}-{}", last.leader_id, last.index),
+        None => "--".to_string(),
+    }
 }
 
 fn snapshot_ptr_path(dir: &Path) -> PathBuf {
@@ -2066,7 +2090,7 @@ fn write_snapshot_ptr(dir: &Path, stored: &StoredSnapshot) -> std::io::Result<()
         file,
         last_log_id: stored.meta.last_log_id,
         last_membership: stored.meta.last_membership.clone(),
-        snapshot_id: stored.meta.snapshot_id.clone(),
+        snapshot_id: snapshot_id_of(&stored.meta),
     };
     let bytes = serde_json::to_vec(&ptr)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -2097,7 +2121,6 @@ fn read_snapshot_ptr(dir: &Path) -> Option<StoredSnapshot> {
         meta: SnapshotMeta {
             last_log_id: ptr.last_log_id,
             last_membership: ptr.last_membership,
-            snapshot_id: ptr.snapshot_id,
         },
         path,
     })
@@ -2182,8 +2205,8 @@ pub fn durable_log_has_purge_hole(log_dir: &Path) -> bool {
 /// chain re-bases at the next entry), and a pre-#1664 reader ignores it.
 #[derive(Serialize, Deserialize)]
 struct JournaledRaftState {
-    log_id: LogId<NodeId>,
-    membership: StoredMembership<NodeId, BasicNode>,
+    log_id: LogId,
+    membership: StoredMembership,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<EntryDigest>,
 }
@@ -2191,8 +2214,8 @@ struct JournaledRaftState {
 /// Serializes the [`JournaledRaftState`] for `log_id` + `membership` (+ the
 /// entry's chain digest, when the replica computed one).
 fn journaled_raft_state(
-    log_id: LogId<NodeId>,
-    membership: &StoredMembership<NodeId, BasicNode>,
+    log_id: LogId,
+    membership: &StoredMembership,
     digest: Option<EntryDigest>,
 ) -> std::io::Result<String> {
     serde_json::to_string(&JournaledRaftState {
@@ -2334,7 +2357,7 @@ impl DigestLedger {
     /// review): the batcher compares it against its last-cutover signature so
     /// a membership change that lands while no proposal flows (an idle join,
     /// or one replicated by another leader) re-arms the digest cutover.
-    fn note_membership(&self, membership: &Membership<NodeId, BasicNode>) {
+    fn note_membership(&self, membership: &Membership) {
         self.lock().membership = Some(membership.nodes().map(|(id, _)| *id).collect());
     }
 
@@ -2351,8 +2374,8 @@ impl DigestLedger {
 /// history of its own.
 struct SmMeta {
     partition_id: u64,
-    last_applied: Option<LogId<NodeId>>,
-    last_membership: StoredMembership<NodeId, BasicNode>,
+    last_applied: Option<LogId>,
+    last_membership: StoredMembership,
 }
 
 /// The Raft state machine for one partition. Committed commands are applied to
@@ -2596,10 +2619,10 @@ impl PartitionStateMachine {
     /// The typed refusal every lifecycle-fenced operation returns once its
     /// member is retired (#1473).
     fn retired_error(
-        subject: ErrorSubject<NodeId>,
+        subject: ErrorSubject<RaftConfig>,
         verb: ErrorVerb,
         what: &str,
-    ) -> StorageError<NodeId> {
+    ) -> StorageError {
         StorageError::from_io_error(
             subject,
             verb,
@@ -2704,7 +2727,7 @@ impl PartitionStateMachine {
     async fn adopt_engine_snapshot(
         &self,
         mut captured: nanobpmn_engine_core::EngineSnapshot,
-        meta: &SnapshotMeta<NodeId, BasicNode>,
+        meta: &SnapshotMeta,
     ) -> anyhow::Result<()> {
         // Carry the snapshot's chain digest (#1664) across the re-derivation:
         // the body's last applied record holds the chain at the snapshot's
@@ -2764,7 +2787,7 @@ impl PartitionStateMachine {
     ///
     /// The divergent journal is left untouched for forensics. A leader never
     /// adopts a follower's state: only followers compare.
-    async fn fail_stop_divergence(&self, divergence: Divergence) -> StorageError<NodeId> {
+    async fn fail_stop_divergence(&self, divergence: Divergence) -> StorageError {
         let partition_id = self.partition_id();
         crate::metrics::inc_raft_divergence(partition_id, self.node_id);
         tracing::error!(
@@ -2947,9 +2970,9 @@ impl PartitionStateMachine {
     )]
     async fn install_snapshot_skip_adoption_for_test(
         &self,
-        meta: &SnapshotMeta<NodeId, BasicNode>,
-        snapshot: Box<SnapshotFile>,
-    ) -> Result<(), StorageError<NodeId>> {
+        meta: &SnapshotMeta,
+        snapshot: SnapshotFile,
+    ) -> Result<(), StorageError> {
         self.install_snapshot_inner(meta, snapshot, false).await
     }
 
@@ -2959,10 +2982,10 @@ impl PartitionStateMachine {
     )]
     async fn install_snapshot_inner(
         &self,
-        meta: &SnapshotMeta<NodeId, BasicNode>,
-        snapshot: Box<SnapshotFile>,
+        meta: &SnapshotMeta,
+        snapshot: SnapshotFile,
         adopt: bool,
-    ) -> Result<(), StorageError<NodeId>> {
+    ) -> Result<(), StorageError> {
         // Engine lifecycle lock (#1473): held SHARED across the WHOLE install —
         // deserialize, publish the pointer, adopt into the engine. A retired
         // member is refused BEFORE deserialization or adoption (so an old
@@ -2982,7 +3005,7 @@ impl PartitionStateMachine {
             file,
             path,
             in_flight,
-        } = *snapshot;
+        } = snapshot;
         // Register the received `incoming-*.tmp` file in flight from here until
         // its promotion rename below (#1488 review): a concurrent build's reap
         // matches every `snap-`/`incoming-` artifact, so an unregistered
@@ -3005,8 +3028,8 @@ impl PartitionStateMachine {
             },
         )
         .await
-        .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?
-        .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
+        .map_err(|e| StorageError::read_snapshot(Some(meta.signature()), err_source(&e)))?
+        .map_err(|e| StorageError::read_snapshot(Some(meta.signature()), err_source(&e)))?;
 
         // Promote the received file to the current snapshot (a rename within the
         // same dir — cheap, no re-serialize, no extra copy) and drop the old one.
@@ -3021,12 +3044,12 @@ impl PartitionStateMachine {
         // delete the promoted-but-unpublished file.
         let _in_flight = InFlightSnapshot::register(&self.in_flight_snapshots, &current_path);
         std::fs::rename(&path, &current_path).map_err(|e| {
-            StorageIOError::write_snapshot(
+            StorageError::write_snapshot(
                 Some(meta.signature()),
-                &std::io::Error::new(
+                err_source(&std::io::Error::new(
                     e.kind(),
                     format!("promote {path:?} -> {current_path:?}: {e}"),
-                ),
+                )),
             )
         })?;
         // fsync the promoted file, then record it as the durable current snapshot
@@ -3051,11 +3074,10 @@ impl PartitionStateMachine {
         // lock the latch is set under: never publish onto a diverged member.
         if let Some(d) = self.digest.divergence() {
             let _ = std::fs::remove_file(&current_path);
-            return Err(StorageIOError::write_snapshot(
+            return Err(StorageError::write_snapshot(
                 Some(meta.signature()),
-                &std::io::Error::other(d.to_string()),
-            )
-            .into());
+                err_source(&std::io::Error::other(d.to_string())),
+            ));
         }
         // Never regress the published snapshot (#1488 review): if a newer
         // snapshot is already published, this install is stale — discard its
@@ -3069,7 +3091,7 @@ impl PartitionStateMachine {
             path: current_path,
         };
         write_snapshot_ptr(&self.snapshot_dir, &stored)
-            .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+            .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
         // #1488: publish the installed snapshot's per-partition/per-replica size
         // (+ the oversize alert) and promptly reap every OTHER superseded
         // snapshot artifact on this follower — under a catch-up retry loop the
@@ -3117,9 +3139,9 @@ impl PartitionStateMachine {
             self.adopt_engine_snapshot(captured, meta)
                 .await
                 .map_err(|e| {
-                    StorageIOError::write_snapshot(
+                    StorageError::write_snapshot(
                         Some(meta.signature()),
-                        &std::io::Error::other(e.to_string()),
+                        err_source(&std::io::Error::other(e.to_string())),
                     )
                 })?;
         }
@@ -3137,14 +3159,13 @@ impl PartitionStateMachine {
             // concurrently is never erased.
             let _publish = self.engine.snapshot_publish_lock().await;
             if let Some(d) = self.digest.divergence() {
-                return Err(StorageIOError::write_snapshot(
+                return Err(StorageError::write_snapshot(
                     Some(meta.signature()),
-                    &std::io::Error::other(d.to_string()),
-                )
-                .into());
+                    err_source(&std::io::Error::other(d.to_string())),
+                ));
             }
             clear_divergence_marker(self.marker())
-                .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+                .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
             // The authoritative state is adopted, checkpointed and the marker
             // durably cleared: a recovery-only member (#1701) now continues
             // as a normal replica and applies the leader's log from here on.
@@ -3272,8 +3293,8 @@ pub struct PartitionSnapshotBuilder {
         Vec<nanobpmn_engine_core::Key>,
         nano_server_storage::snapstream::SpillStores,
     )>,
-    last_applied: Option<LogId<NodeId>>,
-    last_membership: StoredMembership<NodeId, BasicNode>,
+    last_applied: Option<LogId>,
+    last_membership: StoredMembership,
     /// Test-only barrier waited on just before the build takes the snapshot
     /// publication lock (#1488 review regression): lets a test hold a build at
     /// "file written, publish not yet started" while a concurrent install
@@ -3291,7 +3312,9 @@ pub struct PartitionSnapshotBuilder {
 }
 
 impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
-    async fn build_snapshot(&mut self) -> Result<Snapshot<RaftConfig>, StorageError<NodeId>> {
+    type SnapshotData = SnapshotFile;
+
+    async fn build_snapshot(&mut self) -> Result<Snapshot, std::io::Error> {
         // Fail closed: refuse to publish a snapshot whose off-heap fold was
         // incomplete. openraft purges the log this snapshot subsumes as soon as a
         // `build_snapshot` succeeds, so sealing an incomplete capture here would
@@ -3318,16 +3341,10 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
             )
         })?;
         let snapshot_idx = self.sm.snapshot_idx.fetch_add(1, Ordering::Relaxed) + 1;
-        let snapshot_id = if let Some(last) = self.last_applied {
-            format!("{}-{}-{}", last.leader_id, last.index, snapshot_idx)
-        } else {
-            format!("--{snapshot_idx}")
-        };
 
         let meta = SnapshotMeta {
             last_log_id: self.last_applied,
             last_membership: self.last_membership.clone(),
-            snapshot_id,
         };
 
         // Stream the state capture straight to disk in bounded chunks (#1337)
@@ -3416,21 +3433,21 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         })
         .await
         .map_err(|e| {
-            StorageIOError::write_snapshot(Some(meta.signature()), &std::io::Error::other(e))
+            StorageError::write_snapshot(Some(meta.signature()), err_source(&std::io::Error::other(e)))
         })?;
         // Fail closed: an unreadable off-heap row aborts the build before the
         // durable pointer is written and before openraft purges the covered log.
-        write_result.map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+        write_result.map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
 
         let file = std::fs::File::open(&path)
-            .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
+            .map_err(|e| StorageError::read_snapshot(Some(meta.signature()), err_source(&e)))?;
         let serialize_dur = serialize_start.elapsed();
         let snapshot_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
         // Durable enough to serve to a follower even across a crash: the log is
         // still the authoritative tier, but a torn snapshot must never be shipped.
         let fsync_start = std::time::Instant::now();
         file.sync_all()
-            .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+            .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
         // Attribute the returning-owner recovery notch to snapshot-build IO: a
         // large resident SM makes this serialize + sync_all stall the shared
         // Raft-log fsync path (see nanobpm_raft_snapshot_* metrics).
@@ -3464,9 +3481,9 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         // republish the diverged state as the boot baseline.
         if let Some(d) = self.sm.digest.divergence() {
             let _ = std::fs::remove_file(&path);
-            return Err(StorageIOError::write_snapshot(
+            return Err(StorageError::write_snapshot(
                 Some(meta.signature()),
-                &std::io::Error::other(d.to_string()),
+                err_source(&std::io::Error::other(d.to_string())),
             )
             .into());
         }
@@ -3480,14 +3497,14 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
             let _ = std::fs::remove_file(&path);
             let tokio_file = tokio::fs::File::open(&newer.path)
                 .await
-                .map_err(|e| StorageIOError::read_snapshot(Some(newer.meta.signature()), &e))?;
+                .map_err(|e| StorageError::read_snapshot(Some(newer.meta.signature()), err_source(&e)))?;
             return Ok(Snapshot {
                 meta: newer.meta,
-                snapshot: Box::new(SnapshotFile {
+                snapshot: SnapshotFile {
                     file: tokio_file,
                     path: newer.path,
                     in_flight: None,
-                }),
+                },
             });
         }
         let stored = StoredSnapshot {
@@ -3495,7 +3512,7 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
             path: path.clone(),
         };
         write_snapshot_ptr(&self.sm.snapshot_dir, &stored)
-            .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
+            .map_err(|e| StorageError::write_snapshot(Some(meta.signature()), err_source(&e)))?;
 
         // Publish as the current snapshot and unlink the file it replaces.
         let previous = self
@@ -3529,35 +3546,161 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
 
         let tokio_file = tokio::fs::File::open(&path)
             .await
-            .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
+            .map_err(|e| StorageError::read_snapshot(Some(meta.signature()), err_source(&e)))?;
         Ok(Snapshot {
             meta,
-            snapshot: Box::new(SnapshotFile {
+            snapshot: SnapshotFile {
                 file: tokio_file,
                 path,
                 in_flight: None,
-            }),
+            },
         })
+    }
+}
+
+/// The receive half of the chunked (v1) `InstallSnapshot` transport, kept by
+/// `openraft-legacy` once openraft 0.10 moved it off `RaftStateMachine`
+/// (#3399): the receiver IS the snapshot data, an `incoming-*.tmp` file.
+impl openraft_legacy::network_v1::SnapshotReceiverFactory<RaftConfig>
+    for Arc<PartitionStateMachine>
+{
+    type SnapshotReceiver = SnapshotFile;
+
+    async fn begin_receiving_snapshot(&mut self) -> Result<SnapshotFile, std::io::Error> {
+        Ok(PartitionStateMachine::begin_receiving_snapshot(self).await?)
     }
 }
 
 impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
     type SnapshotBuilder = PartitionSnapshotBuilder;
+    type SnapshotData = SnapshotFile;
 
     async fn applied_state(
         &mut self,
-    ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, BasicNode>), StorageError<NodeId>>
+    ) -> Result<(Option<LogId>, StoredMembership), std::io::Error>
     {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         Ok((inner.last_applied, inner.last_membership.clone()))
     }
 
-    async fn apply<I>(
-        &mut self,
-        entries: I,
-    ) -> Result<Vec<ReplicatedResponse>, StorageError<NodeId>>
+    async fn apply<Strm>(&mut self, mut entries: Strm) -> Result<(), std::io::Error>
     where
-        I: IntoIterator<Item = Entry<RaftConfig>> + Send,
+        Strm: futures_util::Stream<Item = Result<EntryResponder<RaftConfig>, std::io::Error>>
+            + Unpin
+            + OptionalSend,
+    {
+        use futures_util::StreamExt as _;
+        // Drain the batch, then run the 0.9-shaped batch apply: every response is
+        // sent only after the whole batch's durability barrier has resolved, so a
+        // client never sees an acknowledgement the journal has not committed.
+        let mut batch = Vec::new();
+        let mut responders = Vec::new();
+        while let Some(item) = entries.next().await {
+            let (entry, responder) = item?;
+            batch.push(entry);
+            responders.push(responder);
+        }
+        let responses = self.apply_entries(batch).await?;
+        for (responder, response) in responders.into_iter().zip(responses) {
+            if let Some(responder) = responder {
+                responder.send(response);
+            }
+        }
+        Ok(())
+    }
+
+    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+        // Capture the engine's materialized state and the applied metadata as a
+        // consistent pair. This runs on the state-machine worker, which drives
+        // `apply` and snapshot building sequentially, so no command is applied
+        // between the engine read and the `last_applied`/membership read — the
+        // captured state corresponds exactly to `last_applied`.
+        //
+        // Capture the streaming parts (#1337): the control skeleton + the
+        // resident per-instance payloads + the cold routing keys + the store
+        // handles to resolve off-heap rows. This never folds the whole
+        // cold/spilled set into one in-memory `EngineSnapshot` — that
+        // materialization is the #1337 defect. The capture only reads live state
+        // + the cold index; the cold / spilled rows are read from the store
+        // during `build_snapshot`'s streaming serialize, which fails closed (a
+        // `StorageError`, so the covered log is never purged) if any row will
+        // not read.
+        // Capture under the engine lifecycle lock (#1473). A retired member (a
+        // queued `BuildSnapshot` that runs after retirement) captures NOTHING,
+        // so its `build_snapshot` fails closed before any file I/O.
+        let captured = match self.enter_lifecycle().await {
+            Some(_lifecycle) => {
+                self.engine
+                    .with(|journal| journal.streaming_snapshot_parts())
+                    .await
+            }
+            None => None,
+        };
+        let (last_applied, last_membership) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (inner.last_applied, inner.last_membership.clone())
+        };
+        PartitionSnapshotBuilder {
+            sm: self.clone(),
+            captured,
+            last_applied,
+            last_membership,
+            #[cfg(test)]
+            test_writer_barrier: None,
+            #[cfg(test)]
+            test_publish_barrier: None,
+        }
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        meta: &SnapshotMeta,
+        snapshot: SnapshotFile,
+    ) -> Result<(), std::io::Error> {
+        Ok(self.install_snapshot_inner(meta, snapshot, true).await?)
+    }
+
+    async fn get_current_snapshot(
+        &mut self,
+    ) -> Result<Option<Snapshot>, std::io::Error> {
+        // Copy the small (meta, path) pair out from under the lock so the file
+        // open can `.await` without holding the std mutex.
+        let entry = {
+            let guard = self
+                .current_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(|s| (s.meta.clone(), s.path.clone()))
+        };
+        match entry {
+            Some((meta, path)) => {
+                let file = tokio::fs::File::open(&path)
+                    .await
+                    ?;
+                Ok(Some(Snapshot {
+                    meta,
+                    snapshot: SnapshotFile {
+                        file,
+                        path,
+                        in_flight: None,
+                    },
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+impl PartitionStateMachine {
+    /// Applies a batch of committed entries, returning one response per entry
+    /// in order (the openraft 0.9 `apply` contract, kept so the v2 stream
+    /// adapter answers each responder only after the whole batch is durable).
+    pub(crate) async fn apply_entries<I>(
+        self: &Arc<Self>,
+        entries: I,
+    ) -> Result<Vec<ReplicatedResponse>, StorageError>
+    where
+        I: IntoIterator<Item = Entry> + Send,
     {
         // Engine lifecycle lock (#1473): hold it SHARED for the whole batch, so a
         // retirement (exclusive) can neither land mid-batch nor be followed by
@@ -3921,52 +4064,10 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
         Ok(responses)
     }
 
-    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
-        // Capture the engine's materialized state and the applied metadata as a
-        // consistent pair. This runs on the state-machine worker, which drives
-        // `apply` and snapshot building sequentially, so no command is applied
-        // between the engine read and the `last_applied`/membership read — the
-        // captured state corresponds exactly to `last_applied`.
-        //
-        // Capture the streaming parts (#1337): the control skeleton + the
-        // resident per-instance payloads + the cold routing keys + the store
-        // handles to resolve off-heap rows. This never folds the whole
-        // cold/spilled set into one in-memory `EngineSnapshot` — that
-        // materialization is the #1337 defect. The capture only reads live state
-        // + the cold index; the cold / spilled rows are read from the store
-        // during `build_snapshot`'s streaming serialize, which fails closed (a
-        // `StorageError`, so the covered log is never purged) if any row will
-        // not read.
-        // Capture under the engine lifecycle lock (#1473). A retired member (a
-        // queued `BuildSnapshot` that runs after retirement) captures NOTHING,
-        // so its `build_snapshot` fails closed before any file I/O.
-        let captured = match self.enter_lifecycle().await {
-            Some(_lifecycle) => {
-                self.engine
-                    .with(|journal| journal.streaming_snapshot_parts())
-                    .await
-            }
-            None => None,
-        };
-        let (last_applied, last_membership) = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (inner.last_applied, inner.last_membership.clone())
-        };
-        PartitionSnapshotBuilder {
-            sm: self.clone(),
-            captured,
-            last_applied,
-            last_membership,
-            #[cfg(test)]
-            test_writer_barrier: None,
-            #[cfg(test)]
-            test_publish_barrier: None,
-        }
-    }
-
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> Result<Box<SnapshotFile>, StorageError<NodeId>> {
+    /// Opens a fresh on-disk receive file for an incoming chunked snapshot.
+    pub(crate) async fn begin_receiving_snapshot(
+        self: &Arc<Self>,
+    ) -> Result<SnapshotFile, StorageError> {
         // Engine lifecycle lock (#1473): held SHARED across the sweep AND the
         // file open below — not just a one-shot probe. A predecessor receive
         // that passed a bare `is_retired()` check could still be parked in the
@@ -4021,50 +4122,12 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
             .truncate(true)
             .open(&path)
             .await
-            .map_err(|e| StorageIOError::write_snapshot(None, &e))?;
-        Ok(Box::new(SnapshotFile {
+            .map_err(|e| StorageError::write_snapshot(None, err_source(&e)))?;
+        Ok(SnapshotFile {
             file,
             path,
             in_flight: Some(in_flight),
-        }))
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        meta: &SnapshotMeta<NodeId, BasicNode>,
-        snapshot: Box<SnapshotFile>,
-    ) -> Result<(), StorageError<NodeId>> {
-        self.install_snapshot_inner(meta, snapshot, true).await
-    }
-
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<Snapshot<RaftConfig>>, StorageError<NodeId>> {
-        // Copy the small (meta, path) pair out from under the lock so the file
-        // open can `.await` without holding the std mutex.
-        let entry = {
-            let guard = self
-                .current_snapshot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().map(|s| (s.meta.clone(), s.path.clone()))
-        };
-        match entry {
-            Some((meta, path)) => {
-                let file = tokio::fs::File::open(&path)
-                    .await
-                    .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
-                Ok(Some(Snapshot {
-                    meta,
-                    snapshot: Box::new(SnapshotFile {
-                        file,
-                        path,
-                        in_flight: None,
-                    }),
-                }))
-            }
-            None => Ok(None),
-        }
+        })
     }
 }
 
@@ -4139,7 +4202,7 @@ fn observe_snapshot_file_size(partition_id: u64, node_id: NodeId, bytes: u64) {
 /// lock so the check and the publish are atomic.
 fn published_snapshot_supersedes(
     current: &Mutex<Option<StoredSnapshot>>,
-    candidate: &SnapshotMeta<NodeId, BasicNode>,
+    candidate: &SnapshotMeta,
 ) -> Option<StoredSnapshot> {
     current
         .lock()
@@ -4374,19 +4437,11 @@ fn raft_config(partition_id: u64) -> Config {
         // catches up from the (lean) snapshot, which for big payloads is cheaper
         // than shipping the retained log tail.
         max_in_snapshot_log_to_keep: raft_env_u64("NANOBPMN_RAFT_KEEP_LOGS", 1000),
-        // Retention accelerator for the reclaim hand-off (ADR 0019): retain up to
-        // this many extra already-snapshotted entries when a replication target is
-        // behind, so a returning owner (added as a learner on rejoin) catches up by
-        // STREAMING the retained tail instead of installing a full state-machine
-        // snapshot — which under sustained load cannot finish inside the hand-off
-        // catch-up window, so the transfer would otherwise only complete once load
-        // eased. Bounded, so a stuck/dead target cannot pin the log without bound.
-        // `0` disables it (pure `max_in_snapshot_log_to_keep` purging). Sized to
-        // cover a realistic rejoin gap (downtime × per-partition write rate); under
-        // large variable payloads a deployment should shrink it (each retained
-        // entry can be ~1 MB), trading a snapshot install for retained-log memory.
-        // (`NANOBPMN_RAFT_LAGGING_RETAIN`, default 400_000.)
-        max_extra_log_to_keep_for_lagging: raft_env_u64("NANOBPMN_RAFT_LAGGING_RETAIN", 400_000),
+        // P3 lagging retention (`max_extra_log_to_keep_for_lagging`,
+        // `NANOBPMN_RAFT_LAGGING_RETAIN`) was a vendored-openraft patch that
+        // crates.io openraft 0.10 does not carry. It is knowingly absent on the
+        // openraft-0.10 integration branch only (#3399); #3404 decides how it
+        // returns before that branch merges to main.
         // Cap on entries coalesced into one AppendEntries RPC. openraft's default
         // is 300; combined with large (50 KB-variable) batched entries a single
         // catch-up RPC would carry hundreds of MB and blow the ~250 ms
@@ -4418,21 +4473,9 @@ fn raft_config(partition_id: u64) -> Config {
         // final install is slower per byte than raw transfer). Env-tunable.
         // (`NANOBPMN_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS`, 2s per chunk.)
         install_snapshot_timeout: raft_env_u64("NANOBPMN_RAFT_INSTALL_SNAPSHOT_TIMEOUT_MS", 2_000),
-        // Per-RPC AppendEntries timeout, DECOUPLED from `heartbeat_interval`.
-        // Upstream openraft times each AppendEntries out at one heartbeat (250ms
-        // here), so a follower that is alive but momentarily busy — e.g. node18
-        // just after it rejoins, simultaneously leading its own 4 partitions,
-        // following the other 8, and draining a large catch-up — cannot ack in
-        // time, and EVERY AppendEntries is aborted + re-sent. That retry storm
-        // (thousands/sec, seen as `timeout after 250ms when AppendEntries 0->2`)
-        // burns leader CPU and makes cluster throughput oscillate long after the
-        // node is otherwise healthy. Keep fast heartbeats (quick failover) but
-        // give each RPC a generous deadline so a loaded follower applies backlog
-        // instead of thrashing. (`NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS`, 1s.)
-        append_entries_timeout: raft_env_u64(
-            "NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS",
-            DEFAULT_APPEND_ENTRIES_TIMEOUT_MS,
-        ),
+        // P2 (per-RPC AppendEntries deadline, `append_entries_timeout`) was a
+        // vendored-openraft patch absent from crates.io openraft 0.10; it moves
+        // into app code in #3402.
         // Derived from the decoded-RPC cap so every JSON-encoded chunk fits
         // under it (#2302): a reduced `NANOBPMN_RAFT_MAX_RPC_BYTES` must never
         // reject the snapshot install a lagging follower depends on.
@@ -5253,7 +5296,7 @@ struct Batcher {
     /// The group and transport the batcher's capability gates read, kept so
     /// [`RaftPartition::capability_gate_open`] answers from the SAME
     /// predicate the batcher stamps envelopes with (#1986).
-    gate_raft: openraft::Raft<RaftConfig>,
+    gate_raft: crate::oraft::Raft,
     gate_transport: Arc<dyn RaftTransport>,
 }
 
@@ -5263,7 +5306,7 @@ struct Batcher {
 /// idle-activation tick asks through
 /// [`RaftPartition::capability_gate_open`] (#1986), so the two never disagree.
 async fn cluster_capability_gate(
-    raft: &openraft::Raft<RaftConfig>,
+    raft: &crate::oraft::Raft,
     transport: &dyn RaftTransport,
     feature: &'static str,
 ) -> bool {
@@ -5274,7 +5317,7 @@ async fn cluster_capability_gate(
 /// disk is degraded and every member honours the stamp. The single predicate
 /// for both the batcher stamp and the tick's held-start-timer gate.
 async fn start_admission_shed_gate(
-    raft: &openraft::Raft<RaftConfig>,
+    raft: &crate::oraft::Raft,
     transport: &dyn RaftTransport,
 ) -> bool {
     nano_server_storage::disk_pressure::global().degraded()
@@ -5290,7 +5333,7 @@ async fn start_admission_shed_gate(
 /// (#2585) — is known (via `transport`) to support `feature` (#1664).
 /// Unknown counts as unsupported.
 async fn all_members_support(
-    raft: &openraft::Raft<RaftConfig>,
+    raft: &crate::oraft::Raft,
     transport: &dyn RaftTransport,
     feature: &'static str,
 ) -> bool {
@@ -5303,13 +5346,13 @@ async fn all_members_support(
 /// the write — so a member that joins while a check is suspended is never
 /// recorded as cut over (#1715 review).
 async fn checked_members_support(
-    raft: &openraft::Raft<RaftConfig>,
+    raft: &crate::oraft::Raft,
     transport: &dyn RaftTransport,
     feature: &'static str,
 ) -> (bool, BTreeSet<NodeId>) {
     let (me, members): (NodeId, Vec<NodeId>) = {
         let m = raft.metrics();
-        let m = m.borrow();
+        let m = m.borrow_watched();
         (
             m.id,
             m.membership_config
@@ -5372,7 +5415,7 @@ fn rearm_on_membership_change(
 
 impl Batcher {
     fn spawn(
-        raft: openraft::Raft<RaftConfig>,
+        raft: crate::oraft::Raft,
         engine: DeepthiHandle,
         digest: DigestLedger,
         transport: Arc<dyn RaftTransport>,
@@ -5398,7 +5441,7 @@ impl Batcher {
             // write landed) leaves the latch set on the batcher that survives
             // the transition, so watch for this node's leadership start.
             let mut metrics = raft.metrics();
-            let my_id = metrics.borrow().id;
+            let my_id = metrics.borrow_watched().id;
             let mut was_leader = false;
             // A staged install batch dequeued while filling another entry,
             // held back to be proposed alone as the next entry (#2387 review).
@@ -6136,16 +6179,21 @@ impl Drop for OrphanProposeStop {
 /// `Shutdown`, or the metrics channel closed with the core).
 async fn orphan_propose_stopped(
     mut stop: tokio::sync::watch::Receiver<bool>,
-    mut metrics: tokio::sync::watch::Receiver<openraft::RaftMetrics<NodeId, BasicNode>>,
+    mut metrics: openraft::type_config::alias::WatchReceiverOf<
+        RaftConfig,
+        openraft::RaftMetrics<RaftConfig>,
+    >,
 ) {
     let stop_fired = async move {
         // `wait_for` errs when the sender is dropped — also a stop.
         let _ = stop.wait_for(|stopped| *stopped).await;
     };
     let raft_down = async move {
-        let _ = metrics
-            .wait_for(|m| m.state == openraft::ServerState::Shutdown)
-            .await;
+        while metrics.borrow_watched().state != openraft::ServerState::Shutdown {
+            if metrics.changed().await.is_err() {
+                break;
+            }
+        }
     };
     tokio::select! {
         () = stop_fired => {}
@@ -6168,7 +6216,7 @@ async fn orphan_propose_stopped(
 /// 3. A metrics watcher keeps the journal's leadership flag fresh, draining the
 ///    parked backlog on promotion.
 fn wire_orphan_propose(
-    raft: &openraft::Raft<RaftConfig>,
+    raft: &crate::oraft::Raft,
     batcher: &Batcher,
     engine: &DeepthiHandle,
     epoch: u64,
@@ -6180,7 +6228,7 @@ fn wire_orphan_propose(
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let sink: Arc<dyn nano_server_storage::journal::OrphanSink> = Arc::new(OrphanQueueSink { tx });
-    let node_id = raft.metrics().borrow().id;
+    let node_id = raft.metrics().borrow_watched().id;
     let mut metrics = raft.metrics();
     let engine_for_watch = engine.clone();
     let watch_stopped = orphan_propose_stopped(stop_rx.clone(), raft.metrics());
@@ -6196,7 +6244,7 @@ fn wire_orphan_propose(
                 return; // retired before wiring
             }
             loop {
-                let is_leader = metrics.borrow().current_leader == Some(node_id);
+                let is_leader = metrics.borrow_watched().current_leader == Some(node_id);
                 let published = with_member_engine(&engine_for_watch, epoch, move |journal| {
                     journal.set_orphan_leadership(is_leader)
                 })
@@ -6247,7 +6295,7 @@ enum BootGate {
 
 /// A Raft-managed partition: the openraft instance plus handles to its stores.
 pub struct RaftPartition {
-    pub raft: openraft::Raft<RaftConfig>,
+    pub raft: crate::oraft::Raft,
     pub node_id: NodeId,
     pub partition_id: u64,
     batcher: Batcher,
@@ -6549,10 +6597,10 @@ impl RaftPartition {
     /// snapshot. A non-leader has no streams to reset.
     pub async fn release_outbound(&self) -> Result<(), String> {
         let was_held = !self.outbound_open.swap(true, Ordering::SeqCst);
-        if was_held && self.raft.metrics().borrow().current_leader == Some(self.node_id) {
+        if was_held && self.raft.metrics().borrow_watched().current_leader == Some(self.node_id) {
             self.raft
                 .trigger()
-                .elect()
+                .elect(false)
                 .await
                 .map_err(|e| format!("re-elect after release: {e}"))?;
         }
@@ -6690,7 +6738,7 @@ impl RaftPartition {
             let mut metrics = raft.metrics();
             tokio::spawn(async move {
                 loop {
-                    let cur = metrics.borrow().current_leader.unwrap_or(u64::MAX);
+                    let cur = metrics.borrow_watched().current_leader.unwrap_or(u64::MAX);
                     leader.store(cur, Ordering::Relaxed);
                     if metrics.changed().await.is_err() {
                         break; // Raft dropped: the watcher's job is done.
@@ -6901,11 +6949,11 @@ impl RaftPartition {
     /// Fails unless this member's Raft state is that of a fresh receiver: no log,
     /// a default vote, and nothing committed, applied or snapshotted.
     pub async fn ensure_fresh_receiver_state(&self) -> anyhow::Result<()> {
-        let committed = self.raft.with_raft_state(|s| s.committed).await?;
-        let m = self.raft.metrics().borrow().clone();
+        let committed = self.raft.with_raft_state(|s| s.local_committed().copied()).await?;
+        let m = self.raft.metrics().borrow_watched().clone();
         anyhow::ensure!(
             m.last_log_index.is_none()
-                && m.vote == openraft::Vote::default()
+                && m.vote == crate::oraft::Vote::new(0, 0)
                 && committed.is_none()
                 && m.last_applied.is_none()
                 && m.snapshot.is_none(),
@@ -6936,7 +6984,7 @@ impl RaftPartition {
         let mut metrics = self.raft.metrics();
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            if metrics.borrow().current_leader == Some(self.node_id) {
+            if metrics.borrow_watched().current_leader == Some(self.node_id) {
                 return true;
             }
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -6949,7 +6997,7 @@ impl RaftPartition {
                 .await
                 .is_err()
             {
-                return metrics.borrow().current_leader == Some(self.node_id);
+                return metrics.borrow_watched().current_leader == Some(self.node_id);
             }
         }
     }
@@ -7023,7 +7071,7 @@ impl RaftPartition {
     /// openraft metrics watch.
     pub fn replication_lag(&self, node_id: NodeId) -> Option<u64> {
         let metrics = self.raft.metrics();
-        let m = metrics.borrow();
+        let m = metrics.borrow_watched();
         if m.state != openraft::ServerState::Leader {
             return None;
         }
@@ -7044,7 +7092,7 @@ impl RaftPartition {
     /// moving log head a steadily-catching-up learner shows constant lag.
     pub fn learner_matched(&self, node_id: NodeId) -> Option<u64> {
         let metrics = self.raft.metrics();
-        let m = metrics.borrow();
+        let m = metrics.borrow_watched();
         if m.state != openraft::ServerState::Leader {
             return None;
         }
@@ -7151,7 +7199,7 @@ impl RaftPartition {
     /// partition is `Learner`/`Follower`/`Candidate`/`Leader`; only a dead one is
     /// `Shutdown`. Read on-demand from the openraft metrics watch (cheap borrow).
     pub fn is_shutdown(&self) -> bool {
-        self.raft.metrics().borrow().state == openraft::ServerState::Shutdown
+        self.raft.metrics().borrow_watched().state == openraft::ServerState::Shutdown
     }
 
     /// The replica divergence this member fail-stopped on (ADR 0066 slice 5,
@@ -7277,7 +7325,7 @@ impl RaftPartition {
     /// fall back to forming a competing group. Read from the metrics watch.
     pub fn in_joint_config(&self) -> bool {
         let metrics = self.raft.metrics();
-        let m = metrics.borrow();
+        let m = metrics.borrow_watched();
         m.membership_config.membership().get_joint_config().len() > 1
     }
 
@@ -7307,7 +7355,7 @@ impl RaftPartition {
         // prefix that lacked deployments.
         let committed = self
             .raft
-            .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0))
+            .with_raft_state(|st| st.local_committed().map(|l| l.index).unwrap_or(0))
             .await
             .map_err(|e| format!("read raft state: {e}"))?;
         let mut applied = self.compaction_indices().0;
@@ -7355,7 +7403,7 @@ impl RaftPartition {
             .await
             .map_err(|e| format!("purge log: {e}"))?;
         loop {
-            let purged = self.raft.metrics().borrow().purged.map(|l| l.index);
+            let purged = self.raft.metrics().borrow_watched().purged.map(|l| l.index);
             if purged.is_some_and(|p| p >= applied) {
                 return Ok(applied);
             }
@@ -7371,7 +7419,7 @@ impl RaftPartition {
     /// tail a snapshot would compact away.
     fn compaction_indices(&self) -> (u64, u64) {
         let metrics = self.raft.metrics();
-        let m = metrics.borrow();
+        let m = metrics.borrow_watched();
         let last_applied = m.last_applied.map(|l| l.index).unwrap_or(0);
         let snapshot = m.snapshot.map(|l| l.index).unwrap_or(0);
         (last_applied, snapshot)
@@ -9800,9 +9848,9 @@ mod tests {
     async fn publication_race_fixture() -> (
         Arc<PartitionStateMachine>,
         PathBuf,
-        SnapshotMeta<NodeId, BasicNode>,
+        SnapshotMeta,
         Arc<PartitionStateMachine>,
-        Box<SnapshotFile>,
+        SnapshotFile,
     ) {
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
         engine
@@ -9992,7 +10040,7 @@ mod tests {
         }
         let leader_bytes = std::fs::read(&donor_body).expect("read leader snapshot body");
         let leader_meta = SnapshotMeta {
-            last_log_id: Some(LogId::new(openraft::CommittedLeaderId::new(1, 1), 7)),
+            last_log_id: Some(LogId::new(crate::oraft::CommittedLeaderId::new(1, 1), 7)),
             last_membership: StoredMembership::default(),
             snapshot_id: "leader-7".to_string(),
         };
@@ -10339,7 +10387,7 @@ mod tests {
         members.insert(0, BasicNode::new("local-0"));
         leader.initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || leader.raft.metrics().borrow().current_leader
+            wait_until(3_000, || leader.raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await,
             "leader elected"
@@ -10407,7 +10455,7 @@ mod tests {
         members.insert(0, BasicNode::new("local-0"));
         leader.initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || leader.raft.metrics().borrow().current_leader
+            wait_until(3_000, || leader.raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await,
             "leader elected"
@@ -10457,7 +10505,7 @@ mod tests {
         members.insert(0, BasicNode::new("local-0"));
         leader.initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || leader.raft.metrics().borrow().current_leader
+            wait_until(3_000, || leader.raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await,
             "leader elected"
@@ -10528,7 +10576,7 @@ mod tests {
         members.insert(0, BasicNode::new("local-0"));
         first.initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || first.raft.metrics().borrow().current_leader
+            wait_until(3_000, || first.raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await,
             "leader elected"
@@ -10537,7 +10585,7 @@ mod tests {
             .propose(deploy_command(), 1_000)
             .await
             .expect("deploy");
-        let last_log = first.raft.metrics().borrow().last_log_index.unwrap_or(0);
+        let last_log = first.raft.metrics().borrow_watched().last_log_index.unwrap_or(0);
         assert!(last_log > 0);
         first.raft.shutdown().await.ok();
         drop(first);
@@ -10593,7 +10641,7 @@ mod tests {
         members.insert(0, BasicNode::new("local-0"));
         first.initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || first.raft.metrics().borrow().current_leader
+            wait_until(3_000, || first.raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await,
             "leader elected"
@@ -10616,7 +10664,7 @@ mod tests {
         });
         let committed_before = first
             .raft
-            .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0))
+            .with_raft_state(|st| st.local_committed().map(|l| l.index).unwrap_or(0))
             .await
             .expect("state");
         assert!(
@@ -10630,7 +10678,7 @@ mod tests {
             .await,
             "an uncommitted suffix exists"
         );
-        let last_log = first.raft.metrics().borrow().last_log_index.unwrap_or(0);
+        let last_log = first.raft.metrics().borrow_watched().last_log_index.unwrap_or(0);
         change.abort();
         first.raft.shutdown().await.ok();
         drop(first);
@@ -10685,7 +10733,7 @@ mod tests {
         members.insert(0, BasicNode::new("local-0"));
         leader.initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || leader.raft.metrics().borrow().current_leader
+            wait_until(3_000, || leader.raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await,
             "leader elected"
@@ -10718,7 +10766,7 @@ mod tests {
             .await
             .expect("purge");
         assert!(
-            wait_until(5_000, || leader.raft.metrics().borrow().purged.is_some()).await,
+            wait_until(5_000, || leader.raft.metrics().borrow_watched().purged.is_some()).await,
             "leader log purged"
         );
 
@@ -11075,7 +11123,7 @@ mod tests {
         let mut newer_meta = donor_meta.clone();
         // The donor build captured no applied log id (None); any Some(..) is
         // strictly newer than both it and the racing build's capture.
-        newer_meta.last_log_id = Some(LogId::new(openraft::CommittedLeaderId::new(1, 0), 100));
+        newer_meta.last_log_id = Some(LogId::new(crate::oraft::CommittedLeaderId::new(1, 0), 100));
         newer_meta.snapshot_id = format!("{}-newer", newer_meta.snapshot_id);
 
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
@@ -11615,7 +11663,7 @@ mod tests {
         );
 
         // The Raft metrics confirm this node is the leader of a committed log.
-        let metrics = part.raft.metrics().borrow().clone();
+        let metrics = part.raft.metrics().borrow_watched().clone();
         assert_eq!(metrics.current_leader, Some(0));
         assert!(
             metrics.last_applied.map(|l| l.index).unwrap_or(0) >= 2,
@@ -11963,7 +12011,7 @@ mod tests {
     /// restored from it.
     #[tokio::test]
     async fn boot_restores_engine_from_the_durable_snapshot_instead_of_deleting_it() {
-        use openraft::CommittedLeaderId;
+        use crate::oraft::CommittedLeaderId;
         let snap_dir = unique_log_dir("snap-reboot").join("snapshots");
 
         // Boot 1: a state machine over an engine that has a deployed process.
@@ -12060,10 +12108,10 @@ mod tests {
     /// the range, and an empty/uncommitted dir are all NOT holes.
     #[tokio::test]
     async fn durable_log_purge_hole_detection_pins_the_boundary() {
-        use openraft::CommittedLeaderId;
+        use crate::oraft::CommittedLeaderId;
         use openraft::storage::RaftLogStorage;
 
-        fn lid(index: u64) -> LogId<NodeId> {
+        fn lid(index: u64) -> LogId {
             LogId::new(CommittedLeaderId::new(1, 0), index)
         }
 
@@ -12246,8 +12294,8 @@ mod tests {
         sm: &Arc<PartitionStateMachine>,
         index: u64,
         commands: Vec<ReplicatedCommand>,
-    ) -> Result<Vec<ReplicatedResponse>, StorageError<NodeId>> {
-        use openraft::CommittedLeaderId;
+    ) -> Result<Vec<ReplicatedResponse>, StorageError> {
+        use crate::oraft::CommittedLeaderId;
         let entry = Entry::<RaftConfig> {
             log_id: LogId::new(CommittedLeaderId::new(1, 0), index),
             payload: EntryPayload::Normal(ReplicatedBatch::new(commands)),
@@ -14000,7 +14048,7 @@ mod tests {
         .await
         .expect("recover durable raft");
         assert!(
-            part.raft.metrics().borrow().last_applied.map(|l| l.index) >= Some(journaled),
+            part.raft.metrics().borrow_watched().last_applied.map(|l| l.index) >= Some(journaled),
             "last_applied seeded from the journal"
         );
         assert_eq!(
@@ -14018,7 +14066,7 @@ mod tests {
     /// to the exact log id the seed relies on (#1405).
     #[test]
     fn journaled_raft_state_round_trips() {
-        use openraft::CommittedLeaderId;
+        use crate::oraft::CommittedLeaderId;
         let log_id = LogId::new(CommittedLeaderId::new(3, 1), 17);
         let json =
             journaled_raft_state(log_id, &StoredMembership::default(), None).expect("encode");
@@ -14031,7 +14079,7 @@ mod tests {
     /// record serializes exactly as before.
     #[test]
     fn journaled_raft_state_digest_is_additive() {
-        use openraft::CommittedLeaderId;
+        use crate::oraft::CommittedLeaderId;
         let log_id = LogId::new(CommittedLeaderId::new(3, 1), 17);
         let legacy = journaled_raft_state(log_id, &StoredMembership::default(), None).expect("e");
         assert!(
@@ -14188,7 +14236,7 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await,
             "node 0 should win the initial election"
@@ -14281,7 +14329,7 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await,
             "node 0 should win the initial election"
@@ -14462,7 +14510,7 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await
         );
@@ -14543,7 +14591,7 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await
         );
@@ -14665,7 +14713,7 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await
         );
@@ -14799,7 +14847,7 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await
         );
@@ -14948,7 +14996,7 @@ mod tests {
             }
             parts[0].initialize(members).await.expect("form group");
             assert!(
-                wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+                wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
                     == Some(0))
                 .await
             );
@@ -15130,7 +15178,7 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await
         );
@@ -15259,7 +15307,7 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await
         );
@@ -15329,7 +15377,7 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await
         );
@@ -15508,7 +15556,7 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await,
             "node 0 wins the initial election"
@@ -15606,7 +15654,7 @@ mod tests {
             .await
             .expect("trigger node 1 election");
         assert!(
-            wait_until(3_000, || parts[1].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[1].raft.metrics().borrow_watched().current_leader
                 == Some(1))
             .await,
             "node 1 wins the triggered election"
@@ -15757,7 +15805,7 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await,
             "node 0 wins the initial election"
@@ -15855,7 +15903,7 @@ mod tests {
     /// with a `PoisonError`; with the recovery behaviour they pass.
     #[tokio::test]
     async fn state_machine_survives_poisoned_inner_and_snapshot_locks() {
-        use openraft::CommittedLeaderId;
+        use crate::oraft::CommittedLeaderId;
 
         let lid = |index: u64| LogId::new(CommittedLeaderId::new(1, 0), index);
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
@@ -15874,7 +15922,7 @@ mod tests {
         // Seed a membership so the applied-state tuple covers both fields.
         let membership = StoredMembership::new(
             Some(lid(2)),
-            openraft::Membership::new(vec![BTreeSet::from([0u64])], None),
+            crate::oraft::Membership::new(vec![BTreeSet::from([0u64])], None),
         );
         sm.inner
             .lock()
@@ -16463,7 +16511,7 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await
         );
@@ -16578,7 +16626,7 @@ mod tests {
                             j.maybe_cold_spill();
                         })
                         .await;
-                    let applied = parts[0].raft.metrics().borrow().snapshot;
+                    let applied = parts[0].raft.metrics().borrow_watched().snapshot;
                     if let Some(applied) = applied {
                         let _ = parts[0].raft.trigger().purge_log(applied.index).await;
                     }
@@ -16603,7 +16651,7 @@ mod tests {
         // Force one more snapshot on every voter and wait (bounded) for its
         // publication at the final applied index, then check core health.
         for (id, p) in parts.iter().enumerate() {
-            let target = p.raft.metrics().borrow().last_applied.map(|l| l.index);
+            let target = p.raft.metrics().borrow_watched().last_applied.map(|l| l.index);
             // A trigger landing while a build is in flight is a no-op, so
             // re-trigger until the publication reaches the target.
             let mut published = false;
@@ -16611,7 +16659,7 @@ mod tests {
                 p.raft.trigger().snapshot().await.expect("trigger snapshot");
                 let raft = &p.raft;
                 if wait_until(500, || {
-                    raft.metrics().borrow().snapshot.map(|l| l.index) >= target
+                    raft.metrics().borrow_watched().snapshot.map(|l| l.index) >= target
                 })
                 .await
                 {
@@ -16622,12 +16670,12 @@ mod tests {
             assert!(
                 published,
                 "node {id} did not publish a snapshot at {target:?}: {:?}",
-                p.raft.metrics().borrow()
+                p.raft.metrics().borrow_watched()
             );
             assert!(
-                p.raft.metrics().borrow().running_state.is_ok(),
+                p.raft.metrics().borrow_watched().running_state.is_ok(),
                 "node {id} Raft core shut down: {:?}",
-                p.raft.metrics().borrow().running_state
+                p.raft.metrics().borrow_watched().running_state
             );
         }
         for (id, p) in parts.iter().enumerate() {
@@ -16711,7 +16759,7 @@ mod tests {
     }
 
     fn last_log_index(part: &RaftPartition) -> u64 {
-        part.raft.metrics().borrow().last_log_index.unwrap_or(0)
+        part.raft.metrics().borrow_watched().last_log_index.unwrap_or(0)
     }
 
     /// Boots `voters` in-process members of partition 0 over `cluster`
@@ -16744,7 +16792,7 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await,
             "node 0 should win the initial election"
@@ -16799,7 +16847,7 @@ mod tests {
         parts[0].raft.shutdown().await.ok();
         assert!(
             wait_until(10_000, || matches!(
-                parts[1].raft.metrics().borrow().current_leader,
+                parts[1].raft.metrics().borrow_watched().current_leader,
                 Some(1) | Some(2)
             ))
             .await,
@@ -16937,7 +16985,7 @@ mod tests {
         parts[0].raft.shutdown().await.ok();
         assert!(
             wait_until(10_000, || matches!(
-                parts[1].raft.metrics().borrow().current_leader,
+                parts[1].raft.metrics().borrow_watched().current_leader,
                 Some(1) | Some(2)
             ))
             .await,
@@ -17088,7 +17136,7 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await
         );
@@ -17307,7 +17355,7 @@ mod tests {
         }
         parts[0].initialize(members).await.expect("form group");
         assert!(
-            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+            wait_until(3_000, || parts[0].raft.metrics().borrow_watched().current_leader
                 == Some(0))
             .await
         );
