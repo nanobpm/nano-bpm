@@ -26,6 +26,7 @@
 
 use super::rf3_harness::{
     applied_barrier, await_agreed_leaders, cut, leader_view, node_id, rejoin, shutdown,
+    transfer_leadership,
 };
 use super::*;
 
@@ -356,23 +357,6 @@ async fn rf3_owed_dispatch_survives_gateway_and_leader_crash() {
     shutdown(nodes, handles).await;
 }
 
-/// Leadership of partition `p` moves to node `to` (an up-to-date follower
-/// calls an election), and every node agrees.
-async fn transfer_leadership(nodes: [&ServerImpl; 3], p: u64, to: usize) {
-    for _ in 0..LEADER_SHIP_POLL_ITERS {
-        if nodes.iter().all(|n| leader_view(n, p) == Some(to as u64)) {
-            return;
-        }
-        if leader_view(nodes[to], p) != Some(to as u64)
-            && let Some(part) = nodes[to].raft_registry().get(p)
-        {
-            part.raft.trigger().elect().await.ok();
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("node {to} never became the agreed leader of partition {p}");
-}
-
 /// Graceful leadership transfer: an owed partition-0 dispatch is completed on
 /// partition 0's NEW leader, and after both target partitions move again the
 /// record (replicated state, not leader memory) still rejects re-delivery.
@@ -384,7 +368,7 @@ async fn rf3_delivery_record_holds_across_leadership_transfer() {
     let original = apply_hash_partition_only(&n1, &key).await;
     applied_barrier(&nodes).await;
 
-    transfer_leadership(nodes, 0, 2).await;
+    transfer_leadership(&nodes, 0, 2).await;
     let retried = publish_until_settled(&n0, &key).await;
     let Ok((Some(message_key), _)) = retried else {
         panic!("the retry completes the owed delivery: {retried:?}");
@@ -396,8 +380,8 @@ async fn rf3_delivery_record_holds_across_leadership_transfer() {
     await_delivered_once(&nodes).await;
 
     // Both target partitions move to leaders that never served the publish.
-    transfer_leadership(nodes, 0, 1).await;
-    transfer_leadership(nodes, 1, 0).await;
+    transfer_leadership(&nodes, 0, 1).await;
+    transfer_leadership(&nodes, 1, 0).await;
     await_agreed_leaders(&nodes).await;
     assert_every_retry_already_exists(nodes, &key).await;
     await_delivered_once(&nodes).await;
@@ -429,7 +413,7 @@ async fn rf3_message_start_after_partition_zero_leader_change_starts_once() {
         );
     }
 
-    transfer_leadership(nodes, 0, 2).await;
+    transfer_leadership(&nodes, 0, 2).await;
     await_agreed_leaders(&nodes).await;
     let published = publish_until_settled(&n1, &key).await;
     assert!(
@@ -452,7 +436,7 @@ async fn rf3_definition_suspension_after_partition_zero_leader_change_replicates
     let (n0, n1, n2, handles, _key) = boot(None).await;
     let nodes = [&n0, &n1, &n2];
 
-    transfer_leadership(nodes, 0, 2).await;
+    transfer_leadership(&nodes, 0, 2).await;
     await_agreed_leaders(&nodes).await;
     let selection = || nano_falcon_protocol::DefinitionSelection::Id {
         process_definition_id: "delivery-starter".into(),

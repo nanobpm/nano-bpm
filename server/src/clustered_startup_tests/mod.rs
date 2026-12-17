@@ -18695,26 +18695,10 @@ async fn rf3_repair_fails_closed_off_leader_and_queued_tick_rechecks() {
     parity_shutdown(nodes, serve).await;
 }
 
-/// Moves partition `p`'s leadership to `nodes[to]` (an up-to-date follower
-/// calls an election) and waits until every node agrees.
+/// Moves partition `p`'s leadership to `nodes[to]`; see
+/// [`rf3_harness::transfer_leadership`].
 async fn rf3_transfer_leadership(nodes: [&ServerImpl; 3], p: u64, to: usize) {
-    let leader_of = |n: &ServerImpl| {
-        n.raft_registry()
-            .get(p)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
-    };
-    for _ in 0..500 {
-        if nodes.iter().all(|n| leader_of(n) == Some(to as u64)) {
-            return;
-        }
-        if leader_of(nodes[to]) != Some(to as u64)
-            && let Some(part) = nodes[to].raft_registry().get(p)
-        {
-            part.raft.trigger().elect().await.ok();
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("node {to} never became the agreed leader of partition {p}");
+    rf3_harness::transfer_leadership(&nodes, p, to).await;
 }
 
 /// Whether every replica of partitions 1 and 2 lacks `process_id`.
@@ -19609,28 +19593,7 @@ async fn by_key_reads_reach_the_owner_read_model_while_a_peer_leads() {
 
     // Move partition 0's leadership off its owner (node 0) to node 1, with
     // the owner alive and following.
-    let leader_of = |node: &ServerImpl| {
-        node.raft_registry()
-            .get(0)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
-    };
-    let mut moved = false;
-    for _ in 0..LEADER_SHIP_POLL_ITERS {
-        if [&node0, &node1, &node2]
-            .iter()
-            .all(|n| leader_of(n) == Some(1))
-        {
-            moved = true;
-            break;
-        }
-        if leader_of(&node1) != Some(1)
-            && let Some(part) = node1.raft_registry().get(0)
-        {
-            part.raft.trigger().elect().await.ok();
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(moved, "every node agrees node 1 leads partition 0");
+    rf3_harness::transfer_leadership(&[&node0, &node1, &node2], 0, 1).await;
 
     // Every node routes the read to the owner's read model; the owner
     // serves it locally.

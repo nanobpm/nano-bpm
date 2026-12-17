@@ -100,3 +100,114 @@ pub(super) async fn shutdown(nodes: [&ServerImpl; 3], handles: Vec<tokio::task::
         h.abort();
     }
 }
+
+/// What the leadership-transfer helper does on one poll, given `to`'s own view.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CampaignStep {
+    /// Every node already agrees `to` leads: done.
+    Done,
+    /// `to` is a follower that does not lead: start a campaign.
+    Campaign,
+    /// A campaign is in flight (`to` is a Candidate), or `to` already leads and
+    /// the others have not caught up yet: wait. Re-triggering a Candidate bumps
+    /// its term and restarts the vote, which discards the grants still in
+    /// flight; on a loaded runner, where a vote round trip outlasts the poll
+    /// interval, that livelocks the election (#3486).
+    Wait,
+}
+
+/// Pure decision for [`transfer_leadership`].
+pub(super) fn campaign_step(
+    all_agree: bool,
+    to_state: openraft::ServerState,
+    to_view: Option<u64>,
+    to: u64,
+) -> CampaignStep {
+    if all_agree {
+        return CampaignStep::Done;
+    }
+    match to_state {
+        openraft::ServerState::Candidate => CampaignStep::Wait,
+        openraft::ServerState::Leader if to_view == Some(to) => CampaignStep::Wait,
+        openraft::ServerState::Follower => CampaignStep::Campaign,
+        // Learner / Shutdown / a Leader view not yet settled: nothing to trigger.
+        _ => CampaignStep::Wait,
+    }
+}
+
+/// Moves partition `p`'s leadership to `nodes[to]` (an up-to-date follower
+/// calls an election) and waits until every node agrees. The only place the
+/// clustered tests trigger an election, so no scenario can re-trigger a
+/// campaign that is still in flight (see [`CampaignStep::Wait`]).
+pub(super) async fn transfer_leadership(nodes: &[&ServerImpl], p: u64, to: usize) {
+    let target = to as u64;
+    for _ in 0..LEADER_SHIP_POLL_ITERS {
+        let all_agree = nodes.iter().all(|n| leader_view(n, p) == Some(target));
+        let Some(part) = nodes[to].raft_registry().get(p) else {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            continue;
+        };
+        let state = part.raft.metrics().borrow().state;
+        match campaign_step(all_agree, state, leader_view(nodes[to], p), target) {
+            CampaignStep::Done => return,
+            CampaignStep::Campaign => {
+                part.raft.trigger().elect().await.ok();
+            }
+            CampaignStep::Wait => {}
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let views: Vec<Option<u64>> = nodes.iter().map(|n| leader_view(n, p)).collect();
+    panic!("node {to} never became the agreed leader of partition {p}: views {views:?}");
+}
+
+#[test]
+fn campaign_step_never_retriggers_an_in_flight_campaign() {
+    use openraft::ServerState as S;
+    // #3486: the old loops re-triggered whenever `to` did not see itself lead,
+    // which includes every poll while it is a Candidate.
+    assert_eq!(
+        campaign_step(false, S::Candidate, None, 1),
+        CampaignStep::Wait
+    );
+    assert_eq!(
+        campaign_step(false, S::Leader, Some(1), 1),
+        CampaignStep::Wait
+    );
+    assert_eq!(
+        campaign_step(false, S::Follower, Some(0), 1),
+        CampaignStep::Campaign
+    );
+    assert_eq!(
+        campaign_step(false, S::Follower, None, 1),
+        CampaignStep::Campaign
+    );
+    assert_eq!(
+        campaign_step(true, S::Leader, Some(1), 1),
+        CampaignStep::Done
+    );
+}
+
+#[test]
+fn only_the_harness_triggers_elections_in_clustered_tests() {
+    // Defect-class guard (#3486): a hand-rolled `trigger().elect()` poll loop
+    // re-triggers in-flight campaigns. Every clustered test must go through
+    // `transfer_leadership`.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/clustered_startup_tests");
+    let needle = ["trigger()", ".elect()"].concat();
+    let mut offenders = Vec::new();
+    for entry in std::fs::read_dir(&dir).expect("read test dir") {
+        let path = entry.expect("dir entry").path();
+        if path.file_name().is_some_and(|n| n == "rf3_harness.rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).expect("read test source");
+        if src.contains(&needle) {
+            offenders.push(path.display().to_string());
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "use rf3_harness::transfer_leadership in {offenders:?}"
+    );
+}
