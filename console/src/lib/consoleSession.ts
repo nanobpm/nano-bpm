@@ -51,8 +51,9 @@ export async function fetchLoginConfig(
 
 /**
  * The login configuration, or `null` when the gateway has no console login
- * (a `4xx`, or `loginEnabled: false`). Rejects on a transient failure (network
- * error, `5xx`, unreadable body), so a caller never mistakes an outage for
+ * (a `404`, the SPA's HTML fallback, or `loginEnabled: false`). Rejects on a
+ * transient failure (network error, `429` or another non-404 error status,
+ * unreadable body), so a caller never mistakes an outage for
  * "no login, no app origin".
  */
 export async function loadLoginConfig(
@@ -62,8 +63,16 @@ export async function loadLoginConfig(
     credentials: "same-origin",
     headers: { Accept: "application/json" },
   });
-  if (r.status >= 500) throw new Error(`login config: HTTP ${r.status}`);
-  if (!r.ok) return null;
+  // Definitive "no login": the route is absent (404), or the console's SPA
+  // catch-all answered it with HTML (no login routes mounted). Anything else
+  // that is not a JSON success (429, 408, 5xx, …) is transient.
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`login config: HTTP ${r.status}`);
+  const type = r.headers.get("content-type") ?? "";
+  if (!type.includes("json")) {
+    if (type.includes("text/html")) return null;
+    throw new Error(`login config: unexpected ${type || "body"}`);
+  }
   const body = (await r.json()) as Partial<LoginConfig>;
   return body.loginEnabled ? (body as LoginConfig) : null;
 }

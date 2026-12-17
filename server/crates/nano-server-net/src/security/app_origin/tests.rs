@@ -78,7 +78,7 @@ fn gateway_with(login: &Arc<ConsoleLogin>, spa: bool) -> axum::Router {
             chain: ProviderChain::new(providers),
         }),
     );
-    console_login::apply_login_redirect(app, Arc::clone(login))
+    console_login::apply_login_redirect(app, Arc::clone(login), true)
 }
 
 fn get(host: &str, path: &str, cookie: Option<&str>) -> Request<Body> {
@@ -604,4 +604,112 @@ fn landing_page_escapes_the_target() {
         .unwrap()
         .block_on(body(r));
     assert!(!page.contains("<script>"), "{page}");
+}
+
+#[tokio::test]
+async fn app_origin_serves_only_app_routes_not_the_spa_shell() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway_with(&login, true);
+    for path in [
+        "/console/app-view/",
+        "/console/app-view//x",
+        "/console/app-view/../console/",
+        "/console/app-view-icon/acme",
+    ] {
+        let r = send(&app, get(APP_HOST, path, None)).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn without_the_app_view_proxy_the_app_origin_serves_nothing() {
+    // The standalone console: SPA catch-all, no app-view proxy routes.
+    let login = login(Some("https://apps.example.com"));
+    let app = console_login::apply_login_redirect(
+        axum::Router::new()
+            .merge(console_login::router(Arc::clone(&login)))
+            .fallback(axum::routing::get(|| async { "spa" })),
+        Arc::clone(&login),
+        false,
+    );
+    for path in [
+        "/console/app-view/acme/",
+        "/console/auth/app-handoff/acme/redeem",
+    ] {
+        let r = send(&app, get(APP_HOST, path, None)).await;
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    let r = send(
+        &app,
+        get(CONSOLE_HOST, "/console/auth/app-handoff/acme", None),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}
+
+#[test]
+fn only_the_schemes_default_port_aliases_the_app_origin() {
+    let o = AppOrigin::parse("https://apps.example.com").unwrap();
+    let m = |h: &str| {
+        let mut hm = HeaderMap::new();
+        hm.insert(header::HOST, HeaderValue::from_str(h).unwrap());
+        o.matches(&hm, None)
+    };
+    assert!(m("apps.example.com"));
+    assert!(m("apps.example.com:443"));
+    assert!(!m("apps.example.com:80"), "http port is another origin");
+    let l = AppOrigin::parse("http://127.0.0.1:8081").unwrap();
+    let mut hm = HeaderMap::new();
+    hm.insert(header::HOST, HeaderValue::from_static("127.0.0.1"));
+    assert!(!l.matches(&hm, None));
+}
+
+#[tokio::test]
+async fn same_origin_requests_authenticate_when_host_carries_the_default_port() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let app_cookie = hand_off(&app, &cookie, "acme").await;
+    let req = Request::post("/console/app-view/acme/api")
+        .header(header::HOST, "apps.example.com:443")
+        .header(header::ORIGIN, "https://apps.example.com")
+        .header("sec-fetch-site", "same-origin")
+        .header(header::COOKIE, &app_cookie)
+        .body(Body::empty())
+        .unwrap();
+    let r = send(&app, req).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body(r).await, "basic:alice");
+}
+
+#[test]
+fn one_console_session_cannot_exhaust_the_shared_stores() {
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(1_000)));
+    let apps = AppSessions::new(
+        AppOrigin::parse("https://apps.example.com").unwrap(),
+        Arc::clone(&console),
+    );
+    let greedy = console.create_at(alice(), None, 1_000).unwrap();
+    // Many app names (existing or not): bounded per session.
+    for i in 0..(MAX_APP_SESSIONS_PER_SESSION * 3) {
+        let t = apps.mint_at(&greedy.id, &format!("app{i}"), 1_000).unwrap();
+        apps.redeem_at(&t, &format!("app{i}"), 1_000).unwrap();
+    }
+    assert!(apps.sessions.lock().unwrap().len() <= MAX_APP_SESSIONS_PER_SESSION);
+    // Unredeemed handoffs: bounded per session.
+    for i in 0..(MAX_HANDOFFS_PER_SESSION * 3) {
+        apps.mint_at(&greedy.id, &format!("x{i}"), 1_000).unwrap();
+    }
+    assert!(apps.handoffs.lock().unwrap().len() <= MAX_HANDOFFS_PER_SESSION);
+    // Another user is unaffected.
+    let other = console.create_at(alice(), None, 1_000).unwrap();
+    let t = apps.mint_at(&other.id, "acme", 1_000).unwrap();
+    assert!(apps.redeem_at(&t, "acme", 1_000).is_some());
+    const {
+        assert!(
+            MAX_APP_SESSIONS >= super::super::session::MAX_SESSIONS * MAX_APP_SESSIONS_PER_SESSION
+        )
+    };
+    const { assert!(MAX_HANDOFFS >= super::super::session::MAX_SESSIONS * MAX_HANDOFFS_PER_SESSION) };
 }

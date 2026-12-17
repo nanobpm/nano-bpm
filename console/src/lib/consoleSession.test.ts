@@ -15,7 +15,12 @@ import {
 } from "./consoleSession";
 
 const json = (status: number, body: unknown) =>
-  Promise.resolve(new Response(JSON.stringify(body), { status }));
+  Promise.resolve(
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    }),
+  );
 
 const loc = (pathname = "/console/instances", search = "?x=1") => ({
   pathname,
@@ -98,6 +103,38 @@ describe("console session (#2706)", () => {
     const cfg = await loadConsoleSession(fetcher);
     assert.equal(cfg?.appOrigin, "https://apps.example.com");
     assert.equal(fetcher.mock.callCount(), 2, "retried after the failure");
+  });
+
+  it("retries a rate-limited config read instead of caching login-off", async () => {
+    let n = 0;
+    const fetcher = mock.fn(() => {
+      n += 1;
+      return n === 1
+        ? json(429, {})
+        : json(200, {
+            loginEnabled: true,
+            basic: true,
+            oidc: null,
+            appOrigin: "https://apps.example.com",
+          });
+    });
+    await assert.rejects(loadConsoleSession(fetcher));
+    const cfg = await loadConsoleSession(fetcher);
+    assert.equal(cfg?.appOrigin, "https://apps.example.com");
+  });
+
+  it("treats the SPA's HTML fallback as definitively no login", async () => {
+    const fetcher = mock.fn(() =>
+      Promise.resolve(
+        new Response("<!doctype html><html></html>", {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" },
+        }),
+      ),
+    );
+    assert.equal(await loadConsoleSession(fetcher), null);
+    assert.equal(await loadConsoleSession(fetcher), null);
+    assert.equal(fetcher.mock.callCount(), 1, "memoized as definitive");
   });
 
   it("init resolves null on a network error", async () => {

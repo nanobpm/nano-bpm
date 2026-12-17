@@ -272,6 +272,7 @@ async fn login_redirect_captures_the_session_before_the_gate() {
     let app = apply_login_redirect(
         axum::Router::new().route("/x", axum::routing::get(handle_of)),
         login.clone(),
+        true,
     );
     let alice =
         crate::security::Principal::new("alice", crate::security::PrincipalKind::User, "basic");
@@ -348,6 +349,7 @@ async fn signed_out_browser_is_sent_to_the_login_page() {
             .route("/console/{*rest}", axum::routing::get(deny))
             .route("/v2/topology", axum::routing::get(deny)),
         login_with_basic(),
+        true,
     );
     let nav = |uri: &str| {
         Request::get(uri)

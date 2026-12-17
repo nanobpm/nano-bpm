@@ -42222,7 +42222,7 @@ async fn main() {
         ));
         app = nano_server_net::security::gate::apply_gate(app, gate);
         if let Some(login) = console_login {
-            app = nano_server_net::security::console_login::apply_login_redirect(app, login);
+            app = nano_server_net::security::console_login::apply_login_redirect(app, login, true);
         }
     }
 

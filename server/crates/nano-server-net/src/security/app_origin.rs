@@ -50,15 +50,24 @@ pub const HANDOFF_PREFIX: &str = "/console/auth/app-handoff/";
 pub const APP_VIEW_PREFIX: &str = "/console/app-view/";
 /// How long a handoff token may wait to be redeemed.
 pub const HANDOFF_TTL_SECS: u64 = 60;
-/// At most this many handoffs in flight.
-pub const MAX_HANDOFFS: usize = 1024;
+/// At most this many handoffs in flight per console session (across all app
+/// names): a session minting more drops its own oldest, so it can never take
+/// another user's share of the store.
+pub const MAX_HANDOFFS_PER_SESSION: usize = 8;
+/// At most this many handoffs in flight. Every console session's budget fits,
+/// so the store cannot fill while console sessions are bounded.
+pub const MAX_HANDOFFS: usize = super::session::MAX_SESSIONS * MAX_HANDOFFS_PER_SESSION;
 /// At most this many live app credentials per console session and app: a
 /// refresh or reopen mints a new one, and the oldest beyond this is dropped,
 /// so repeated handoffs cannot fill [`MAX_APP_SESSIONS`] (several tabs of one
 /// app stay valid up to this bound).
 pub const MAX_APP_SESSIONS_PER_APP: usize = 8;
-/// At most this many app sessions.
-pub const MAX_APP_SESSIONS: usize = super::session::MAX_SESSIONS;
+/// At most this many live app credentials per console session across all app
+/// names (including names that do not exist): beyond it the session's own
+/// oldest is dropped, so one session cannot fill [`MAX_APP_SESSIONS`].
+pub const MAX_APP_SESSIONS_PER_SESSION: usize = 32;
+/// At most this many app sessions: every console session's budget fits.
+pub const MAX_APP_SESSIONS: usize = super::session::MAX_SESSIONS * MAX_APP_SESSIONS_PER_SESSION;
 
 /// The configured app origin: `scheme://host[:port]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +76,9 @@ pub struct AppOrigin {
     origin: String,
     /// The lowercased authority (`host[:port]`) a request's `Host` matches.
     authority: String,
+    /// The same authority with the scheme's default port spelled out
+    /// (`host:443` for https, `host:80` for http): the only alias accepted.
+    explicit_default: Option<String>,
 }
 
 impl AppOrigin {
@@ -90,14 +102,17 @@ impl AppOrigin {
             ));
         }
         let host = u.host_str().ok_or_else(|| invalid("has no host"))?;
-        let authority = match u.port() {
-            Some(p) => format!("{host}:{p}"),
-            None => host.to_string(),
-        }
-        .to_ascii_lowercase();
+        // `Url::port` is `None` for the scheme's default port.
+        let (authority, explicit_default) = match (u.port(), u.port_or_known_default()) {
+            (Some(p), _) => (format!("{host}:{p}"), None),
+            (None, Some(d)) => (host.to_string(), Some(format!("{host}:{d}"))),
+            (None, None) => (host.to_string(), None),
+        };
+        let authority = authority.to_ascii_lowercase();
         Ok(Self {
             origin: format!("{}://{authority}", u.scheme()),
             authority,
+            explicit_default: explicit_default.map(|a| a.to_ascii_lowercase()),
         })
     }
 
@@ -115,7 +130,7 @@ impl AppOrigin {
             .or(uri_authority);
         host.is_some_and(|h| {
             let h = h.trim().to_ascii_lowercase();
-            h == self.authority || strip_default_port(&h) == self.authority
+            h == self.authority || self.explicit_default.as_deref() == Some(h.as_str())
         })
     }
 
@@ -133,12 +148,6 @@ fn host_part(authority: &str) -> &str {
         Some(i) if !authority[i..].contains(']') => &authority[..i],
         _ => authority,
     }
-}
-
-fn strip_default_port(h: &str) -> &str {
-    h.strip_suffix(":443")
-        .or_else(|| h.strip_suffix(":80"))
-        .unwrap_or(h)
 }
 
 /// An app name the isolation path accepts: it is placed verbatim in a cookie
@@ -221,6 +230,9 @@ impl AppSessions {
         let token = random_token(32)?;
         let mut h = self.handoffs.lock().unwrap_or_else(|e| e.into_inner());
         h.retain(|_, v| v.expires_at > now);
+        evict_oldest_beyond(&mut h, MAX_HANDOFFS_PER_SESSION - 1, |v| {
+            (v.session_id == session_id).then_some(v.expires_at)
+        });
         if h.len() >= MAX_HANDOFFS {
             return None;
         }
@@ -250,18 +262,13 @@ impl AppSessions {
         self.console.lookup_at(&handoff.session_id, now)?;
         let id = random_token(32)?;
         let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        loop {
-            let mine = s
-                .iter()
-                .filter(|(_, v)| v.session_id == handoff.session_id && v.app == app);
-            if mine.clone().count() < MAX_APP_SESSIONS_PER_APP {
-                break;
-            }
-            let Some(oldest) = mine.min_by_key(|(_, v)| v.seq).map(|(k, _)| *k) else {
-                break;
-            };
-            s.remove(&oldest);
-        }
+        let sid = handoff.session_id.as_str();
+        evict_oldest_beyond(&mut s, MAX_APP_SESSIONS_PER_APP - 1, |v| {
+            (v.session_id == sid && v.app == app).then_some(v.seq)
+        });
+        evict_oldest_beyond(&mut s, MAX_APP_SESSIONS_PER_SESSION - 1, |v| {
+            (v.session_id == sid).then_some(v.seq)
+        });
         if s.len() >= MAX_APP_SESSIONS {
             let console = &self.console;
             s.retain(|_, v| console.lookup_at(&v.session_id, now).is_some());
@@ -321,6 +328,27 @@ impl AppSessions {
     }
 }
 
+/// Drops the oldest entries `rank` selects (`Some(age)`; smaller is older)
+/// until at most `keep` remain.
+fn evict_oldest_beyond<V>(
+    map: &mut HashMap<[u8; 32], V>,
+    keep: usize,
+    rank: impl Fn(&V) -> Option<u64>,
+) {
+    let mut mine: Vec<(u64, [u8; 32])> = map
+        .iter()
+        .filter_map(|(k, v)| rank(v).map(|r| (r, *k)))
+        .collect();
+    if mine.len() <= keep {
+        return;
+    }
+    mine.sort_unstable();
+    let excess = mine.len() - keep;
+    for (_, k) in mine.into_iter().take(excess) {
+        map.remove(&k);
+    }
+}
+
 /// Admits a request carrying a live app session cookie — only on the app
 /// origin and only under that app's own proxy path; it abstains everywhere
 /// else (so `/v2` and other apps never accept it).
@@ -341,7 +369,13 @@ impl AuthProvider for AppSessionProvider {
         let app = app_of_path(req.path)?;
         let id = cookie_value(req.headers, APP_COOKIE)?;
         let (principal, _) = self.sessions.lookup(id, app)?;
-        if !super::basic::browser_origin_permitted(req, &[]) {
+        // The same canonical origin routing matched: `Origin` must be the
+        // configured app origin exactly (a `Host` spelled `:443` by a proxy
+        // still matches), else the usual same-origin provenance rules apply.
+        if !super::basic::browser_origin_permitted(
+            req,
+            std::slice::from_ref(&self.sessions.origin.origin),
+        ) {
             return Some(Err(AuthError::new(
                 NAME,
                 AuthFailureReason::InvalidCredential,
@@ -542,6 +576,31 @@ pub fn is_handoff_route(path: &str) -> bool {
     !name.is_empty() && !name.contains('/')
 }
 
+/// Whether the app origin serves `path`: a handoff route, or an app-view
+/// proxy route for a valid app name (`/console/app-view/{name}` or below).
+/// Anything else, including the bare `/console/app-view/` that only the
+/// console's SPA catch-all would answer, is not served there.
+pub fn is_app_origin_route(path: &str) -> bool {
+    if is_handoff_route(path) {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix(APP_VIEW_PREFIX) else {
+        return false;
+    };
+    let name = rest.split('/').next().unwrap_or("");
+    valid_app_name(name)
+}
+
+/// [`origin_guard`]'s state.
+#[derive(Debug, Clone)]
+pub struct OriginGuard {
+    pub apps: Arc<AppSessions>,
+    /// Whether this server mounts the app-view proxy. The standalone console
+    /// does not: there the app origin serves nothing (its SPA catch-all
+    /// would otherwise answer app-view paths with the console shell).
+    pub serves_app_view: bool,
+}
+
 /// The handoff routes.
 pub fn router(apps: Arc<AppSessions>) -> axum::Router {
     use axum::routing::get;
@@ -563,20 +622,26 @@ pub fn router(apps: Arc<AppSessions>) -> axum::Router {
 ///   `GET` is redirected into the handoff, anything else is `421`. Non-browser
 ///   clients (no `Sec-Fetch-*` header and no console session cookie) pass.
 pub async fn origin_guard(
-    State(apps): State<Arc<AppSessions>>,
+    State(guard): State<OriginGuard>,
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    let apps = &guard.apps;
     let authority = req.uri().authority().map(|a| a.as_str().to_string());
     let path = req.uri().path().to_string();
-    // No SPA fallback for an unknown handoff URL on either origin.
-    if path.starts_with(HANDOFF_PREFIX) && !is_handoff_route(&path) {
+    // No SPA fallback for an unknown handoff URL on either origin, and no
+    // handoff at all where the app-view proxy is not served.
+    if path.starts_with(HANDOFF_PREFIX) && !(guard.serves_app_view && is_handoff_route(&path)) {
         return refused(StatusCode::NOT_FOUND, "not found");
     }
     if apps.origin.matches(req.headers(), authority.as_deref()) {
-        let allowed = path.starts_with(APP_VIEW_PREFIX) || is_handoff_route(&path);
-        if !allowed {
+        if !(guard.serves_app_view && is_app_origin_route(&path)) {
             return refused(StatusCode::NOT_FOUND, "not found");
+        }
+        // Canonical `Host` (the configured authority), so authentication's
+        // same-origin check sees exactly what routing matched.
+        if let Ok(v) = HeaderValue::from_str(&apps.origin.authority) {
+            req.headers_mut().insert(header::HOST, v);
         }
         let headers = req.headers_mut();
         let kept = super::console_login::cookie_header_without(
@@ -586,11 +651,6 @@ pub async fn origin_guard(
         headers.remove(header::COOKIE);
         if let Some(v) = kept.and_then(|k| HeaderValue::from_str(&k).ok()) {
             headers.insert(header::COOKIE, v);
-        }
-        if !headers.contains_key(header::HOST)
-            && let Some(v) = authority.and_then(|a| HeaderValue::from_str(&a).ok())
-        {
-            headers.insert(header::HOST, v);
         }
         return next.run(req).await;
     }
@@ -603,6 +663,7 @@ pub async fn origin_guard(
         || cookie_value(req.headers(), SESSION_COOKIE).is_some();
     if let Some(rest) = path.strip_prefix(APP_VIEW_PREFIX)
         && browser
+        && guard.serves_app_view
     {
         if req.method() != axum::http::Method::GET {
             return refused(

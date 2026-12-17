@@ -1206,7 +1206,15 @@ pub async fn login_redirect(
 }
 
 /// Applies [`login_redirect`] over `router`.
-pub fn apply_login_redirect<S>(router: axum::Router<S>, login: Arc<ConsoleLogin>) -> axum::Router<S>
+///
+/// `serves_app_view`: whether `router` mounts the app-view proxy (the
+/// gateway does, the standalone console does not); without it the app origin
+/// serves nothing (#2854).
+pub fn apply_login_redirect<S>(
+    router: axum::Router<S>,
+    login: Arc<ConsoleLogin>,
+    serves_app_view: bool,
+) -> axum::Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {
@@ -1214,8 +1222,11 @@ where
     let router = router.layer(axum::middleware::from_fn_with_state(login, login_redirect));
     // Outermost (#2854): the app origin serves only the app-view proxy.
     match apps {
-        Some(a) => router.layer(axum::middleware::from_fn_with_state(
-            a,
+        Some(apps) => router.layer(axum::middleware::from_fn_with_state(
+            super::app_origin::OriginGuard {
+                apps,
+                serves_app_view,
+            },
             super::app_origin::origin_guard,
         )),
         None => router,
