@@ -774,3 +774,63 @@ fn deletion_preflight_refuses_before_any_fence_and_changes_nothing() {
         .preflight_authorization(&del, Some(&alice))
         .expect("granted");
 }
+
+/// A deletion retry after the definition moved to the deleted-resource
+/// archive still requires `DELETE_PROCESS` on the same process id, not the
+/// broader `DELETE_RESOURCE` (#3409 review): a caller holding only its
+/// original grant can re-drive a lost cleanup batch.
+#[test]
+fn deletion_retry_of_an_archived_process_keeps_the_delete_process_grant() {
+    let (mut engine, instance_key) = engine_with(ENABLED);
+    engine
+        .apply_command_attributed(
+            Command::CancelInstance {
+                instance_key,
+                terminate_suspended: false,
+            },
+            None,
+        )
+        .expect("cancel the live instance");
+    let process_key = engine
+        .state()
+        .processes
+        .values()
+        .next()
+        .expect("process")
+        .key;
+    let del = Command::DeleteResource {
+        resource_key: process_key,
+        distributed: None,
+        attempt: 0,
+        delete_history: true,
+        drain: false,
+    };
+    engine
+        .apply_command_attributed(del.clone(), None)
+        .expect("internal delete");
+    assert!(
+        engine
+            .state()
+            .deleted_resource_archive
+            .processes
+            .contains_key(&process_key),
+        "definition archived"
+    );
+    let alice = CallerClaims::user("alice");
+    let msg = forbidden(
+        engine
+            .preflight_authorization(&del, Some(&alice))
+            .map(|()| Vec::new()),
+    );
+    assert!(msg.contains("'DELETE_PROCESS'"), "{msg}");
+    grant(
+        &mut engine,
+        "alice",
+        R::Resource,
+        ResourceMatcher::Id("order".into()),
+        &[P::DeleteProcess],
+    );
+    engine
+        .preflight_authorization(&del, Some(&alice))
+        .expect("the original grant authorizes the retry");
+}

@@ -147,7 +147,15 @@ impl Engine {
                 resource_key,
                 distributed: None,
                 ..
-            } => match self.state.process_by_key(*resource_key) {
+            } => match self.state.process_by_key(*resource_key).or_else(|| {
+                // A retry after the definition was deleted (a lost cleanup
+                // batch, `recover_history_cleanup_retry`) still targets the
+                // same process, so it keeps requiring the same grant.
+                self.state
+                    .deleted_resource_archive
+                    .processes
+                    .get(resource_key)
+            }) {
                 Some(p) => Req::Single(RequiredAuthorization::new(
                     R::Resource,
                     P::DeleteProcess,
