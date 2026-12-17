@@ -1776,7 +1776,7 @@ pub(crate) fn event_gateway_race_index(
 }
 
 /// Open conditional subscription keys grouped by owning instance, snapshotted
-/// once per command (see `Engine::conditional_index`). Subscriptions minted
+/// once per broadcast continuation chain (see `Engine::conditional_index`). Subscriptions minted
 /// later have keys above `watermark` and are found by a range scan; removed or
 /// settled ones are filtered by the caller's state re-check.
 #[derive(Debug)]

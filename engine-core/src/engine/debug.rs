@@ -179,9 +179,10 @@ impl Engine {
         // No envelope stamps on the debug path; `plan_command_at` clears any
         // left over by an earlier command. A rejected plan must not leave the
         // command's own `JobAttribution` stamp behind either (#1856 review).
-        let (log, queue) = self
-            .plan_command_at(command, now, None)
-            .inspect_err(|_| self.clear_command_scratch())?;
+        let (log, queue) = self.plan_command_at(command, now, None).inspect_err(|_| {
+            self.discard_rejected_command_state();
+            self.clear_command_scratch();
+        })?;
         let mut session = DebugSession {
             log,
             paused: Some(Paused { queue, cursor: 0 }),

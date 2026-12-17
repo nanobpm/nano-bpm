@@ -153,8 +153,7 @@ impl Engine {
                     log
                 });
         if result.is_err() {
-            // A rejected command keeps nothing it may have absorbed (#3102).
-            self.conditional_index = None;
+            self.discard_rejected_command_state();
         }
         self.clear_command_scratch();
         result
@@ -241,6 +240,15 @@ impl Engine {
     /// Drops every per-command scratch field on every exit (success, rejection
     /// or a finished debug run), so neither a reference nor a deadline stamp
     /// nor a candidate queue can leak into a later command (#1874).
+    /// State a REJECTED command must not leave behind, shared by every error
+    /// path (production apply and the debugger) so they cannot drift: the
+    /// conditional index may have been built or absorbed during the failed
+    /// plan, so it is dropped rather than carried into a later
+    /// `ContinueFanout` (#3102).
+    pub(super) fn discard_rejected_command_state(&mut self) {
+        self.conditional_index = None;
+    }
+
     pub(super) fn clear_command_scratch(&mut self) {
         self.operation_reference = None;
         self.terminal_deadline_stamps.clear();
