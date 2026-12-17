@@ -1118,9 +1118,6 @@ mod tests {
         assert!(del.facts.process_definition_key.is_some());
     }
 
-    /// #2815 review: a rejection naming an instance pruned from the live store
-    /// (and evicted from the engine, so no owner definition) resolves its
-    /// definition from the terminal archive.
     /// #3080 review: a below-floor recovery seeds the task owner from engine
     /// state without replaying its creation, so the seed itself must enrich a
     /// retained rejection recorded before the owner was exported.
@@ -1156,6 +1153,9 @@ mod tests {
         assert_eq!(fail.facts.process_definition_id.as_deref(), Some("p"));
     }
 
+    /// #2815 review: a rejection naming an instance pruned from the live store
+    /// (and evicted from the engine, so no owner definition) resolves its
+    /// definition from the terminal archive.
     #[test]
     fn a_rejection_of_an_archived_instance_gets_its_definition() {
         let (mut engine, mut log) = engine_with_task();
