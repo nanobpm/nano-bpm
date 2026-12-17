@@ -936,7 +936,7 @@ pub fn required_features_for_with(
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
         FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
         FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
-        FEATURE_TERMINAL_DEADLINES,
+        FEATURE_TERMINAL_DEADLINES, FEATURE_USAGE_METRICS,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -1080,6 +1080,12 @@ pub fn required_features_for_with(
                 && !required.contains(&FEATURE_DEPLOYMENT_REUSED_DEFINITION)
             {
                 required.push(FEATURE_DEPLOYMENT_REUSED_DEFINITION);
+            }
+            // #3278 (#3357 review): an entry marked `usage_assigned_at` is
+            // cluster version 14, undecodable on a peer without usage
+            // metrics; a retained marked entry must not ship to one.
+            if item.usage_assigned_at && !required.contains(&FEATURE_USAGE_METRICS) {
+                required.push(FEATURE_USAGE_METRICS);
             }
             // #2906: an entry marked for the ad-hoc script-tool semantics
             // would route a tool's job result the previous way on a peer
@@ -1669,6 +1675,34 @@ mod codec_tests {
         assert_eq!(
             required_features_for(&req(true)),
             vec![nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #3278 (#3357 review): a retained entry marked `usage_assigned_at`
+    /// never ships to a peer without `usage-metrics-v1`; an unmarked one
+    /// requires nothing.
+    #[test]
+    fn a_usage_assigned_at_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.usage_assigned_at = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS]
         );
         assert!(required_features_for(&req(false)).is_empty());
     }

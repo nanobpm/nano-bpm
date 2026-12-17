@@ -631,7 +631,8 @@ mod lease_contract_tests {
             ClientFrame::QueryUsageMetrics {
                 corr: 3,
                 start_time: 10,
-                end_time: 20
+                end_time: 20,
+                assignee_after: None,
             }
         ));
         assert_eq!(frame.corr(), 3);
@@ -1622,6 +1623,12 @@ pub enum ClientFrame {
         corr: u64,
         start_time: u64,
         end_time: u64,
+        /// The page cursor (#3357 review): the last `(tenant, assignee)` the
+        /// previous page carried. `None` asks for the first page, which alone
+        /// carries the counts; every page carries a byte-bounded slice of the
+        /// assignees after the cursor, so a reply always fits the transport.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignee_after: Option<(String, String)>,
     },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a resource deletion (#1954) to its owner, which

@@ -36097,13 +36097,33 @@ impl ServerImpl {
     }
 
     /// This node's usage-ledger totals (its own partitions) — the peer side
-    /// of `QueryUsageMetrics` and the gateway's local share (#3278).
+    /// of `QueryUsageMetrics` and the gateway's local share (#3278). Read only
+    /// after every owned partition applied through a leader-confirmed
+    /// position (#3357 review): a lagging follower or an isolated former
+    /// leader still routed as owner answers an error, never stale counts.
     pub(crate) async fn local_usage_totals(
         &self,
         start: u64,
         end: u64,
-    ) -> nanobpmn_engine_core::UsageTotals {
-        self.engine.usage_totals(start, end).await
+    ) -> Result<nanobpmn_engine_core::UsageTotals, (u16, String)> {
+        self.owned_partitions_raft_fence(USAGE_METRICS_FENCE_TIMEOUT)
+            .await
+            .map_err(|(status, detail)| (status, format!("usage metrics: {detail}")))?;
+        Ok(self.engine.usage_totals(start, end).await)
+    }
+
+    /// The peer side of `QueryUsageMetrics` (#3278, #3357 review): one
+    /// transport-bounded [`UsageMetricsPage`] of this node's fenced totals.
+    pub(crate) async fn local_usage_page(
+        &self,
+        start: u64,
+        end: u64,
+        assignee_after: Option<(String, String)>,
+    ) -> Result<UsageMetricsPage, (u16, String)> {
+        let totals = self.local_usage_totals(start, end).await?;
+        let (totals, next) =
+            totals.assignee_page(assignee_after.as_ref(), USAGE_METRICS_PAGE_BYTES);
+        Ok(UsageMetricsPage { totals, next })
     }
 
     /// The cluster-wide usage totals (#3278): this node's partitions merged
@@ -36115,7 +36135,10 @@ impl ServerImpl {
         start: u64,
         end: u64,
     ) -> Result<nanobpmn_engine_core::UsageTotals, String> {
-        let mut totals = self.local_usage_totals(start, end).await;
+        let mut totals = self
+            .local_usage_totals(start, end)
+            .await
+            .map_err(|(_, detail)| detail)?;
         for node in self.engine.peer_nodes() {
             let link = self
                 .peer_link(node)
@@ -36126,23 +36149,27 @@ impl ServerImpl {
                     "peer {node} cannot report usage metrics yet (rolling upgrade in progress)"
                 ));
             }
-            let res = link
-                .query_usage_metrics(start, end)
-                .await
-                .map_err(|e| format!("usage metrics from peer {node} failed: {e}"))?;
-            if res.status != 200 {
-                return Err(format!(
-                    "usage metrics from peer {node} answered {}",
-                    res.status
-                ));
+            // Page through the peer's assignees (#3357 review) so no reply
+            // outgrows the transport; the cursor strictly advances, and a
+            // peer that repeats it is an error, never an endless loop.
+            let mut after: Option<(String, String)> = None;
+            loop {
+                let res = link
+                    .query_usage_metrics(start, end, after.clone())
+                    .await
+                    .map_err(|e| format!("usage metrics from peer {node} failed: {e}"))?;
+                let page = usage_metrics_page_from_peer(node, res.status, res.body)?;
+                totals.merge(&page.totals);
+                match page.next {
+                    None => break,
+                    Some(next) if after.as_ref().is_some_and(|a| &next <= a) => {
+                        return Err(format!(
+                            "usage metrics from peer {node} did not advance its page cursor"
+                        ));
+                    }
+                    Some(next) => after = Some(next),
+                }
             }
-            // No payload is not evidence of zero usage: fail closed (500).
-            let body = res
-                .body
-                .ok_or_else(|| format!("usage metrics from peer {node} answered without a body"))?;
-            let part: nanobpmn_engine_core::UsageTotals = serde_json::from_value(body)
-                .map_err(|e| format!("malformed usage metrics from peer {node}: {e}"))?;
-            totals.merge(&part);
         }
         Ok(totals)
     }
@@ -45615,6 +45642,41 @@ fn correlation_definition_attribution(
 
 #[cfg(test)]
 mod correlation_attribution_tests;
+
+/// Bound on the owned-partition Raft fence before a node reports its usage
+/// ledger (#3357 review).
+const USAGE_METRICS_FENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Byte budget of the assignees in one `QueryUsageMetrics` reply page (#3357
+/// review): well under the smallest peer frame limit, so a reply always fits.
+const USAGE_METRICS_PAGE_BYTES: usize = 32 * 1024;
+
+/// One `QueryUsageMetrics` reply (#3357 review): a page of the peer's usage
+/// totals ([`nanobpmn_engine_core::UsageTotals::assignee_page`]) and the
+/// cursor of the next page (`None` on the last).
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct UsageMetricsPage {
+    totals: nanobpmn_engine_core::UsageTotals,
+    #[serde(default)]
+    next: Option<(String, String)>,
+}
+
+/// Decodes a peer's `QueryUsageMetrics` reply: anything but a 200 with a
+/// well-formed page is an error, never a smaller count (#3278).
+fn usage_metrics_page_from_peer(
+    node: u32,
+    status: u16,
+    body: Option<serde_json::Value>,
+) -> Result<UsageMetricsPage, String> {
+    if status != 200 {
+        return Err(format!("usage metrics from peer {node} answered {status}"));
+    }
+    // No payload is not evidence of zero usage: fail closed (500).
+    let body =
+        body.ok_or_else(|| format!("usage metrics from peer {node} answered without a body"))?;
+    serde_json::from_value(body)
+        .map_err(|e| format!("malformed usage metrics from peer {node}: {e}"))
+}
 
 /// Bound on the read-model projection barrier a `deleteHistory` resource
 /// deletion waits on before enumerating the history to delete (#2395).

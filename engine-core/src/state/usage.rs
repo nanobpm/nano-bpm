@@ -228,11 +228,105 @@ impl UsageTotals {
             })
             .count() as u64
     }
+
+    /// One page of these totals for a transport-bounded peer reply (#3357
+    /// review). The first page (`after == None`) carries every tenant's counts
+    /// plus the coverage flags; every page carries the assignees strictly
+    /// after the `(tenant, assignee)` cursor, in order, until their encoded
+    /// size would pass `budget_bytes` (at least one per page, so paging always
+    /// progresses). Returns the page and the cursor of the next one (`None`
+    /// once every assignee was sent). [`Self::merge`]-ing every page in order
+    /// rebuilds `self` exactly: later pages add no counts, and the coverage
+    /// fields merge idempotently.
+    pub fn assignee_page(
+        &self,
+        after: Option<&(String, String)>,
+        budget_bytes: usize,
+    ) -> (UsageTotals, Option<(String, String)>) {
+        let mut page = UsageTotals {
+            tenants: BTreeMap::new(),
+            incomplete: self.incomplete,
+            coverage_starts_at: self.coverage_starts_at,
+        };
+        if after.is_none() {
+            for (tenant, bucket) in &self.tenants {
+                let into = page.tenants.entry(tenant.clone()).or_default();
+                into.process_instances = bucket.process_instances;
+                into.decision_instances = bucket.decision_instances;
+            }
+        }
+        let mut used = 0usize;
+        let mut last: Option<(String, String)> = None;
+        for (tenant, bucket) in &self.tenants {
+            if after.is_some_and(|(t, _)| tenant < t) {
+                continue;
+            }
+            for assignee in &bucket.assignees {
+                if after.is_some_and(|(t, a)| tenant == t && assignee <= a) {
+                    continue;
+                }
+                // JSON quoting + separator, and the tenant key it may open.
+                let cost = assignee
+                    .len()
+                    .saturating_add(tenant.len())
+                    .saturating_add(16);
+                if last.is_some() && used.saturating_add(cost) > budget_bytes {
+                    return (page, last);
+                }
+                used = used.saturating_add(cost);
+                page.tenants
+                    .entry(tenant.clone())
+                    .or_default()
+                    .assignees
+                    .insert(assignee.clone());
+                last = Some((tenant.clone(), assignee.clone()));
+            }
+        }
+        (page, None)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3357 review: paging the assignees under a byte budget, then merging
+    /// every page, rebuilds the totals exactly; each page stays near the
+    /// budget and only the first carries counts.
+    #[test]
+    fn assignee_pages_merge_back_to_the_totals() {
+        let mut ledger = UsageLedger::default();
+        for i in 0..500 {
+            let tenant = if i % 3 == 0 { "t1" } else { "<default>" };
+            ledger.record(1, tenant, UsageRecord::Assignee(format!("user-{i:04}")));
+        }
+        ledger.record(1, "t2", UsageRecord::ProcessInstance);
+        ledger.record(1, "t1", UsageRecord::DecisionInstance);
+        let totals = ledger.totals(0, u64::MAX);
+        for budget in [0usize, 1, 40, 1000, 1 << 20] {
+            let mut merged = UsageTotals::default();
+            let mut after = None;
+            let mut pages = 0;
+            loop {
+                let (page, next) = totals.assignee_page(after.as_ref(), budget);
+                if pages > 0 {
+                    assert_eq!(page.overall().process_instances, 0);
+                    assert_eq!(page.overall().decision_instances, 0);
+                }
+                let sent = page.overall().assignees.len();
+                assert!(sent >= 1 || next.is_none(), "every page progresses");
+                assert!(sent <= 1 || sent * 27 <= budget, "page stays in budget");
+                merged.merge(&page);
+                pages += 1;
+                assert!(pages <= 501, "paging terminates");
+                match next {
+                    Some(c) => after = Some(c),
+                    None => break,
+                }
+            }
+            assert_eq!(merged, totals, "budget {budget}");
+        }
+    }
 
     #[test]
     fn records_aggregate_per_interval_and_window_is_inclusive() {

@@ -2433,20 +2433,26 @@ async fn handle_client_frame_body(
             corr,
             start_time,
             end_time,
+            assignee_after,
         } => {
-            // A gateway serving `getUsageMetrics` (#3278): the usage ledger of
-            // this node's own partitions only, never fanned out again.
-            let totals = server.local_usage_totals(start_time, end_time).await;
-            let frame = match serde_json::to_value(&totals) {
+            // A gateway serving `getUsageMetrics` (#3278): one page of the
+            // usage ledger of this node's own partitions, after its Raft fence
+            // (#3357 review), never fanned out again.
+            let page = server
+                .local_usage_page(start_time, end_time, assignee_after)
+                .await;
+            let frame = match page
+                .and_then(|p| serde_json::to_value(&p).map_err(|e| (500, e.to_string())))
+            {
                 Ok(body) => ServerFrame::CommandResult {
                     corr,
                     status: 200,
                     body: Some(body),
                 },
-                Err(e) => ServerFrame::CommandResult {
+                Err((status, e)) => ServerFrame::CommandResult {
                     corr,
-                    status: 500,
-                    body: Some(Value::String(e.to_string())),
+                    status,
+                    body: Some(Value::String(e)),
                 },
             };
             conn.send(frame);

@@ -634,3 +634,47 @@ async fn usage_metrics_count_instances_whose_history_was_deleted() {
         Resp::Status400_TheProvidedDataIsNotValid(_)
     ));
 }
+
+/// #3357 review: a node whose owned partitions cannot confirm a
+/// leader-applied position (a lagging follower, an isolated former leader)
+/// answers usage metrics with an error — as gateway and as peer — never
+/// counts that may be stale.
+#[tokio::test]
+async fn usage_metrics_fail_closed_when_the_raft_fence_fails() {
+    use apis::system::GetUsageMetricsResponse as Resp;
+    let server = ServerImpl::default();
+    server
+        .owned_partitions_raft_fence_fault
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(
+        usage(
+            &server,
+            "2000-01-01T00:00:00Z",
+            "2999-01-01T00:00:00Z",
+            false
+        )
+        .await,
+        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(_)
+    ));
+    let peer = server.local_usage_page(0, u64::MAX, None).await;
+    assert!(matches!(peer, Err((503, _))), "{peer:?}");
+}
+
+/// #3357 review: a peer reply is a page; anything but a 200 with a
+/// well-formed page fails closed.
+#[test]
+fn usage_metrics_peer_page_decodes_or_fails_closed() {
+    let page = usage_metrics_page_from_peer(
+        2,
+        200,
+        Some(serde_json::json!({"totals": {"tenants": {}}, "next": ["t", "ann"]})),
+    )
+    .expect("page");
+    assert_eq!(page.next, Some(("t".to_string(), "ann".to_string())));
+    assert!(usage_metrics_page_from_peer(2, 503, Some(serde_json::json!("x"))).is_err());
+    assert!(usage_metrics_page_from_peer(2, 200, None).is_err());
+    assert!(
+        usage_metrics_page_from_peer(2, 200, Some(serde_json::json!({"tenants": {}}))).is_err(),
+        "a bare totals body (pre-paging shape) is malformed"
+    );
+}

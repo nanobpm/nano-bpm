@@ -1265,16 +1265,21 @@ impl PeerLink {
 
     /// Asks this peer for the usage-ledger totals of the partitions it owns
     /// over the inclusive `[start_time, end_time]` window (#3278). A 200 reply
-    /// carries the per-tenant totals as JSON.
+    /// carries one page (`{"totals": …, "next": …}`): the first page
+    /// (`assignee_after: None`) the counts, every page a byte-bounded slice of
+    /// the assignees after `assignee_after`, and `next` the cursor of the
+    /// following page (`None` on the last one).
     pub async fn query_usage_metrics(
         &self,
         start_time: u64,
         end_time: u64,
+        assignee_after: Option<(String, String)>,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::QueryUsageMetrics {
             corr,
             start_time,
             end_time,
+            assignee_after,
         })
         .await
     }
