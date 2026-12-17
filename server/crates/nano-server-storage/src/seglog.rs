@@ -2311,35 +2311,84 @@ fn write_snapshot_parts(
 /// longer need it. The active segment is never touched. Returns the number of
 /// segments removed.
 pub fn compact(shared: &SegShared, watermark: u64) -> usize {
-    let mut sealed = shared.sealed.lock().unwrap_or_else(|e| e.into_inner());
-    let mut removed = 0usize;
-    // Sealed segments are kept ascending; remove the covered prefix — but ARCHIVE
-    // each covered segment into the bounded cold store first, so a later snapshot
-    // format-version migration can still REPLAY it (see the cold-archive section
-    // and [`recover`]'s migrator). A segment is only removed from the hot log once
-    // its events are durably in the cold store; if archiving fails we KEEP the
-    // segment (deletion never precedes a durable archive), so we can never lose
-    // the covered prefix — the #1065 retention gap that let a snapshot-format
-    // mismatch rewind durable state.
-    while let Some(seg) = sealed.first() {
-        if seg.end <= watermark {
-            if let Err(e) = archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end) {
-                tracing::warn!(
-                    "cold-archiving sealed segment {} failed: {e}; keeping it (not deleting)",
-                    seg.path.display()
-                );
-                break;
-            }
-            let _ = fs::remove_file(&seg.path);
-            sealed.remove(0);
-            removed += 1;
-        } else {
+    compact_prefix_with(
+        shared,
+        |seg| seg.end <= watermark,
+        |seg| archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end),
+        |_| {},
+    )
+}
+
+/// The one compaction loop behind [`compact`] and [`compact_multi`] (#3270).
+///
+/// Removes the longest ascending prefix of sealed segments for which `covered`
+/// holds, archiving each one with `archive` BEFORE deleting it (if archiving
+/// fails the segment and everything after it are kept), and calling
+/// `remove_extra` after each deletion for per-path sidecars.
+///
+/// The [`SegShared::sealed`] registry lock is held only to READ the candidate
+/// prefix and to DROP the removed entries — never across the archive, which
+/// decodes and deflates whole multi-GB segments and can take minutes under a
+/// large backlog. Holding it there stalled every other registry user (the
+/// writer's seal, durable history reads) for the whole archive. This is safe
+/// without the lock because compaction is the only remover (it runs under the
+/// checkpoint gate, one cycle at a time) and the writer only APPENDS newer
+/// segments to the tail, so the snapshotted prefix is still the registry's
+/// prefix when the lock is re-taken.
+fn compact_prefix_with(
+    shared: &SegShared,
+    covered: impl Fn(&SealedSeg) -> bool,
+    archive: impl Fn(&SealedSeg) -> io::Result<()>,
+    remove_extra: impl Fn(&SealedSeg),
+) -> usize {
+    let started = std::time::Instant::now();
+    let candidates: Vec<SealedSeg> = {
+        let sealed = shared.sealed.lock().unwrap_or_else(|e| e.into_inner());
+        sealed
+            .iter()
+            .take_while(|seg| covered(seg))
+            .cloned()
+            .collect()
+    };
+    if candidates.is_empty() {
+        return 0;
+    }
+    tracing::debug!(
+        candidates = candidates.len(),
+        "journal compaction: archiving covered sealed segments"
+    );
+    let mut done: Vec<u64> = Vec::with_capacity(candidates.len());
+    for seg in &candidates {
+        let seg_started = std::time::Instant::now();
+        if let Err(e) = archive(seg) {
+            tracing::warn!(
+                "cold-archiving sealed segment {} failed: {e}; keeping it (not deleting)",
+                seg.path.display()
+            );
             break;
         }
+        let _ = fs::remove_file(&seg.path);
+        remove_extra(seg);
+        tracing::trace!(
+            start = seg.start,
+            end = seg.end,
+            elapsed_ms = seg_started.elapsed().as_millis() as u64,
+            "journal compaction: archived and removed sealed segment"
+        );
+        done.push(seg.start);
     }
+    let removed = done.len();
     if removed > 0 {
+        let mut sealed = shared.sealed.lock().unwrap_or_else(|e| e.into_inner());
+        sealed.retain(|seg| !done.contains(&seg.start));
+        drop(sealed);
         fsync_dir(&shared.dir);
     }
+    tracing::debug!(
+        removed,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "journal compaction finished"
+    );
     removed
 }
 
@@ -3810,45 +3859,31 @@ fn recover_multi_scoped_unchecked(
 ///
 /// Removes each segment's per-partition sidecar with it. Returns the count removed.
 pub fn compact_multi(shared: &SegShared, covered: &[u64], exported: &[u64]) -> usize {
-    let mut sealed = shared.sealed.lock().unwrap_or_else(|e| e.into_inner());
-    let mut removed = 0usize;
-    while let Some(seg) = sealed.first() {
-        let export_ok = seg
-            .per_partition_end
-            .iter()
-            .enumerate()
-            .all(|(p, end)| exported.get(p).copied().unwrap_or(0) >= *end);
-        let snap_ok = seg.per_partition_end.len() <= covered.len()
-            && seg
+    // Archive the covered prefix into the cold store instead of hard-deleting
+    // it (same rolling-window retention as the single-partition `compact`), so
+    // a snapshot-format migration can still replay it; a segment is removed
+    // only after its events are durably in the cold store.
+    compact_prefix_with(
+        shared,
+        |seg| {
+            let export_ok = seg
                 .per_partition_end
                 .iter()
                 .enumerate()
-                .all(|(p, end)| covered.get(p).copied().unwrap_or(0) >= *end);
-        if export_ok && snap_ok {
-            // Archive the covered prefix into the cold store instead of hard-
-            // deleting it (same rolling-window retention as the single-partition
-            // `compact`), so a snapshot-format migration can still replay it. The
-            // segment is removed only after its events are durably in the cold
-            // store; if archiving fails we KEEP it rather than lose it.
-            if let Err(e) = archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end) {
-                tracing::warn!(
-                    "cold-archiving sealed segment {} failed: {e}; keeping it (not deleting)",
-                    seg.path.display()
-                );
-                break;
-            }
-            let _ = fs::remove_file(&seg.path);
+                .all(|(p, end)| exported.get(p).copied().unwrap_or(0) >= *end);
+            let snap_ok = seg.per_partition_end.len() <= covered.len()
+                && seg
+                    .per_partition_end
+                    .iter()
+                    .enumerate()
+                    .all(|(p, end)| covered.get(p).copied().unwrap_or(0) >= *end);
+            export_ok && snap_ok
+        },
+        |seg| archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end),
+        |seg| {
             let _ = fs::remove_file(shared.pp_meta_path(seg.start));
-            sealed.remove(0);
-            removed += 1;
-        } else {
-            break;
-        }
-    }
-    if removed > 0 {
-        fsync_dir(&shared.dir);
-    }
-    removed
+        },
+    )
 }
 
 /// How a boot read-model catch-up must treat one shard, given its persisted
@@ -5902,6 +5937,65 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+    /// #3270: compaction must not hold the sealed-segment registry lock while
+    /// it archives (decodes + deflates) a segment — that can take minutes on a
+    /// multi-GB segment and stalled every other registry user meanwhile.
+    #[test]
+    fn compaction_does_not_hold_the_sealed_registry_across_the_archive() {
+        let dir = temp_dir("compact-unlocked");
+        let (mut journal, recovery) =
+            crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+        let shared = Arc::clone(&recovery.shared);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let (_snap, covered) = journal.snapshot_and_rotate().expect("snapshot+rotate");
+        let archived = std::cell::Cell::new(0usize);
+        let removed = compact_prefix_with(
+            &shared,
+            |seg| seg.end <= covered,
+            |seg| {
+                assert!(
+                    shared.sealed.try_lock().is_ok(),
+                    "sealed registry is locked during the archive"
+                );
+                archived.set(archived.get() + 1);
+                archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end)
+            },
+            |_| {},
+        );
+        assert_eq!((removed, archived.get()), (1, 1));
+        assert!(shared.sealed.lock().unwrap().is_empty());
+        drop(journal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A failed archive keeps that segment and every later one (never a gap).
+    #[test]
+    fn compaction_keeps_the_segment_whose_archive_fails() {
+        let dir = temp_dir("compact-archive-fail");
+        let (mut journal, recovery) =
+            crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+        let shared = Arc::clone(&recovery.shared);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let (_snap, covered) = journal.snapshot_and_rotate().expect("snapshot+rotate");
+        let removed = compact_prefix_with(
+            &shared,
+            |seg| seg.end <= covered,
+            |_| Err(io::Error::other("injected")),
+            |_| {},
+        );
+        assert_eq!(removed, 0);
+        let sealed = shared.sealed.lock().unwrap();
+        assert_eq!(sealed.len(), 1);
+        assert!(sealed[0].path.exists(), "the hot segment must survive");
+        drop(sealed);
+        drop(journal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn compaction_respects_the_watermark() {
         let dir = temp_dir("watermark");

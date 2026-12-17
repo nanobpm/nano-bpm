@@ -40964,16 +40964,30 @@ async fn main() {
                         // projected: bound compaction by the exporter watermark
                         // as well as the snapshot.
                         let watermark = covered.min(store.exported_position() as u64);
-                        let removed = seglog::compact(&shared, watermark);
+                        // Compaction archives (decodes + deflates) whole sealed
+                        // segments: blocking file I/O that can run for minutes
+                        // under a large backlog, so it runs on the blocking pool,
+                        // never on an async runtime worker (#3270).
+                        let compact_shared = Arc::clone(&shared);
+                        let (removed, pruned) = tokio::task::spawn_blocking(move || {
+                            let removed = seglog::compact(&compact_shared, watermark);
+                            // Prune the cold archive one generation back now that
+                            // a fresh in-format snapshot is durable. Bounded disk:
+                            // net cold size ≈ one generation.
+                            let pruned =
+                                seglog::prune_cold_archive(&compact_shared.dir, prev_covered);
+                            (removed, pruned)
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::error!("journal compaction task panicked: {e}");
+                            (0, 0)
+                        });
                         if removed > 0 {
                             tracing::debug!(
                                 "journal compaction removed {removed} sealed segment(s) (watermark {watermark})"
                             );
                         }
-                        // Prune the cold archive one generation back now that a
-                        // fresh in-format snapshot is durable, then advance the
-                        // window. Bounded disk: net cold size ≈ one generation.
-                        let pruned = seglog::prune_cold_archive(&shared.dir, prev_covered);
                         if pruned > 0 {
                             tracing::debug!(
                                 "cold journal archive pruned {pruned} file(s) below {prev_covered}"
@@ -41194,12 +41208,6 @@ async fn main() {
                             .zip(var_position.iter())
                             .map(|(e, v)| (*e).min(*v))
                             .collect();
-                        let removed = seglog::compact_multi(&shared, &covered, &gate);
-                        if removed > 0 {
-                            tracing::debug!(
-                                "multi-partition journal compaction removed {removed} sealed segment(s) (exported {exported:?})"
-                            );
-                        }
                         // Prune the shared cold journal archive one generation back
                         // now that a fresh in-format combined snapshot is durable,
                         // then advance the window. The floor is the previous tick's
@@ -41207,7 +41215,29 @@ async fn main() {
                         // segment is only compacted once every owned partition
                         // covers it), keeping the archive bounded even on a
                         // clustered node that owns a subset of partitions (#1076).
-                        let pruned = seglog::prune_cold_archive(&shared.dir, prev_floor);
+                        // Both are blocking file I/O (archiving deflates whole
+                        // segments), so they run on the blocking pool (#3270).
+                        let compact_shared = Arc::clone(&shared);
+                        let compact_covered = covered.clone();
+                        let (removed, pruned) = tokio::task::spawn_blocking(move || {
+                            let removed =
+                                seglog::compact_multi(&compact_shared, &compact_covered, &gate);
+                            let pruned =
+                                seglog::prune_cold_archive(&compact_shared.dir, prev_floor);
+                            (removed, pruned)
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::error!(
+                                "multi-partition journal compaction task panicked: {e}"
+                            );
+                            (0, 0)
+                        });
+                        if removed > 0 {
+                            tracing::debug!(
+                                "multi-partition journal compaction removed {removed} sealed segment(s) (exported {exported:?})"
+                            );
+                        }
                         if pruned > 0 {
                             tracing::debug!(
                                 "cold journal archive pruned {pruned} file(s) below {prev_floor}"

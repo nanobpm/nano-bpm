@@ -1409,6 +1409,42 @@ fn writer_loop(
     }
 }
 
+/// A snapshot capture that holds the engine actor at least this long is logged
+/// at WARN with its per-phase breakdown (#3270): no command is served while it
+/// runs, so a long capture looks like a stalled engine from the outside.
+const SLOW_CAPTURE_WARN: Duration = Duration::from_secs(5);
+
+/// Rows between progress lines while a capture validates off-heap rows.
+const VALIDATE_PROGRESS_EVERY: usize = 50_000;
+
+/// Logs the off-heap validation progress of a snapshot capture every
+/// [`VALIDATE_PROGRESS_EVERY`] rows (#3270), at WARN once the capture has held
+/// the engine actor past [`SLOW_CAPTURE_WARN`], so a capture that is still
+/// running names itself in the log instead of leaving it silent.
+fn log_validate_progress(tier: &str, done: usize, total: usize, started: Instant) {
+    if done == 0 || !done.is_multiple_of(VALIDATE_PROGRESS_EVERY) {
+        return;
+    }
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if started.elapsed() >= SLOW_CAPTURE_WARN {
+        tracing::warn!(
+            tier,
+            done,
+            total,
+            elapsed_ms,
+            "snapshot capture still validating off-heap rows on the engine actor"
+        );
+    } else {
+        tracing::debug!(
+            tier,
+            done,
+            total,
+            elapsed_ms,
+            "snapshot capture validating off-heap rows"
+        );
+    }
+}
+
 /// The **async-durability** writer loop. Like [`writer_loop`] it group-commits a
 /// batch with a single `write_all`, but it **acknowledges callers immediately
 /// after the write reaches the OS page cache** and defers `fsync` to an
@@ -7522,13 +7558,53 @@ impl Journal {
         // incident BEFORE the seal), collecting the cold keys proven ABSENT so
         // they are excluded from the streaming write. No whole-set fold happens
         // here — each peeked row is dropped before the next is read.
+        // Every phase runs ON the engine actor, so its duration is time no
+        // command is served. Log each phase so a stalled drain names the phase
+        // it is stuck in (#3270), and warn when the whole capture is slow.
+        let started = std::time::Instant::now();
+        tracing::debug!("snapshot capture: validating off-heap rows");
         let absent_cold = self.validate_offheap_for_streaming()?;
+        let validated = started.elapsed();
+        tracing::debug!(
+            elapsed_ms = validated.as_millis() as u64,
+            "snapshot capture: collecting streaming parts"
+        );
         let (capture, cold_keys, stores) = self.streaming_snapshot_parts()?;
         let cold_keys: Vec<Key> = cold_keys
             .into_iter()
             .filter(|k| !absent_cold.contains(k))
             .collect();
+        let parts = started.elapsed();
+        tracing::debug!(
+            elapsed_ms = parts.as_millis() as u64,
+            "snapshot capture: sealing the active segment"
+        );
         let covered = self.rotate_sealing()?;
+        let total = started.elapsed();
+        let fields = (
+            validated.as_millis() as u64,
+            parts.saturating_sub(validated).as_millis() as u64,
+            total.saturating_sub(parts).as_millis() as u64,
+            cold_keys.len(),
+        );
+        if total >= SLOW_CAPTURE_WARN {
+            tracing::warn!(
+                validate_ms = fields.0,
+                parts_ms = fields.1,
+                seal_ms = fields.2,
+                cold_rows = fields.3,
+                "snapshot capture held the engine actor for {} ms (no commands served meanwhile)",
+                total.as_millis()
+            );
+        } else {
+            tracing::debug!(
+                validate_ms = fields.0,
+                parts_ms = fields.1,
+                seal_ms = fields.2,
+                cold_rows = fields.3,
+                "snapshot capture finished"
+            );
+        }
         Some((capture, cold_keys, stores, covered))
     }
 
@@ -7564,7 +7640,10 @@ impl Journal {
             .filter(|i| i.variables_spilled)
             .map(|i| i.key)
             .collect();
-        for key in spilled_keys {
+        let validate_started = std::time::Instant::now();
+        let spilled_total = spilled_keys.len();
+        for (i, key) in spilled_keys.into_iter().enumerate() {
+            log_validate_progress("spilled", i, spilled_total, validate_started);
             match self.peek_spilled_variables(key) {
                 Ok(Some(_)) => {}
                 Ok(None) if !strict => {
@@ -7607,7 +7686,9 @@ impl Journal {
             .as_ref()
             .map(|c| c.index.keys().collect())
             .unwrap_or_default();
-        for key in cold_keys {
+        let cold_total = cold_keys.len();
+        for (i, key) in cold_keys.into_iter().enumerate() {
+            log_validate_progress("cold", i, cold_total, validate_started);
             match self.peek_cold_instance(key) {
                 Ok(Some(())) => {}
                 Ok(None) if !strict => {
