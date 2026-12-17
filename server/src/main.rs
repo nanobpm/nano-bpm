@@ -22178,11 +22178,14 @@ impl ServerImpl {
         holders: &std::collections::BTreeSet<Option<u32>>,
         operation_reference: Option<i64>,
     ) -> Result<(), (u16, String)> {
-        if holders.is_empty() {
-            return self
-                .delete_decision_instance_core(key, operation_reference)
-                .await;
-        }
+        // No recorded holder: the key was still enumerated, so delete it
+        // here and treat 404 (already deleted) as success like any holder.
+        let local_only: std::collections::BTreeSet<Option<u32>> = [None].into_iter().collect();
+        let holders = if holders.is_empty() {
+            &local_only
+        } else {
+            holders
+        };
         for holder in holders {
             let res = match holder {
                 None => {
@@ -22204,7 +22207,10 @@ impl ServerImpl {
 
     /// The per-item step of every `DELETE_PROCESS_INSTANCE` batch (#1948,
     /// #1954): delete one ended instance's history through
-    /// [`Self::delete_process_instance_history_core`].
+    /// [`Self::delete_process_instance_history_core`]. The instance was
+    /// enumerated, so a 404 means its history is already gone (a sibling item
+    /// or a concurrent deletion removed it, #3127): that is success for the
+    /// batch item, as in Zeebe's batch delete.
     async fn delete_history_batch_item(
         &self,
         instance: u64,
@@ -22214,9 +22220,8 @@ impl ServerImpl {
             .delete_process_instance_history_core(instance, operation_reference)
             .await
         {
-            TransitionInstanceOutcome::Ok => Ok(()),
+            TransitionInstanceOutcome::Ok | TransitionInstanceOutcome::NotFound(_) => Ok(()),
             TransitionInstanceOutcome::Conflict(d)
-            | TransitionInstanceOutcome::NotFound(d)
             | TransitionInstanceOutcome::Unavailable(d)
             | TransitionInstanceOutcome::Internal(d) => Err(d),
         }
