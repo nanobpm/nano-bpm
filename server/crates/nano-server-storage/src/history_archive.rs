@@ -931,11 +931,71 @@ struct ManifestEntryFields {
 
 /// `instances` as discovery reads it: a `u64`, or anything else (ignored,
 /// so the count is unknown), matching the earlier `Value::as_u64` reading.
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
+///
+/// Deserialized by a streaming visitor, never `#[serde(untagged)]`: the
+/// untagged derive buffers the whole value (a large array or object) before
+/// trying a variant, which would break the discovery memory budget (#3526).
+/// Non-`u64` shapes are drained with [`serde::de::IgnoredAny`] as they stream.
 enum LenientCount {
     Count(u64),
-    Other(serde::de::IgnoredAny),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for LenientCount {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientCount;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_u64<E>(self, n: u64) -> Result<LenientCount, E> {
+                Ok(LenientCount::Count(n))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_unit<E>(self) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_none<E>(self) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                d: D2,
+            ) -> Result<LenientCount, D2::Error> {
+                d.deserialize_any(V)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LenientCount, A::Error> {
+                while a.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientCount::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LenientCount, A::Error> {
+                while a
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientCount::Other)
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 /// One manifest line's segment path and record count, or `None` for a line
@@ -947,7 +1007,7 @@ fn manifest_entry(dir: &Path, line: &str) -> Option<(PathBuf, Option<u64>)> {
     }
     let n = match e.instances {
         Some(LenientCount::Count(n)) => Some(n),
-        Some(LenientCount::Other(_)) | None => None,
+        Some(LenientCount::Other) | None => None,
     };
     Some((dir.join(e.file), n))
 }
@@ -3323,6 +3383,28 @@ mod tests {
         // Two passes over 3 * budget groups, each bounded.
         assert!(yields >= 5, "only {yields} yields");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #3526: a non-`u64` `instances` of any shape (including a large nested
+    /// array or object, drained as it streams) reads as an unknown count.
+    #[test]
+    fn lenient_count_streams_every_non_count_shape() {
+        let big = format!("[{}0]", "[1,{\"a\":[2]}],".repeat(4096));
+        for v in [
+            "null",
+            "-1",
+            "1.5",
+            "true",
+            "\"7\"",
+            "{\"x\":[1,2]}",
+            big.as_str(),
+        ] {
+            let line = format!("{{\"file\":\"a.gz\",\"instances\":{v}}}");
+            let got = manifest_entry(Path::new("/d"), &line);
+            assert_eq!(got, Some((PathBuf::from("/d/a.gz"), None)), "{v:.40}");
+        }
+        let got = manifest_entry(Path::new("/d"), r#"{"file":"a.gz","instances":9}"#);
+        assert_eq!(got, Some((PathBuf::from("/d/a.gz"), Some(9))));
     }
 
     /// Drains `d`, returning (yields, offers).
