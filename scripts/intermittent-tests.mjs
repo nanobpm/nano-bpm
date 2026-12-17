@@ -716,6 +716,62 @@ function typescript() {
   return tsModule;
 }
 
+/**
+ * True when a module may expose the shared `devices` registry: the trusted
+ * modules plus `playwright` / `playwright-core` (where the registry lives) and
+ * any of their subpaths (#3076).
+ */
+export function aliasesDeviceRegistry(spec) {
+  return PLAYWRIGHT_MODULES.has(spec) || /^(?:@playwright\/test|playwright|playwright-core)(?:\/.*)?$/.test(spec);
+}
+
+/**
+ * True when the file holds a handle on the device registry other than a
+ * trusted named import from an exact Playwright module (#3076).
+ */
+function playwrightModuleHandle(ts, sf) {
+  let found = false;
+  const isPw = (a) => !a || !ts.isStringLiteralLike(a) || aliasesDeviceRegistry(a.text);
+  const visit = (n) => {
+    if (found) return;
+    if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier) && aliasesDeviceRegistry(n.moduleSpecifier.text)) {
+      const c = n.importClause;
+      const trustedModule = PLAYWRIGHT_MODULES.has(n.moduleSpecifier.text);
+      const defaultBinding = (b) => !b.isTypeOnly && (b.propertyName ?? b.name).text === "default";
+      const nb = c?.namedBindings;
+      if (c && !c.isTypeOnly && (c.name || (nb && (ts.isNamespaceImport(nb) || !trustedModule || nb.elements.some(defaultBinding))))) found = true;
+    } else if (ts.isImportEqualsDeclaration(n) && !n.isTypeOnly) {
+      const r = n.moduleReference;
+      if (ts.isExternalModuleReference(r) && isPw(r.expression)) found = true;
+    } else if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword && isPw(n.arguments[0])) {
+      found = true;
+    } else if (ts.isIdentifier(n) && LOADER_NAMES.has(n.text)) {
+      // Any mention of a CommonJS loader (a direct, wrapped, aliased or
+      // `createRequire`-made call, or `module.require`) can reach the registry
+      // through a computed specifier: fail closed instead of tracking it.
+      found = true;
+    } else if (ts.isElementAccessExpression(n) && loaderKey(ts, n.argumentExpression)) {
+      // A string-keyed loader access (`module["require"](…)`) is the same
+      // handle, and so is any computed key we cannot read statically
+      // (`module[k](…)`): fail closed. A plain string value elsewhere (a
+      // project named "require") is data, not a loader access.
+      found = true;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return found;
+}
+
+/** True when an element-access key may name a loader: a loader-named string, or any non-literal key. */
+function loaderKey(ts, k) {
+  if (ts.isStringLiteralLike(k)) return LOADER_NAMES.has(k.text);
+  return !ts.isNumericLiteral(k);
+}
+
+/** Identifiers that name a CommonJS module loader. */
+const LOADER_NAMES = new Set(["require", "createRequire", "_load", "mainModule"]);
+
 /** The exact module specifiers whose `defineConfig` / `devices` we trust (no suffix match: `./playwright/test` is a local helper). */
 const PLAYWRIGHT_MODULES = new Set(["@playwright/test", "playwright/test"]);
 
@@ -900,11 +956,18 @@ export function playwrightTestDirs(text) {
     // nested N deep) is expanded once, not 2^N times. Cycle detection stays in
     // `enter`, which runs before a result is cached.
     const effectiveMemo = new Map();
+    const withDevice = new Set(); // effective maps that spread a device descriptor: an absent key is not provably absent
     const effective = (obj) => {
       if (effectiveMemo.has(obj)) return effectiveMemo.get(obj);
       const r = effectiveUncached(obj);
       effectiveMemo.set(obj, r);
       return r;
+    };
+    // A device descriptor may overwrite any earlier key except testDir/projects
+    // (which it never carries): an earlier literal value is no longer known, so
+    // drop it and let the opacity flag make it UNKNOWN (#3076).
+    const forgetDeviceOverwritable = (out) => {
+      for (const k of [...out.keys()]) if (k !== "testDir" && k !== "projects") out.delete(k);
     };
     const effectiveUncached = (obj) =>
       enter(obj, () => {
@@ -912,11 +975,23 @@ export function playwrightTestDirs(text) {
         const out = new Map();
         for (const p of obj.properties) {
           if (ts.isSpreadAssignment(p)) {
-            if (isDevicesEntry(p.expression)) continue; // device descriptors carry no testDir/projects
-            for (const [k, v] of effective(toObject(p.expression))) out.set(k, v);
+            if (isDevicesEntry(p.expression)) {
+              withDevice.add(out); // device descriptors carry no testDir/projects (refs checked unmutated below)
+              forgetDeviceOverwritable(out);
+              continue;
+            }
+            const inner = effective(toObject(p.expression));
+            if (withDevice.has(inner)) {
+              withDevice.add(out); // opacity survives nested/indirect spreads
+              forgetDeviceOverwritable(out); // the nested descriptor may overwrite earlier keys too
+            }
+            for (const [k, v] of inner) out.set(k, v);
             continue;
           }
           const name = propName(p);
+          // `__proto__: x` sets the prototype: inherited getters/keys (`testDir`,
+          // `projects`, …) are invisible to an own-property reading (#3076).
+          if (name === "__proto__") fail();
           if (ts.isPropertyAssignment(p)) out.set(name, p.initializer);
           else if (ts.isShorthandPropertyAssignment(p)) out.set(name, p.name);
           else if (ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p)) fail(); // any accessor runs code on spread/read (`this.testDir = …`)
@@ -949,6 +1024,23 @@ export function playwrightTestDirs(text) {
     // read-only position on the followed path.
     const checkFollowed = () => {
       for (const name of followed) for (const r of refsOf.get(name) ?? []) if (!readOnlyRef(r)) fail();
+      // A device descriptor is trusted to carry no testDir/projects only while
+      // nothing can mutate it: every reference to a trusted `devices` must be
+      // `devices[…]` spread directly into an object literal (#3076).
+      // Any other handle on a Playwright module (namespace/default import,
+      // `import x = require(…)`, `require(…)`, `import(…)`) reaches the same
+      // `devices` object unchecked, so it voids that trust (#3076).
+      if ([...trusted.values()].includes("devices") && playwrightModuleHandle(ts, sf)) fail();
+      for (const [local, orig] of trusted) {
+        if (orig !== "devices") continue;
+        for (const r of refsOf.get(local) ?? []) {
+          const q = r.parent;
+          if (!q || !ts.isElementAccessExpression(q) || q.expression !== r) fail();
+          let cur = q;
+          while (cur.parent && (ts.isParenthesizedExpression(cur.parent) || ts.isAsExpression(cur.parent) || ts.isSatisfiesExpression(cur.parent) || ts.isNonNullExpression(cur.parent))) cur = cur.parent;
+          if (!cur.parent || !ts.isSpreadAssignment(cur.parent)) fail();
+        }
+      }
     };
     const top = effective(toObject(exported));
     const topDir = top.has("testDir") ? str(top.get("testDir")) : ".";
@@ -974,6 +1066,9 @@ export function playwrightTestDirs(text) {
       pv = pv.expression.expression;
     }
     const elements = toElements(pv);
+    // An empty project list selects no spec at all; reading it as a known
+    // non-match could tie an unrelated failure to the change (#3076).
+    if (elements.length === 0) fail();
     const dirs = projectDirs(elements);
     if (predicate) {
       // A filter keeps an unknown subset — possibly none, in which case no
@@ -984,7 +1079,10 @@ export function playwrightTestDirs(text) {
       // https://github.com/nanobpm/nano-bpm/pull/3062).
       if (dirs.size !== 1) fail();
       let survivor = false;
-      for (const el of elements) if (predicateTruth(predicate, effective(toObject(el)), str) === true) survivor = true;
+      for (const el of elements) {
+        const p = effective(toObject(el));
+        if (predicateTruth(predicate, p, str, withDevice.has(p)) === true) survivor = true;
+      }
       if (!survivor) fail();
     }
     checkFollowed();
@@ -1018,7 +1116,7 @@ export function playwrightTestDirs(text) {
    * `===`/`!==`/`==`/`!=` and `&&`/`||` are understood; anything else (free
    * identifiers such as env flags, calls) is unknown.
    */
-  function predicateTruth(f, project, str) {
+  function predicateTruth(f, project, str, opaque) {
     if (f.parameters.length !== 1 || !ts.isIdentifier(f.parameters[0].name)) return undefined;
     const param = f.parameters[0].name.text;
     let body = f.body;
@@ -1034,7 +1132,7 @@ export function playwrightTestDirs(text) {
       if (e.kind === ts.SyntaxKind.FalseKeyword) return false;
       if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === param) {
         const k = e.name.text;
-        if (!project.has(k)) return undefined; // provably absent on a literal project
+        if (!project.has(k)) return opaque ? UNKNOWN : undefined; // provably absent on a literal project (not when a device descriptor may supply it)
         const v = project.get(k);
         if (v === null) return UNKNOWN;
         try {
