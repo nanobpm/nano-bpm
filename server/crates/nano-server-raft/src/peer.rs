@@ -1882,6 +1882,23 @@ impl PeerLink {
         .await
     }
 
+    /// Sets (`Some`) and/or reads the replicated exporting phase (#3276) of
+    /// global `partition`, which the peer leads.
+    pub async fn exporting_phase(
+        &self,
+        partition: u64,
+        phase: Option<nanobpmn_engine_core::ExportingPhase>,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(fast_forward_timeout(), |corr| {
+            ClientFrame::ExportingPhase {
+                corr,
+                partition,
+                phase,
+            }
+        })
+        .await
+    }
+
     /// Applies the per-partition copy of a committed resource deletion
     /// (#1954) on global `partition`, which the peer leads, through that
     /// partition's Raft log. Idempotent on the receiver.

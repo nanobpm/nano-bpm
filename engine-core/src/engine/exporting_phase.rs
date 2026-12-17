@@ -96,6 +96,21 @@ pub fn compaction_watermark(exported: u64, hold: Option<u64>) -> u64 {
     }
 }
 
+/// The compaction hold to record when an exporter enters `phase` (#3276),
+/// given the hold it holds now and its acknowledged `exported` position:
+/// exporting lifts the hold; a pause keeps an existing hold (a soft pause
+/// turning hard, or the reverse, must not move it forward) and otherwise holds
+/// at `exported`, the position acknowledged when the pause took effect.
+pub fn next_hold(phase: ExportingPhase, current: Option<u64>, exported: u64) -> Option<u64> {
+    match phase {
+        ExportingPhase::Exporting => None,
+        ExportingPhase::Paused | ExportingPhase::SoftPaused => match current {
+            Some(h) => Some(h),
+            None => Some(exported),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
