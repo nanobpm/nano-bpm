@@ -4189,6 +4189,11 @@ pub struct State {
     /// `serde(default)`: older snapshots load strict (`false`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub lenient_completion: bool,
+    /// The partition's exporting phase (#3276), derived only from
+    /// [`crate::Event::ExportingPhaseSet`]. `serde(default)`: older
+    /// snapshots load `Exporting`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub exporting_phase: crate::ExportingPhase,
     /// Retained child outputs of call-activity releases not yet consumed
     /// (#2118), keyed by the parent's call-activity element-instance key.
     /// A **replicated** record derived only from
