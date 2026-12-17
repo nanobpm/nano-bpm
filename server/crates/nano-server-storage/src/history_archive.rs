@@ -2442,16 +2442,6 @@ mod tests {
         }
     }
 
-    /// Opens the gate when the test unwinds, so a failed assertion cannot
-    /// leave the sealer thread blocked and hang `Sealer::drop`'s join.
-    struct ReleaseOnDrop(SealGate);
-
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            self.0.release();
-        }
-    }
-
     /// Drops `sealer` on a helper thread and fails loudly if teardown does
     /// not finish within [`SEAL_TEST_TIMEOUT`].
     fn drop_within(sealer: Sealer, what: &str) {
@@ -2468,10 +2458,11 @@ mod tests {
     fn dropping_sealer_abandons_queued_backlog() {
         let gate = SealGate::new();
         let (seal, entered) = gate.seal_fn();
-        let sealer = Sealer::spawn_with(seal, SEAL_BACKLOG_MAX_BYTES);
-        // Declared after `sealer` so it drops first on unwind: the gate opens
-        // before `Sealer::drop` joins the worker.
-        let _release = ReleaseOnDrop(gate.clone());
+        let release = gate.clone();
+        let mut sealer = SealerGuard::new(
+            Sealer::spawn_with(seal, SEAL_BACKLOG_MAX_BYTES),
+            move || release.release(),
+        );
         let shared = std::sync::Arc::clone(&sealer.shared);
         assert!(sealer.queue(PathBuf::from("seg-head"), None));
         // Barrier: the worker is inside the first seal.
@@ -2481,9 +2472,11 @@ mod tests {
         for i in 0..200 {
             assert!(sealer.queue(PathBuf::from(format!("seg-{i}")), None));
         }
+        // Exercise the production `Sealer::drop`, bounded by a timeout below.
+        let raw = sealer.take();
         let (tx, done) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            drop(sealer);
+            drop(raw);
             let _ = tx.send(());
         });
         // Barrier: drop has requested the stop (it notifies after setting it).
@@ -2511,24 +2504,43 @@ mod tests {
     /// after a failed assertion (#3259): on drop — including an unwinding
     /// panic — it runs `release` to unblock the stalled seal, signals shutdown
     /// and joins with a bounded timeout (detaching a thread that never exits).
+    /// [`SealerGuard::take`] hands the sealer to a test that exercises the
+    /// production drop/flush itself (bounded by its own timeout); the guard
+    /// still runs `release` when it drops.
     struct SealerGuard {
-        sealer: Sealer,
-        release: fn(),
+        sealer: Option<Sealer>,
+        release: Box<dyn Fn() + Send>,
     }
 
     const SEALER_TEARDOWN: std::time::Duration = std::time::Duration::from_secs(2);
 
+    impl SealerGuard {
+        fn new(sealer: Sealer, release: impl Fn() + Send + 'static) -> Self {
+            Self {
+                sealer: Some(sealer),
+                release: Box::new(release),
+            }
+        }
+
+        fn take(&mut self) -> Sealer {
+            self.sealer.take().expect("sealer already taken")
+        }
+    }
+
     impl std::ops::Deref for SealerGuard {
         type Target = Sealer;
         fn deref(&self) -> &Sealer {
-            &self.sealer
+            self.sealer.as_ref().expect("sealer already taken")
         }
     }
 
     impl Drop for SealerGuard {
         fn drop(&mut self) {
             (self.release)();
-            let exited = self.sealer.shutdown_within(SEALER_TEARDOWN);
+            let Some(sealer) = self.sealer.as_mut() else {
+                return;
+            };
+            let exited = sealer.shutdown_within(SEALER_TEARDOWN);
             if !exited && !std::thread::panicking() {
                 panic!("sealer thread did not exit within {SEALER_TEARDOWN:?}");
             }
@@ -2552,10 +2564,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let res = std::panic::catch_unwind(|| {
-                let sealer = SealerGuard {
-                    sealer: Sealer::spawn_with(wedged_seal, SEAL_BACKLOG_MAX_BYTES),
-                    release: || {},
-                };
+                let sealer = SealerGuard::new(
+                    Sealer::spawn_with(wedged_seal, SEAL_BACKLOG_MAX_BYTES),
+                    || {},
+                );
                 assert!(sealer.queue(PathBuf::from("seg-wedged"), None));
                 while sealer.backlog().0 != 0 {
                     std::thread::yield_now();
@@ -2589,9 +2601,8 @@ mod tests {
         let (seal, entered) = gate.seal_fn();
         let cost = seal_request_cost(Path::new("seg-0000"));
         let cap = cost * 4;
-        let sealer = Sealer::spawn_with(seal, cap);
-        // Declared after `sealer` so it drops first on unwind (see above).
-        let _release = ReleaseOnDrop(gate.clone());
+        let release = gate.clone();
+        let mut sealer = SealerGuard::new(Sealer::spawn_with(seal, cap), move || release.release());
         assert!(sealer.queue(PathBuf::from("seg-head"), None));
         // Barrier: the worker took seg-head and is stalled in the seal.
         assert_eq!(
@@ -2622,6 +2633,7 @@ mod tests {
         let (tx, flushed) = std::sync::mpsc::channel();
         // Exercise the production `Sealer::flush` on a helper thread, bounded
         // by a timeout, and hand the sealer back.
+        let sealer = sealer.take();
         std::thread::spawn(move || {
             sealer.flush();
             let _ = tx.send(sealer);
