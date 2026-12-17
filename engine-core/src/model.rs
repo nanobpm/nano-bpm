@@ -285,7 +285,7 @@ pub struct SequenceFlow {
     /// before the field existed.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
+        serde(default, rename = "flow_id", skip_serializing_if = "Option::is_none")
     )]
     pub id: Option<ElementId>,
 }
@@ -1748,7 +1748,7 @@ pub struct AdHocInnerFlow {
     /// before the field existed.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "Option::is_none")
+        serde(default, rename = "flow_id", skip_serializing_if = "Option::is_none")
     )]
     pub id: Option<ElementId>,
 }

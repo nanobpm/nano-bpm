@@ -5858,9 +5858,20 @@ impl ReadStore {
                 "DELETE FROM meta WHERE k = ?1",
                 params![SEQUENCE_FLOWS_BACKFILL_KEY],
             )?;
+            // The recovered flows of an already-terminal instance were never
+            // archived (open stamped the archive backfill before they existed,
+            // and no further terminal event will capture them), so invalidate
+            // the archive-backfill marker and re-run the idempotent capture.
+            conn.execute(
+                "DELETE FROM meta WHERE k = 'terminal_archive_backfilled'",
+                [],
+            )?;
             Ok(())
         })();
         commit_or_rollback(&conn, body)?;
+        drop(conn);
+        drop(_write);
+        self.backfill_terminal_archive();
         Ok(true)
     }
 
@@ -30626,6 +30637,58 @@ mod history_deletion_tests {
         assert!(!store.backfill_sequence_flows(journal.iter()).unwrap());
         drop(store);
         cleanup(&path);
+    }
+
+    /// #3241 review: an instance that was already terminal at the v38
+    /// upgrade emits no further terminal event, so its backfilled flows must
+    /// be archived by the backfill itself, or compaction + archive-only
+    /// recovery loses them.
+    #[test]
+    fn v38_backfilled_flows_of_terminal_instances_reach_the_archive() {
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-3241-flows-archive-{}.sqlite",
+            std::process::id()
+        ));
+        let archive = path.with_file_name(format!(
+            "{}.terminal-archive.sqlite",
+            path.file_stem().unwrap().to_string_lossy()
+        ));
+        let cleanup = |p: &std::path::Path| {
+            for ext in ["sqlite", "sqlite-wal", "sqlite-shm"] {
+                let _ = std::fs::remove_file(p.with_extension(ext));
+            }
+        };
+        cleanup(&path);
+        cleanup(&archive);
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "DROP TABLE sequence_flows_taken; DROP TABLE sequence_flow_ids_taken; \
+                 UPDATE meta SET v = 38 WHERE k = 'schema_version'; \
+                 INSERT INTO process_instances \
+                 (key, process_id, process_definition_id, process_definition_key, \
+                  version, state, start_date_ms, has_incident, tags, business_id) \
+                 VALUES (5, 'p', 'p', '1', 1, 1, 0, 0, '[]', NULL);",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let journal = [Event::SequenceFlowTaken {
+            instance_key: 5,
+            from: "s".to_string(),
+            to: "e".to_string(),
+            flow_id: Some("f1".to_string()),
+        }];
+        assert!(store.backfill_sequence_flows(journal.iter()).unwrap());
+        // Reprojection stand-in: wipe, then recover from the archive only.
+        store.reset().unwrap();
+        assert!(store.sequence_flow_ids_taken(5).is_empty());
+        store.replay_terminal_archive().unwrap();
+        assert_eq!(store.sequence_flow_ids_taken(5), vec!["f1".to_string()]);
+        drop(store);
+        cleanup(&path);
+        cleanup(&archive);
     }
 
     /// A store created at the current schema has nothing to backfill.

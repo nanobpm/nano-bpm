@@ -4946,7 +4946,7 @@
             "outgoing": [
               {
                 "condition": null,
-                "id": "ef1",
+                "flow_id": "ef1",
                 "is_default": false,
                 "to": "esp_end"
               }
@@ -4971,7 +4971,7 @@
             "outgoing": [
               {
                 "condition": null,
-                "id": "f1",
+                "flow_id": "f1",
                 "is_default": false,
                 "to": "work"
               }
@@ -5000,7 +5000,7 @@
             "outgoing": [
               {
                 "condition": null,
-                "id": "f2",
+                "flow_id": "f2",
                 "is_default": false,
                 "to": "e"
               }

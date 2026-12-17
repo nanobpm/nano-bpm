@@ -512,6 +512,7 @@
   "ProcessDeployed.end_listeners",
   "ProcessDeployed.expr",
   "ProcessDeployed.expression",
+  "ProcessDeployed.flow_id",
   "ProcessDeployed.id",
   "ProcessDeployed.impl_type",
   "ProcessDeployed.inner_flows",

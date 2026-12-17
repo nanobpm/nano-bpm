@@ -78,3 +78,61 @@ fn a_builder_flow_without_an_id_takes_none() {
         .iter()
         .any(|e| matches!(e, Event::SequenceFlowTaken { flow_id: None, .. })));
 }
+
+fn strip_flow_ids(def: &mut crate::model::ProcessDefinition) {
+    for el in def.elements.values_mut() {
+        for f in el.outgoing.iter_mut() {
+            f.id = None;
+        }
+    }
+    for a in def.adhoc.iter_mut() {
+        for f in a.inner_flows.iter_mut() {
+            f.id = None;
+        }
+    }
+}
+
+/// A definition persisted before #3241 has no flow ids; redeploying the same
+/// XML (which now parses WITH ids) must still be an idempotent duplicate.
+#[test]
+fn redeploying_same_xml_over_legacy_definition_is_duplicate() {
+    use crate::engine::deploy::definitions_equal_modulo_legacy_flow_ids as eq;
+    let parsed = crate::bpmn::parse_bpmn(XML).unwrap().remove(0);
+    let mut legacy = parsed.clone();
+    strip_flow_ids(&mut legacy);
+    assert!(eq(&legacy, &parsed));
+    assert!(eq(&parsed, &parsed));
+    // A recorded id that differs is a genuine change.
+    let mut renamed = parsed.clone();
+    for el in renamed.elements.values_mut() {
+        for f in el.outgoing.iter_mut() {
+            f.id = Some("other".into());
+        }
+    }
+    assert!(!eq(&parsed, &renamed));
+    // A genuine structural change is never masked by the legacy tolerance.
+    let mut changed = parsed.clone();
+    changed.name = Some("changed".into());
+    assert!(!eq(&legacy, &changed));
+}
+
+/// The flow id must not serialize as `id`: that token collides with the
+/// process / element `id` in the previous-release compatibility gate.
+#[cfg(feature = "serde")]
+#[test]
+fn flow_ids_serialize_under_a_distinct_name() {
+    let def = crate::bpmn::parse_bpmn(XML).unwrap().remove(0);
+    let json = serde_json::to_value(&def).unwrap();
+    let out = &json["elements"]["s"]["outgoing"][0];
+    assert_eq!(out["flow_id"], "f_start");
+    assert!(out.get("id").is_none());
+    let inner = crate::model::AdHocInnerFlow {
+        from: "a".into(),
+        to: "b".into(),
+        condition: None,
+        id: Some("f".into()),
+    };
+    let v = serde_json::to_value(&inner).unwrap();
+    assert_eq!(v["flow_id"], "f");
+    assert!(v.get("id").is_none());
+}
