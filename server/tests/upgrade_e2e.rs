@@ -2046,6 +2046,9 @@ fn raft_core_survives_a_real_mixed_binary_rolling_upgrade() {
             keys.extend(create_instances(&c, via, 2));
         }
         assert_visible_everywhere(&mut c, &keys);
+        // Reads may be forwarded, so prove the replaced member itself applied
+        // and agrees with every peer over the committed prefix.
+        assert_restarted_matches_prefix(&c, id);
         c.assert_no_divergence(&format!("after upgrading node {id}"));
     }
 
@@ -2056,13 +2059,19 @@ fn raft_core_survives_a_real_mixed_binary_rolling_upgrade() {
     wait_ready(&c, 1);
     wait_all_partitions_led(&c);
     assert_visible_everywhere(&mut c, &keys);
+    assert_restarted_matches_prefix(&c, 1);
     c.assert_no_divergence("after the post-upgrade crash");
 }
 
 /// #3399: crash/recovery soak. Each round SIGKILLs one member (rotating),
-/// every other round while a forced journal snapshot is in flight on it,
+/// every other round racing a forced journal snapshot request on it (a
+/// best-effort race, not a phase barrier: the kill may land before, during or
+/// after the tick, so these rounds add timing variety rather than guarantee an
+/// interrupted snapshot),
 /// keeps writing through the survivors, restarts it and checks that every
-/// instance is visible on every member with no replica divergence. Runs the
+/// instance is visible on every member, that the restarted member locally
+/// applied and matches every peer's committed prefix, and that no replica
+/// diverged. Runs the
 /// binary named by `NANO_SOAK_BIN` (`new`, default, or `old` for the baseline
 /// on the previous build) for `NANO_SOAK_ROUNDS` rounds (default 9).
 #[test]
@@ -2091,7 +2100,8 @@ fn raft_core_crash_recovery_soak() {
         let writer = (victim + 1) % NODES;
         keys.extend(create_instances(&c, victim, 2));
         if round % 2 == 1 {
-            // Kill while a journal snapshot is being taken on the victim.
+            // Race the kill against a forced journal snapshot on the victim
+            // (best-effort timing variety; see the doc comment).
             let port = c.port(victim);
             let t = std::thread::spawn(move || {
                 let _ = request(port, "POST", "/debug/journal-snapshot", None);
@@ -2107,6 +2117,7 @@ fn raft_core_crash_recovery_soak() {
         wait_ready(&c, victim);
         wait_all_partitions_led(&c);
         assert_visible_everywhere(&mut c, &keys);
+        assert_restarted_matches_prefix(&c, victim);
         c.assert_no_divergence(&format!("soak round {round} ({bin:?})"));
         eprintln!(
             "[soak] round {round}: killed node {victim}, {} instances visible on all members",
