@@ -3727,6 +3727,8 @@ pub struct State {
     /// [`State::insert_instance`] / [`State::remove_instance`], the sole
     /// writers of `instances` in this crate. In-memory only: rebuilt by
     /// [`State::rebuild_children_index`] on snapshot restore.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub children_by_parent: BTreeMap<Key, std::collections::BTreeSet<Key>>,
     /// Reverse index of agent-instance key → the process instance whose
     /// [`ProcessInstance::agent_instances`] holds it (#3123). Lets
     /// `PATCH /v2/agent-instances/{key}` resolve its agent instance in
@@ -3738,8 +3740,6 @@ pub struct State {
     /// [`State::rebuild_children_index`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub agent_instance_owners: BTreeMap<Key, Key>,
-    #[cfg_attr(feature = "serde", serde(skip))]
-    pub children_by_parent: BTreeMap<Key, std::collections::BTreeSet<Key>>,
     /// Per-process-definition **in-flight instance count** (created but not yet
     /// terminal), keyed by BPMN process id. Maintained by [`apply_event`] at
     /// `ProcessInstanceCreated` (+1) and the terminal transitions
