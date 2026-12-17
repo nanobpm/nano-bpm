@@ -254,7 +254,8 @@ export async function startStack(
     for (const s of upgraded) s.destroy();
     upgraded.clear();
     for (const s of servers) {
-      if (s instanceof http.Server) s.closeAllConnections();
+      // `https.Server` is not an `http.Server` subclass, so check both.
+      if (s instanceof http.Server || s instanceof https.Server) s.closeAllConnections();
     }
     await Promise.all(servers.map((s) => new Promise((r) => s.close(r))));
     if (child !== undefined) killGroup(child);
