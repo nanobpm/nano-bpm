@@ -2357,10 +2357,16 @@ fn adhoc_script_tools_survive_a_real_rolling_upgrade() {
         );
         std::thread::sleep(Duration::from_millis(200));
     };
+    let old_log = c.log_of_boot(2, c.last_boot(2));
     assert!(
         !status.success(),
         "the old binary exited successfully on post-upgrade script-tool data\n{}",
-        tail(&c.log_of_boot(2, c.last_boot(2)))
+        tail(&old_log)
+    );
+    assert!(
+        old_log.contains("cannot replay") && old_log.contains("fail-closed"),
+        "the old binary did not refuse post-upgrade script-tool data with a clear error\n{}",
+        tail(&old_log)
     );
     assert_latch_ordering(&c, &barrier);
     std::fs::remove_dir_all(&c.members[2].data).unwrap();
