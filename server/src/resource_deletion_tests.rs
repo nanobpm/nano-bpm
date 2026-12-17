@@ -747,6 +747,73 @@ async fn deferred_history_cleanup_stays_pending_until_its_batch_succeeds() {
     .await;
 }
 
+/// #3407 review: a deferred cleanup whose history batch keeps failing must
+/// not accumulate a batch record per attempt, nor re-drive every tick. Each
+/// failed attempt evicts the superseded batch and backs off; completion
+/// clears the retry state and keeps only the successful batch.
+#[tokio::test]
+async fn repeated_deferred_cleanup_failures_keep_one_batch_and_back_off() {
+    let server = ServerImpl::default();
+    let resource_key = 4242;
+    let mut now = std::time::Instant::now();
+    assert!(server.deferred_history_cleanup_retry_due(resource_key, now));
+    let mut batches = Vec::new();
+    for attempt in 0..10 {
+        let batch = server.batch_operations.create(
+            models::BatchOperationTypeEnum::DeleteProcessInstance,
+            vec![BatchItem::process_instance(attempt)],
+        );
+        batches.push(batch);
+        server.record_deferred_history_cleanup_attempt(resource_key, batch, false, now);
+        assert_eq!(
+            server.batch_operations.all().len(),
+            1,
+            "attempt {attempt}: only the latest failed batch is retained"
+        );
+        assert!(server.batch_operations.get(batch).is_some());
+        assert!(
+            !server.deferred_history_cleanup_retry_due(resource_key, now),
+            "a failed attempt backs off instead of re-driving next tick"
+        );
+        now += std::time::Duration::from_secs(61);
+        assert!(server.deferred_history_cleanup_retry_due(resource_key, now));
+    }
+    let ok = server.batch_operations.create(
+        models::BatchOperationTypeEnum::DeleteProcessInstance,
+        vec![BatchItem::process_instance(99)],
+    );
+    server.record_deferred_history_cleanup_attempt(resource_key, ok, true, now);
+    let left: Vec<u64> = server
+        .batch_operations
+        .all()
+        .iter()
+        .map(|r| r.key)
+        .collect();
+    assert_eq!(left, vec![ok], "completion keeps only the successful batch");
+    assert!(server.deferred_history_cleanup_retry_due(resource_key, now));
+    // The backoff grows and is capped.
+    assert_eq!(deferred_history_cleanup_backoff(1).as_secs(), 1);
+    assert_eq!(deferred_history_cleanup_backoff(2).as_secs(), 2);
+    assert_eq!(deferred_history_cleanup_backoff(u32::MAX).as_secs(), 60);
+}
+
+/// #3407 review: the read-model projection barrier (reached by the deletion
+/// reconciler's history enumeration) fails retryably on a dead partition
+/// actor instead of panicking, and the reconcile tick survives it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn projection_barrier_fails_retryably_on_a_dead_actor() {
+    let server = ServerImpl::default();
+    let handle = server.engine_handle_for(0).expect("partition 0 is local");
+    handle.spawn_job(|_journal| panic!("boom: actor dies"));
+    eventually("actor dies", || !handle.is_alive()).await;
+    let barrier = server
+        .await_read_model_projection(std::time::Duration::from_secs(5))
+        .await;
+    assert!(matches!(barrier, Err((503, _))), "got {barrier:?}");
+    assert!(server.definition_history_batch_items(1).await.is_err());
+    server.resource_deletion_reconcile_tick().await;
+}
+
 /// Deleting the latest version re-resolves `latest` to the previous one:
 /// a create by id then starts the older version.
 #[tokio::test]

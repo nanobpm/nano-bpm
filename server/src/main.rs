@@ -230,6 +230,22 @@ type RetirementBuffer = Arc<std::sync::Mutex<std::collections::HashMap<u64, Vec<
 /// (suspend → resume → cancel). State is shared across the cheaply-`Clone`d
 /// `ServerImpl` via an `Arc<Mutex<…>>`, so every request handler observes the
 /// same registry.
+/// The last failed history batch of a deferred `deleteHistory` cleanup and
+/// when it may be re-driven (#3407 review).
+#[derive(Clone, Copy, Debug)]
+struct DeferredHistoryCleanupRetry {
+    batch_key: u64,
+    failures: u32,
+    not_before: std::time::Instant,
+}
+
+/// Backoff before re-driving a deferred cleanup after its `failures`-th
+/// failed batch (#3407 review): 1 s doubling, capped at 60 s.
+fn deferred_history_cleanup_backoff(failures: u32) -> std::time::Duration {
+    let exp = failures.saturating_sub(1).min(6);
+    std::time::Duration::from_secs((1u64 << exp).min(60))
+}
+
 #[derive(Clone, Default)]
 pub struct BatchOperationStore {
     inner: Arc<std::sync::Mutex<BatchOperationStoreInner>>,
@@ -359,6 +375,17 @@ impl BatchOperationStore {
             .ops
             .get(&key)
             .cloned()
+    }
+
+    /// Drops `key`'s record (#3407 review: a superseded internal retry
+    /// attempt). Returns whether it was registered.
+    fn remove(&self, key: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ops
+            .remove(&key)
+            .is_some()
     }
 
     /// Returns a clone of every registered record.
@@ -2681,6 +2708,13 @@ pub struct ServerImpl {
     /// it runs. In memory on purpose: after a restart the deferral is still
     /// pending (replicated state), so the batch is simply re-driven.
     deferred_history_cleanups_in_flight: Arc<std::sync::Mutex<std::collections::BTreeSet<Key>>>,
+    /// The last FAILED history batch of each deferred cleanup and its retry
+    /// backoff (#3407 review): a re-drive evicts the superseded batch record,
+    /// so repeated failures keep at most one record per cleanup instead of
+    /// accumulating, and waits out the backoff instead of re-driving every
+    /// tick. Cleared once the cleanup completes.
+    deferred_history_cleanup_retries:
+        Arc<std::sync::Mutex<std::collections::BTreeMap<Key, DeferredHistoryCleanupRetry>>>,
     /// Serializes this gateway's cluster-variable writes (#1657) so the
     /// authoritative apply and its per-partition fan-out of one write never
     /// interleave with another's. The state itself lives in the engine.
@@ -3379,6 +3413,7 @@ impl ServerImpl {
             placement_swrr: Arc::new(std::sync::Mutex::new(Vec::new())),
             batch_operations: BatchOperationStore::default(),
             deferred_history_cleanups_in_flight: Arc::default(),
+            deferred_history_cleanup_retries: Arc::default(),
             cluster_variable_writes: Arc::new(tokio::sync::Mutex::new(())),
             secret_store: secrets::store_from_env(),
             resource_deletion_proposal_limit: write_forward_timeout(),
@@ -22060,11 +22095,17 @@ impl ServerImpl {
         let projected = async {
             let mut fences = Vec::new();
             for handle in self.engine.all() {
-                if let Some(fence) = handle
-                    .with(|journal: &mut Journal| journal.projection_fence())
+                // `try_with`, never `with` (#3407 review): a dead partition
+                // actor must fail this barrier retryably, not panic the
+                // caller — the resource-deletion reconciler enumerates
+                // history through here, and a panic would end its loop.
+                match handle
+                    .try_with(|journal: &mut Journal| journal.projection_fence())
                     .await
                 {
-                    fences.push(fence);
+                    Some(Some(fence)) => fences.push(fence),
+                    Some(None) => {}
+                    None => return Err(()),
                 }
             }
             for fence in fences {
@@ -22076,7 +22117,8 @@ impl ServerImpl {
             Ok(Ok(())) => Ok(()),
             Ok(Err(())) => Err((
                 503,
-                "the read model cannot confirm its projection (exporter stopped); retry later"
+                "the read model cannot confirm its projection (exporter stopped or partition \
+                 engine unavailable); retry later"
                     .to_string(),
             )),
             Err(_) => Err((
@@ -30702,6 +30744,11 @@ impl ServerImpl {
                 // Its batch is still running; it completes the deferral.
                 continue;
             }
+            if !self.deferred_history_cleanup_retry_due(resource_key, std::time::Instant::now()) {
+                // Backing off after a failed batch (#3407 review).
+                self.release_deferred_history_cleanup(resource_key);
+                continue;
+            }
             let items = match self.definition_history_batch_items(resource_key).await {
                 Ok(items) => items,
                 Err((status, detail)) => {
@@ -30714,7 +30761,7 @@ impl ServerImpl {
                     continue;
                 }
             };
-            let (_, done) = self.drive_process_instance_batch_tracked(
+            let (batch_key, done) = self.drive_process_instance_batch_tracked(
                 models::BatchOperationTypeEnum::DeleteProcessInstance,
                 items,
                 move |server, instance| async move {
@@ -30727,11 +30774,18 @@ impl ServerImpl {
                 // tick, or after a restart) unless EVERY item's history was
                 // deleted: a failed, cancelled or interrupted batch must not
                 // complete it and strand history (#3407 review).
-                if matches!(done.await, Ok(true)) {
-                    server
+                let deleted_all = matches!(done.await, Ok(true));
+                let completed = deleted_all
+                    && server
                         .propose_deferred_history_cleanup_completion(resource_key)
                         .await;
-                } else {
+                server.record_deferred_history_cleanup_attempt(
+                    resource_key,
+                    batch_key,
+                    completed,
+                    std::time::Instant::now(),
+                );
+                if !deleted_all {
                     tracing::warn!(
                         resource_key,
                         "deferred history cleanup batch did not delete every item; retrying"
@@ -30742,6 +30796,57 @@ impl ServerImpl {
             scheduled += 1;
         }
         scheduled
+    }
+
+    /// Whether a deferred cleanup may be (re-)driven at `now` (#3407 review):
+    /// always on a first attempt, else only once the backoff after its last
+    /// failed batch has elapsed.
+    fn deferred_history_cleanup_retry_due(
+        &self,
+        resource_key: Key,
+        now: std::time::Instant,
+    ) -> bool {
+        self.deferred_history_cleanup_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&resource_key)
+            .is_none_or(|retry| now >= retry.not_before)
+    }
+
+    /// Records the outcome of a deferred cleanup's history batch `batch_key`
+    /// (#3407 review). The previous failed attempt's batch record is evicted
+    /// either way: it is superseded by this one. A completed cleanup keeps
+    /// its (successful) batch and drops its retry entry; a failed one keeps
+    /// only this batch and backs off exponentially before the next re-drive.
+    fn record_deferred_history_cleanup_attempt(
+        &self,
+        resource_key: Key,
+        batch_key: u64,
+        completed: bool,
+        now: std::time::Instant,
+    ) {
+        let mut retries = self
+            .deferred_history_cleanup_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let previous = retries.remove(&resource_key);
+        if let Some(prev) = &previous
+            && prev.batch_key != batch_key
+        {
+            self.batch_operations.remove(prev.batch_key);
+        }
+        if completed {
+            return;
+        }
+        let failures = previous.map_or(0, |p| p.failures).saturating_add(1);
+        retries.insert(
+            resource_key,
+            DeferredHistoryCleanupRetry {
+                batch_key,
+                failures,
+                not_before: now + deferred_history_cleanup_backoff(failures),
+            },
+        );
     }
 
     /// Drops `resource_key` from the in-flight deferred-cleanup set (#3407).
