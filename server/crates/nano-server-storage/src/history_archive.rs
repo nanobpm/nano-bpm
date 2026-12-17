@@ -446,12 +446,18 @@ impl Sealer {
                         // segment outside the lock (it reads the manifest).
                         q.busy = true;
                         drop(q);
-                        let next = discovery.as_mut().and_then(SealDiscovery::next_segment);
-                        if let Some((seg, expected)) = next {
-                            seal(&seg, expected);
-                        } else {
-                            discovery = None;
-                            shared.lock().discovering = false;
+                        // A bounded step: `Yield` returns here so the loop
+                        // rechecks `stop` and queued rotations mid-scan.
+                        let step = discovery
+                            .as_mut()
+                            .map_or(DiscoveryStep::Done, SealDiscovery::step);
+                        match step {
+                            DiscoveryStep::Seal(seg, expected) => seal(&seg, expected),
+                            DiscoveryStep::Yield => {}
+                            DiscoveryStep::Done => {
+                                discovery = None;
+                                shared.lock().discovering = false;
+                            }
                         }
                         shared.lock().busy = false;
                         shared.changed.notify_all();
@@ -547,8 +553,13 @@ impl Drop for Sealer {
 /// (the gzip segment stays authoritative).
 ///
 /// Two passes: the first offers segments with no sidecar file, the second
-/// those with one (re-verified, normally `AlreadySealed`), so segments that
-/// actually need sealing are not starved behind already-sealed ones. Only
+/// those whose sidecar predates discovery (re-verified, normally
+/// `AlreadySealed`), so segments that actually need sealing are not starved
+/// behind already-sealed ones, and a sidecar the first pass just built is not
+/// re-validated by the second (its mtime is not before `started`). Each
+/// [`SealDiscovery::step`] examines at most `DISCOVERY_STEP_GROUPS` segment
+/// groups before yielding, so a long run of skipped segments never holds the
+/// sealer away from `stop` or queued rotations. Only
 /// cheap existence checks here; `seal_segment` does the validation. Best
 /// effort: an unreadable manifest offers nothing (the gzip segments stay
 /// readable).
@@ -568,6 +579,22 @@ struct SealDiscovery {
     /// The current pass has read the manifest to its end.
     eof: bool,
     line: String,
+    /// When discovery was created; pass 1 offers only sidecars older than it.
+    started: std::time::SystemTime,
+}
+
+/// Segment groups one [`SealDiscovery::step`] may examine before yielding.
+const DISCOVERY_STEP_GROUPS: usize = 64;
+
+/// One bounded unit of discovery work.
+#[derive(Debug, PartialEq, Eq)]
+enum DiscoveryStep {
+    /// Seal this segment (with its expected record count).
+    Seal(PathBuf, Option<u64>),
+    /// The step's budget ran out with nothing to offer yet; call again.
+    Yield,
+    /// Discovery is finished.
+    Done,
 }
 
 impl SealDiscovery {
@@ -581,26 +608,54 @@ impl SealDiscovery {
             group: None,
             eof: false,
             line: String::new(),
+            started: std::time::SystemTime::now(),
         }
     }
 
-    /// The next segment to seal, or `None` when discovery is done.
-    fn next_segment(&mut self) -> Option<(PathBuf, Option<u64>)> {
+    /// One bounded step: examines at most `DISCOVERY_STEP_GROUPS` groups.
+    fn step(&mut self) -> DiscoveryStep {
+        let mut budget = DISCOVERY_STEP_GROUPS;
         while self.pass < 2 {
             while let Some(group) = self.next_group() {
                 if self.wanted(&group.0) {
-                    return Some(group);
+                    return DiscoveryStep::Seal(group.0, group.1);
+                }
+                budget = budget.saturating_sub(1);
+                if budget == 0 {
+                    return DiscoveryStep::Yield;
                 }
             }
             self.pass = self.pass.saturating_add(1);
             self.reader = None;
             self.eof = false;
         }
-        None
+        DiscoveryStep::Done
+    }
+
+    /// The next segment to seal, stepping over yields; `None` when done.
+    #[cfg(test)]
+    fn next_segment(&mut self) -> Option<(PathBuf, Option<u64>)> {
+        loop {
+            match self.step() {
+                DiscoveryStep::Seal(seg, n) => return Some((seg, n)),
+                DiscoveryStep::Yield => {}
+                DiscoveryStep::Done => return None,
+            }
+        }
     }
 
     fn wanted(&self, seg: &Path) -> bool {
-        seg.exists() && (crate::history_seal::sidecar_path(seg).exists() == (self.pass == 1))
+        if !seg.exists() {
+            return false;
+        }
+        let sidecar = std::fs::metadata(crate::history_seal::sidecar_path(seg));
+        match (self.pass, sidecar) {
+            (0, Err(_)) => true,
+            // Only a sidecar that predates discovery: one pass 0 just built
+            // was validated by that seal and needs no second full read.
+            (1, Ok(m)) => m.modified().is_ok_and(|t| t < self.started),
+            _ => false,
+        }
     }
 
     /// The next contiguous run of manifest lines for one segment, in the
@@ -2842,6 +2897,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A long run of already-sealed segments is scanned in bounded steps
+    /// that yield back to the sealer loop (so it can see `stop` and queued
+    /// rotations), rather than in one unbounded call.
+    #[test]
+    fn discovery_yields_during_a_long_skipped_prefix() {
+        let tmp = tmp("discovery-yield");
+        let dir = tmp.as_path();
+        let names: Vec<String> = (0..(DISCOVERY_STEP_GROUPS * 3))
+            .map(|i| format!("s{i:04}"))
+            .collect();
+        let entries: Vec<(&str, Option<u64>)> =
+            names.iter().map(|n| (n.as_str(), Some(1))).collect();
+        let manifest = write_manifest(dir, &entries);
+        let mut d = SealDiscovery::new(dir, &manifest);
+        // Sidecars written after creation: pass 0 skips them (sealed) and
+        // pass 1 skips them (not older than discovery), so nothing is offered.
+        for n in &names {
+            std::fs::write(crate::history_seal::sidecar_path(&dir.join(n)), b"x").unwrap();
+        }
+        let mut yields = 0;
+        loop {
+            match d.step() {
+                DiscoveryStep::Yield => yields += 1,
+                DiscoveryStep::Done => break,
+                DiscoveryStep::Seal(seg, _) => panic!("unexpected offer {seg:?}"),
+            }
+        }
+        // Two passes over 3 * budget groups, each bounded.
+        assert!(yields >= 5, "only {yields} yields");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn discovery_of_a_missing_manifest_offers_nothing() {
         let tmp = tmp("discovery-missing");
@@ -2854,6 +2941,8 @@ mod tests {
         std::sync::Mutex::new(Vec::new());
 
     fn record_discovered(seg: &Path, expected: Option<u64>) {
+        // Like a successful seal: the segment now has a sidecar.
+        std::fs::write(crate::history_seal::sidecar_path(seg), b"x").unwrap();
         DISCOVERED
             .lock()
             .unwrap()
@@ -2880,6 +2969,8 @@ mod tests {
         sealer.flush();
         assert_eq!(sealer.backlog(), (0, 0));
         let got = DISCOVERED.lock().unwrap().clone();
+        // Each segment is offered exactly once: the sidecars pass 0 created
+        // are not re-offered (and re-validated) by pass 1.
         let want: Vec<_> = names.iter().map(|n| (dir.join(n), Some(1))).collect();
         assert_eq!(got, want);
         drop(sealer);
