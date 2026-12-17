@@ -59,18 +59,33 @@ fn not_found(e: &DocumentError) -> Problem {
     }
 }
 
-/// One multipart part, read fully.
+/// One multipart part: its content within the part's bound, or the bound it
+/// broke (an ignored part keeps no content).
 struct Part {
     name: String,
     content_type: Option<String>,
     file_name: Option<String>,
     metadata_header: Option<Vec<u8>>,
-    data: Vec<u8>,
+    data: Result<Vec<u8>, DocumentError>,
+}
+
+/// The most a part named `name` may hold: a document for the file parts, the
+/// metadata cap for the metadata parts, nothing for an ignored part (which is
+/// drained, never buffered).
+fn part_bound(name: &str) -> Option<u64> {
+    match name {
+        "file" | "files" => Some(docs::DEFAULT_MAX_SIZE_BYTES),
+        "metadata" | "metadataList" => Some(docs::MULTIPART_OVERHEAD_BYTES),
+        _ => None,
+    }
 }
 
 /// Parse a `multipart/form-data` body with `multer`, as the native
-/// `Multipart` extractor does (a missing boundary is axum's rejection).
-fn parts(headers: &BTreeMap<String, String>, raw: &str) -> Result<Vec<Part>, Problem> {
+/// `Multipart` extractor does (a missing boundary is axum's rejection). The
+/// whole body is held to the upload's limit before it is copied, and each
+/// part is read chunk by chunk within its own bound, as the native
+/// `read_part` does: an oversized part keeps only its error.
+fn parts(headers: &BTreeMap<String, String>, raw: &str, batch: bool) -> Result<Vec<Part>, Problem> {
     let boundary = header(headers, "content-type")
         .and_then(|ct| multer::parse_boundary(ct).ok())
         .ok_or_else(|| {
@@ -79,13 +94,20 @@ fn parts(headers: &BTreeMap<String, String>, raw: &str) -> Result<Vec<Part>, Pro
                 sanitize_detail(INVALID_BOUNDARY_REJECTION),
             )
         })?;
-    let body = bytes::Bytes::from(raw.to_owned());
+    let limit = docs::upload_body_limit(docs::DEFAULT_MAX_SIZE_BYTES, batch);
+    if raw.len() as u64 > limit {
+        return Err(bad_request(&DocumentError::malformed_multipart(
+            "length limit exceeded",
+        )));
+    }
+    let body = bytes::Bytes::copy_from_slice(raw.as_bytes());
     let stream =
         futures_util::stream::once(std::future::ready(Ok::<_, std::convert::Infallible>(body)));
     let mut form = multer::Multipart::new(stream, boundary);
     let malformed = |e: multer::Error| bad_request(&DocumentError::malformed_multipart(e));
+    let unreadable = |e: multer::Error| bad_request(&DocumentError::unreadable_part(e));
     let mut out = Vec::new();
-    while let Some(field) = poll_ready(form.next_field())?.map_err(malformed)? {
+    while let Some(mut field) = poll_ready(form.next_field())?.map_err(malformed)? {
         let name = field.name().unwrap_or_default().to_string();
         let content_type = field.content_type().map(ToString::to_string);
         let file_name = field.file_name().map(str::to_string);
@@ -93,9 +115,18 @@ fn parts(headers: &BTreeMap<String, String>, raw: &str) -> Result<Vec<Part>, Pro
             .headers()
             .get(docs::BATCH_METADATA_HEADER)
             .map(|v| v.as_bytes().to_vec());
-        let data = poll_ready(field.bytes())?
-            .map_err(|e| bad_request(&DocumentError::unreadable_part(e)))?
-            .to_vec();
+        let bound = part_bound(&name);
+        let mut data: Result<Vec<u8>, DocumentError> = Ok(Vec::new());
+        while let Some(chunk) = poll_ready(field.chunk())?.map_err(unreadable)? {
+            let (Some(max), Ok(buf)) = (bound, data.as_mut()) else {
+                continue;
+            };
+            buf.extend_from_slice(&chunk);
+            let size = buf.len() as u64;
+            if size > max {
+                data = Err(DocumentError::TooLarge { size, max });
+            }
+        }
         out.push(Part {
             name,
             content_type,
@@ -105,16 +136,6 @@ fn parts(headers: &BTreeMap<String, String>, raw: &str) -> Result<Vec<Part>, Pro
         });
     }
     Ok(out)
-}
-
-/// A part's content within `max` bytes.
-fn within(data: Vec<u8>, max: u64) -> Result<Vec<u8>, DocumentError> {
-    let size = data.len() as u64;
-    if size > max {
-        Err(DocumentError::TooLarge { size, max })
-    } else {
-        Ok(data)
-    }
 }
 
 fn json_reply<T: serde::Serialize>(status: u16, value: &T) -> Result<Reply, Problem> {
@@ -130,16 +151,30 @@ impl TestEngine {
             .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
     }
 
+    /// Drop every expired document's payload. Run whenever the virtual clock
+    /// moves and before each upload (the native gateway's background
+    /// sweeper), so expired content never outlives its expiry until `reset`.
+    pub(crate) fn sweep_documents(&mut self) -> usize {
+        let now = self.document_now();
+        self.documents.sweep(now)
+    }
+
     /// Store a document, generating an id when the request names none.
     fn store_document(
         &mut self,
         doc: docs::NewDocument,
     ) -> Result<(String, docs::StoredMetadata), DocumentError> {
         let now = self.document_now();
-        let seq = &mut self.document_seq;
-        let prepared = docs::prepare(doc, docs::DEFAULT_MAX_SIZE_BYTES, now, || {
-            *seq += 1;
-            format!("document-{seq}")
+        self.sweep_documents();
+        let (seq, store) = (&mut self.document_seq, &self.documents);
+        let prepared = docs::prepare(doc, docs::DEFAULT_MAX_SIZE_BYTES, now, || loop {
+            // Skip ids a caller supplied explicitly: a generated id never
+            // conflicts (the live set is finite, so this ends).
+            *seq = seq.saturating_add(1);
+            let id = format!("document-{seq}");
+            if !store.is_live(&id, now) {
+                break id;
+            }
         })?;
         self.documents.insert(prepared, now)
     }
@@ -165,24 +200,28 @@ impl TestEngine {
         match op {
             DocumentOp::Create => {
                 check_store().map_err(|e| bad_request(&e))?;
-                let doc = create_request(query.get("documentId").cloned(), parts(headers, raw)?)
-                    .map_err(|e| bad_request(&e))?;
+                let doc = create_request(
+                    query.get("documentId").cloned(),
+                    parts(headers, raw, false)?,
+                )
+                .map_err(|e| bad_request(&e))?;
                 let (id, meta) = self.store_document(doc).map_err(|e| bad_request(&e))?;
                 json_reply(201, &docs::reference(IN_MEMORY_STORE_ID, id, meta))
             }
             DocumentOp::CreateBatch => {
                 check_store().map_err(|e| bad_request(&e))?;
-                self.create_batch(parts(headers, raw)?)
+                self.create_batch(parts(headers, raw, false)?)
             }
             DocumentOp::Get => {
                 let now = self.document_now();
-                let (_, content) = check_store()
+                let (meta, content) = check_store()
                     .and_then(|()| self.documents.lookup(id, hash, now, true))
                     .map_err(|e| not_found(&e))?;
                 let body = String::from_utf8(content.unwrap_or_default())
                     .map_err(|_| Problem::internal("the document content is not UTF-8 text"))?;
                 Ok(Reply {
                     status: 200,
+                    content_disposition: Some(docs::content_disposition(&meta.file_name)),
                     content_type: Some("application/octet-stream".to_string()),
                     body,
                 })
@@ -194,6 +233,7 @@ impl TestEngine {
                     .map_err(|e| not_found(&e))?;
                 Ok(Reply {
                     status: 204,
+                    content_disposition: None,
                     content_type: None,
                     body: String::new(),
                 })
@@ -239,14 +279,15 @@ impl TestEngine {
                         return Err(bad(DocumentError::too_many_batch_documents()));
                     }
                     files.push(BatchFile {
-                        content: within(part.data, docs::DEFAULT_MAX_SIZE_BYTES),
+                        content: part.data,
                         content_type: part.content_type,
                         file_name: part.file_name,
                         header_meta: part.metadata_header,
                     });
                 }
                 "metadataList" => {
-                    let list = within(part.data, docs::METADATA_PART_MAX_BYTES)
+                    let list = part
+                        .data
                         .and_then(|b| docs::parse_metadata_list(&b))
                         .map_err(bad)?;
                     metadata_list = Some(list);
@@ -285,11 +326,13 @@ impl TestEngine {
         match resolved.map(|(meta, c)| (meta, String::from_utf8(c.unwrap_or_default()))) {
             Ok((meta, Ok(body))) => Reply {
                 status: 200,
+                content_disposition: Some(docs::content_disposition(&meta.file_name)),
                 content_type: Some(meta.content_type),
                 body,
             },
             _ => Reply {
                 status: 404,
+                content_disposition: None,
                 content_type: None,
                 body: docs::INVALID_LINK_DETAIL.to_string(),
             },
@@ -311,12 +354,11 @@ fn create_request(
                 if file.is_some() {
                     return Err(DocumentError::multiple_file_parts());
                 }
-                let data = within(part.data, docs::DEFAULT_MAX_SIZE_BYTES)?;
+                let data = part.data?;
                 file = Some((data, part.content_type, part.file_name));
             }
             "metadata" => {
-                metadata =
-                    docs::parse_metadata(&within(part.data, docs::METADATA_PART_MAX_BYTES)?)?;
+                metadata = docs::parse_metadata(&part.data?)?;
             }
             // Unknown parts are ignored, as Spring's binder does.
             _ => {}

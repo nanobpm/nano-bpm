@@ -464,6 +464,8 @@ impl TestEngine {
             .map_err(|e| engine_err("timer error", &e))?;
         self.apply(Command::ExpireJobs { now })
             .map_err(|e| engine_err("expire error", &e))?;
+        #[cfg(feature = "read-model")]
+        self.sweep_documents();
         to_json(&self.snapshot_value(None))
     }
 
@@ -487,6 +489,8 @@ impl TestEngine {
             .map_err(|e| engine_err("timer error", &e))?;
         self.apply(Command::ExpireJobs { now })
             .map_err(|e| engine_err("expire error", &e))?;
+        #[cfg(feature = "read-model")]
+        self.sweep_documents();
         to_json(&self.snapshot_value(None))
     }
 

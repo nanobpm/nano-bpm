@@ -1394,3 +1394,122 @@ fn documents_round_trip_through_handle() {
         404
     );
 }
+
+/// #3358 review: a generated id skips an id a caller supplied explicitly,
+/// in a single upload and in a batch.
+#[test]
+fn generated_document_ids_skip_explicit_ids() {
+    let mut eng = TestEngine::new();
+    let mp = json!({ "content-type": "multipart/form-data; boundary=b" }).to_string();
+    let part = |name: &str| {
+        format!("--b\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"a.txt\"\r\n\r\nx\r\n")
+    };
+    let one = format!("{}--b--\r\n", part("file"));
+    let explicit = eng.handle_request("POST", "/v2/documents?documentId=document-1", &mp, &one);
+    assert_eq!(explicit.status, 201, "{}", explicit.body);
+    let explicit = eng.handle_request("POST", "/v2/documents?documentId=document-3", &mp, &one);
+    assert_eq!(explicit.status, 201, "{}", explicit.body);
+    let auto = eng.handle_request("POST", "/v2/documents", &mp, &one);
+    assert_eq!(auto.status, 201, "{}", auto.body);
+    assert_eq!(json_body(&auto)["documentId"], "document-2");
+    let batch = format!("{}{}--b--\r\n", part("files"), part("files"));
+    let b = eng.handle_request("POST", "/v2/documents/batch", &mp, &batch);
+    assert_eq!(b.status, 201, "{}", b.body);
+    let ids: Vec<_> = json_body(&b)["createdDocuments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["documentId"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, ["document-4", "document-5"]);
+}
+
+/// #3358 review: downloads carry the native `Content-Disposition` (the
+/// sanitized stored file name), through `getDocument` and a signed link.
+#[test]
+fn document_downloads_carry_content_disposition() {
+    let mut eng = TestEngine::new();
+    let mp = json!({ "content-type": "multipart/form-data; boundary=b" }).to_string();
+    let body = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"r\\\"e.txt\"\r\n\r\nhi\r\n--b--\r\n";
+    let up = eng.handle_request("POST", "/v2/documents", &mp, body);
+    assert_eq!(up.status, 201, "{}", up.body);
+    let id = json_body(&up)["documentId"].as_str().unwrap().to_string();
+    let name = json_body(&up)["metadata"]["fileName"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let want = nanobpmn_document_store::content_disposition(&name);
+    let get = eng.handle_request("GET", &format!("/v2/documents/{id}"), "", "");
+    assert_eq!(get.headers.get("content-disposition"), Some(&want));
+    let link = eng.handle_request(
+        "POST",
+        &format!("/v2/documents/{id}/links"),
+        &json!({ "content-type": "application/json" }).to_string(),
+        "{}",
+    );
+    let url = json_body(&link)["url"].as_str().unwrap().to_string();
+    let served = eng.handle_request("GET", url.strip_prefix("http://localhost").unwrap(), "", "");
+    assert_eq!(served.status, 200);
+    assert_eq!(served.headers.get("content-disposition"), Some(&want));
+}
+
+/// #3358 review: the whole upload body is held to the shared upload limit
+/// before it is buffered, and an ignored part is never kept.
+#[test]
+fn document_uploads_enforce_the_body_limit() {
+    let mut eng = TestEngine::new();
+    let mp = json!({ "content-type": "multipart/form-data; boundary=b" }).to_string();
+    let limit = nanobpmn_document_store::upload_body_limit(
+        nanobpmn_document_store::DEFAULT_MAX_SIZE_BYTES,
+        false,
+    ) as usize;
+    let big = "y".repeat(limit);
+    let body = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nx\r\n--b\r\nContent-Disposition: form-data; name=\"junk\"\r\n\r\n{big}\r\n--b--\r\n"
+    );
+    let r = eng.handle_request("POST", "/v2/documents", &mp, &body);
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("length limit exceeded"), "{}", r.body);
+    // Within the limit, an ignored part is accepted (and dropped).
+    let small = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nx\r\n--b\r\nContent-Disposition: form-data; name=\"junk\"\r\n\r\n{}\r\n--b--\r\n",
+        "y".repeat(1024)
+    );
+    assert_eq!(
+        eng.handle_request("POST", "/v2/documents", &mp, &small)
+            .status,
+        201
+    );
+}
+
+/// #3358 review: expired payloads are dropped when the virtual clock moves
+/// and before an upload, not held until `reset`.
+#[test]
+fn expired_documents_are_swept() {
+    let mut eng = TestEngine::new();
+    let mp = json!({ "content-type": "multipart/form-data; boundary=b" }).to_string();
+    let expiring = |at: &str| {
+        format!(
+            "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nx\r\n--b\r\nContent-Disposition: form-data; name=\"metadata\"\r\nContent-Type: application/json\r\n\r\n{{\"expiresAt\":\"{at}\"}}\r\n--b--\r\n"
+        )
+    };
+    let at = |ms: i64| {
+        nanobpmn_document_store::chrono::DateTime::from_timestamp_millis(ms)
+            .unwrap()
+            .to_rfc3339()
+    };
+    let now = eng.now as i64;
+    let up = eng.handle_request("POST", "/v2/documents", &mp, &expiring(&at(now + 1_000)));
+    assert_eq!(up.status, 201, "{}", up.body);
+    assert_eq!(eng.documents.len(), 1);
+    eng.advance_time(2_000.0).unwrap();
+    assert_eq!(eng.documents.len(), 0, "advancing the clock sweeps");
+
+    let now = eng.now as i64;
+    let up = eng.handle_request("POST", "/v2/documents", &mp, &expiring(&at(now + 1_000)));
+    assert_eq!(up.status, 201, "{}", up.body);
+    eng.now += 2_000;
+    let up = eng.handle_request("POST", "/v2/documents", &mp, &expiring(&at(now + 10_000)));
+    assert_eq!(up.status, 201, "{}", up.body);
+    assert_eq!(eng.documents.len(), 1, "an upload sweeps");
+}

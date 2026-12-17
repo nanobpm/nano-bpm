@@ -31,6 +31,7 @@ use axum::extract::Multipart;
 use axum::http::{Response, StatusCode, header};
 use chrono::{DateTime, Utc};
 use nanobpm_gateway_rest::{apis, models, types};
+use nanobpmn_document_store::MULTIPART_OVERHEAD_BYTES;
 use nanobpmn_document_store::{
     BATCH_METADATA_HEADER, BatchFile, MemoryDocuments, batch_document, batch_failure, batch_names,
     link_expiry, new_document, parse_metadata, parse_metadata_list, reference,
@@ -50,9 +51,7 @@ use crate::{ServerImpl, problem, rejection};
 
 /// Store id of the local-filesystem backend.
 pub const LOCAL_STORE_ID: &str = "local";
-/// Headroom over the per-document limit for multipart framing and metadata.
-/// Equal to the largest metadata part, which the same reads are capped at.
-const MULTIPART_OVERHEAD_BYTES: u64 = nanobpmn_document_store::METADATA_PART_MAX_BYTES;
+
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
@@ -687,10 +686,8 @@ pub fn upload_body_limit(method: &axum::http::Method, path: &str) -> Option<usiz
     }
     let max = store().config.max_size_bytes;
     let limit = match path.trim_end_matches('/') {
-        "/v2/documents" => max.saturating_add(MULTIPART_OVERHEAD_BYTES),
-        "/v2/documents/batch" => max
-            .saturating_mul(MAX_BATCH_DOCUMENTS)
-            .saturating_add(MULTIPART_OVERHEAD_BYTES),
+        "/v2/documents" => nanobpmn_document_store::upload_body_limit(max, false),
+        "/v2/documents/batch" => nanobpmn_document_store::upload_body_limit(max, true),
         _ => return None,
     };
     Some(usize::try_from(limit).unwrap_or(usize::MAX))

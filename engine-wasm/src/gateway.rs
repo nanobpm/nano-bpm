@@ -634,6 +634,8 @@ pub(crate) struct HttpResponse {
 /// A successful answer: status, media type (`None`: no body) and body.
 pub(crate) struct Reply {
     status: u16,
+    /// A download's `Content-Disposition` (the native `content_response`).
+    content_disposition: Option<String>,
     content_type: Option<String>,
     body: String,
 }
@@ -643,6 +645,9 @@ impl Reply {
         let mut headers = BTreeMap::new();
         if let Some(ct) = self.content_type {
             headers.insert("content-type".to_string(), ct);
+        }
+        if let Some(cd) = self.content_disposition {
+            headers.insert("content-disposition".to_string(), cd);
         }
         HttpResponse {
             status: self.status,
@@ -654,6 +659,7 @@ impl Reply {
     fn json(status: u16, body: String) -> Self {
         Reply {
             status,
+            content_disposition: None,
             content_type: Some("application/json".to_string()),
             body,
         }
@@ -1188,6 +1194,7 @@ impl TestEngine {
                         Some(b) => Reply::json(route.status, b),
                         None => Reply {
                             status: route.status,
+                            content_disposition: None,
                             content_type: None,
                             body: String::new(),
                         },

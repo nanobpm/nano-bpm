@@ -40,6 +40,22 @@ pub const DEFAULT_LINK_TTL_MS: i64 = 3_600_000;
 pub const METADATA_PART_MAX_BYTES: u64 = 1024 * 1024;
 /// Most documents a single batch request may carry.
 pub const MAX_BATCH_DOCUMENTS: u64 = 16;
+/// Room a multipart upload body gets beyond its documents' bytes (part
+/// headers, boundaries and the metadata parts); it also caps each metadata
+/// part.
+pub const MULTIPART_OVERHEAD_BYTES: u64 = METADATA_PART_MAX_BYTES;
+
+/// The whole-request body limit of an upload, derived from the per-document
+/// limit: one document for `POST /documents`, [`MAX_BATCH_DOCUMENTS`] for the
+/// batch. Every transport enforces this one bound before buffering a body.
+pub fn upload_body_limit(max_size_bytes: u64, batch: bool) -> u64 {
+    let docs = if batch {
+        max_size_bytes.saturating_mul(MAX_BATCH_DOCUMENTS)
+    } else {
+        max_size_bytes
+    };
+    docs.saturating_add(MULTIPART_OVERHEAD_BYTES)
+}
 /// Per-part header carrying a batch file's metadata (Camunda's wire contract).
 pub const BATCH_METADATA_HEADER: &str = "X-Document-Metadata";
 /// Content type stored when neither the metadata nor the part names one.
@@ -347,6 +363,21 @@ impl MemoryDocuments {
             Some((m, _)) if !m.expired(now) => Ok(()),
             _ => Err(DocumentError::NotFound(id.to_string())),
         }
+    }
+
+    /// How many documents are held, expired ones included.
+    pub fn len(&self) -> usize {
+        self.docs.len()
+    }
+
+    /// Whether no document is held.
+    pub fn is_empty(&self) -> bool {
+        self.docs.is_empty()
+    }
+
+    /// Whether a live (unexpired) document holds `id`.
+    pub fn is_live(&self, id: &str, now: DateTime<Utc>) -> bool {
+        self.docs.get(id).is_some_and(|(m, _)| !m.expired(now))
     }
 
     /// Removes every expired document; returns how many were removed.
