@@ -382,7 +382,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         }
         F::CollectInstanceFacts { .. } => (Action::Read, R::ProcessInstance),
         F::GetByKey { kind, .. } => (Action::Read, read_kind_resource(*kind)),
-        F::Heartbeat => (Action::Read, R::System),
+        F::Heartbeat | F::QueryUsageMetrics { .. } => (Action::Read, R::System),
         F::Deploy { .. } => (Action::Create, R::Deployment),
         F::PublishMessage { .. } => (Action::Correlate, R::Message),
         F::BroadcastSignal { .. } => (Action::Correlate, R::Signal),

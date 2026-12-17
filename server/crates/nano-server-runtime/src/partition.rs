@@ -680,6 +680,23 @@ impl Partitions {
         totals
     }
 
+    /// Usage-metrics totals (#3278) over the inclusive `[start, end]` window,
+    /// merged across every partition this node owns. Each partition's usage
+    /// ledger lives in its engine state, so the counts include instances whose
+    /// history was since deleted. A gateway merges these with every peer's
+    /// answer for the cluster-wide figure. Runs at `Low` priority, off the hot
+    /// path.
+    pub async fn usage_totals(&self, start: u64, end: u64) -> nanobpmn_engine_core::UsageTotals {
+        let mut totals = nanobpmn_engine_core::UsageTotals::default();
+        for h in self.all() {
+            let part = h
+                .with_low(move |j: &mut crate::journal::Journal| j.state().usage.totals(start, end))
+                .await;
+            totals.merge(&part);
+        }
+        totals
+    }
+
     /// Total runnable (task-job) backlog: the count of *live* jobs — both
     /// `Created` (waiting for a worker) and `Activated` (leased, in-flight at a
     /// worker) — summed across every owned partition. This is the parked-excluded

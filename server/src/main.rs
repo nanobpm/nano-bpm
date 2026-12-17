@@ -36054,6 +36054,99 @@ impl ServerImpl {
         call_hierarchy_node_from_owner(owner, status, body)
     }
 
+    /// `GET /v2/system/usage-metrics` (#3278): Zeebe's usage metrics — started
+    /// root process instances, evaluated decision instances and distinct task
+    /// assignees — over the inclusive `[startTime, endTime]` window, from the
+    /// partitions' durable usage ledgers (so pruned or deleted instances still
+    /// count), merged across every node of the cluster. Assignees are distinct
+    /// cluster-wide. `tenantId` restricts the counts to one tenant;
+    /// `withTenants` adds the per-tenant breakdown. Any peer that cannot answer
+    /// fails the request (500) rather than reporting a partial count.
+    async fn get_usage_metrics_impl(
+        &self,
+        query: &models::GetUsageMetricsQueryParams,
+    ) -> Result<apis::system::GetUsageMetricsResponse, ()> {
+        use apis::system::GetUsageMetricsResponse as Resp;
+        if query.end_time < query.start_time {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                "The endTime must not be before the startTime.".to_string(),
+            )));
+        }
+        let epoch_ms =
+            |t: &chrono::DateTime<chrono::Utc>| u64::try_from(t.timestamp_millis()).unwrap_or(0);
+        let (start, end) = (epoch_ms(&query.start_time), epoch_ms(&query.end_time));
+        let mut totals = match self.cluster_usage_totals(start, end).await {
+            Ok(totals) => totals,
+            Err(detail) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                        "Usage metrics unavailable",
+                        500,
+                        detail,
+                    )),
+                );
+            }
+        };
+        if let Some(tenant) = &query.tenant_id {
+            totals.retain_tenant(tenant);
+        }
+        Ok(Resp::Status200_TheUsageMetricsSearchResult(
+            usage_metrics_response(&totals, query.with_tenants.unwrap_or(false)),
+        ))
+    }
+
+    /// This node's usage-ledger totals (its own partitions) — the peer side
+    /// of `QueryUsageMetrics` and the gateway's local share (#3278).
+    pub(crate) async fn local_usage_totals(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> nanobpmn_engine_core::UsageTotals {
+        self.engine.usage_totals(start, end).await
+    }
+
+    /// The cluster-wide usage totals (#3278): this node's partitions merged
+    /// with every peer's `QueryUsageMetrics` answer. A peer that is
+    /// unreachable, predates the frame or answers non-200 is an error, never a
+    /// silently smaller count.
+    async fn cluster_usage_totals(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Result<nanobpmn_engine_core::UsageTotals, String> {
+        let mut totals = self.local_usage_totals(start, end).await;
+        for node in self.engine.peer_nodes() {
+            let link = self
+                .peer_link(node)
+                .await
+                .map_err(|(_, m)| format!("peer {node} unreachable: {m}"))?;
+            if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS) {
+                return Err(format!(
+                    "peer {node} cannot report usage metrics yet (rolling upgrade in progress)"
+                ));
+            }
+            let res = link
+                .query_usage_metrics(start, end)
+                .await
+                .map_err(|e| format!("usage metrics from peer {node} failed: {e}"))?;
+            if res.status != 200 {
+                return Err(format!(
+                    "usage metrics from peer {node} answered {}",
+                    res.status
+                ));
+            }
+            let part: nanobpmn_engine_core::UsageTotals = res
+                .body
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("malformed usage metrics from peer {node}: {e}"))?
+                .unwrap_or_default();
+            totals.merge(&part);
+        }
+        Ok(totals)
+    }
+
     /// `GET /v2/exporting` (#3206): the physical tenant's exporting phase.
     /// Nano does not serve `pauseExporting` / `resumeExporting` (501, #3206
     /// follow-up), so its exporter — the read-model projection — never
@@ -46451,3 +46544,37 @@ fn skip_routed_retry(routed_probe_deleted: bool, is_routed_node: bool) -> bool {
 
 #[cfg(test)]
 mod skip_routed_retry_tests;
+
+/// Maps merged usage totals onto the REST `UsageMetricsResponse` (#3278):
+/// overall counts (assignees distinct across tenants), the number of tenants
+/// with usage, and — only when `with_tenants` — the per-tenant breakdown.
+fn usage_metrics_response(
+    totals: &nanobpmn_engine_core::UsageTotals,
+    with_tenants: bool,
+) -> models::UsageMetricsResponse {
+    let count = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+    let item = |b: &nanobpmn_engine_core::UsageBucket| {
+        models::UsageMetricsResponseItem::new(
+            count(b.process_instances),
+            count(b.decision_instances),
+            count(b.assignees.len() as u64),
+        )
+    };
+    let overall = totals.overall();
+    let tenants = if with_tenants {
+        totals
+            .tenants
+            .iter()
+            .map(|(tenant, bucket)| (tenant.clone(), item(bucket)))
+            .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
+    models::UsageMetricsResponse::new(
+        count(overall.process_instances),
+        count(overall.decision_instances),
+        count(overall.assignees.len() as u64),
+        count(totals.active_tenants()),
+        tenants,
+    )
+}

@@ -549,3 +549,88 @@ async fn batch_deletion_of_10k_ended_instances_shrinks_the_read_model() {
             .all(|e| e.instance_key == live)
     );
 }
+
+async fn usage(
+    server: &ServerImpl,
+    start: &str,
+    end: &str,
+    with_tenants: bool,
+) -> apis::system::GetUsageMetricsResponse {
+    server
+        .get_usage_metrics_impl(&models::GetUsageMetricsQueryParams {
+            start_time: start.parse().expect("start"),
+            end_time: end.parse().expect("end"),
+            tenant_id: None,
+            with_tenants: Some(with_tenants),
+        })
+        .await
+        .expect("handler returns a response")
+}
+
+/// #3278: `getUsageMetrics` counts started root instances from the durable
+/// usage ledger, so an instance whose history was deleted still counts; a
+/// window outside the start excludes it, and an inverted window is a 400.
+#[tokio::test]
+async fn usage_metrics_count_instances_whose_history_was_deleted() {
+    use apis::system::GetUsageMetricsResponse as Resp;
+    let server = ServerImpl::default();
+    deploy(&server, straight()).await;
+    let key = create(&server, "straight").await;
+    eventually("instance completes", || {
+        server
+            .store
+            .process_instance(key)
+            .is_some_and(|r| r.state == ProcessInstanceState::Completed)
+    })
+    .await;
+    assert!(matches!(
+        delete(&server, &key.to_string()).await,
+        apis::process_instance::DeleteProcessInstanceResponse::Status204_TheProcessInstanceIsMarkedForDeletion
+    ));
+    eventually("history is gone", || {
+        server.store.process_instance(key).is_none()
+    })
+    .await;
+
+    match usage(
+        &server,
+        "2000-01-01T00:00:00Z",
+        "2999-01-01T00:00:00Z",
+        true,
+    )
+    .await
+    {
+        Resp::Status200_TheUsageMetricsSearchResult(r) => {
+            assert_eq!(r.process_instances, 1, "{r:?}");
+            assert_eq!(r.decision_instances, 0);
+            assert_eq!(r.assignees, 0);
+            assert_eq!(r.active_tenants, 1);
+            assert_eq!(r.tenants["<default>"].process_instances, 1);
+        }
+        other => panic!("expected 200, got {other:?}"),
+    }
+    match usage(
+        &server,
+        "2000-01-01T00:00:00Z",
+        "2000-01-02T00:00:00Z",
+        false,
+    )
+    .await
+    {
+        Resp::Status200_TheUsageMetricsSearchResult(r) => {
+            assert_eq!(r.process_instances, 0);
+            assert!(r.tenants.is_empty());
+        }
+        other => panic!("expected 200, got {other:?}"),
+    }
+    assert!(matches!(
+        usage(
+            &server,
+            "2000-01-02T00:00:00Z",
+            "2000-01-01T00:00:00Z",
+            false
+        )
+        .await,
+        Resp::Status400_TheProvidedDataIsNotValid(_)
+    ));
+}

@@ -146,7 +146,9 @@ impl UsageTotals {
     pub fn overall(&self) -> UsageBucket {
         let mut all = UsageBucket::default();
         for bucket in self.tenants.values() {
-            all.process_instances = all.process_instances.saturating_add(bucket.process_instances);
+            all.process_instances = all
+                .process_instances
+                .saturating_add(bucket.process_instances);
             all.decision_instances = all
                 .decision_instances
                 .saturating_add(bucket.decision_instances);
@@ -159,7 +161,9 @@ impl UsageTotals {
     pub fn active_tenants(&self) -> u64 {
         self.tenants
             .values()
-            .filter(|b| b.process_instances > 0 || b.decision_instances > 0 || !b.assignees.is_empty())
+            .filter(|b| {
+                b.process_instances > 0 || b.decision_instances > 0 || !b.assignees.is_empty()
+            })
             .count() as u64
     }
 }
@@ -172,16 +176,28 @@ mod tests {
     fn records_aggregate_per_interval_and_window_is_inclusive() {
         let mut ledger = UsageLedger::default();
         ledger.record(0, "<default>", UsageRecord::ProcessInstance);
-        ledger.record(USAGE_BUCKET_MS - 1, "<default>", UsageRecord::ProcessInstance);
+        ledger.record(
+            USAGE_BUCKET_MS - 1,
+            "<default>",
+            UsageRecord::ProcessInstance,
+        );
         ledger.record(USAGE_BUCKET_MS, "<default>", UsageRecord::DecisionInstance);
         ledger.record(USAGE_BUCKET_MS, "t1", UsageRecord::Assignee("ann".into()));
-        ledger.record(2 * USAGE_BUCKET_MS, "t1", UsageRecord::Assignee("ann".into()));
+        ledger.record(
+            2 * USAGE_BUCKET_MS,
+            "t1",
+            UsageRecord::Assignee("ann".into()),
+        );
         assert_eq!(ledger.buckets.len(), 3);
 
         let all = ledger.totals(0, 2 * USAGE_BUCKET_MS);
         assert_eq!(all.tenants["<default>"].process_instances, 2);
         assert_eq!(all.tenants["<default>"].decision_instances, 1);
-        assert_eq!(all.tenants["t1"].assignees.len(), 1, "assignees are distinct");
+        assert_eq!(
+            all.tenants["t1"].assignees.len(),
+            1,
+            "assignees are distinct"
+        );
         assert_eq!(all.active_tenants(), 2);
 
         let first = ledger.totals(0, USAGE_BUCKET_MS - 1);
@@ -189,7 +205,10 @@ mod tests {
         assert_eq!(first.overall().decision_instances, 0);
         let edge = ledger.totals(USAGE_BUCKET_MS, USAGE_BUCKET_MS);
         assert_eq!(edge.overall().decision_instances, 1, "end is inclusive");
-        assert!(ledger.totals(5, 1).tenants.is_empty(), "inverted window is empty");
+        assert!(
+            ledger.totals(5, 1).tenants.is_empty(),
+            "inverted window is empty"
+        );
     }
 
     #[test]

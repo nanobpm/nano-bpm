@@ -1575,6 +1575,7 @@ async fn handle_client_frame_body(
         }
         ClientFrame::ListDecisionEvaluations { .. } => "list_decision_evaluations",
         ClientFrame::CollectInstanceFacts { .. } => "collect_instance_facts",
+        ClientFrame::QueryUsageMetrics { .. } => "query_usage_metrics",
         ClientFrame::DeleteResource { .. } => "delete_resource",
         ClientFrame::MigrateInstance { .. } => "migrate_instance",
         ClientFrame::ModifyInstance { .. } => "modify_instance",
@@ -2424,6 +2425,28 @@ async fn handle_client_frame_body(
                     corr,
                     status,
                     body: Some(Value::String(message)),
+                },
+            };
+            conn.send(frame);
+        }
+        ClientFrame::QueryUsageMetrics {
+            corr,
+            start_time,
+            end_time,
+        } => {
+            // A gateway serving `getUsageMetrics` (#3278): the usage ledger of
+            // this node's own partitions only, never fanned out again.
+            let totals = server.local_usage_totals(start_time, end_time).await;
+            let frame = match serde_json::to_value(&totals) {
+                Ok(body) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(body),
+                },
+                Err(e) => ServerFrame::CommandResult {
+                    corr,
+                    status: 500,
+                    body: Some(Value::String(e.to_string())),
                 },
             };
             conn.send(frame);

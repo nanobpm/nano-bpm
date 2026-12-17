@@ -33,7 +33,9 @@ fn usage_is_recorded_per_interval_and_survives_history_deletion_and_replay() {
     let t1 = 20 * USAGE_BUCKET_MS + 7;
     let mut engine = Engine::new();
     engine.now = t0;
-    let mut journal = engine.apply_command(Command::DeployProcess(approval())).unwrap();
+    let mut journal = engine
+        .apply_command(Command::DeployProcess(approval()))
+        .unwrap();
     journal.extend(
         engine
             .apply_command(Command::DeployDecisionRequirements(vec![greeting_dmn()]))
@@ -86,7 +88,10 @@ fn usage_is_recorded_per_interval_and_survives_history_deletion_and_replay() {
 
     let ledger = &engine.state().usage;
     let all = ledger.totals(0, u64::MAX).overall();
-    assert_eq!(all.process_instances, 1, "the deleted instance still counts");
+    assert_eq!(
+        all.process_instances, 1,
+        "the deleted instance still counts"
+    );
     assert_eq!(all.decision_instances, 1);
     let first = ledger.totals(t0, t0).overall();
     assert_eq!(first.process_instances, 1);
@@ -98,7 +103,11 @@ fn usage_is_recorded_per_interval_and_survives_history_deletion_and_replay() {
     assert!(later.assignees.contains("bob") && !later.assignees.contains("ann"));
 
     let replayed = Engine::replay_partition(0, journal);
-    assert_eq!(&replayed.state().usage, ledger, "replay rebuilds the ledger");
+    assert_eq!(
+        &replayed.state().usage,
+        ledger,
+        "replay rebuilds the ledger"
+    );
 }
 
 #[test]
@@ -118,8 +127,12 @@ fn a_call_activity_child_is_not_a_root_instance() {
         .build()
         .unwrap();
     let mut engine = Engine::new();
-    engine.apply_command(Command::DeployProcess(callee)).unwrap();
-    engine.apply_command(Command::DeployProcess(caller)).unwrap();
+    engine
+        .apply_command(Command::DeployProcess(callee))
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(caller))
+        .unwrap();
     let created = engine
         .apply_command(Command::create_instance("caller"))
         .unwrap();

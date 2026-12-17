@@ -1263,6 +1263,22 @@ impl PeerLink {
             .await
     }
 
+    /// Asks this peer for the usage-ledger totals of the partitions it owns
+    /// over the inclusive `[start_time, end_time]` window (#3278). A 200 reply
+    /// carries the per-tenant totals as JSON.
+    pub async fn query_usage_metrics(
+        &self,
+        start_time: u64,
+        end_time: u64,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::QueryUsageMetrics {
+            corr,
+            start_time,
+            end_time,
+        })
+        .await
+    }
+
     /// Broadcasts an already-minted deployment's `ProcessDeployed` events to this
     /// peer so it durably installs the definition(s) on its owned partitions.
     /// `operation_reference` is the deploying request's `operationReference`

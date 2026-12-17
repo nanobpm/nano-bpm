@@ -186,17 +186,48 @@ async fn list_secrets_returns_camunda_references() {
 
 /// #3206 review: an operation Nano cannot back with Zeebe's semantics stays
 /// an unimplemented 501 rather than reporting success. Exporting pause/resume
-/// (no cluster-wide exporter control) and usage metrics (no persisted usage
-/// ledger) each have a follow-up issue. Global task-listener CRUD is served
-/// since #3277 (replicated registry wired into the listener chain).
+/// (no cluster-wide exporter control) has a follow-up issue. Global
+/// task-listener CRUD is served since #3277 (replicated registry wired into
+/// the listener chain) and usage metrics from the durable usage ledger since
+/// #3278.
 #[test]
 fn operations_without_real_semantics_stay_unimplemented() {
-    for op in ["pauseExporting", "resumeExporting", "getUsageMetrics"] {
+    for op in ["pauseExporting", "resumeExporting"] {
         assert!(
             !response_contract::is_implemented(op),
             "{op} must stay a 501 stub"
         );
     }
+}
+
+/// #3278: the usage-metrics response counts assignees distinctly across
+/// tenants, counts only tenants with usage, and lists tenants only on request.
+#[test]
+fn usage_metrics_response_merges_tenants_and_lists_them_on_request() {
+    use nanobpmn_engine_core::{UsageLedger, UsageRecord};
+    assert!(response_contract::is_implemented("getUsageMetrics"));
+    let mut ledger = UsageLedger::default();
+    ledger.record(0, "a", UsageRecord::ProcessInstance);
+    ledger.record(0, "a", UsageRecord::Assignee("ann".into()));
+    ledger.record(0, "b", UsageRecord::DecisionInstance);
+    ledger.record(0, "b", UsageRecord::Assignee("ann".into()));
+    ledger.record(0, "b", UsageRecord::Assignee("bob".into()));
+    let totals = ledger.totals(0, 0);
+    let r = usage_metrics_response(&totals, false);
+    assert_eq!(
+        (
+            r.process_instances,
+            r.decision_instances,
+            r.assignees,
+            r.active_tenants
+        ),
+        (1, 1, 2, 2)
+    );
+    assert!(r.tenants.is_empty(), "tenants only with withTenants");
+    let r = usage_metrics_response(&totals, true);
+    assert_eq!(r.tenants["a"].assignees, 1);
+    assert_eq!(r.tenants["b"].assignees, 2);
+    assert_eq!(r.tenants["b"].decision_instances, 1);
 }
 
 #[tokio::test]

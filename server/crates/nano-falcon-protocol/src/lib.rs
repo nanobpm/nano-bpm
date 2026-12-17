@@ -617,6 +617,28 @@ mod lease_contract_tests {
         );
     }
 
+    /// #3278: the cluster-wide usage-metrics query round-trips its exact wire
+    /// shape and stays intra-cluster.
+    #[test]
+    fn query_usage_metrics_wire_shape() {
+        let wire = serde_json::json!({
+            "type": "queryUsageMetrics", "corr": 3,
+            "startTime": 10, "endTime": 20
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::QueryUsageMetrics {
+                corr: 3,
+                start_time: 10,
+                end_time: 20
+            }
+        ));
+        assert_eq!(frame.corr(), 3);
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #1600 (#1556 step 4): `PublishMessage`, `RouteSubscription` and
     /// `InstallDeployment` gained an additive `operationReference`. A frame
     /// from an older node (no `operationReference`) still decodes — as `None`,
@@ -1589,6 +1611,18 @@ pub enum ClientFrame {
         #[schemars(with = "serde_json::Map<String, Value>")]
         query: Value,
     },
+    /// **Intra-cluster only.** A gateway serving `getUsageMetrics` (#3278)
+    /// asks each peer for the usage-ledger totals of the partitions it owns
+    /// over the inclusive window `[start_time, end_time]` (epoch ms). Answered
+    /// by a `CommandResult`: 200 with the per-tenant totals as JSON
+    /// (`nanobpmn_engine_core::UsageTotals`). Only sent to a peer advertising
+    /// `FEATURE_USAGE_METRICS` (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    QueryUsageMetrics {
+        corr: u64,
+        start_time: u64,
+        end_time: u64,
+    },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a resource deletion (#1954) to its owner, which
     /// applies `Command::DeleteResource` like a deployment and fans the
@@ -2242,6 +2276,7 @@ impl ClientFrame {
             Self::ListDecisionRequirementsEvaluations { corr, .. } => *corr,
             Self::ListDecisionEvaluations { corr, .. } => *corr,
             Self::CollectInstanceFacts { corr, .. } => *corr,
+            Self::QueryUsageMetrics { corr, .. } => *corr,
             Self::DeleteResource { corr, .. } => *corr,
             Self::ResumeInstance { corr, .. } => *corr,
             Self::MigrateInstance { corr, .. } => *corr,

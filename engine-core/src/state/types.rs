@@ -3965,7 +3965,10 @@ pub struct State {
     /// observational and re-accumulate). Additive.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "crate::state::usage::UsageLedger::is_empty")
+        serde(
+            default,
+            skip_serializing_if = "crate::state::usage::UsageLedger::is_empty"
+        )
     )]
     pub usage: crate::state::usage::UsageLedger,
     /// Open and settled **conditional** subscriptions, keyed by subscription key.
