@@ -1181,6 +1181,17 @@ impl PeerLink {
             .await
     }
 
+    /// Asks this peer for the instance facts its owned shards hold for
+    /// `query` (#3282), behind its Raft fence. A 200 reply carries the facts
+    /// as a JSON array.
+    pub async fn collect_instance_facts(
+        &self,
+        query: serde_json::Value,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::CollectInstanceFacts { corr, query })
+            .await
+    }
+
     /// Broadcasts an already-minted deployment's `ProcessDeployed` events to this
     /// peer so it durably installs the definition(s) on its owned partitions.
     /// `operation_reference` is the deploying request's `operationReference`

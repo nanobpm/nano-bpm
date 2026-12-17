@@ -6713,7 +6713,9 @@ impl ReadStore {
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
-        rows.filter_map(|r| r.ok()).map(|k| k as Key).collect()
+        rows.map(|r| r.or_corrupt("decode row"))
+            .map(|k| k as Key)
+            .collect()
     }
 
     /// Reconciles orphaned `Active` rows against authoritative engine state.
@@ -6863,7 +6865,7 @@ impl ReadStore {
                     map_instance,
                 )
                 .or_corrupt("query key_ordered_page")
-                .filter_map(Result::ok)
+                .map(|r| r.or_corrupt("decode row"))
                 .collect();
             if rows.is_empty() {
                 // The offset lies past this segment: skip it whole.
@@ -6887,7 +6889,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_instance)
             .or_corrupt("query process_instances");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// The parent process instance of `key` across the live store AND the
@@ -7259,7 +7261,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_instance)
             .or_corrupt("query suspended process_instances");
-        rows.filter_map(Result::ok)
+        rows.map(|r| r.or_corrupt("decode row"))
             .filter(|r| r.state == ProcessInstanceState::Suspended)
             .map(|r| r.key)
             .collect()
@@ -7392,7 +7394,7 @@ impl ReadStore {
                 map_job,
             )
             .or_corrupt("query jobs");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     pub fn user_tasks(&self) -> Vec<UserTaskRow> {
@@ -7417,7 +7419,7 @@ impl ReadStore {
                 map_user_task,
             )
             .or_corrupt("query user_tasks");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     pub fn user_task(&self, key: Key) -> Option<UserTaskRow> {
@@ -7439,7 +7441,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_incident)
             .or_corrupt("query incidents");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     pub fn incident(&self, key: Key) -> Option<IncidentRow> {
@@ -7478,7 +7480,7 @@ impl ReadStore {
                 map_element_instance,
             )
             .or_corrupt("query element_instances");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// A single element instance by its key.
@@ -7516,7 +7518,7 @@ impl ReadStore {
                 map_element_instance,
             )
             .or_corrupt("query active_element_instances");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// All open message subscriptions in this shard (MESSAGE wait states).
@@ -7547,7 +7549,7 @@ impl ReadStore {
                 map_message_subscription,
             )
             .or_corrupt("query message_subscriptions");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// All message **start event** subscriptions in this shard (the
@@ -7563,7 +7565,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_message_start_subscription)
             .or_corrupt("query message_start_subscriptions");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// All open timer / signal / conditional waits in this shard.
@@ -7620,7 +7622,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_correlated_message_subscription)
             .or_corrupt("query correlated_message_subscriptions");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// Every consumption-time definition snapshot in this shard (#2045), as
@@ -7643,7 +7645,7 @@ impl ReadStore {
                 ))
             })
             .or_corrupt("query message_correlation_definitions");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// The BPMN ids of the sequence flows instance `instance_key` took (#3241),
@@ -7659,7 +7661,7 @@ impl ReadStore {
         let rows = stmt
             .query_map(params![instance_key as i64], |r| r.get::<_, String>(0))
             .or_corrupt("query sequence_flow_ids_taken");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// The distinct `(source, target)` element-id pairs of the sequence flows
@@ -7678,7 +7680,7 @@ impl ReadStore {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .or_corrupt("query sequence_flows_taken");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// Fallible [`Self::decision_instances`] (#3206 review): an unreadable
@@ -7723,7 +7725,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_decision_instance)
             .or_corrupt("query decision_instances");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// A single decision-instance by its `<decisionEvaluationKey>-<index>` id.
@@ -7759,7 +7761,7 @@ impl ReadStore {
                 map_decision_instance,
             )
             .or_corrupt("query decision_instances_by_evaluation_key");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// The distinct decision evaluation keys with any decision instance
@@ -7782,7 +7784,10 @@ impl ReadStore {
                 r.get::<_, i64>(0)
             })
             .or_corrupt("query decision_evaluation_keys_by_requirements");
-        let mut keys: Vec<Key> = rows.filter_map(Result::ok).map(|k| k as Key).collect();
+        let mut keys: Vec<Key> = rows
+            .map(|r| r.or_corrupt("decode row"))
+            .map(|k| k as Key)
+            .collect();
         keys.sort_unstable();
         keys
     }
@@ -7999,7 +8004,7 @@ impl ReadStore {
                 })
             })
             .or_corrupt("query process_definitions");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// Fetches a single process definition by its `processDefinitionKey`,
@@ -8025,7 +8030,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_decision_requirements)
             .or_corrupt("query decision_requirements");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// A single decision-requirements graph by its numeric key.
@@ -8066,7 +8071,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_decision_definition)
             .or_corrupt("query decision_definitions");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// A single decision definition by its numeric key.
@@ -8169,7 +8174,7 @@ impl ReadStore {
             .or_corrupt("prepare resources_meta");
         stmt.query_map([], map_resource_meta)
             .or_corrupt("query resources_meta")
-            .filter_map(Result::ok)
+            .map(|r| r.or_corrupt("decode row"))
             .collect()
     }
 
@@ -8228,7 +8233,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_variable)
             .or_corrupt("query variables");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     pub fn variable(&self, key: Key) -> Option<VariableRow> {
@@ -8256,7 +8261,7 @@ impl ReadStore {
         let rows = stmt
             .query_map(params![instance_key as i64], map_variable)
             .or_corrupt("query instance variables");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// The variable rows that satisfy the indexed equality / `$in` predicates of
@@ -8279,7 +8284,7 @@ impl ReadStore {
         let rows = stmt
             .query_map(rusqlite::params_from_iter(args), map_variable)
             .or_corrupt("query variables_matching");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// Runs the canonical pushdown SELECT for `table` (#1890) and maps every
@@ -8299,7 +8304,7 @@ impl ReadStore {
         let rows = stmt
             .query_map(rusqlite::params_from_iter(args), map)
             .or_corrupt("query rows_matching");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// The process-instance rows admitted by the indexed predicates of
