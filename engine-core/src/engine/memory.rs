@@ -314,14 +314,12 @@ impl Engine {
                 continue;
             }
             event.advance_allocator(self.partition_id, &mut self.next_local);
+            self.stranded_before_apply(&event);
             state::apply(&mut self.state, &event);
             self.drain_watch.forget_counts();
             self.spill_index
                 .note_event(&event, self.state.instances.len());
-            if let Some(instance_key) = event.instance_key() {
-                self.stranded_watch
-                    .touch(instance_key, &self.state.instances);
-            }
+            self.stranded_after_apply(&event);
         }
     }
 

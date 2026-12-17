@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::Engine;
 use crate::state::{Key, ProcessInstanceState};
+use crate::Event;
 
 /// Resident instances one sweep re-classifies regardless of dirty marks, as
 /// a bounded rotating audit (defence in depth for the dirty tracking).
@@ -171,6 +172,30 @@ impl StrandedWatch {
 }
 
 impl Engine {
+    /// Pre-apply hook shared by the runtime and replay apply paths, so both
+    /// keep an identical index (replay determinism). A history deletion
+    /// purges the resident call-activity tree under its root, naming only the
+    /// root; every purged instance is forgotten here, while it is still in
+    /// state, so a deleted held child leaves `held_children` even when its
+    /// parent is unchanged (#3244 review).
+    pub(super) fn stranded_before_apply(&mut self, event: &Event) {
+        if let Event::ProcessInstanceHistoryDeleted { instance_key } = event {
+            for key in self.state.resident_instance_tree(*instance_key) {
+                if self.state.instances.contains_key(&key) {
+                    self.forget_stranded(key);
+                }
+            }
+        }
+    }
+
+    /// Post-apply hook shared by the runtime and replay apply paths.
+    pub(super) fn stranded_after_apply(&mut self, event: &Event) {
+        if let Some(instance_key) = event.instance_key() {
+            self.stranded_watch
+                .touch(instance_key, &self.state.instances);
+        }
+    }
+
     /// Removal-path hook (eviction, cold spill): called while `key` is still
     /// in state. A pending dirty mark on `key` may be the only signal that
     /// re-queues the parent of a retained call release it holds, so that

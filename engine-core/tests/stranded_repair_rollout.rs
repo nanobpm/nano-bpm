@@ -1681,3 +1681,55 @@ fn shared_parent_held_children_scan_the_parent_once_per_refresh() {
         "one scan for K children"
     );
 }
+
+/// #3244 review: deleting a completed held child's history while its parent
+/// is unchanged drops the child from the held index, identically on the live
+/// apply path and on replay (replay determinism).
+#[test]
+fn deleting_a_held_childs_history_unholds_it_live_and_on_replay() {
+    let mut engine = Engine::new();
+    let mut setup = Vec::new();
+    for cmd in [
+        Command::DeployProcess(held_child_model()),
+        Command::DeployProcess(held_parent_model()),
+        Command::create_instance_with(
+            "held",
+            BTreeMap::from([("bad".to_string(), Value::Str("x".into()))]),
+        ),
+    ] {
+        setup.extend(engine.apply_command(cmd).unwrap());
+    }
+    let child = setup
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessInstanceCreated {
+                instance_key,
+                process_id,
+                ..
+            } if process_id == "hchild" => Some(*instance_key),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(engine.stranded_completion_command_indexed(), None);
+    assert_eq!(engine.stranded_held_count(), 1, "child held");
+
+    // Live: the delete names only the child; the parent is unchanged.
+    let deleted = engine
+        .apply_command(Command::DeleteProcessInstanceHistory {
+            instance_key: child,
+        })
+        .unwrap();
+    assert_eq!(engine.stranded_held_count(), 0, "live apply unholds");
+    assert_eq!(engine.stranded_completion_command_indexed(), None);
+    assert_eq!(engine.stranded_held_count(), 0, "after the sweep too");
+
+    // Replay: a primed replica replays the same deletion.
+    let mut replica = Engine::new();
+    replica.apply_replayed_events(setup);
+    assert_eq!(replica.stranded_completion_command_indexed(), None);
+    assert_eq!(replica.stranded_held_count(), 1, "replica holds the child");
+    replica.apply_replayed_events(deleted);
+    assert_eq!(replica.stranded_held_count(), 0, "replay unholds");
+    assert_eq!(replica.stranded_completion_command_indexed(), None);
+    assert_eq!(replica.stranded_held_count(), 0, "after the sweep too");
+}
