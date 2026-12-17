@@ -9338,11 +9338,26 @@ fn refresh_instance_business_ids(
 /// the migrated identity. [`reconcile_retained_instances`] runs it again after
 /// the seed (a no-op unless a legacy unpinned instance resolves against a
 /// definition the seed just projected).
+///
+/// Only instances PINNED to a definition `state` holds are re-homed here: a
+/// legacy unpinned instance resolves its identity against the read model's
+/// `process_definitions`, which the seed has not yet filled from the snapshot,
+/// so it could resolve to the `-1` fallback and stamp that onto rows the seed
+/// then settles. Those are left to the post-seed pass.
 fn rehome_retained_instances(
     tx: &rusqlite::Transaction,
     state: &nanobpmn_engine_core::State,
 ) -> rusqlite::Result<()> {
     for inst in state.instances.values() {
+        let pinned = inst.process_definition_key != 0
+            && (state.process_by_key(inst.process_definition_key).is_some()
+                || state
+                    .deleted_resource_archive
+                    .processes
+                    .contains_key(&inst.process_definition_key));
+        if !pinned {
+            continue;
+        }
         reconcile_instance_fields(tx, state, inst)?;
     }
     Ok(())
@@ -15961,6 +15976,76 @@ mod definition_xml_tests {
                 "job {} (state {:?}) left on the source definition",
                 job.key,
                 job.state
+            );
+        }
+        let pi = store
+            .process_instances()
+            .into_iter()
+            .find(|p| p.key == inst)
+            .unwrap();
+        assert_eq!(pi.process_definition_key, target.to_string());
+    }
+
+    /// #3104 review: a legacy UNPINNED instance migrated (snapshot only) to a
+    /// definition the read model has not projected yet must not have its rows
+    /// stamped with the `-1` fallback identity by the pre-seed re-home.
+    #[test]
+    fn snapshot_only_unpinned_migration_to_unprojected_definition_never_writes_fallback() {
+        use nanobpmn_engine_core::{Command, Engine, Event};
+
+        let mut engine = Engine::new();
+        let mut events: Vec<Event> = Vec::new();
+        events.extend(
+            engine
+                .apply_command(Command::DeployProcess(same_ids_definition("pa")))
+                .unwrap(),
+        );
+        events.extend(
+            engine
+                .apply_command(Command::create_instance("pa"))
+                .unwrap(),
+        );
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let job_t = *engine.state().jobs.keys().next().unwrap();
+
+        let store = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+
+        // Leader only: deploy B, migrate to it, complete `t`.
+        engine
+            .apply_command(Command::DeployProcess(same_ids_definition("pb")))
+            .unwrap();
+        let target = engine.state().processes.get("pb").unwrap().key;
+        engine
+            .apply_command(Command::migrate_instance(
+                inst,
+                target,
+                vec![
+                    ("t".to_string(), "t".to_string()),
+                    ("u".to_string(), "u".to_string()),
+                ],
+            ))
+            .unwrap();
+        engine
+            .apply_command(Command::activate_jobs("worker", "w", 1, 60_000, 1))
+            .unwrap();
+        engine.apply_command(Command::complete_job(job_t)).unwrap();
+
+        // A legacy snapshot: the instance pinned to no definition.
+        let mut state = engine.state().clone();
+        state
+            .instances
+            .get_mut(&inst)
+            .unwrap()
+            .process_definition_key = 0;
+        store.reconcile_from_engine_state(&state).unwrap();
+
+        for job in store.jobs() {
+            assert_ne!(
+                job.process_definition_key, "-1",
+                "job {} took the fallback identity",
+                job.key
             );
         }
         let pi = store
