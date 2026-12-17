@@ -1513,3 +1513,25 @@ fn expired_documents_are_swept() {
     assert_eq!(up.status, 201, "{}", up.body);
     assert_eq!(eng.documents.len(), 1, "an upload sweeps");
 }
+
+/// #3358 adversarial review: the batch route takes the batch body limit, so
+/// a batch larger than one document's upload limit is accepted.
+#[test]
+fn document_batch_uses_the_batch_body_limit() {
+    let mut eng = TestEngine::new();
+    let mp = json!({ "content-type": "multipart/form-data; boundary=b" }).to_string();
+    let single = nanobpmn_document_store::upload_body_limit(
+        nanobpmn_document_store::DEFAULT_MAX_SIZE_BYTES,
+        false,
+    ) as usize;
+    let half = "y".repeat(single / 2 + 1024);
+    let part = |n: &str| {
+        format!(
+            "--b\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{n}\"\r\n\r\n{half}\r\n"
+        )
+    };
+    let body = format!("{}{}--b--\r\n", part("a.txt"), part("b.txt"));
+    assert!(body.len() > single);
+    let r = eng.handle_request("POST", "/v2/documents/batch", &mp, &body);
+    assert_eq!(r.status, 201, "{}", r.body);
+}

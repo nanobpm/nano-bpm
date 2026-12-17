@@ -210,7 +210,7 @@ impl TestEngine {
             }
             DocumentOp::CreateBatch => {
                 check_store().map_err(|e| bad_request(&e))?;
-                self.create_batch(parts(headers, raw, false)?)
+                self.create_batch(parts(headers, raw, true)?)
             }
             DocumentOp::Get => {
                 let now = self.document_now();
