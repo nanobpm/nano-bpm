@@ -725,3 +725,31 @@ fn small_budget_continuations_do_not_rebuild_conditional_index() {
         "conditional candidate visits must be linear in recipients: {visits}"
     );
 }
+
+/// #3340 review r4955217494: the conditional index is retained across a
+/// broadcast's continuation chain, but a cold-spilled instance rehydrated
+/// mid-chain brings back conditional subscriptions with keys BELOW the
+/// index watermark. The retained index would never see them, so
+/// rehydration must drop it.
+#[test]
+fn rehydration_drops_the_retained_conditional_index() {
+    let mut engine = engine_with(&signal_and_waiting_conditional(), 2, 1);
+    let owner = engine
+        .state
+        .conditional_subscriptions
+        .values()
+        .next()
+        .map(|s| s.instance_key)
+        .unwrap();
+    let snapshot = engine.snapshot_instance(owner).unwrap();
+    engine.conditional_index = Some(Box::new(
+        crate::engine::timers_catch::ConditionalIndex::build(
+            &engine.state.conditional_subscriptions,
+        ),
+    ));
+    engine.rehydrate_instance(snapshot);
+    assert!(
+        engine.conditional_index.is_none(),
+        "rehydrated subscriptions sit below the watermark; the index must be rebuilt"
+    );
+}
