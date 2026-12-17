@@ -260,3 +260,37 @@ test("settleMarketListing: publishes while mounted; after unmount a post-mutatio
     qc.clear();
   }
 });
+
+test("a post-unmount invalidation never overlaps the view's queued reload GET (#3261)", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const releases: Array<() => void> = [];
+  let gated = false;
+  const get = () => {
+    if (!gated) return Promise.resolve(listing(1));
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    return new Promise<never>((r) =>
+      releases.push(() => {
+        inFlight--;
+        r(listing(0));
+      }),
+    );
+  };
+  const { qc, unsub } = await badge(get);
+  gated = true;
+  const guard = createMountGuard();
+  guard.unmount();
+  // The finished post-mutation reload invalidates the badge after unmount ...
+  assert.equal(settleMarketListing(qc, guard, listing(0), true), "invalidated");
+  // ... while the view drains its queued reload through the same wire gate.
+  const viewGet = serialisedFetch(get);
+  for (let i = 0; i < 4; i++) {
+    await new Promise((r) => setTimeout(r, 0));
+    releases.splice(0).forEach((r) => r());
+  }
+  await viewGet;
+  assert.equal(maxInFlight, 1);
+  unsub();
+  qc.clear();
+});

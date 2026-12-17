@@ -33,6 +33,7 @@ import { MARKETPLACE_POLL_MS } from "../lib/marketplace";
 import {
   createMountGuard,
   invalidateMarketplace,
+  serialisedFetch,
   settleMarketListing,
 } from "../lib/marketplaceQuery";
 import { useQueryClient } from "@tanstack/react-query";
@@ -245,12 +246,17 @@ export default function Extensions() {
     try {
       // `force` is the explicit "check now": it bypasses the server's cache TTL
       // (still single-flight) so a freshly-published version surfaces at once.
-      const listing = (
-        await getMarketplace({
-          throwOnError: true,
-          query: force ? { refresh: true } : undefined,
-        })
-      ).data;
+      const listing =
+        // Through the shared wire gate, so this GET never overlaps a badge
+        // refetch (e.g. one started by a post-unmount invalidation) (#1330).
+        (
+          await serialisedFetch(() =>
+            getMarketplace({
+              throwOnError: true,
+              query: force ? { refresh: true } : undefined,
+            }),
+          )
+        ).data;
       // Feed the shared `["marketplace"]` query, so the rail badge reflects
       // this listing — including the post-install/update/remove reload — at
       // once rather than on its next 5-minute poll (#3257). After unmount the
