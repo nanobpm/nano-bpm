@@ -6157,7 +6157,7 @@ impl Engine {
             // fire) only the element instances this window drained or
             // re-armed can newly be drained; visit those, with the live child
             // counts, instead of every active sub-process times every scope.
-            let targeted = self.sweep_from > 0 && self.drain_watch.tracks(*instance_key);
+            let targeted = self.drain_watch.bounded() && self.drain_watch.tracks(*instance_key);
             let candidates: Vec<Key> = if targeted {
                 self.drain_watch.candidates_of(*instance_key)
             } else {

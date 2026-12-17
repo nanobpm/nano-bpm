@@ -35,13 +35,18 @@ use crate::state::Key;
 /// `ProcessInstance::scopes` (child → enclosing scope), as a count.
 #[derive(Debug, Default)]
 pub(super) struct ScopeChildren {
-    pub(super) instance_key: Key,
     counts: BTreeMap<Key, usize>,
+    /// `scopes.len()` these counts were last kept in step with: a cheap
+    /// guard against a scope change the watch never observed.
+    len: usize,
+    /// Read since the last command started; unread counts are dropped at
+    /// the next command so the cache stays bounded by what commands touch.
+    used: bool,
 }
 
 impl ScopeChildren {
     /// Builds the counts from an instance's `scopes` map.
-    pub(super) fn build(instance_key: Key, scopes: &BTreeMap<Key, Key>) -> Self {
+    pub(super) fn build(scopes: &BTreeMap<Key, Key>) -> Self {
         let mut counts: BTreeMap<Key, usize> = BTreeMap::new();
         for parent in scopes.values() {
             #[cfg(test)]
@@ -50,8 +55,9 @@ impl ScopeChildren {
             *count = count.saturating_add(1);
         }
         Self {
-            instance_key,
             counts,
+            len: scopes.len(),
+            used: false,
         }
     }
 
@@ -135,17 +141,31 @@ pub(super) struct DrainWatch {
     /// Instances whose scopes changed in the current window in a way the
     /// watch cannot attribute: their sweep falls back to the full scan.
     untracked: BTreeSet<Key>,
-    /// Child counts of one instance, kept exact across windows by
-    /// [`Self::observe`]; dropped whenever its scopes change untracked.
-    children: Option<ScopeChildren>,
+    /// Whether the current window starts at a fixpoint boundary (a
+    /// broadcast recipient, a timer fire), so its candidates are complete.
+    bounded: bool,
+    /// Child counts per instance, kept exact across windows and commands by
+    /// [`Self::observe`]; dropped whenever an instance's scopes change
+    /// untracked, and when a command leaves them unread.
+    children: BTreeMap<Key, ScopeChildren>,
 }
 
 impl DrainWatch {
     /// Forgets everything: a new command starts.
+    /// The child counts read by the previous command survive (they describe
+    /// state, which only [`Self::observe`]d events change between commands;
+    /// see [`Self::forget_counts`]), so a `ContinueFanout` chain reuses them.
     pub(super) fn reset(&mut self) {
         self.candidates.clear();
         self.untracked.clear();
-        self.children = None;
+        self.bounded = false;
+        self.children.retain(|_, c| std::mem::take(&mut c.used));
+    }
+
+    /// Drops every kept child count: state changed outside `Engine::emit`
+    /// (replay, a test's direct `state_mut`).
+    pub(super) fn forget_counts(&mut self) {
+        self.children.clear();
     }
 
     /// A new sweep window starts (everything before it is at a fixpoint).
@@ -153,6 +173,12 @@ impl DrainWatch {
     pub(super) fn new_window(&mut self) {
         self.candidates.clear();
         self.untracked.clear();
+        self.bounded = true;
+    }
+
+    /// Whether the current window starts at a fixpoint boundary.
+    pub(super) fn bounded(&self) -> bool {
+        self.bounded
     }
 
     /// Records what one emitted event did to its instance's scopes.
@@ -177,10 +203,9 @@ impl DrainWatch {
                 if expected != len_after {
                     return self.lose_track(instance_key);
                 }
-                if let Some(children) = self.children.as_mut() {
-                    if children.instance_key == instance_key {
-                        children.moved(before, after);
-                    }
+                if let Some(children) = self.children.get_mut(&instance_key) {
+                    children.moved(before, after);
+                    children.len = len_after;
                 }
             }
             None => {
@@ -193,13 +218,7 @@ impl DrainWatch {
 
     fn lose_track(&mut self, instance_key: Key) {
         self.untracked.insert(instance_key);
-        if self
-            .children
-            .as_ref()
-            .is_some_and(|c| c.instance_key == instance_key)
-        {
-            self.children = None;
-        }
+        self.children.remove(&instance_key);
     }
 
     /// Whether the window's candidates for `instance_key` are complete, so
@@ -217,18 +236,22 @@ impl DrainWatch {
             .collect()
     }
 
-    /// The child counts of `instance_key`, built from `scopes` unless the
-    /// ones kept are for this instance.
+    /// The child counts of `instance_key`: the kept ones, unless absent or
+    /// out of step with `scopes`, in which case they are rebuilt from it.
     pub(super) fn children_of(
         &mut self,
         instance_key: Key,
         scopes: &BTreeMap<Key, Key>,
     ) -> &ScopeChildren {
-        let fresh = match self.children.take() {
-            Some(children) if children.instance_key == instance_key => children,
-            _ => ScopeChildren::build(instance_key, scopes),
-        };
-        self.children.insert(fresh)
+        let children = self
+            .children
+            .entry(instance_key)
+            .or_insert_with(|| ScopeChildren::build(scopes));
+        if children.len != scopes.len() {
+            *children = ScopeChildren::build(scopes);
+        }
+        children.used = true;
+        children
     }
 }
 
@@ -238,14 +261,14 @@ thread_local! {
 }
 
 /// Zeroes the [`DRAIN_SWEEP_VISITS`] probe before the measured command.
-#[cfg(test)]
+#[cfg(all(test, feature = "serde"))]
 pub(crate) fn reset_drain_sweep_visits() {
     DRAIN_SWEEP_VISITS.with(|c| c.set(0));
 }
 
 /// Reads the [`DRAIN_SWEEP_VISITS`] probe: element instances the drained
 /// sub-process sweep considered, plus scope entries read to count children.
-#[cfg(test)]
+#[cfg(all(test, feature = "serde"))]
 pub(crate) fn drain_sweep_visits() -> u64 {
     DRAIN_SWEEP_VISITS.with(std::cell::Cell::get)
 }

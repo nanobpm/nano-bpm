@@ -5,7 +5,10 @@
 //! regression to per-chunk (or per-recipient) rescans of the instance's
 //! active map shows up as super-linear growth.
 //!
-//! `cargo run --release --example signal_fanout_bench -- [N] [BUDGET]`
+//! `cargo run --release --features serde --example signal_fanout_bench -- [N] [BUDGET]`
+//!
+//! `serde` is required: without it the journal byte measure is zero, so the
+//! `BUDGET` never splits the broadcast and serialization cost is not timed.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

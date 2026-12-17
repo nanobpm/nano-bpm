@@ -242,6 +242,7 @@ impl Engine {
     pub(crate) fn state_mut(&mut self) -> &mut State {
         // Arbitrary direct mutation: the spill index cannot attribute it.
         self.spill_index.invalidate();
+        self.drain_watch.forget_counts();
         &mut self.state
     }
 

@@ -315,6 +315,7 @@ impl Engine {
             }
             event.advance_allocator(self.partition_id, &mut self.next_local);
             state::apply(&mut self.state, &event);
+            self.drain_watch.forget_counts();
             self.spill_index
                 .note_event(&event, self.state.instances.len());
             if let Some(instance_key) = event.instance_key() {
