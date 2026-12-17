@@ -26239,3 +26239,102 @@ fn identity_sync_limit_is_capped_by_the_seed_batch() {
     );
     assert_eq!(identity_sync_limit_bytes(0), 0);
 }
+
+/// #3169 review: driven through `apply_identity_command_local` on a
+/// multi-partition server whose partition-0 identity state already STARTS
+/// above the sync bound (e.g. accumulated before the bound shipped) and
+/// STAYS above it after one removal: every growth is refused with 400,
+/// while every deletion is still applied, so an operator can always
+/// shrink the state back under the bound.
+#[tokio::test]
+async fn oversized_identity_state_still_admits_deletions_but_refuses_growth() {
+    use nanobpmn_engine_core::identity::IdentityCommand;
+    let dir = std::env::temp_dir().join(format!(
+        "nanobpmn-3169-oversized-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let topology = cluster::Topology::single(2);
+    let owned = topology.local_partitions();
+    let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+    let (writer, recovery) =
+        SharedWriter::open_segmented(&dir, &owned, 2, Some(&varstore)).unwrap();
+    let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+        recovery.engines.into_iter().collect();
+    let journals: Vec<Journal> = owned
+        .iter()
+        .map(|&p| {
+            let engine = engines
+                .remove(&p)
+                .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+            Journal::from_engine_shared(p, engine, true, &writer)
+        })
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    assert!(server.engine.partition_count() > 1);
+    let limit = identity_sync_limit_bytes(crate::raft::replicated_command_limit_bytes());
+    let p0 = server.engine_handle_for(0).expect("hosted");
+    // Seed partition 0 past the bound directly, bypassing admission.
+    let description = "d".repeat(64 * 1024);
+    let mut seeded = 0usize;
+    loop {
+        let size = p0
+            .with(|j| Ok::<_, ()>(identity_sync_event_bytes(&j.engine().state().identity)))
+            .await
+            .expect("read");
+        // Past the bound by at least two groups, so one deletion leaves
+        // the state still oversized.
+        if size > limit + 3 * description.len() {
+            break;
+        }
+        let command = IdentityCommand::CreateGroup {
+            group_id: format!("group-{seeded}"),
+            name: format!("Group {seeded}"),
+            description: description.clone(),
+        };
+        p0.with(move |j| {
+            j.apply_synced(Command::Identity {
+                command,
+                local_users_enabled: false,
+                stamp_revisions: false,
+            })
+            .map(|_| ())
+        })
+        .await
+        .expect("seed");
+        seeded += 1;
+        assert!(seeded < 10_000, "seeding never exceeded the bound");
+    }
+    let size = || async {
+        p0.with(|j| Ok::<_, ()>(identity_sync_event_bytes(&j.engine().state().identity)))
+            .await
+            .expect("read")
+    };
+    let grow = |i: usize| IdentityCommand::CreateGroup {
+        group_id: format!("extra-{i}"),
+        name: "Extra".into(),
+        description: String::new(),
+    };
+    for round in 0..2 {
+        let before = size().await;
+        assert!(before > limit, "starts and stays oversized");
+        let err = server
+            .apply_identity_command_local(grow(round))
+            .await
+            .expect_err("growth of an oversized state is refused");
+        assert_eq!(err.0, 400, "{err:?}");
+        assert!(err.1.contains("too large"), "{err:?}");
+        assert_eq!(size().await, before, "a refused growth changes nothing");
+        server
+            .apply_identity_command_local(IdentityCommand::DeleteGroup {
+                group_id: format!("group-{round}"),
+            })
+            .await
+            .expect("a deletion is applied even while oversized");
+        let after = size().await;
+        assert!(after < before, "the deletion shrank the state");
+    }
+    assert!(size().await > limit, "still oversized after the deletions");
+    let _ = std::fs::remove_dir_all(&dir);
+}
