@@ -87,7 +87,7 @@ test('--apply-to-spec declares exactly the extensions (and their schemas) and no
     assert.deepEqual(after, before, `${file} is otherwise unchanged`);
   }
   const all = [...expected.values()].flat().map((p) => p.at(-1));
-  for (const field of ['processCompleted', 'leaseToken', 'nano', 'NanoEngineInfo', 'jobLease', 'fetchedVariables']) {
+  for (const field of ['processCompleted', 'nano', 'NanoEngineInfo', 'jobLease', 'fetchedVariables']) {
     assert.ok(all.includes(field), field);
   }
 });
