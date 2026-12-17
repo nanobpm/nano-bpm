@@ -3591,20 +3591,7 @@ impl Journal {
                     .chain(retained)
                     .collect();
                 for key in starts {
-                    let mut hops = BTreeSet::new();
-                    let mut cur = Some(key);
-                    while let Some(k) = cur {
-                        if !hops.insert(k) {
-                            break;
-                        }
-                        keys.push(k);
-                        cur = self
-                            .engine
-                            .state()
-                            .instances
-                            .get(&k)
-                            .and_then(|i| i.parent_process_instance_key);
-                    }
+                    keys.extend(self.instance_and_ancestors(Some(key)));
                 }
                 keys
             }
@@ -3619,22 +3606,35 @@ impl Journal {
             Command::BroadcastSignal { .. } | Command::CorrelateMessage { .. } => {
                 let mut keys = Vec::new();
                 for key in self.resident_trigger_instances(command) {
-                    let mut hops = BTreeSet::new();
-                    let mut cur = Some(key);
-                    while let Some(k) = cur {
-                        if !hops.insert(k) {
-                            break;
-                        }
-                        keys.push(k);
-                        cur = self
-                            .engine
-                            .state()
-                            .instances
-                            .get(&k)
-                            .and_then(|i| i.parent_process_instance_key);
-                    }
+                    keys.extend(self.instance_and_ancestors(Some(key)));
                 }
                 keys
+            }
+            // #3397: completing work in a CHILD runs the completion cascade
+            // into its ancestors (call-activity output mappings, the parent's
+            // continuation — gateways, its next element's input mappings), so
+            // every spilled ancestor must be restored first. Restoring after
+            // the fact would let the cascade evaluate against (and write into)
+            // the empty spill placeholder.
+            Command::CompleteJob { job_key, .. }
+            | Command::FailJob { job_key, .. }
+            | Command::ThrowJobError { job_key, .. } => {
+                let owner = self
+                    .engine
+                    .state()
+                    .jobs
+                    .get(job_key)
+                    .map(|j| j.instance_key);
+                self.instance_and_ancestors(owner)
+            }
+            Command::CompleteUserTask { user_task_key, .. } => {
+                let owner = self
+                    .engine
+                    .state()
+                    .user_tasks
+                    .get(user_task_key)
+                    .map(|t| t.instance_key);
+                self.instance_and_ancestors(owner)
             }
             _ => return Ok(()),
         };
@@ -3642,6 +3642,26 @@ impl Journal {
             self.ensure_instance_variables_resident(instance_key)?;
         }
         Ok(())
+    }
+
+    /// `start` followed by its call-activity ancestor chain (cycle-guarded).
+    fn instance_and_ancestors(&self, start: Option<Key>) -> Vec<Key> {
+        let mut keys = Vec::new();
+        let mut hops = BTreeSet::new();
+        let mut cur = start;
+        while let Some(k) = cur {
+            if !hops.insert(k) {
+                break;
+            }
+            keys.push(k);
+            cur = self
+                .engine
+                .state()
+                .instances
+                .get(&k)
+                .and_then(|i| i.parent_process_instance_key);
+        }
+        keys
     }
 
     /// Parents of named children that carry a retained call-release record
@@ -11654,6 +11674,104 @@ mod tests {
             "sub-process scope-local variable folded back into the worker's view"
         );
         assert!(!journal.engine.is_variables_spilled(key), "rehydrated");
+    }
+
+    /// #3397: a call activity's output mapping written into a SPILLED parent
+    /// root scope must be visible to the parent's next job. The spilled set is
+    /// merged with post-spill writes, the newest value winning — never the
+    /// stale spilled payload.
+    #[test]
+    fn call_activity_output_into_spilled_parent_reaches_the_next_job() {
+        use nanobpmn_engine_core::{IoMapping, Mapping, ProcessBuilder, Value};
+
+        fn child() -> nanobpmn_engine_core::ProcessDefinition {
+            ProcessBuilder::new("child")
+                .start_event("c_start")
+                .service_task("c_work", "child-work")
+                .end_event("c_end")
+                .connect("c_start", "c_work")
+                .connect("c_work", "c_end")
+                .build()
+                .expect("valid child")
+        }
+        fn parent() -> nanobpmn_engine_core::ProcessDefinition {
+            ProcessBuilder::new("parent")
+                .start_event("start")
+                .call_activity_with_propagation("implement", "child", true, false)
+                .with_io(
+                    "implement",
+                    IoMapping {
+                        inputs: Vec::new(),
+                        outputs: vec![Mapping {
+                            source: "=status".to_string(),
+                            target: "status".to_string(),
+                        }],
+                    },
+                )
+                .service_task("record", "record-work")
+                .end_event("done")
+                .connect("start", "implement")
+                .connect("implement", "record")
+                .connect("record", "done")
+                .build()
+                .expect("valid parent")
+        }
+
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_spill(Arc::clone(&store), 0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(child()))
+            .unwrap();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(parent()))
+            .unwrap();
+
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("status".to_string(), Value::Null);
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let events = journal
+            .apply_synced(Command::create_instance_with("parent", vars))
+            .unwrap();
+        let parent_key = events.iter().find_map(|e| e.instance_key()).unwrap();
+
+        // Spill the parent (parked on the call activity) while the child runs.
+        // The sweep may not pick a job-less parent; shed it by hand exactly as
+        // the sweep would (the production incident had such rows on disk).
+        if !journal.engine.is_variables_spilled(parent_key) {
+            let payload = journal
+                .engine
+                .spill_variables(parent_key)
+                .expect("spillable");
+            store.put(parent_key, &payload).expect("row written");
+        }
+        assert!(
+            journal.engine.is_variables_spilled(parent_key),
+            "the call-activity-parked parent spilled its root payload"
+        );
+
+        let child_jobs = journal.activate_jobs("child-work", "w", 1, 60_000, 0);
+        assert_eq!(child_jobs.len(), 1, "the child job activates");
+        let mut out = std::collections::BTreeMap::new();
+        out.insert("status".to_string(), Value::Str("opened".to_string()));
+        let _ = journal
+            .apply_synced(Command::complete_job_with(child_jobs[0].key, out))
+            .unwrap();
+        // Re-spill whatever went resident, then activate the parent's next job.
+        journal.force_spill_scan();
+
+        let jobs = journal.activate_jobs("record-work", "w", 1, 60_000, 0);
+        assert_eq!(jobs.len(), 1, "the parent's next job activates");
+        assert_eq!(
+            jobs[0].variables.get("status"),
+            Some(&Value::Str("opened".to_string())),
+            "the child's mapped output wins over the stale spilled value"
+        );
+        assert_eq!(
+            jobs[0].variables.get("data"),
+            Some(&Value::Str("payload".to_string())),
+            "the untouched spilled variable is restored"
+        );
     }
 
     #[test]
