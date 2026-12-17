@@ -159,9 +159,13 @@ On the first start of v0.16.0:
   happens.
 - A v4 snapshot that does hold such an instance is refused, and the node
   rebuilds its state by replaying the journal (the cold archive plus the hot
-  log), then writes a fresh v5 snapshot. The node logs a `WARN` line:
-  `snapshot unreadable (…); migrated by replaying the journal (cold archive +
-  surviving tail) and rewriting a fresh v5 snapshot`.
+  log), then writes a fresh v5 snapshot. The node logs `INFO` lines: one when
+  the migration starts (`snapshot-format migration starting: snapshot
+  unreadable (…); replaying N events …`), a progress line about every 5
+  seconds (events replayed / total, percent, events per second, ETA), and one
+  when it finishes (`snapshot-format migration finished in …: N events
+  replayed, new snapshot written`). Progress lines mean the node is working,
+  not hung.
 - If the retained journal cannot rebuild the whole history (part of the cold
   archive was pruned), the node refuses to start rather than start with lost
   state. Restore the backup and contact the maintainers.

@@ -42,6 +42,8 @@ use nanobpmn_engine_core::{
     partition_of,
 };
 
+use crate::migration_progress::{MigrationProgress, SnapshotOutcome};
+
 /// The active segment keeps the historical journal name so an existing
 /// single-file data dir is adopted unchanged.
 pub const ACTIVE_NAME: &str = "journal.jsonl";
@@ -2122,34 +2124,43 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
             verify_replayed_chain(None, &events, crate::digest::Coverage::Complete)?;
             (Engine::replay_partition(0, events.iter().cloned()), fresh)
         }
-        Ok(None) => match migrate_by_replay(dir, 0, first_index, total_events, &events)? {
-            Some(engine) => {
-                tracing::warn!(
-                    "no snapshot but the journal starts at {first_index}; reconstructed by \
-                     replaying the cold archive + surviving tail and rewriting a fresh v{} \
-                     snapshot",
-                    SNAPSHOT_FORMAT_VERSION
-                );
-                if let Err(we) = write_snapshot(dir, engine.snapshot(), total_events) {
-                    tracing::warn!("post-reconstruction snapshot write failed: {we}");
-                } else {
-                    prune_cold_archive(dir, total_events);
+        Ok(None) => {
+            let mut progress = MigrationProgress::start(
+                "cold-archive reconstruction",
+                &format!(
+                    "no snapshot but the journal starts at {first_index}; replaying the cold \
+                     archive + surviving tail"
+                ),
+                None,
+                total_events,
+            );
+            match migrate_by_replay(dir, 0, first_index, total_events, &events, &mut progress)? {
+                Some(engine) => {
+                    let outcome =
+                        if let Err(we) = write_snapshot(dir, engine.snapshot(), total_events) {
+                            tracing::warn!("post-reconstruction snapshot write failed: {we}");
+                            SnapshotOutcome::WriteFailed
+                        } else {
+                            prune_cold_archive(dir, total_events);
+                            SnapshotOutcome::Written
+                        };
+                    progress.finish(outcome);
+                    (engine, false)
                 }
-                (engine, false)
-            }
-            // The cold archive cannot rebuild `[0, first_index)`: fail closed
-            // (#1066) rather than replaying only the tail and rewinding (#1065).
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "no snapshot and the cold archive cannot reconstruct \
+                // The cold archive cannot rebuild `[0, first_index)`: fail closed
+                // (#1066) rather than replaying only the tail and rewinding (#1065).
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "no snapshot and the cold archive cannot reconstruct \
                          [0, {first_index}); refusing to replay only the surviving tail \
                          (would rewind)"
-                    ),
-                ));
+                        ),
+                    ));
+                }
             }
-        },
+        }
         Err(e) => {
             // A non-typed io error (a real read failure) just propagates, as
             // does an unmigratable typed one (#2003 legacy event-gateway race:
@@ -2161,23 +2172,28 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
             {
                 return Err(e);
             }
-            match migrate_by_replay(dir, 0, first_index, total_events, &events)? {
+            let mut progress = MigrationProgress::start(
+                "snapshot-format migration",
+                &format!("snapshot unreadable ({e})"),
+                None,
+                total_events,
+            );
+            match migrate_by_replay(dir, 0, first_index, total_events, &events, &mut progress)? {
                 Some(engine) => {
-                    tracing::warn!(
-                        "snapshot unreadable ({e}); migrated by replaying the journal \
-                         (cold archive + surviving tail) and rewriting a fresh v{} snapshot",
-                        SNAPSHOT_FORMAT_VERSION
-                    );
                     // Persist the migrated engine as a fresh new-format snapshot
                     // covering the whole replayed history (this also deletes the
                     // superseded incompatible snapshot), then prune the cold
                     // archive up to it. Best-effort: a write failure just means the
                     // next boot migrates again.
-                    if let Err(we) = write_snapshot(dir, engine.snapshot(), total_events) {
-                        tracing::warn!("post-migration snapshot write failed: {we}");
-                    } else {
-                        prune_cold_archive(dir, total_events);
-                    }
+                    let outcome =
+                        if let Err(we) = write_snapshot(dir, engine.snapshot(), total_events) {
+                            tracing::warn!("post-migration snapshot write failed: {we}");
+                            SnapshotOutcome::WriteFailed
+                        } else {
+                            prune_cold_archive(dir, total_events);
+                            SnapshotOutcome::Written
+                        };
+                    progress.finish(outcome);
                     (engine, false)
                 }
                 // Replay cannot reconstruct without rewinding: fail-closed (#1066).
@@ -2790,6 +2806,7 @@ fn migrate_by_replay(
     first_index: u64,
     total_events: u64,
     hot_events: &[Event],
+    progress: &mut MigrationProgress,
 ) -> io::Result<Option<Engine>> {
     // Assemble the full history. The cold archive holds the compacted prefix as a
     // VALIDATED contiguous `[0, cold_end)` (gaps/overlaps/mis-sized files truncate
@@ -2820,7 +2837,10 @@ fn migrate_by_replay(
     verify_replayed_chain(cold_chain, hot_events, crate::digest::Coverage::Complete)?;
     let engine = Engine::replay_partition(
         partition_id,
-        cold_events.into_iter().chain(hot_events.iter().cloned()),
+        cold_events
+            .into_iter()
+            .chain(hot_events.iter().cloned())
+            .inspect(|_| progress.observe()),
     );
     Ok(Some(engine))
 }
@@ -3374,6 +3394,9 @@ fn recover_multi_scoped_unchecked(
     // The full tagged history for a migration replay (cold-archived prefix +
     // surviving tail), populated only when we fall into the migrator below.
     let mut cold_tagged: Vec<(u64, Event)> = Vec::new();
+    // Set when `migrate` is: which path and why, for the #3394 progress lines.
+    let mut migrate_kind = "";
+    let mut migrate_reason = String::new();
     // The retained cold prefix for the settlement backfill, each event with
     // its GLOBAL journal index (so each partition can apply its own backfill
     // floor). Populated only on the snapshot branch.
@@ -3431,11 +3454,10 @@ fn recover_multi_scoped_unchecked(
             )? {
                 Some(cold) => {
                     cold_tagged = cold;
-                    tracing::warn!(
-                        "no multi snapshot but the journal starts at {first_index}; \
-                         reconstructing by replaying the cold archive + surviving tail and \
-                         writing a fresh v{} snapshot",
-                        SNAPSHOT_FORMAT_VERSION
+                    migrate_kind = "cold-archive reconstruction";
+                    migrate_reason = format!(
+                        "no multi snapshot but the journal starts at {first_index}; replaying \
+                         the cold archive + surviving tail"
                     );
                     true
                 }
@@ -3468,11 +3490,8 @@ fn recover_multi_scoped_unchecked(
             )? {
                 Some(cold) => {
                     cold_tagged = cold;
-                    tracing::warn!(
-                        "multi snapshot unreadable ({e}); migrating by replaying the journal \
-                         (cold archive + surviving tail) and rewriting a fresh v{} snapshot",
-                        SNAPSHOT_FORMAT_VERSION
-                    );
+                    migrate_kind = "snapshot-format migration";
+                    migrate_reason = format!("multi snapshot unreadable ({e})");
                     true
                 }
                 // A pruned gap (or unreadable frame): fail closed with the
@@ -3582,6 +3601,7 @@ fn recover_multi_scoped_unchecked(
         vs.discard_pending(discard_pending_for)
             .map_err(io::Error::other)?;
     }
+    let mut partition_progress: Vec<MigrationProgress> = Vec::new();
     let engines: Vec<(u64, Engine)> = owned
         .iter()
         .map(|&p| {
@@ -3603,7 +3623,16 @@ fn recover_multi_scoped_unchecked(
                     .collect();
                 verify_replayed_chain(None, &p_full, crate::digest::Coverage::Complete)?;
                 shape = (0, p_full.len());
-                Engine::replay_partition(p, p_full)
+                let mut progress = MigrationProgress::start(
+                    migrate_kind,
+                    &migrate_reason,
+                    Some(p),
+                    p_full.len() as u64,
+                );
+                let engine =
+                    Engine::replay_partition(p, p_full.into_iter().inspect(|_| progress.observe()));
+                partition_progress.push(progress);
+                engine
             } else {
                 match combined.as_ref().and_then(|m| m.get(&p)) {
                     Some((covered, snap)) => {
@@ -3705,6 +3734,7 @@ fn recover_multi_scoped_unchecked(
     // in-format lean snapshot + prune — idempotent, and the cold archive stays
     // bounded via that same loop. The migration simply re-runs on any crash-boot
     // before then, which is safe because we did not prune.
+    let mut snapshot_outcome = SnapshotOutcome::Deferred;
     if migrate && varstore.is_none() {
         let entries: Vec<(u64, u64, EngineSnapshot)> = engines
             .iter()
@@ -3715,9 +3745,14 @@ fn recover_multi_scoped_unchecked(
             .collect();
         if let Err(we) = write_multi_snapshot(dir, entries) {
             tracing::warn!("post-migration multi snapshot write failed: {we}");
+            snapshot_outcome = SnapshotOutcome::WriteFailed;
         } else {
             prune_cold_archive(dir, total_events);
+            snapshot_outcome = SnapshotOutcome::Written;
         }
+    }
+    for progress in partition_progress {
+        progress.finish(snapshot_outcome);
     }
 
     let shared = Arc::new(SegShared {
@@ -9950,6 +9985,88 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// #3394: a migration-by-replay over a journal spanning many progress
+    /// ticks logs a start line (why + event count), time-based progress lines
+    /// (replayed/total, percent, rate, ETA) and a finish line (duration, events
+    /// replayed, snapshot written). A zero tick interval makes every event a tick.
+    #[test]
+    fn migration_by_replay_logs_start_progress_and_finish() {
+        let dir = temp_dir("migrate-progress");
+        {
+            let (mut journal, recovery) =
+                crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+            let shared = Arc::clone(&recovery.shared);
+            let _ = journal
+                .apply_synced(Command::DeployProcess(demo()))
+                .unwrap();
+            for _ in 0..10 {
+                let _ = journal
+                    .apply_synced(Command::create_instance("demo"))
+                    .unwrap();
+            }
+            let (snap, covered) = journal.snapshot_and_rotate().expect("snapshot");
+            write_snapshot(&dir, snap, covered).expect("write snapshot");
+            assert_eq!(compact(&shared, covered), 1);
+            for _ in 0..10 {
+                let _ = journal
+                    .apply_synced(Command::create_instance("demo"))
+                    .unwrap();
+            }
+            bump_snapshot_to_future(&dir, covered);
+        }
+
+        let (reopened, lines) =
+            crate::migration_progress::test_capture::capture(std::time::Duration::ZERO, || {
+                crate::journal::Journal::open_segmented(&dir)
+            });
+        let (_journal, recovery) = reopened.expect("migrating reopen");
+        let total = recovery.shared.total_events.load(Ordering::SeqCst);
+        assert!(total > 20, "journal spans many ticks: {total}");
+
+        let start = &lines[0];
+        assert!(
+            start.starts_with("snapshot-format migration starting: snapshot unreadable ("),
+            "{start}"
+        );
+        assert!(
+            start.contains(&format!("replaying {total} events")),
+            "{start}"
+        );
+        assert!(
+            start.contains(&format!("v{SNAPSHOT_FORMAT_VERSION}")),
+            "{start}"
+        );
+
+        let progress: Vec<&String> = lines.iter().filter(|l| l.contains(" progress: ")).collect();
+        assert_eq!(progress.len() as u64, total, "{lines:#?}");
+        assert!(progress[0].starts_with(&format!(
+            "snapshot-format migration progress: 1/{total} events ("
+        )));
+        let last = progress[progress.len() - 1];
+        assert!(
+            last.contains(&format!("{total}/{total} events (100.0%)")),
+            "{last}"
+        );
+        assert!(last.contains("events/s, ETA "), "{last}");
+
+        let finish = lines.last().unwrap();
+        assert!(
+            finish.starts_with("snapshot-format migration finished in "),
+            "{finish}"
+        );
+        assert!(
+            finish.ends_with(&format!("{total} events replayed, new snapshot written")),
+            "{finish}"
+        );
+        assert_eq!(
+            lines.len() as u64,
+            total + 2,
+            "nothing else logged per event"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// #1463 upgrade path: a snapshot written at the PREVIOUS format version (v2,
     /// the monolithic `PersistedSnapshot`) must still load under this build and
     /// recover every instance — the payload *shape* did not change at v3, only
@@ -10430,7 +10547,33 @@ mod tests {
         let _ = (covered0, covered1);
 
         // Boot: replay-migrate every owned partition from the cold archive.
-        let recovery = recover_multi(&dir, &[0, 1], 2, None).expect("migrating reopen multi");
+        // #3394: every partition logs start / per-tick progress / finish.
+        let (recovery, lines) =
+            crate::migration_progress::test_capture::capture(std::time::Duration::ZERO, || {
+                recover_multi(&dir, &[0, 1], 2, None)
+            });
+        let recovery = recovery.expect("migrating reopen multi");
+        for p in [0, 1] {
+            let tag = format!("snapshot-format migration (partition {p})");
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with(&format!("{tag} starting: multi snapshot unreadable"))),
+                "{lines:#?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with(&format!("{tag} progress: 1/"))),
+                "{lines:#?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with(&tag) && l.ends_with("new snapshot written")),
+                "{lines:#?}"
+            );
+        }
         assert!(!recovery.fresh);
         let engines: std::collections::BTreeMap<u64, Engine> =
             recovery.engines.into_iter().collect();
