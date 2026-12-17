@@ -1610,3 +1610,74 @@ fn incident_held_end_events_do_not_cost_steady_state_sweeps() {
     assert!(large.2 <= STRANDED_AUDIT_BUDGET, "decided {}", large.2);
     assert!(small.2 <= large.2, "{small:?} vs {large:?}");
 }
+
+/// #3244 review: many incident-held children sharing one parent cost one scan
+/// of that parent's pending work per refresh, not one per child.
+#[test]
+fn shared_parent_held_children_scan_the_parent_once_per_refresh() {
+    const K: usize = 32;
+    let mut b = ProcessBuilder::new("fan")
+        .start_event("fs")
+        .parallel_gateway("fork")
+        .connect("fs", "fork");
+    for i in 0..K {
+        let id = format!("c{i}");
+        b = b
+            .call_activity_with_propagation(id.clone(), "hchild", false, false)
+            .with_io(
+                &id,
+                nanobpmn_engine_core::IoMapping {
+                    inputs: Vec::new(),
+                    outputs: vec![nanobpmn_engine_core::Mapping {
+                        source: "=assert(bad, bad instance of number) + 1".to_string(),
+                        target: "y".to_string(),
+                    }],
+                },
+            )
+            .end_event(format!("e{i}"))
+            .connect("fork", id.clone())
+            .connect(id, format!("e{i}"));
+    }
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(held_child_model()))
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(b.build().unwrap()))
+        .unwrap();
+    let events = engine
+        .apply_command(Command::create_instance_with(
+            "fan",
+            BTreeMap::from([("bad".to_string(), Value::Str("x".into()))]),
+        ))
+        .unwrap();
+    let parent = events
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessInstanceCreated {
+                instance_key,
+                process_id,
+                ..
+            } if process_id == "fan" => Some(*instance_key),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(engine.active_incidents().len(), K);
+    assert_eq!(engine.stranded_completion_command_indexed(), None);
+    assert_eq!(engine.stranded_held_count(), K);
+    assert_eq!(engine.stranded_last_work_scans(), 1, "startup: one scan");
+    // A parent-only change re-classifies all K held children.
+    engine
+        .apply_command(Command::set_variables(
+            parent,
+            BTreeMap::from([("other".to_string(), Value::Int(1))]),
+        ))
+        .unwrap();
+    assert_eq!(engine.stranded_completion_command_indexed(), None);
+    assert_eq!(engine.stranded_held_count(), K, "still held");
+    assert_eq!(
+        engine.stranded_last_work_scans(),
+        1,
+        "one scan for K children"
+    );
+}
