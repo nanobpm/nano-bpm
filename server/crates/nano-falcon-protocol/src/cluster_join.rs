@@ -457,6 +457,15 @@ pub const FEATURE_INSTALL_DEPLOYMENT_TRANSFER: &str = "install-deployment-transf
 pub const FEATURE_RECEIVE_TASK: &str =
     nanobpmn_engine_core::model_capability::RECEIVE_TASK_CAPABILITY;
 
+/// Paged collection frames (#3374): this binary answers a
+/// `ListDefinitionInstances`, `ListDecisionRequirementsEvaluations` or
+/// `ListDecisionEvaluations` frame carrying a `page` request with one
+/// byte-bounded [`crate::collection_page::CollectionPage`], so an owner's
+/// answer never exceeds the peer WebSocket message limit. An older binary
+/// ignores `page` and answers the whole key array in one message, so a
+/// gateway pages only peers advertising this.
+pub const FEATURE_PAGED_COLLECTION: &str = "paged-collection-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -508,6 +517,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_ADHOC_SCRIPT_TOOLS,
     FEATURE_RECEIVE_TASK,
     FEATURE_FANOUT_BYTE_BOUNDS,
+    FEATURE_PAGED_COLLECTION,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

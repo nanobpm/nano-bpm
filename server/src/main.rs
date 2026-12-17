@@ -21671,35 +21671,16 @@ impl ServerImpl {
                     format!("instance collection: peer {node} unreachable: {m}"),
                 )
             })?;
-            let res = link
-                .list_definition_instances(def_keys.clone(), suspended, terminating, false)
-                .await
-                .map_err(|e| {
-                    (
-                        503,
-                        format!("instance collection from peer {node} failed: {e}"),
-                    )
-                })?;
-            if res.status != 200 {
-                return Err((
-                    503,
-                    format!(
-                        "instance collection from peer {node} answered {}",
-                        res.status
-                    ),
-                ));
-            }
-            let keys: Vec<u64> = res
-                .body
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|e| {
-                    (
-                        502,
-                        format!("malformed instance listing from peer {node}: {e}"),
-                    )
-                })?
-                .unwrap_or_default();
+            let keys = collect_peer_keys(&link, node, "instance collection", |page| {
+                link.list_definition_instances(
+                    def_keys.clone(),
+                    suspended,
+                    terminating,
+                    false,
+                    page,
+                )
+            })
+            .await?;
             all.extend(keys);
         }
         Ok(all)
@@ -22299,36 +22280,10 @@ impl ServerImpl {
                     ),
                 ));
             }
-            let res = link
-                .list_definition_instances(def_keys.clone(), false, false, true)
-                .await
-                .map_err(|e| {
-                    (
-                        503,
-                        format!("history collection from peer {node} failed: {e}"),
-                    )
-                })?;
-            if res.status != 200 {
-                return Err((
-                    503,
-                    format!(
-                        "history collection from peer {node} answered {}: {}",
-                        res.status,
-                        res.body.map(|b| b.to_string()).unwrap_or_default()
-                    ),
-                ));
-            }
-            let keys: Vec<u64> = res
-                .body
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|e| {
-                    (
-                        502,
-                        format!("malformed history listing from peer {node}: {e}"),
-                    )
-                })?
-                .unwrap_or_default();
+            let keys = collect_peer_keys(&link, node, "history collection", |page| {
+                link.list_definition_instances(def_keys.clone(), false, false, true, page)
+            })
+            .await?;
             all.extend(keys);
         }
         Ok(all)
@@ -22473,41 +22428,22 @@ impl ServerImpl {
                     ),
                 ));
             }
-            let res = match &listing {
-                DecisionHistoryListing::Requirements(key) => {
-                    link.list_decision_requirements_evaluations(*key).await
+            let keys = collect_peer_keys(&link, node, "decision history collection", |page| {
+                let link = &link;
+                let listing = &listing;
+                async move {
+                    match listing {
+                        DecisionHistoryListing::Requirements(key) => {
+                            link.list_decision_requirements_evaluations(*key, page)
+                                .await
+                        }
+                        DecisionHistoryListing::Filter(filter) => {
+                            link.list_decision_evaluations(filter.clone(), page).await
+                        }
+                    }
                 }
-                DecisionHistoryListing::Filter(filter) => {
-                    link.list_decision_evaluations(filter.clone()).await
-                }
-            }
-            .map_err(|e| {
-                (
-                    503,
-                    format!("decision history collection from peer {node} failed: {e}"),
-                )
-            })?;
-            if res.status != 200 {
-                return Err((
-                    503,
-                    format!(
-                        "decision history collection from peer {node} answered {}: {}",
-                        res.status,
-                        res.body.map(|b| b.to_string()).unwrap_or_default()
-                    ),
-                ));
-            }
-            let keys: Vec<u64> = res
-                .body
-                .map(serde_json::from_value)
-                .transpose()
-                .map_err(|e| {
-                    (
-                        502,
-                        format!("malformed decision history listing from peer {node}: {e}"),
-                    )
-                })?
-                .unwrap_or_default();
+            })
+            .await?;
             for key in keys {
                 all.entry(key).or_default().insert(Some(node));
             }
@@ -44492,6 +44428,70 @@ fn history_state_ended(state: ProcessInstanceState) -> bool {
 /// The owner-side `ReadKind::ProcessInstanceHistory` answer (#1948).
 fn history_state_body(state: ProcessInstanceState) -> serde_json::Value {
     serde_json::json!({ "state": state.as_str(), "ended": history_state_ended(state) })
+}
+
+/// Collects one peer's answer to a collection frame (#3374): page by page
+/// through [`nano_falcon_protocol::collection_page::collect_paged`] when the
+/// peer advertises `FEATURE_PAGED_COLLECTION`, else the legacy single bare
+/// key array. `fetch` sends the frame with the given page request. Success
+/// only once every page arrived; any unreachable, non-200 or malformed page
+/// fails the collection (`what` prefixes the error), never a partial list.
+async fn collect_peer_keys<F, Fut>(
+    link: &crate::peer::PeerLink,
+    node: u32,
+    what: &str,
+    mut fetch: F,
+) -> Result<Vec<u64>, (u16, String)>
+where
+    F: FnMut(Option<nano_falcon_protocol::collection_page::CollectionPageRequest>) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>,
+        >,
+{
+    use nano_falcon_protocol::collection_page::{CollectionPage, PagedCollectError, collect_paged};
+    let check = |res: Result<
+        nano_server_raft::peer::PeerResult,
+        nano_server_raft::peer::PeerError,
+    >|
+     -> Result<Option<serde_json::Value>, (u16, String)> {
+        let res = res.map_err(|e| (503, format!("{what} from peer {node} failed: {e}")))?;
+        if res.status != 200 {
+            return Err((
+                503,
+                format!(
+                    "{what} from peer {node} answered {}: {}",
+                    res.status,
+                    res.body.map(|b| b.to_string()).unwrap_or_default()
+                ),
+            ));
+        }
+        Ok(res.body)
+    };
+    if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_PAGED_COLLECTION) {
+        return check(fetch(None).await)?
+            .map(serde_json::from_value::<Vec<u64>>)
+            .transpose()
+            .map_err(|e| {
+                (
+                    502,
+                    format!("malformed {what} listing from peer {node}: {e}"),
+                )
+            })
+            .map(Option::unwrap_or_default);
+    }
+    collect_paged(|req| {
+        let fut = fetch(Some(req));
+        async {
+            let body = check(fut.await)?;
+            serde_json::from_value::<CollectionPage>(body.unwrap_or_default())
+                .map_err(|e| (502, format!("malformed {what} page from peer {node}: {e}")))
+        }
+    })
+    .await
+    .map_err(|e| match e {
+        PagedCollectError::Fetch(err) => err,
+        PagedCollectError::Protocol(m) => (502, format!("{what} from peer {node}: {m}")),
+    })
 }
 
 /// The keys of the ENDED (COMPLETED or TERMINATED) instances of
