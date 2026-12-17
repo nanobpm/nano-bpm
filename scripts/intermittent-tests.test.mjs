@@ -1336,7 +1336,8 @@ export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
     "const re = (x) => { return /[\"'`]/g.test(x) };\nexport default { testDir: \"./e2e\" };",
     `export default {\n  testDir: "./e2e"\n};`,
     `module.exports = { testDir: "./e2e" };`,
-    `import { defineConfig, devices } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e", projects: [{ name: "c", use: { ...devices["Desktop Chrome"] } }] });`,
+    `import { defineConfig, devices } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e", projects: [{ name: "c", use: { ...devices["Desktop Chrome"] } }] });`,    // Review of PR 3323: a project named "require" is data, not a loader access.
+    `import { defineConfig, devices } from "@playwright/test";\nexport default defineConfig({ testDir: "./e2e", projects: [{ name: "require", use: { ...devices["Desktop Chrome"] } }] });`,
   ];
   for (const c of tiedOnly) {
     assert.deepEqual(e2eSubjectDirs(spec, repoFiles, withCfg(c)), ["console"], c);
@@ -1444,6 +1445,7 @@ export default defineConfig({ testIgnore: ignored, testDir: "./e2e" });`,
     `import { devices } from "@playwright/test";\nprocess.mainModule["require"]("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
     `import { devices } from "@playwright/test";\nmodule.constructor._load("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
     `import { devices } from "@playwright/test";\nmodule[\`require\`]("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
+    `import { devices } from "@playwright/test";\nconst k = "require";\nmodule[k]("@playwright/test").devices["Desktop Chrome"].testDir = "./e2e";\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
     `import { devices } from "@playwright/test";\nimport("playwright").then((m) => { m.devices["Desktop Chrome"].testDir = "./e2e"; });\nexport default { testDir: "./src", ...devices["Desktop Chrome"] };`,
     `import { devices as dv } from "@playwright/test";\nmutate(dv);\nexport default { projects: [{ ...dv["Pixel 5"], testDir: "./src" }] };`,
     `import { devices } from "@playwright/test";\nexport default { testDir: "./src", projects: [{ ...devices["Pixel 5"] }].filter((p) => !p.isMobile) };`, // descriptor may supply the key

@@ -750,14 +750,23 @@ function playwrightModuleHandle(ts, sf) {
       // `createRequire`-made call, or `module.require`) can reach the registry
       // through a computed specifier: fail closed instead of tracking it.
       found = true;
-    } else if (ts.isStringLiteralLike(n) && LOADER_NAMES.has(n.text) && !ts.isImportDeclaration(n.parent) && !ts.isExternalModuleReference(n.parent)) {
-      // A string-keyed loader access (`module["require"](…)`) is the same handle.
+    } else if (ts.isElementAccessExpression(n) && loaderKey(ts, n.argumentExpression)) {
+      // A string-keyed loader access (`module["require"](…)`) is the same
+      // handle, and so is any computed key we cannot read statically
+      // (`module[k](…)`): fail closed. A plain string value elsewhere (a
+      // project named "require") is data, not a loader access.
       found = true;
     }
     ts.forEachChild(n, visit);
   };
   visit(sf);
   return found;
+}
+
+/** True when an element-access key may name a loader: a loader-named string, or any non-literal key. */
+function loaderKey(ts, k) {
+  if (ts.isStringLiteralLike(k)) return LOADER_NAMES.has(k.text);
+  return !ts.isNumericLiteral(k);
 }
 
 /** Identifiers that name a CommonJS module loader. */
