@@ -5,6 +5,7 @@ import {
   fetchCurrentUser,
   fetchLoginConfig,
   initConsoleSession,
+  loadConsoleSession,
   loginUrl,
   logout,
   redirectToLoginOn401,
@@ -78,6 +79,32 @@ describe("console session (#2706)", () => {
     await initConsoleSession(fetcher);
     assert.equal(fetcher.mock.callCount(), 1, "memoized");
     assert.equal(redirectToLoginOn401(401, loc()), true);
+  });
+
+  it("does not memoize a transient config failure", async () => {
+    let n = 0;
+    const fetcher = mock.fn(() => {
+      n += 1;
+      return n === 1
+        ? json(503, {})
+        : json(200, {
+            loginEnabled: true,
+            basic: true,
+            oidc: null,
+            appOrigin: "https://apps.example.com",
+          });
+    });
+    await assert.rejects(loadConsoleSession(fetcher));
+    const cfg = await loadConsoleSession(fetcher);
+    assert.equal(cfg?.appOrigin, "https://apps.example.com");
+    assert.equal(fetcher.mock.callCount(), 2, "retried after the failure");
+  });
+
+  it("init resolves null on a network error", async () => {
+    assert.equal(
+      await initConsoleSession(() => Promise.reject(new Error("offline"))),
+      null,
+    );
   });
 
   it("init leaves the redirect off without console login", async () => {

@@ -35,6 +35,11 @@ fn login(app_origin: Option<&str>) -> Arc<ConsoleLogin> {
 /// origin guard. `/v2/topology` and `/console/api/x` stand in for the gateway
 /// APIs; the app-view routes stand in for the proxy and echo the principal.
 fn gateway(login: &Arc<ConsoleLogin>) -> axum::Router {
+    gateway_with(login, false)
+}
+
+/// [`gateway`], optionally with the console's SPA catch-all mounted.
+fn gateway_with(login: &Arc<ConsoleLogin>, spa: bool) -> axum::Router {
     use axum::routing::{any, get};
     async fn who(p: Option<axum::Extension<Principal>>) -> Response {
         match p {
@@ -62,6 +67,11 @@ fn gateway(login: &Arc<ConsoleLogin>) -> axum::Router {
         .route("/console/app-view/{name}/handle", get(ws_session))
         .route("/console/app-view/{name}/{*rest}", any(who))
         .merge(console_login::router(Arc::clone(login)));
+    let app = if spa {
+        app.fallback(get(|| async { "spa" }))
+    } else {
+        app
+    };
     let app = apply_gate(
         app,
         Arc::new(ChainGate {
@@ -104,12 +114,20 @@ async fn hand_off(app: &axum::Router, session_cookie: &str, name: &str) -> Strin
     assert!(to.starts_with(&prefix), "{to}");
     let path = to.strip_prefix(&format!("https://{APP_HOST}")).unwrap();
     let r = send(app, get(APP_HOST, path, None)).await;
-    assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    assert_eq!(location(&r), format!("/console/app-view/{name}/x?q=1"));
+    assert_eq!(
+        r.status(),
+        StatusCode::OK,
+        "a page, not a cross-site redirect"
+    );
     let set = r.headers()[header::SET_COOKIE]
         .to_str()
         .unwrap()
         .to_string();
+    let page = body(r).await;
+    assert!(
+        page.contains(&format!("url=/console/app-view/{name}/x?q=1\"")),
+        "{page}"
+    );
     let path_attr = format!("Path=/console/app-view/{name}/");
     for attr in ["HttpOnly", "Secure", "SameSite=Lax", path_attr.as_str()] {
         assert!(set.contains(attr), "{set}");
@@ -414,6 +432,8 @@ fn landing_paths_stay_inside_the_app() {
     for ok in [
         "/console/app-view/acme/",
         "/console/app-view/acme/x/y?q=1#h",
+        "/console/app-view/acme/x?source=https://example.com",
+        "/console/app-view/acme/x#a//b",
     ] {
         assert_eq!(sanitize_next("acme", Some(ok)), ok);
     }
@@ -484,4 +504,104 @@ fn app_origin_in_allowed_origins_is_rejected() {
         assert!(build(bad).is_err(), "{bad:?}");
     }
     assert!(build(&["*", "https://other.example.com"]).unwrap());
+}
+
+#[tokio::test]
+async fn handoff_refuses_a_console_on_the_app_host_at_another_port() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let cookie = format!(
+        "{}={}",
+        session::SESSION_COOKIE,
+        login.sessions().create(alice(), None).unwrap().id
+    );
+    let r = send(
+        &app,
+        get(
+            "apps.example.com:8443",
+            "/console/auth/app-handoff/acme",
+            Some(&cookie),
+        ),
+    )
+    .await;
+    assert_ne!(
+        r.status(),
+        StatusCode::SEE_OTHER,
+        "port alone is no isolation"
+    );
+    let o = AppOrigin::parse("https://apps.example.com").unwrap();
+    assert!(o.same_host("APPS.example.com:8443"));
+    assert!(!o.same_host("console.example.com"));
+    let v6 = AppOrigin::parse("http://[::1]:9000").unwrap();
+    assert!(v6.same_host("[::1]:8080"));
+    assert!(!v6.same_host("[::2]:9000"));
+}
+
+#[tokio::test]
+async fn unknown_handoff_urls_are_404_on_both_origins() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway_with(&login, true);
+    for host in [APP_HOST, CONSOLE_HOST] {
+        for path in [
+            "/console/auth/app-handoff/acme/other",
+            "/console/auth/app-handoff/acme/redeem/x",
+            "/console/auth/app-handoff/",
+        ] {
+            let r = send(&app, get(host, path, None)).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{host}{path}");
+        }
+    }
+}
+
+#[test]
+fn repeated_handoffs_do_not_exhaust_the_store() {
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(1_000)));
+    let apps = AppSessions::new(
+        AppOrigin::parse("https://apps.example.com").unwrap(),
+        Arc::clone(&console),
+    );
+    let n = console.create_at(alice(), None, 1_000).unwrap();
+    let mut ids = Vec::new();
+    for i in 0..(MAX_APP_SESSIONS_PER_APP * 4) {
+        let t = apps.mint_at(&n.id, "acme", 1_000).unwrap();
+        ids.push(apps.redeem_at(&t, "acme", 1_000).unwrap());
+        assert!(
+            apps.sessions.lock().unwrap().len() <= MAX_APP_SESSIONS_PER_APP,
+            "{i}"
+        );
+    }
+    // The newest (concurrent tabs) stay valid; the oldest were dropped.
+    for id in &ids[ids.len() - MAX_APP_SESSIONS_PER_APP..] {
+        assert!(apps.lookup_at(id, "acme", 1_000).is_some());
+    }
+    assert!(apps.lookup_at(&ids[0], "acme", 1_000).is_none());
+    // Another app keeps its own budget.
+    let t = apps.mint_at(&n.id, "other", 1_000).unwrap();
+    assert!(apps.redeem_at(&t, "other", 1_000).is_some());
+}
+
+#[test]
+fn rejected_app_origin_values_are_not_echoed() {
+    for bad in [
+        "https://user:hunter2@apps.example.com",
+        "https://apps.example.com/?k=hunter2",
+    ] {
+        let err = AppOrigin::parse(bad).unwrap_err().to_string();
+        assert!(!err.contains("hunter2"), "{err}");
+    }
+}
+
+#[test]
+fn landing_page_escapes_the_target() {
+    let r = landing_page("/console/app-view/acme/x?a=\"><script>");
+    let csp = r.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(csp.contains("default-src 'none'"));
+    let page = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(body(r));
+    assert!(!page.contains("<script>"), "{page}");
 }

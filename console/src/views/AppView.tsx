@@ -17,7 +17,7 @@ import {
   useIsNarrow,
 } from "@nanobpm/process-explorer/ui";
 import { cssVar, TOKEN_KEYS } from "../theme/themes";
-import { initConsoleSession } from "../lib/consoleSession";
+import { loadConsoleSession } from "../lib/consoleSession";
 import { appFrameOrigin, appFrameSrc } from "../lib/appViewOrigin";
 import { decideAppViewMessage, isOnAppRoute } from "../lib/appViewMessage";
 
@@ -108,11 +108,28 @@ export default function AppView({
   );
   useEffect(() => {
     let live = true;
-    initConsoleSession().then((cfg) => {
-      if (live) setAppOrigin(cfg?.appOrigin ?? null);
-    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Retry a transient failure: choosing the console origin on an outage
+    // would target the wrong origin for the frame's messages until reload.
+    const attempt = (delay: number) => {
+      loadConsoleSession().then(
+        (cfg) => {
+          if (live) setAppOrigin(cfg?.appOrigin ?? null);
+        },
+        () => {
+          if (live) {
+            timer = setTimeout(
+              () => attempt(Math.min(delay * 2, 30_000)),
+              delay,
+            );
+          }
+        },
+      );
+    };
+    attempt(500);
     return () => {
       live = false;
+      if (timer !== undefined) clearTimeout(timer);
     };
   }, []);
   const frameOrigin = appFrameOrigin(appOrigin, window.location.origin);

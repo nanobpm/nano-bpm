@@ -52,6 +52,11 @@ pub const APP_VIEW_PREFIX: &str = "/console/app-view/";
 pub const HANDOFF_TTL_SECS: u64 = 60;
 /// At most this many handoffs in flight.
 pub const MAX_HANDOFFS: usize = 1024;
+/// At most this many live app credentials per console session and app: a
+/// refresh or reopen mints a new one, and the oldest beyond this is dropped,
+/// so repeated handoffs cannot fill [`MAX_APP_SESSIONS`] (several tabs of one
+/// app stay valid up to this bound).
+pub const MAX_APP_SESSIONS_PER_APP: usize = 8;
 /// At most this many app sessions.
 pub const MAX_APP_SESSIONS: usize = super::session::MAX_SESSIONS;
 
@@ -69,7 +74,8 @@ impl AppOrigin {
     /// only for loopback), with no path, query, fragment or credentials.
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
         let invalid = |why: &str| {
-            ConfigError::Invalid(format!("`security.console.app-origin` `{raw}`: {why}"))
+            // Never echo the value: a rejected one may carry credentials.
+            ConfigError::Invalid(format!("`security.console.app-origin`: {why}"))
         };
         let u = reqwest::Url::parse(raw.trim()).map_err(|_| invalid("not a URL"))?;
         if !super::oidc::url_is_secure(u.as_str()) {
@@ -111,6 +117,21 @@ impl AppOrigin {
             let h = h.trim().to_ascii_lowercase();
             h == self.authority || strip_default_port(&h) == self.authority
         })
+    }
+
+    /// Whether `authority` (a request's `Host`) names the app origin's host on
+    /// any port. Browsers share cookies across ports, so a console on the same
+    /// host as the app origin is not isolated from it.
+    pub fn same_host(&self, authority: &str) -> bool {
+        host_part(&authority.trim().to_ascii_lowercase()) == host_part(&self.authority)
+    }
+}
+
+/// The host of `host[:port]` (IPv6 literals keep their brackets).
+fn host_part(authority: &str) -> &str {
+    match authority.rfind(':') {
+        Some(i) if !authority[i..].contains(']') => &authority[..i],
+        _ => authority,
     }
 }
 
@@ -161,6 +182,8 @@ struct AppSession {
     /// The console session it was minted from: it lives only as long.
     session_id: String,
     app: String,
+    /// Mint order, to drop the oldest of one session's credentials for an app.
+    seq: u64,
 }
 
 /// Handoff tokens and app sessions, keyed by digest (like [`SessionStore`]).
@@ -170,6 +193,7 @@ pub struct AppSessions {
     console: Arc<SessionStore>,
     handoffs: Mutex<HashMap<[u8; 32], Handoff>>,
     sessions: Mutex<HashMap<[u8; 32], AppSession>>,
+    seq: std::sync::atomic::AtomicU64,
 }
 
 impl AppSessions {
@@ -180,6 +204,7 @@ impl AppSessions {
             console,
             handoffs: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -225,6 +250,18 @@ impl AppSessions {
         self.console.lookup_at(&handoff.session_id, now)?;
         let id = random_token(32)?;
         let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let mine = s
+                .iter()
+                .filter(|(_, v)| v.session_id == handoff.session_id && v.app == app);
+            if mine.clone().count() < MAX_APP_SESSIONS_PER_APP {
+                break;
+            }
+            let Some(oldest) = mine.min_by_key(|(_, v)| v.seq).map(|(k, _)| *k) else {
+                break;
+            };
+            s.remove(&oldest);
+        }
         if s.len() >= MAX_APP_SESSIONS {
             let console = &self.console;
             s.retain(|_, v| console.lookup_at(&v.session_id, now).is_some());
@@ -237,6 +274,7 @@ impl AppSessions {
             AppSession {
                 session_id: handoff.session_id,
                 app: app.to_string(),
+                seq: self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             },
         );
         Some(id)
@@ -333,6 +371,8 @@ pub fn sanitize_next(name: &str, next: Option<&str>) -> String {
     let Some(n) = next else {
         return base;
     };
+    // Separator checks apply to the path only: a query or fragment may carry a
+    // URL (`?source=https://…`) without leaving the app.
     let path = n.split(['?', '#']).next().unwrap_or("");
     let lower = path.to_ascii_lowercase();
     let aliased = lower.contains("%2e")
@@ -341,8 +381,8 @@ pub fn sanitize_next(name: &str, next: Option<&str>) -> String {
         || path.split('/').any(|seg| seg == "." || seg == "..");
     let ok = path.starts_with(&base)
         && !aliased
-        && !n.contains("//")
-        && !n.contains('\\')
+        && !path.contains("//")
+        && !path.contains('\\')
         && !n.chars().any(char::is_control)
         && n.len() <= 2048;
     if ok { n.to_string() } else { base }
@@ -384,6 +424,17 @@ async fn handoff_start(
         .matches(&headers, uri.authority().map(|a| a.as_str()))
     {
         return refused(StatusCode::NOT_FOUND, "not found");
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .or(uri.authority().map(|a| a.as_str()));
+    if host.is_some_and(|h| apps.origin.same_host(h)) {
+        // Same host, other port: cookies are shared, so nothing is isolated.
+        return refused(
+            StatusCode::MISDIRECTED_REQUEST,
+            "app-origin must be a different host from the console",
+        );
     }
     if !valid_app_name(&name) {
         return refused(StatusCode::BAD_REQUEST, "invalid app name");
@@ -435,11 +486,60 @@ async fn handoff_redeem(
     let Some(id) = apps.redeem_at(token, &name, now_secs()) else {
         return refused(StatusCode::UNAUTHORIZED, "invalid or expired handoff token");
     };
-    let mut resp = see_other(&sanitize_next(&name, q.next.as_deref()));
+    let mut resp = landing_page(&sanitize_next(&name, q.next.as_deref()));
     if let Ok(v) = HeaderValue::from_str(&app_cookie(&id, &name)) {
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
     resp
+}
+
+/// A frameable app-origin page that navigates to `to` (an app-origin path).
+/// Not a redirect: the redirect chain began on the console origin, so its
+/// final request would be `Sec-Fetch-Site: same-site` and refused by
+/// [`AppSessionProvider`]; a navigation started by this page is same-origin.
+fn landing_page(to: &str) -> Response {
+    let esc = html_escape(to);
+    let body = format!(
+        "<!doctype html><meta charset=\"utf-8\">\
+         <meta http-equiv=\"refresh\" content=\"0;url={esc}\">\
+         <a href=\"{esc}\">Continue</a>"
+    );
+    let mut resp = (StatusCode::OK, body).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; base-uri 'none'; form-action 'none'"),
+    );
+    no_store(resp)
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Whether `path` is one of the handoff routes (`{HANDOFF_PREFIX}{name}` or
+/// `…/{name}/redeem`): any other path under the prefix is not served.
+pub fn is_handoff_route(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix(HANDOFF_PREFIX) else {
+        return false;
+    };
+    let name = rest.strip_suffix("/redeem").unwrap_or(rest);
+    !name.is_empty() && !name.contains('/')
 }
 
 /// The handoff routes.
@@ -469,8 +569,12 @@ pub async fn origin_guard(
 ) -> Response {
     let authority = req.uri().authority().map(|a| a.as_str().to_string());
     let path = req.uri().path().to_string();
+    // No SPA fallback for an unknown handoff URL on either origin.
+    if path.starts_with(HANDOFF_PREFIX) && !is_handoff_route(&path) {
+        return refused(StatusCode::NOT_FOUND, "not found");
+    }
     if apps.origin.matches(req.headers(), authority.as_deref()) {
-        let allowed = path.starts_with(APP_VIEW_PREFIX) || path.starts_with(HANDOFF_PREFIX);
+        let allowed = path.starts_with(APP_VIEW_PREFIX) || is_handoff_route(&path);
         if !allowed {
             return refused(StatusCode::NOT_FOUND, "not found");
         }

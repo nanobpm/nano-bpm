@@ -43,16 +43,29 @@ export async function fetchLoginConfig(
   fetcher: FetchLike = fetch,
 ): Promise<LoginConfig | null> {
   try {
-    const r = await fetcher("/console/auth/config", {
-      credentials: "same-origin",
-      headers: { Accept: "application/json" },
-    });
-    if (!r.ok) return null;
-    const body = (await r.json()) as Partial<LoginConfig>;
-    return body.loginEnabled ? (body as LoginConfig) : null;
+    return await loadLoginConfig(fetcher);
   } catch {
     return null;
   }
+}
+
+/**
+ * The login configuration, or `null` when the gateway has no console login
+ * (a `4xx`, or `loginEnabled: false`). Rejects on a transient failure (network
+ * error, `5xx`, unreadable body), so a caller never mistakes an outage for
+ * "no login, no app origin".
+ */
+export async function loadLoginConfig(
+  fetcher: FetchLike = fetch,
+): Promise<LoginConfig | null> {
+  const r = await fetcher("/console/auth/config", {
+    credentials: "same-origin",
+    headers: { Accept: "application/json" },
+  });
+  if (r.status >= 500) throw new Error(`login config: HTTP ${r.status}`);
+  if (!r.ok) return null;
+  const body = (await r.json()) as Partial<LoginConfig>;
+  return body.loginEnabled ? (body as LoginConfig) : null;
 }
 
 /** The signed-in user (`/v2/authentication/me`), or `null` if unavailable. */
@@ -111,10 +124,27 @@ let loginConfig: Promise<LoginConfig | null> | null = null;
 export function initConsoleSession(
   fetcher: FetchLike = fetch,
 ): Promise<LoginConfig | null> {
-  loginConfig ??= fetchLoginConfig(fetcher).then((cfg) => {
-    if (cfg) setLoginEnabled(true);
-    return cfg;
-  });
+  return loadConsoleSession(fetcher).catch(() => null);
+}
+
+/**
+ * [`initConsoleSession`], but rejecting on a transient failure. Only a
+ * definitive answer is memoized: a failed read is forgotten, so the next call
+ * retries instead of caching the outage as "login off".
+ */
+export function loadConsoleSession(
+  fetcher: FetchLike = fetch,
+): Promise<LoginConfig | null> {
+  if (!loginConfig) {
+    const p = loadLoginConfig(fetcher).then((cfg) => {
+      if (cfg) setLoginEnabled(true);
+      return cfg;
+    });
+    loginConfig = p;
+    p.catch(() => {
+      if (loginConfig === p) loginConfig = null;
+    });
+  }
   return loginConfig;
 }
 

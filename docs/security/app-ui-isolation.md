@@ -30,7 +30,11 @@ Set `[security.console] app-origin`. The gateway then:
   single-use token valid for 60 seconds and bound to that app, and redirects
   the frame to `https://<app-origin>/console/auth/app-handoff/<name>/redeem`.
   Redeeming it sets the `nano_app` cookie (`HttpOnly; Secure; SameSite=Lax;
-  Path=/console/app-view/<name>/`, host-only) and lands on the app.
+  Path=/console/app-view/<name>/`, host-only) and returns a small page that
+  navigates to the app. That navigation starts on the app origin, so the app
+  request is same-origin (a plain redirect would still count as same-site,
+  coming from the console). Each console session keeps at most 8 live
+  credentials per app; a refresh beyond that drops the oldest.
 - **Accepts that cookie only for that app.** The `app-session` provider admits
   the `nano_app` cookie only on the app origin and only under
   `/console/app-view/<name>/` for the app it was minted for. Everywhere else,
@@ -78,6 +82,9 @@ isolate, the setting is ignored and the gateway logs a warning.
 
    The value must be an origin only: scheme, host and optional port; no path,
    query, fragment or credentials. The gateway refuses to start otherwise.
+   It must be a **different host** from the console, not only a different
+   port: browsers share cookies across ports, so the handoff refuses (`421`)
+   when the console is on the app origin's host.
    It must also not be listed in the CORS allowed origins
    (`NANOBPM_CORS_ORIGINS`): the console session trusts cross-origin requests
    from allow-listed origins, so listing the app origin would let app
