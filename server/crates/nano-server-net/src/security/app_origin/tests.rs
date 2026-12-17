@@ -460,3 +460,28 @@ fn proxied_apps_never_see_the_app_cookie() {
         Some("theirs=1")
     );
 }
+
+/// An app origin the console session provider would trust cross-origin (an
+/// explicit CORS allow-list entry, with or without a trailing `/`) would let
+/// app JavaScript call /v2 with the console cookie, undoing the isolation.
+/// Startup must refuse it; a `*` wildcard grants no trust, so it is allowed.
+#[test]
+fn app_origin_in_allowed_origins_is_rejected() {
+    let build = |allowed: &[&str]| {
+        let hash = crate::security::basic::hash_secret("pw-pw-pw-pw").unwrap();
+        let users = format!("[[user]]\nusername = \"alice\"\nhash = \"{hash}\"\n");
+        let store = Arc::new(UsersFile::parse(users.as_bytes()).unwrap());
+        let basic = Arc::new(BasicProvider::new(store).unwrap());
+        let mut cfg = SecurityConfig::default();
+        cfg.console.app_origin = Some("https://Apps.Example.com".into());
+        let allowed: Vec<String> = allowed.iter().map(|s| (*s).to_string()).collect();
+        ConsoleLogin::from_config(&cfg, Some(basic), None, &allowed).map(|l| l.is_some())
+    };
+    for bad in [
+        &["https://apps.example.com"][..],
+        &[" https://apps.example.com/ "][..],
+    ] {
+        assert!(build(bad).is_err(), "{bad:?}");
+    }
+    assert!(build(&["*", "https://other.example.com"]).unwrap());
+}

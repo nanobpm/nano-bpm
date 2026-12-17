@@ -240,6 +240,15 @@ impl ConsoleLogin {
         let apps = match &cfg.console.app_origin {
             Some(raw) => {
                 let origin = super::app_origin::AppOrigin::parse(raw)?;
+                // An allow-listed app origin may call /v2 cross-origin with the
+                // console cookie, which is what the isolation exists to stop.
+                if crate::remote_auth::origin_is_allow_listed(allowed_origins, origin.origin()) {
+                    return Err(ConfigError::Invalid(format!(
+                        "`security.console.app-origin` `{}` must not also be a CORS allowed \
+                         origin: the console session would trust requests from app UIs",
+                        origin.origin()
+                    )));
+                }
                 tracing::info!(
                     app_origin = origin.origin(),
                     "app UI isolation on: embedded app UIs are served from a separate origin"

@@ -78,6 +78,11 @@ isolate, the setting is ignored and the gateway logs a warning.
 
    The value must be an origin only: scheme, host and optional port; no path,
    query, fragment or credentials. The gateway refuses to start otherwise.
+   It must also not be listed in the CORS allowed origins
+   (`NANOBPM_CORS_ORIGINS`): the console session trusts cross-origin requests
+   from allow-listed origins, so listing the app origin would let app
+   JavaScript call `/v2` as the signed-in user. The gateway refuses to start if
+   it is.
 5. Restart the gateway, then open an app in the console. The frame's URL is on
    the app origin, and `GET https://apps.nano.example.com/v2/topology` returns
    `404`.
