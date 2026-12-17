@@ -96,6 +96,27 @@ fn get(host: &str, path: &str, cookie: Option<&str>) -> Request<Body> {
     b.body(Body::empty()).unwrap()
 }
 
+/// A handoff that went through all three steps: its token and the nonce
+/// its browser's state cookie holds.
+struct Issued {
+    token: String,
+    nonce: String,
+}
+
+/// Runs steps 1–3 for console session `sid` and `app` at `now`.
+fn mint(apps: &AppSessions, sid: &str, app: &str, now: u64) -> Option<Issued> {
+    let h = apps.mint_at(sid, app, "https://console.example.com", now)?;
+    let (back, nonce, _) = apps.bind_at(&h, app, now)?;
+    let token = apps.issue_at(&back, sid, app, now)?;
+    Some(Issued { token, nonce })
+}
+
+/// Redeems `t` from the browser that holds its nonce.
+fn redeem(apps: &AppSessions, t: &Issued, app: &str, now: u64) -> Option<String> {
+    apps.redeem_at(&t.token, app, &[t.nonce.as_str()], now)
+        .map(|(id, _)| id)
+}
+
 async fn send(app: &axum::Router, req: Request<Body>) -> Response {
     app.clone().oneshot(req).await.unwrap()
 }
@@ -109,32 +130,141 @@ async fn body(r: Response) -> String {
     String::from_utf8_lossy(&b).into_owned()
 }
 
-/// Walks the console-origin handoff for `name` and returns the app cookie.
-async fn hand_off(app: &axum::Router, session_cookie: &str, name: &str) -> String {
+/// The value of hidden form input `name` in `page`.
+fn form_value(page: &str, name: &str) -> String {
+    let at = format!("name=\"{name}\" value=\"");
+    let rest = &page[page.find(&at).unwrap_or_else(|| panic!("{page}")) + at.len()..];
+    rest[..rest.find('"').unwrap()].replace("&amp;", "&")
+}
+
+/// The `Set-Cookie` header of `r` setting cookie `name`.
+fn set_cookie(r: &Response, name: &str) -> Option<String> {
+    r.headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .find(|v| v.starts_with(&format!("{name}=")))
+}
+
+/// A `POST` of form `body` to `path` on `host`.
+fn post_form(host: &str, path: &str, body: &str, cookie: Option<&str>) -> Request<Body> {
+    let mut b = Request::post(path)
+        .header(header::HOST, host)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header("sec-fetch-site", "same-site");
+    if let Some(c) = cookie {
+        b = b.header(header::COOKIE, c);
+    }
+    b.body(Body::from(body.to_string())).unwrap()
+}
+
+/// What steps 1–3 of a handoff leave in the browser: the redemption form's
+/// token and `next`, and the state cookie (`name=value`).
+struct Started {
+    token: String,
+    next: String,
+    state: String,
+}
+
+/// Runs the browser through steps 1–3 for `name`.
+async fn start_handoff(app: &axum::Router, session_cookie: &str, name: &str) -> Started {
     let start = format!("{HANDOFF_PREFIX}{name}?next=%2Fconsole%2Fapp-view%2F{name}%2Fx%3Fq%3D1");
     let r = send(app, get(CONSOLE_HOST, &start, Some(session_cookie))).await;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
     let to = location(&r);
-    let prefix = format!("https://{APP_HOST}{HANDOFF_PREFIX}{name}/redeem?token=");
+    let prefix = format!("https://{APP_HOST}{HANDOFF_PREFIX}{name}/begin?h=");
     assert!(to.starts_with(&prefix), "{to}");
+    assert!(!to.contains("token="), "no token in a URL: {to}");
+    // Step 2: the app origin sets the state cookie and sends us back.
     let path = to.strip_prefix(&format!("https://{APP_HOST}")).unwrap();
     let r = send(app, get(APP_HOST, path, None)).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    let state = set_cookie(&r, STATE_COOKIE).expect("state cookie");
+    for attr in [
+        "HttpOnly",
+        "Secure",
+        "SameSite=Lax",
+        "Path=/;",
+        "Max-Age=60",
+    ] {
+        assert!(state.contains(attr), "{state}");
+    }
+    assert!(!state.contains("Domain"), "host-only: {state}");
+    let back = location(&r);
+    let path = back
+        .strip_prefix(&format!("https://{CONSOLE_HOST}"))
+        .unwrap_or_else(|| panic!("{back}"));
+    assert!(
+        path.starts_with(&format!("{HANDOFF_PREFIX}{name}?h=")),
+        "{path}"
+    );
+    // Step 3: the console answers with a self-submitting POST form.
+    let r = send(app, get(CONSOLE_HOST, path, Some(session_cookie))).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let csp = r.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        csp.contains("form-action https://apps.example.com"),
+        "{csp}"
+    );
+    assert!(csp.contains("script-src 'sha256-"), "{csp}");
+    let page = body(r).await;
+    assert!(
+        page.contains(&format!(
+            "<form method=\"post\" action=\"https://{APP_HOST}{HANDOFF_PREFIX}{name}/redeem\">"
+        )),
+        "{page}"
+    );
+    Started {
+        token: form_value(&page, "token"),
+        next: form_value(&page, "next"),
+        state: state.split(';').next().unwrap().to_string(),
+    }
+}
+
+/// The form body redeeming `s`.
+fn redeem_body(s: &Started) -> String {
+    format!(
+        "token={}&next={}",
+        console_login::query_encode(&s.token),
+        console_login::query_encode(&s.next)
+    )
+}
+
+/// The redemption path of app `name`.
+fn redeem_path(name: &str) -> String {
+    format!("{HANDOFF_PREFIX}{name}/redeem")
+}
+
+/// Walks the whole handoff for `name` and returns the app cookie.
+async fn hand_off(app: &axum::Router, session_cookie: &str, name: &str) -> String {
+    let s = start_handoff(app, session_cookie, name).await;
+    let r = send(
+        app,
+        post_form(
+            APP_HOST,
+            &redeem_path(name),
+            &redeem_body(&s),
+            Some(&s.state),
+        ),
+    )
+    .await;
     assert_eq!(
         r.status(),
         StatusCode::OK,
         "a page, not a cross-site redirect"
     );
-    let set = r.headers()[header::SET_COOKIE]
-        .to_str()
-        .unwrap()
-        .to_string();
+    let set = set_cookie(&r, APP_COOKIE).expect("app cookie");
+    let cleared = set_cookie(&r, STATE_COOKIE).expect("state cookie cleared");
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
     let page = body(r).await;
     assert!(
         page.contains(&format!("url=/console/app-view/{name}/x?q=1\"")),
         "{page}"
     );
-    let path_attr = format!("Path=/console/app-view/{name}/");
-    for attr in ["HttpOnly", "Secure", "SameSite=Lax", path_attr.as_str()] {
+    for attr in ["HttpOnly", "Secure", "SameSite=Lax", "Path=/;"] {
         assert!(set.contains(attr), "{set}");
     }
     assert!(!set.contains("Domain"), "host-only: {set}");
@@ -333,11 +463,7 @@ async fn handoff_needs_a_live_session_and_the_right_origin() {
     // Redeem only on the app origin; mint only on the console origin.
     let r = send(
         &app,
-        get(
-            CONSOLE_HOST,
-            "/console/auth/app-handoff/acme/redeem?token=x",
-            None,
-        ),
+        post_form(CONSOLE_HOST, &redeem_path("acme"), "token=x", None),
     )
     .await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
@@ -350,11 +476,7 @@ async fn handoff_needs_a_live_session_and_the_right_origin() {
     // Unknown token.
     let r = send(
         &app,
-        get(
-            APP_HOST,
-            "/console/auth/app-handoff/acme/redeem?token=x",
-            None,
-        ),
+        post_form(APP_HOST, &redeem_path("acme"), "token=x", None),
     )
     .await;
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
@@ -369,36 +491,35 @@ fn handoff_tokens_are_single_use_app_bound_and_expire() {
         Arc::clone(&console),
     );
     assert!(
-        apps.mint_at("forged", "acme", 1_000).is_none(),
+        mint(&apps, "forged", "acme", 1_000).is_none(),
         "needs a live session"
     );
 
-    let t = apps.mint_at(&n.id, "acme", 1_000).unwrap();
-    let id = apps.redeem_at(&t, "acme", 1_001).unwrap();
-    assert!(apps.redeem_at(&t, "acme", 1_001).is_none(), "single use");
+    let t = mint(&apps, &n.id, "acme", 1_000).unwrap();
+    let id = redeem(&apps, &t, "acme", 1_001).unwrap();
+    assert!(redeem(&apps, &t, "acme", 1_001).is_none(), "single use");
     assert_eq!(apps.lookup_at(&id, "acme", 1_002).unwrap().0, alice());
     assert!(apps.lookup_at(&id, "other", 1_002).is_none(), "app-bound");
 
-    let t = apps.mint_at(&n.id, "acme", 1_000).unwrap();
+    let t = mint(&apps, &n.id, "acme", 1_000).unwrap();
     assert!(
-        apps.redeem_at(&t, "other", 1_001).is_none(),
+        redeem(&apps, &t, "other", 1_001).is_none(),
         "for another app"
     );
     assert!(
-        apps.redeem_at(&t, "acme", 1_001).is_none(),
+        redeem(&apps, &t, "acme", 1_001).is_none(),
         "consumed on mismatch"
     );
 
-    let t = apps.mint_at(&n.id, "acme", 1_000).unwrap();
+    let t = mint(&apps, &n.id, "acme", 1_000).unwrap();
     assert!(
-        apps.redeem_at(&t, "acme", 1_000 + HANDOFF_TTL_SECS)
-            .is_none(),
+        redeem(&apps, &t, "acme", 1_000 + HANDOFF_TTL_SECS).is_none(),
         "expired"
     );
 
-    let t = apps.mint_at(&n.id, "acme", 1_000).unwrap();
+    let t = mint(&apps, &n.id, "acme", 1_000).unwrap();
     console.remove(&n.id);
-    assert!(apps.redeem_at(&t, "acme", 1_001).is_none(), "session ended");
+    assert!(redeem(&apps, &t, "acme", 1_001).is_none(), "session ended");
     assert!(
         apps.lookup_at(&id, "acme", 1_002).is_none(),
         "logout revokes"
@@ -570,8 +691,8 @@ fn repeated_handoffs_do_not_exhaust_the_store() {
     let n = console.create_at(alice(), None, 1_000).unwrap();
     let mut ids = Vec::new();
     for i in 0..(MAX_APP_SESSIONS_PER_APP * 4) {
-        let t = apps.mint_at(&n.id, "acme", 1_000).unwrap();
-        ids.push(apps.redeem_at(&t, "acme", 1_000).unwrap());
+        let t = mint(&apps, &n.id, "acme", 1_000).unwrap();
+        ids.push(redeem(&apps, &t, "acme", 1_000).unwrap());
         assert!(apps.sizes().1 <= MAX_APP_SESSIONS_PER_APP, "{i}");
     }
     // The newest (concurrent tabs) stay valid; the oldest were dropped.
@@ -580,8 +701,8 @@ fn repeated_handoffs_do_not_exhaust_the_store() {
     }
     assert!(apps.lookup_at(&ids[0], "acme", 1_000).is_none());
     // Another app keeps its own budget.
-    let t = apps.mint_at(&n.id, "other", 1_000).unwrap();
-    assert!(apps.redeem_at(&t, "other", 1_000).is_some());
+    let t = mint(&apps, &n.id, "other", 1_000).unwrap();
+    assert!(redeem(&apps, &t, "other", 1_000).is_some());
 }
 
 #[test]
@@ -697,19 +818,19 @@ fn one_console_session_cannot_exhaust_the_shared_stores() {
     let greedy = console.create_at(alice(), None, 1_000).unwrap();
     // Many app names (existing or not): bounded per session.
     for i in 0..(MAX_APP_SESSIONS_PER_SESSION * 3) {
-        let t = apps.mint_at(&greedy.id, &format!("app{i}"), 1_000).unwrap();
-        apps.redeem_at(&t, &format!("app{i}"), 1_000).unwrap();
+        let t = mint(&apps, &greedy.id, &format!("app{i}"), 1_000).unwrap();
+        redeem(&apps, &t, &format!("app{i}"), 1_000).unwrap();
     }
     assert!(apps.sizes().1 <= MAX_APP_SESSIONS_PER_SESSION);
     // Unredeemed handoffs: bounded per session.
     for i in 0..(MAX_HANDOFFS_PER_SESSION * 3) {
-        apps.mint_at(&greedy.id, &format!("x{i}"), 1_000).unwrap();
+        mint(&apps, &greedy.id, &format!("x{i}"), 1_000).unwrap();
     }
     assert!(apps.sizes().0 <= MAX_HANDOFFS_PER_SESSION);
     // Another user is unaffected.
     let other = console.create_at(alice(), None, 1_000).unwrap();
-    let t = apps.mint_at(&other.id, "acme", 1_000).unwrap();
-    assert!(apps.redeem_at(&t, "acme", 1_000).is_some());
+    let t = mint(&apps, &other.id, "acme", 1_000).unwrap();
+    assert!(redeem(&apps, &t, "acme", 1_000).is_some());
     const {
         assert!(
             MAX_APP_SESSIONS >= super::super::session::MAX_SESSIONS * MAX_APP_SESSIONS_PER_SESSION
@@ -726,9 +847,9 @@ fn tables_never_hold_the_console_cookie() {
         Arc::clone(&console),
     );
     let n = console.create_at(alice(), None, 1_000).unwrap();
-    let pending = apps.mint_at(&n.id, "acme", 1_000).unwrap();
-    let t = apps.mint_at(&n.id, "acme", 1_000).unwrap();
-    let id = apps.redeem_at(&t, "acme", 1_000).unwrap();
+    let pending = mint(&apps, &n.id, "acme", 1_000).unwrap();
+    let t = mint(&apps, &n.id, "acme", 1_000).unwrap();
+    let id = redeem(&apps, &t, "acme", 1_000).unwrap();
     let dump = format!("{apps:?}");
     assert!(!dump.contains(&n.id), "console cookie in app tables");
     let (_, key) = apps.lookup_at(&id, "acme", 1_000).unwrap();
@@ -742,7 +863,7 @@ fn tables_never_hold_the_console_cookie() {
     assert!(h.is_live_at(1_000));
     console.remove(&n.id);
     assert!(!h.is_live_at(1_000), "logout revokes the key-based handle");
-    assert!(apps.redeem_at(&pending, "acme", 1_000).is_none());
+    assert!(redeem(&apps, &pending, "acme", 1_000).is_none());
 }
 
 #[test]
@@ -755,14 +876,11 @@ fn indexes_are_released_with_their_entries() {
     let n = console.create_at(alice(), None, 1_000).unwrap();
     // Redeemed and expired handoffs leave no per-session index behind.
     for _ in 0..MAX_APP_SESSIONS_PER_SESSION {
-        let t = apps.mint_at(&n.id, "acme", 1_000).unwrap();
-        apps.redeem_at(&t, "acme", 1_000).unwrap();
+        let t = mint(&apps, &n.id, "acme", 1_000).unwrap();
+        redeem(&apps, &t, "acme", 1_000).unwrap();
     }
-    let _ = apps.mint_at(&n.id, "acme", 1_000).unwrap();
-    assert!(
-        apps.mint_at(&n.id, "acme", 1_000 + HANDOFF_TTL_SECS + 1)
-            .is_some()
-    );
+    let _ = mint(&apps, &n.id, "acme", 1_000).unwrap();
+    assert!(mint(&apps, &n.id, "acme", 1_000 + HANDOFF_TTL_SECS + 1).is_some());
     {
         let h = apps.handoffs.lock().unwrap();
         assert_eq!(h.by_token.len(), 1, "expired handoff swept");
@@ -824,7 +942,7 @@ async fn handoff_mints_only_for_console_origin_provenance() {
             .unwrap();
         let r = send(&app, req).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER, "{site}");
-        assert!(location(&r).contains("/redeem?token="), "{site}");
+        assert!(location(&r).contains("/begin?h="), "{site}");
     }
 }
 
@@ -1138,7 +1256,7 @@ fn gateway_cache_policy_strips_targeted_cache_headers() {
     assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
 }
 
-/// Review #3371: `nano_app` is not `__Host-`, so a parent-domain cookie of the
+/// Review #3371 (before `__Host-`): a parent-domain cookie of the
 /// same name can precede the real one. It must not shadow the real session,
 /// and two live sessions for the app are ambiguous (fail closed).
 #[test]
@@ -1151,8 +1269,8 @@ fn a_parent_domain_app_cookie_cannot_shadow_or_replace_the_session() {
         Arc::clone(&console),
     );
     let mint = |sid: &str, app: &str| {
-        let t = apps.mint_at(sid, app, now).unwrap();
-        apps.redeem_at(&t, app, now).unwrap()
+        let t = mint(&apps, sid, app, now).unwrap();
+        redeem(&apps, &t, app, now).unwrap()
     };
     let real = mint(&n.id, "acme");
     let cookie = |v: &str| hdrs(&[("cookie", v)]);
@@ -1187,8 +1305,8 @@ fn a_parent_domain_app_cookie_cannot_shadow_or_replace_the_session() {
     );
 }
 
-/// Review #3371: a `HEAD` (a link checker) never consumes a handoff token,
-/// so the browser's `GET` still redeems it.
+/// Review #3371: a `HEAD` (a link checker) never consumes a handoff handle,
+/// so the browser's `GET` still uses it.
 #[tokio::test]
 async fn head_requests_never_consume_a_handoff_token() {
     let login = login(Some("https://apps.example.com"));
@@ -1221,7 +1339,11 @@ async fn head_requests_never_consume_a_handoff_token() {
     let r = send(&app, head(APP_HOST, path)).await;
     assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
     let r = send(&app, get(APP_HOST, path, None)).await;
-    assert_eq!(r.status(), StatusCode::OK, "the token is still usable");
+    assert_eq!(
+        r.status(),
+        StatusCode::SEE_OTHER,
+        "the handle is still usable"
+    );
 }
 
 /// Review #3371: pending handoffs of ended console sessions never lock a
@@ -1238,7 +1360,7 @@ fn stale_handoffs_are_reclaimed_at_capacity() {
         let s = console.create_at(alice(), None, 1_000).unwrap();
         for _ in 0..MAX_HANDOFFS_PER_SESSION {
             if apps.sizes().0 < MAX_HANDOFFS {
-                apps.mint_at(&s.id, "acme", 1_000).unwrap();
+                mint(&apps, &s.id, "acme", 1_000).unwrap();
             }
         }
         ended.push(s.id);
@@ -1247,7 +1369,7 @@ fn stale_handoffs_are_reclaimed_at_capacity() {
         console.remove(id);
     }
     let live = console.create_at(alice(), None, 1_000).unwrap();
-    assert!(apps.mint_at(&live.id, "acme", 1_000).is_some());
+    assert!(mint(&apps, &live.id, "acme", 1_000).is_some());
     assert_eq!(apps.sizes().0, 1, "every stale handoff was reclaimed");
 }
 
@@ -1373,4 +1495,194 @@ async fn app_origin_preflights_to_non_app_routes_are_refused_with_cors_on() {
     // Off the app origin, CORS still answers preflights.
     let r = send(&app, preflight(CONSOLE_HOST, "/v2/topology")).await;
     assert!(r.status().is_success());
+}
+
+/// Review #3371 (round 4): the app cookie is `__Host-` (host-only, `Path=/`),
+/// so a sibling host cannot plant it, and a plain `nano_app` cookie (which a
+/// sibling can set on the parent domain) never authenticates, even carrying
+/// a live credential. One browser still holds several apps at once.
+#[tokio::test]
+async fn only_the_host_only_app_cookie_authenticates() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let acme = hand_off(&app, &cookie, "acme").await;
+    assert!(acme.starts_with("__Host-nano_app="), "{acme}");
+    let ok = send(&app, get(APP_HOST, "/console/app-view/acme/x", Some(&acme))).await;
+    assert_eq!(body(ok).await, alice().qualified_id());
+
+    let value = acme.split_once('=').unwrap().1;
+    let legacy = format!("{LEGACY_APP_COOKIE}={value}");
+    let r = send(
+        &app,
+        get(APP_HOST, "/console/app-view/acme/x", Some(&legacy)),
+    )
+    .await;
+    assert_ne!(
+        r.status(),
+        StatusCode::OK,
+        "a plain nano_app cookie is ignored"
+    );
+
+    // A second app joins the same cookie; the first stays valid.
+    let s = start_handoff(&app, &cookie, "other").await;
+    let jar = format!("{}; {acme}", s.state);
+    let r = send(
+        &app,
+        post_form(
+            APP_HOST,
+            &redeem_path("other"),
+            &redeem_body(&s),
+            Some(&jar),
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let both = set_cookie(&r, APP_COOKIE).unwrap();
+    let both = both.split(';').next().unwrap().to_string();
+    for name in ["acme", "other"] {
+        let r = send(
+            &app,
+            get(
+                APP_HOST,
+                &format!("/console/app-view/{name}/x"),
+                Some(&both),
+            ),
+        )
+        .await;
+        assert_eq!(body(r).await, alice().qualified_id(), "{name}");
+    }
+    // The proxied app never sees any gateway cookie.
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::COOKIE,
+        format!("{both}; {legacy}; {}; theirs=1", s.state)
+            .parse()
+            .unwrap(),
+    );
+    assert_eq!(
+        console_login::app_cookie_header(&h).as_deref(),
+        Some("theirs=1")
+    );
+}
+
+/// Review #3371 (round 4): redemption is bound to the browser that started
+/// the handoff. A token minted for one console user, posted from another
+/// browser (no state cookie, or that browser's own state cookie), signs
+/// nobody in; the console mints only for the session that started it.
+#[tokio::test]
+async fn redemption_is_bound_to_the_browser_that_started_it() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let mallory = login
+        .sessions()
+        .create(
+            Principal::new("mallory", PrincipalKind::User, "basic").with_namespace("basic"),
+            None,
+        )
+        .unwrap();
+    let mallory = format!("{}={}", session::SESSION_COOKIE, mallory.id);
+    let victim = login.sessions().create(alice(), None).unwrap();
+    let victim = format!("{}={}", session::SESSION_COOKIE, victim.id);
+
+    // No state cookie at all.
+    let s = start_handoff(&app, &mallory, "acme").await;
+    let r = send(
+        &app,
+        post_form(APP_HOST, &redeem_path("acme"), &redeem_body(&s), None),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(set_cookie(&r, APP_COOKIE).is_none());
+
+    // The victim's own (live) state cookie does not match mallory's token.
+    let theirs = start_handoff(&app, &mallory, "acme").await;
+    let own = start_handoff(&app, &victim, "acme").await;
+    let r = send(
+        &app,
+        post_form(
+            APP_HOST,
+            &redeem_path("acme"),
+            &redeem_body(&theirs),
+            Some(&own.state),
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(set_cookie(&r, APP_COOKIE).is_none());
+    // The victim's own handoff still redeems.
+    let r = send(
+        &app,
+        post_form(
+            APP_HOST,
+            &redeem_path("acme"),
+            &redeem_body(&own),
+            Some(&own.state),
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // Step 3 for another console session than the one that started it.
+    let start = "/console/auth/app-handoff/acme";
+    let r = send(&app, get(CONSOLE_HOST, start, Some(&mallory))).await;
+    let to = location(&r);
+    let r = send(
+        &app,
+        get(
+            APP_HOST,
+            to.strip_prefix("https://apps.example.com").unwrap(),
+            None,
+        ),
+    )
+    .await;
+    let back = location(&r);
+    let back = back.strip_prefix("https://console.example.com").unwrap();
+    let r = send(&app, get(CONSOLE_HOST, back, Some(&victim))).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert!(!body(r).await.contains("token"));
+    // ...and the handle is consumed, so mallory cannot finish it either.
+    let r = send(&app, get(CONSOLE_HOST, back, Some(&mallory))).await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// Review #3371 (round 4): the redemption token never appears in a URL. It
+/// travels only in the `POST` body; a `GET` redemption is refused.
+#[tokio::test]
+async fn the_handoff_token_never_appears_in_a_url() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let start = "/console/auth/app-handoff/acme";
+    let r = send(&app, get(CONSOLE_HOST, start, Some(&cookie))).await;
+    let begin = location(&r);
+    let r = send(
+        &app,
+        get(
+            APP_HOST,
+            begin.strip_prefix("https://apps.example.com").unwrap(),
+            None,
+        ),
+    )
+    .await;
+    let back = location(&r);
+    let path = back.strip_prefix("https://console.example.com").unwrap();
+    let r = send(&app, get(CONSOLE_HOST, path, Some(&cookie))).await;
+    let token = form_value(&body(r).await, "token");
+    for url in [&begin, &back] {
+        assert!(!url.contains(&token), "{url}");
+    }
+    let r = send(
+        &app,
+        get(
+            APP_HOST,
+            &format!("{}?token={}", redeem_path("acme"), token),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(r.headers()[header::ALLOW], "POST");
 }

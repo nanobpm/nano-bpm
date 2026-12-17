@@ -17,8 +17,8 @@ origin**.
 This setting does **not** isolate apps from each other. All app UIs share the
 one app origin, and a cookie's `Path` only limits which request URLs carry it,
 not which same-origin page can start those requests. App A's JavaScript can
-therefore make requests under app B's path that carry app B's `nano_app`
-cookie. Do not rely on `app-origin` to separate mutually untrusted apps.
+therefore make requests under app B's path that carry the
+`__Host-nano_app` cookie, which also holds app B's credential. Do not rely on `app-origin` to separate mutually untrusted apps.
 
 ## How it works
 
@@ -31,31 +31,47 @@ Set `[security.console] app-origin`. The gateway then:
   dropped from those requests. The console session cookie is host-only
   (`__Host-`, no `Domain`), so the browser never sends it to the app origin
   anyway, and no session can be created there.
-- **Hands the user over with a short-lived, app-scoped credential.** The
-  console's iframe starts at `GET /console/auth/app-handoff/<name>` on the
-  console origin. With a live console session, the gateway mints a random,
-  single-use token valid for 60 seconds and bound to that app, and redirects
-  the frame to `https://<app-origin>/console/auth/app-handoff/<name>/redeem`.
-  Redeeming it sets the `nano_app` cookie (`HttpOnly; Secure; SameSite=Lax;
-  Path=/console/app-view/<name>/`, host-only) and returns a small page that
-  navigates to the app. That navigation starts on the app origin, so the app
+- **Hands the user over with a short-lived, app-scoped credential, bound to
+  the browser that asked for it.** The console's iframe starts at
+  `GET /console/auth/app-handoff/<name>` on the console origin. In three steps,
+  each with a fresh single-use handle and all within 60 seconds:
+  1. With a live console session, the gateway records a pending handoff for
+     that session and app and redirects the frame to
+     `https://<app-origin>/console/auth/app-handoff/<name>/begin`.
+  2. `begin` sets a host-only state cookie (`__Host-nano_handoff`, `HttpOnly;
+     Secure; SameSite=Lax; Path=/`, 60 seconds) holding a random nonce, binds
+     the nonce to the handoff and redirects back to the console handoff URL.
+  3. The console mints the redemption token only for the console session that
+     started the handoff, and answers with a page that `POST`s it to
+     `https://<app-origin>/console/auth/app-handoff/<name>/redeem`. The token
+     is only ever in that request body, never in a URL (a `GET` redemption is
+     `405`).
+
+  Redemption succeeds only when the browser's state cookie holds the nonce the
+  token was bound to, so a token minted for one user cannot sign another
+  browser in. It sets the `__Host-nano_app` cookie (`HttpOnly; Secure;
+  SameSite=Lax; Path=/`, host-only; a sibling host cannot plant a `__Host-`
+  cookie, and a plain `nano_app` cookie is never read) and returns a small
+  page that navigates to the app. That navigation starts on the app origin, so the app
   request is same-origin (a plain redirect would still count as same-site,
   coming from the console). Each console session keeps at most 8 live
   credentials per app; a refresh beyond that drops the oldest.
 - **Mints a handoff only for console-origin navigations.** The handoff start
-  mints a token only when `Sec-Fetch-Site` is `same-origin` or `none`, or the
+  starts a handoff only when `Sec-Fetch-Site` is `same-origin` or `none`, or the
   header is absent. For `same-site`, `cross-site` or any unknown value it mints
   nothing and returns a non-frameable confirmation page with a link the user
   must follow. Accepted gap: a request with no `Sec-Fetch-Site` header (a
   non-browser client or an old browser) is still allowed, since such a client
   can only mint with a console session it already holds.
-- **Accepts that cookie only for that app.** The `app-session` provider admits
-  the `nano_app` cookie only on the app origin and only under
-  `/console/app-view/<name>/` for the app it was minted for. Everywhere else,
+- **Accepts each credential only for its app.** The `app-session` provider
+  admits a credential in the `__Host-nano_app` cookie only on the app origin
+  and only under `/console/app-view/<name>/` for the app it was minted for (the
+  cookie holds one credential per app the browser has opened). Everywhere else,
   including `/v2` on either origin and other apps' paths, it is not a
   credential (`401`). It is valid only while the console session it came from
   is live: signing out of the console revokes it, and a proxied app WebSocket
-  ends with the session. The proxy never forwards `nano_app` to the app.
+  ends with the session. The proxy never forwards `__Host-nano_app`,
+  `nano_app` or `__Host-nano_handoff` to the app.
 - **Moves browsers off the console origin.** A browser request (one with a
   `Sec-Fetch-*` header or the console session cookie) to
   `/console/app-view/…` on the console origin is redirected (`GET`, `303`) into
@@ -95,7 +111,8 @@ gateway does:
   exempt from that rule.
 - **App responses cannot touch the gateway's cookies.** The app-view proxy
   drops any `Set-Cookie` from an app that names `__Host-nano_session`,
-  `__Host-nano_login` or `nano_app` (in any letter case), on either origin, so
+  `__Host-nano_login`, `__Host-nano_app`, `nano_app` or `__Host-nano_handoff`
+  (in any letter case), on either origin, so
   an app cannot log the user out or plant a session. Cookies an app sets on
   the app origin are host-only to it and never reach the console host; the
   `__Host-` prefix also forbids a `Domain` cookie that would shadow the console
@@ -145,3 +162,10 @@ gateway does:
    After enabling isolation, have users close old console tabs and clear the
    console origin's site data (cookies and storage, including service workers)
    before signing back in.
+
+## Request logging
+
+With `DEBUG_REST` enabled the gateway logs every request. For the auth routes
+(`/console/auth/…`, which includes the handoff) it logs the path only, never
+the query string or the request and response bodies, since those carry
+handoff handles and tokens, OIDC codes and passwords.

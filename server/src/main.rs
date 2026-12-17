@@ -40123,13 +40123,21 @@ async fn internal_listener_guard(
 /// on unchanged — intentionally opt-in, since buffering defeats streaming.
 async fn log_rest(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let method = req.method().clone();
-    let uri = req.uri().clone();
+    // Credential-bearing auth routes are logged by path only, without bodies.
+    let (uri, bodies) = nano_server_net::security::console_login::loggable_request(req.uri());
+    let preview = |b: &[u8]| {
+        if bodies {
+            body_preview(b)
+        } else {
+            " [body redacted]".to_string()
+        }
+    };
 
     let (parts, body) = req.into_parts();
     let bytes = axum::body::to_bytes(body, usize::MAX)
         .await
         .unwrap_or_default();
-    tracing::info!(target: "rest", "--> {method} {uri}{}", body_preview(&bytes));
+    tracing::info!(target: "rest", "--> {method} {uri}{}", preview(&bytes));
     let req = axum::extract::Request::from_parts(parts, Body::from(bytes));
 
     let started = std::time::Instant::now();
@@ -40144,7 +40152,7 @@ async fn log_rest(req: axum::extract::Request, next: axum::middleware::Next) -> 
     tracing::info!(
         target: "rest",
         "<-- {method} {uri} {status} ({elapsed:.1?}){}",
-        body_preview(&bytes)
+        preview(&bytes)
     );
     Response::from_parts(parts, Body::from(bytes))
 }

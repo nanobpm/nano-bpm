@@ -60,11 +60,31 @@ pub const DEFAULT_RETURN: &str = "/console/";
 pub const SESSION_PATH: &str = "/console/auth/session";
 
 /// The cookies the gateway owns: never forwarded to a proxied app (#2706).
-pub const GATEWAY_COOKIES: [&str; 3] = [
+pub const GATEWAY_COOKIES: [&str; 5] = [
     super::session::SESSION_COOKIE,
     LOGIN_BINDING_COOKIE,
     super::app_origin::APP_COOKIE,
+    super::app_origin::LEGACY_APP_COOKIE,
+    super::app_origin::STATE_COOKIE,
 ];
+
+/// How a request-logging layer (e.g. `DEBUG_REST`) may show a request: the
+/// URI to print, and whether bodies may be printed. Auth routes
+/// ([`is_auth_path`]) carry credentials in the query (one-time handoff
+/// handles, OIDC codes) and in bodies (passwords, handoff tokens, the
+/// redemption page), so for them only the path is shown and bodies are not.
+pub fn loggable_request(uri: &axum::http::Uri) -> (String, bool) {
+    if is_auth_path(uri.path()) {
+        let q = if uri.query().is_some() {
+            "?<redacted>"
+        } else {
+            ""
+        };
+        (format!("{}{q}", uri.path()), false)
+    } else {
+        (uri.to_string(), true)
+    }
+}
 
 /// The request's `Cookie` headers merged into one value with the gateway's own
 /// cookies ([`GATEWAY_COOKIES`]) removed, for a proxy to forward to an app: the
@@ -436,8 +456,15 @@ fn binding_digest(v: &str) -> [u8; 32] {
 /// The redirect URI of a login reached through `Host`: `http` for a loopback
 /// host, else `https` (the session cookie is `Secure`).
 fn default_redirect_uri(headers: &HeaderMap) -> Option<String> {
-    let host = headers.get(header::HOST)?.to_str().ok()?.trim();
-    let authority: axum::http::uri::Authority = host.parse().ok()?;
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    Some(format!("{}{CALLBACK_PATH}", origin_of_host(host)?))
+}
+
+/// The console origin a request reached through `Host` (`host[:port]`):
+/// `http` for a loopback host, else `https` (the session cookie is `Secure`).
+/// `None` for a malformed authority or one carrying userinfo.
+pub(crate) fn origin_of_host(host: &str) -> Option<String> {
+    let authority: axum::http::uri::Authority = host.trim().parse().ok()?;
     if authority.as_str().contains('@') {
         return None;
     }
@@ -450,7 +477,7 @@ fn default_redirect_uri(headers: &HeaderMap) -> Option<String> {
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
     let scheme = if loopback { "http" } else { "https" };
-    Some(format!("{scheme}://{authority}{CALLBACK_PATH}"))
+    Some(format!("{scheme}://{authority}"))
 }
 
 const PAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; \

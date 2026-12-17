@@ -11,13 +11,25 @@
 //!   it there, and the app origin serves nothing but the app-view proxy and
 //!   the handoff below (no `/v2`, no console API, no login pages, so a session
 //!   can never be created on it);
-//! - hands the user over with a short-lived, single-use token minted on the
-//!   console origin ([`HANDOFF_PREFIX`]`{name}`) and redeemed on the app
-//!   origin (`…/{name}/redeem`), which sets [`APP_COOKIE`]: an HttpOnly cookie
-//!   path-scoped to `/console/app-view/{name}/`, valid only for that app's
-//!   proxy path on the app origin, and only while the console session it was
-//!   minted from is live (logout revokes it). [`AppSessionProvider`] abstains
-//!   everywhere else, so `/v2` rejects it;
+//! - hands the user over in three browser steps, bound to the browser that
+//!   started them and with no bearer token in any URL:
+//!   1. `GET {HANDOFF_PREFIX}{name}` (console origin, signed in) records a
+//!      pending handoff and sends the browser to the app origin's
+//!      `…/{name}/begin`;
+//!   2. `begin` sets a short-lived host-only state cookie ([`STATE_COOKIE`])
+//!      holding a fresh nonce, binds the nonce's digest to the handoff and
+//!      sends the browser back to the console with a new one-time handle;
+//!   3. the console (only for the same console session) mints the single-use
+//!      token and returns a page that `POST`s it to `…/{name}/redeem` on the
+//!      app origin, which redeems it only when the browser's state cookie
+//!      carries the bound nonce, and sets [`APP_COOKIE`].
+//!
+//!   [`APP_COOKIE`] is a `__Host-` HttpOnly cookie (host-only, `Path=/`), so a
+//!   sibling host can never plant one; a plain `nano_app` cookie is never read.
+//!   Each credential in it is valid only for its app's proxy path on the app
+//!   origin, and only while the console session it was minted from is live
+//!   (logout revokes it). [`AppSessionProvider`] abstains everywhere else, so
+//!   `/v2` rejects it;
 //! - redirects a console-origin browser request to `/console/app-view/…` into
 //!   the handoff, so the SPA iframe and existing links keep working, while
 //!   non-browser API clients of an app keep using the console origin.
@@ -41,12 +53,23 @@ use super::{AuthError, AuthFailureReason, AuthProvider, ConfigError, Principal, 
 
 /// The chain provider name of an app session.
 pub const NAME: &str = "app-session";
-/// The app-scoped session cookie, set on the app origin only. Not `__Host-`:
-/// that prefix requires `Path=/`, and this cookie is path-scoped to one app.
-pub const APP_COOKIE: &str = "nano_app";
-/// Handoff routes: `GET {HANDOFF_PREFIX}{name}` (console origin) and
-/// `GET {HANDOFF_PREFIX}{name}/redeem` (app origin). Under the auth prefix, so
-/// the gate lets them through; each checks its own credential.
+/// The app session cookie, set on the app origin only. `__Host-`: the browser
+/// accepts it only host-only, `Secure` and `Path=/`, so a sibling host cannot
+/// plant one. Its value is the browser's app credentials joined by `.` (each
+/// is bound to one app server-side).
+pub const APP_COOKIE: &str = "__Host-nano_app";
+/// The pre-`__Host-` app cookie name. Never read (a parent-domain cookie of
+/// this name may have been planted by a sibling host); still a gateway cookie,
+/// so it is never forwarded to an app.
+pub const LEGACY_APP_COOKIE: &str = "nano_app";
+/// The handoff state cookie, set on the app origin by `begin`: the nonces of
+/// this browser's handoffs in flight, joined by `.`. Host-only (`__Host-`)
+/// and short-lived; redemption requires the nonce its token was bound to.
+pub const STATE_COOKIE: &str = "__Host-nano_handoff";
+/// Handoff routes: `GET {HANDOFF_PREFIX}{name}` (console origin),
+/// `GET {HANDOFF_PREFIX}{name}/begin` and `POST {HANDOFF_PREFIX}{name}/redeem`
+/// (app origin). Under the auth prefix, so the gate lets them through; each
+/// checks its own credential.
 pub const HANDOFF_PREFIX: &str = "/console/auth/app-handoff/";
 /// The app-view proxy prefix.
 pub const APP_VIEW_PREFIX: &str = "/console/app-view/";
@@ -172,22 +195,67 @@ pub fn app_of_path(path: &str) -> Option<&str> {
     Some(name)
 }
 
-/// The `Set-Cookie` value for app session `id`, scoped to app `name`.
-pub fn app_cookie(id: &str, name: &str) -> String {
-    format!("{APP_COOKIE}={id}; Path={APP_VIEW_PREFIX}{name}/; HttpOnly; Secure; SameSite=Lax")
+/// The `Set-Cookie` value for the app credentials `ids` (`.`-joined).
+pub fn app_cookie(ids: &str) -> String {
+    format!("{APP_COOKIE}={ids}; Path=/; HttpOnly; Secure; SameSite=Lax")
 }
 
-/// The request's one distinct [`APP_COOKIE`] value, or `None` when it has
+/// The `Set-Cookie` value for the handoff nonces `nonces` (`.`-joined); an
+/// empty list clears the cookie.
+pub fn state_cookie(nonces: &str) -> String {
+    let max_age = if nonces.is_empty() {
+        0
+    } else {
+        HANDOFF_TTL_SECS
+    };
+    format!("{STATE_COOKIE}={nonces}; Path=/; Max-Age={max_age}; HttpOnly; Secure; SameSite=Lax")
+}
+
+/// The request's one distinct value of cookie `name`, or `None` when it has
 /// none or several distinct ones (ambiguous: see
 /// [`AppSessions::lookup_request`]).
-pub fn single_app_cookie(headers: &HeaderMap) -> Option<&str> {
-    let mut values = cookie_values(headers, APP_COOKIE);
+fn single_cookie<'a>(headers: &'a HeaderMap, name: &'a str) -> Option<&'a str> {
+    let mut values = cookie_values(headers, name);
     let first = values.next()?;
     values.all(|v| v == first).then_some(first)
 }
 
+/// The request's one distinct [`APP_COOKIE`] value (see [`single_cookie`]).
+pub fn single_app_cookie(headers: &HeaderMap) -> Option<&str> {
+    single_cookie(headers, APP_COOKIE)
+}
+
+/// The entries of a `.`-joined cookie list, at most `cap` of them.
+fn cookie_list(value: Option<&str>, cap: usize) -> impl Iterator<Item = &str> {
+    value
+        .unwrap_or("")
+        .split('.')
+        .filter(|v| !v.is_empty())
+        .take(cap)
+}
+
+/// `kept` (oldest first) trimmed to its newest `cap - 1`, then `new`, joined
+/// by `.`.
+fn push_list(kept: Vec<&str>, new: &str, cap: usize) -> String {
+    let skip = kept.len().saturating_sub(cap.saturating_sub(1));
+    let mut out: Vec<&str> = kept.into_iter().skip(skip).collect();
+    out.push(new);
+    out.join(".")
+}
+
 fn digest(id: &str) -> [u8; 32] {
     Sha256::digest(id.as_bytes()).into()
+}
+
+/// Where a handoff is in its three steps (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    /// Recorded by the console; keyed by the `begin` handle.
+    Begun,
+    /// Bound to a browser's state nonce; keyed by the console return handle.
+    Bound,
+    /// Token minted; keyed by the redemption token.
+    Issued,
 }
 
 #[derive(Debug)]
@@ -196,6 +264,11 @@ struct Handoff {
     session: SessionKey,
     app: String,
     expires_at: u64,
+    /// `scheme://host` of the console that started it (`begin` returns there).
+    console_origin: String,
+    stage: Stage,
+    /// The digest of the browser's state nonce (set by `begin`).
+    nonce: Option<[u8; 32]>,
 }
 
 /// Pending handoffs, indexed so minting and redeeming touch only the minting
@@ -213,6 +286,12 @@ struct Handoffs {
 }
 
 impl Handoffs {
+    fn insert(&mut self, key: [u8; 32], h: Handoff) {
+        self.by_session.entry(h.session).or_default().push_back(key);
+        self.expiry.push_back((h.expires_at, key));
+        self.by_token.insert(key, h);
+    }
+
     fn remove(&mut self, token: &[u8; 32]) -> Option<Handoff> {
         let h = self.by_token.remove(token)?;
         if let Some(q) = self.by_session.get_mut(&h.session) {
@@ -336,10 +415,16 @@ impl AppSessions {
         &self.origin
     }
 
-    /// Mints a single-use handoff token for console session `session_id` and
-    /// app `app`, or `None` when the session is not live or too many are in
-    /// flight.
-    pub fn mint_at(&self, session_id: &str, app: &str, now: u64) -> Option<String> {
+    /// Step 1: records a handoff for console session `session_id`, app `app`
+    /// and the console at `console_origin`, and returns its `begin` handle,
+    /// or `None` when the session is not live or too many are in flight.
+    pub fn mint_at(
+        &self,
+        session_id: &str,
+        app: &str,
+        console_origin: &str,
+        now: u64,
+    ) -> Option<String> {
         let key = SessionKey::of(session_id);
         self.console.lookup_key_at(&key, now)?;
         let token = random_token(32)?;
@@ -376,33 +461,84 @@ impl AppSessions {
                 return None;
             }
         }
-        let t = digest(&token);
-        let expires_at = now.saturating_add(HANDOFF_TTL_SECS);
-        h.by_token.insert(
-            t,
+        h.insert(
+            digest(&token),
             Handoff {
                 session: key,
                 app: app.to_string(),
-                expires_at,
+                expires_at: now.saturating_add(HANDOFF_TTL_SECS),
+                console_origin: console_origin.to_string(),
+                stage: Stage::Begun,
+                nonce: None,
             },
         );
-        h.by_session.entry(key).or_default().push_back(t);
-        h.expiry.push_back((expires_at, t));
         Some(token)
     }
 
-    /// Redeems `token` for app `app`: consumes it (even on mismatch) and
-    /// returns a new app session id, or `None` when the token is unknown,
-    /// expired, for another app, or its console session has ended.
-    pub fn redeem_at(&self, token: &str, app: &str, now: u64) -> Option<String> {
-        let handoff = self
+    /// Consumes the handoff keyed by `handle` (even on mismatch) and returns
+    /// it when it is at `stage`, for `app`, unexpired and its console session
+    /// is live.
+    fn take(&self, handle: &str, stage: Stage, app: &str, now: u64) -> Option<Handoff> {
+        let h = self
             .handoffs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&digest(token))?;
-        if handoff.expires_at <= now || handoff.app != app {
+            .remove(&digest(handle))?;
+        if h.stage != stage || h.expires_at <= now || h.app != app {
             return None;
         }
+        self.console.lookup_key_at(&h.session, now)?;
+        Some(h)
+    }
+
+    /// Re-keys `h` at `stage` under a fresh handle, which it returns.
+    fn advance(&self, mut h: Handoff, stage: Stage) -> Option<String> {
+        let handle = random_token(32)?;
+        h.stage = stage;
+        self.handoffs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(digest(&handle), h);
+        Some(handle)
+    }
+
+    /// Step 2 (app origin): binds the handoff of `begin` handle `handle` to a
+    /// fresh browser nonce. Returns the console return handle, the nonce (for
+    /// the state cookie) and the console origin to return to.
+    pub fn bind_at(&self, handle: &str, app: &str, now: u64) -> Option<(String, String, String)> {
+        let mut h = self.take(handle, Stage::Begun, app, now)?;
+        let nonce = random_token(32)?;
+        h.nonce = Some(digest(&nonce));
+        let origin = h.console_origin.clone();
+        let back = self.advance(h, Stage::Bound)?;
+        Some((back, nonce, origin))
+    }
+
+    /// Step 3 (console origin): mints the redemption token for return handle
+    /// `handle`, only for the console session that started the handoff.
+    pub fn issue_at(&self, handle: &str, session_id: &str, app: &str, now: u64) -> Option<String> {
+        let h = self.take(handle, Stage::Bound, app, now)?;
+        if h.session != SessionKey::of(session_id) {
+            return None;
+        }
+        self.advance(h, Stage::Issued)
+    }
+
+    /// Redeems `token` for app `app`: consumes it (even on mismatch) and
+    /// returns a new app session id and the index of the matching nonce in
+    /// `nonces` (the browser's state cookie), or `None` when the token is
+    /// unknown, expired, for another app, bound to a nonce this browser does
+    /// not hold, or its console session has ended.
+    pub fn redeem_at(
+        &self,
+        token: &str,
+        app: &str,
+        nonces: &[&str],
+        now: u64,
+    ) -> Option<(String, usize)> {
+        let handoff = self.take(token, Stage::Issued, app, now)?;
+        let bound = handoff.nonce?;
+        let used = nonces.iter().position(|n| digest(n) == bound)?;
         let key = handoff.session;
         self.console.lookup_key_at(&key, now)?;
         let id = random_token(32)?;
@@ -438,7 +574,28 @@ impl AppSessions {
             .entry(key)
             .or_default()
             .push_back((d, app.to_string()));
-        Some(id)
+        Some((id, used))
+    }
+
+    /// The app of live app credential `id`, or `None`.
+    fn live_app_at(&self, id: &str, now: u64) -> Option<String> {
+        let (session, app) = {
+            let s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let e = s.by_id.get(&digest(id))?;
+            (e.session, e.app.clone())
+        };
+        self.console.lookup_key_at(&session, now)?;
+        Some(app)
+    }
+
+    /// The [`APP_COOKIE`] value after adding `new_id` for `app` to the
+    /// request's credentials: live ones for other apps are kept (bounded),
+    /// so one browser can hold several apps at once.
+    fn merged_app_ids(&self, headers: &HeaderMap, app: &str, new_id: &str, now: u64) -> String {
+        let kept: Vec<&str> = cookie_list(single_app_cookie(headers), MAX_APP_SESSIONS_PER_SESSION)
+            .filter(|id| self.live_app_at(id, now).is_some_and(|a| a != app))
+            .collect();
+        push_list(kept, new_id, MAX_APP_SESSIONS_PER_SESSION)
     }
 
     /// The principal and console session key of app session `id` for app
@@ -461,20 +618,19 @@ impl AppSessions {
         }
     }
 
-    /// The app session behind the request's [`APP_COOKIE`] for `app`.
-    /// `nano_app` is not `__Host-` (it is path-scoped), so a sibling host can
-    /// plant a parent-domain cookie of the same name. A request carrying more
-    /// than one distinct value is therefore ambiguous and none is used — live
-    /// or not: if only liveness decided, revoking the browser's own session
-    /// would let a planted one take over and switch its identity. Fail closed;
-    /// the single credential chosen here is also the one every other reader
-    /// (the gate and the revocation handle) resolves, so they cannot disagree.
+    /// The app session behind the request's [`APP_COOKIE`] for `app`: the
+    /// first credential in it bound to `app`. Only the `__Host-` cookie is
+    /// read (a sibling host cannot plant it; [`LEGACY_APP_COOKIE`] never
+    /// authenticates). A request carrying more than one distinct value is
+    /// still ambiguous and none is used, so the credential chosen here is the
+    /// one every other reader (the gate and the revocation handle) resolves.
     pub fn lookup_request(
         &self,
         headers: &HeaderMap,
         app: &str,
     ) -> Option<(Principal, SessionKey)> {
-        self.lookup(single_app_cookie(headers)?, app)
+        cookie_list(single_app_cookie(headers), MAX_APP_SESSIONS_PER_SESSION)
+            .find_map(|id| self.lookup(id, app))
     }
 
     /// [`Self::lookup_at`] now.
@@ -545,6 +701,16 @@ impl AuthProvider for AppSessionProvider {
 
 #[derive(Debug, Default, Deserialize)]
 struct HandoffQuery {
+    /// The step's one-time handle (`begin`, or the console return).
+    #[serde(default)]
+    h: Option<String>,
+    #[serde(default)]
+    next: Option<String>,
+}
+
+/// The redemption form body: the token travels only here, never in a URL.
+#[derive(Debug, Default, Deserialize)]
+struct RedeemForm {
     #[serde(default)]
     token: Option<String>,
     #[serde(default)]
@@ -618,8 +784,11 @@ fn refused(status: StatusCode, msg: &'static str) -> Response {
     no_store((status, msg).into_response())
 }
 
-/// `GET {HANDOFF_PREFIX}{name}` on the console origin: mints a token for the
-/// signed-in user and sends the browser to the app origin to redeem it.
+/// `GET {HANDOFF_PREFIX}{name}` on the console origin. Without `h` (step 1):
+/// records a handoff for the signed-in user and sends the browser to the app
+/// origin's `begin`. With `h` (step 3, back from `begin`): mints the token
+/// for the same console session and answers with a page that `POST`s it to
+/// the app origin's `redeem`.
 async fn handoff_start(
     State(apps): State<Arc<AppSessions>>,
     Path(name): Path<String>,
@@ -648,6 +817,17 @@ async fn handoff_start(
         return refused(StatusCode::BAD_REQUEST, "invalid app name");
     }
     let next = sanitize_next(&name, q.next.as_deref());
+    let sid = cookie_value(&headers, SESSION_COOKIE);
+    if let Some(back) = q.h.as_deref() {
+        // Step 3. No provenance check: the redirect chain through the app
+        // origin makes this `same-site`, and the handle (known only to the
+        // browser that ran `begin`) plus the starting console session are
+        // what is checked.
+        let Some(token) = sid.and_then(|sid| apps.issue_at(back, sid, &name, now_secs())) else {
+            return refused(StatusCode::UNAUTHORIZED, "invalid or expired handoff");
+        };
+        return redeem_form(&apps.origin.origin, &name, &token, &next);
+    }
     if !console_provenance(&headers) {
         // Started from another site (a sibling same-site host included): mint
         // nothing, ask the user to continue from a console-origin page.
@@ -656,22 +836,25 @@ async fn handoff_start(
             super::console_login::query_encode(&next)
         ));
     }
-    let Some(token) =
-        cookie_value(&headers, SESSION_COOKIE).and_then(|sid| apps.mint_at(sid, &name, now_secs()))
+    let Some(console_origin) = host.and_then(super::console_login::origin_of_host) else {
+        return refused(StatusCode::BAD_REQUEST, "invalid host");
+    };
+    let Some(handle) = sid.and_then(|sid| apps.mint_at(sid, &name, &console_origin, now_secs()))
     else {
         return sign_in_page(&name);
     };
     see_other(&format!(
-        "{}{HANDOFF_PREFIX}{name}/redeem?token={}&next={}",
+        "{}{HANDOFF_PREFIX}{name}/begin?h={}&next={}",
         apps.origin.origin,
-        super::console_login::query_encode(&token),
+        super::console_login::query_encode(&handle),
         super::console_login::query_encode(&next)
     ))
 }
 
-/// `GET {HANDOFF_PREFIX}{name}/redeem` on the app origin: redeems the token,
-/// sets the app-scoped cookie and lands on the app.
-async fn handoff_redeem(
+/// `GET {HANDOFF_PREFIX}{name}/begin` on the app origin (step 2): binds the
+/// handoff to a fresh nonce in this browser's host-only state cookie and
+/// sends the browser back to the console with a new one-time handle.
+async fn handoff_begin(
     State(apps): State<Arc<AppSessions>>,
     Path(name): Path<String>,
     headers: HeaderMap,
@@ -687,17 +870,117 @@ async fn handoff_redeem(
     if !valid_app_name(&name) {
         return refused(StatusCode::BAD_REQUEST, "invalid app name");
     }
-    let Some(token) = q.token.as_deref() else {
-        return refused(StatusCode::UNAUTHORIZED, "missing handoff token");
+    let Some((back, nonce, console)) =
+        q.h.as_deref()
+            .and_then(|h| apps.bind_at(h, &name, now_secs()))
+    else {
+        return refused(StatusCode::UNAUTHORIZED, "invalid or expired handoff");
     };
-    let Some(id) = apps.redeem_at(token, &name, now_secs()) else {
-        return refused(StatusCode::UNAUTHORIZED, "invalid or expired handoff token");
-    };
-    let mut resp = landing_page(&sanitize_next(&name, q.next.as_deref()));
-    if let Ok(v) = HeaderValue::from_str(&app_cookie(&id, &name)) {
+    let next = sanitize_next(&name, q.next.as_deref());
+    let mut resp = see_other(&format!(
+        "{console}{HANDOFF_PREFIX}{name}?h={}&next={}",
+        super::console_login::query_encode(&back),
+        super::console_login::query_encode(&next)
+    ));
+    let kept: Vec<&str> = cookie_list(
+        single_cookie(&headers, STATE_COOKIE),
+        MAX_HANDOFFS_PER_SESSION,
+    )
+    .collect();
+    let nonces = push_list(kept, &nonce, MAX_HANDOFFS_PER_SESSION);
+    if let Ok(v) = HeaderValue::from_str(&state_cookie(&nonces)) {
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
     resp
+}
+
+/// `POST {HANDOFF_PREFIX}{name}/redeem` on the app origin: redeems the token
+/// (form body) when this browser holds its bound nonce, sets the app cookie
+/// and lands on the app.
+async fn handoff_redeem(
+    State(apps): State<Arc<AppSessions>>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    axum::Form(f): axum::Form<RedeemForm>,
+) -> Response {
+    if !apps
+        .origin
+        .matches(&headers, uri.authority().map(|a| a.as_str()))
+    {
+        return refused(StatusCode::NOT_FOUND, "not found");
+    }
+    if !valid_app_name(&name) {
+        return refused(StatusCode::BAD_REQUEST, "invalid app name");
+    }
+    let Some(token) = f.token.as_deref() else {
+        return refused(StatusCode::UNAUTHORIZED, "missing handoff token");
+    };
+    let nonces: Vec<&str> = cookie_list(
+        single_cookie(&headers, STATE_COOKIE),
+        MAX_HANDOFFS_PER_SESSION,
+    )
+    .collect();
+    let now = now_secs();
+    let Some((id, used)) = apps.redeem_at(token, &name, &nonces, now) else {
+        return refused(StatusCode::UNAUTHORIZED, "invalid or expired handoff token");
+    };
+    let ids = apps.merged_app_ids(&headers, &name, &id, now);
+    let rest: Vec<&str> = nonces
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != used)
+        .map(|(_, n)| *n)
+        .collect();
+    let mut resp = landing_page(&sanitize_next(&name, f.next.as_deref()));
+    for c in [app_cookie(&ids), state_cookie(&rest.join("."))] {
+        if let Ok(v) = HeaderValue::from_str(&c) {
+            resp.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    resp
+}
+
+/// The script of [`redeem_form`], allowed by its CSP hash.
+const REDEEM_SCRIPT: &str = "document.forms[0].submit()";
+
+/// The console-origin page (step 3) that `POST`s the token to the app
+/// origin's `redeem`, so it never appears in a URL. Submits itself (the
+/// button is the no-script fallback); its CSP allows only its own script and
+/// a form action on the app origin.
+fn redeem_form(app_origin: &str, name: &str, token: &str, next: &str) -> Response {
+    use base64::Engine as _;
+    let action = html_escape(&format!("{app_origin}{HANDOFF_PREFIX}{name}/redeem"));
+    let body = format!(
+        "<!doctype html><meta charset=\"utf-8\">\
+         <form method=\"post\" action=\"{action}\">\
+         <input type=\"hidden\" name=\"token\" value=\"{}\">\
+         <input type=\"hidden\" name=\"next\" value=\"{}\">\
+         <button type=\"submit\">Continue</button></form>\
+         <script>{REDEEM_SCRIPT}</script>",
+        html_escape(token),
+        html_escape(next)
+    );
+    let hash =
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(REDEEM_SCRIPT.as_bytes()));
+    let csp = format!(
+        "default-src 'none'; script-src 'sha256-{hash}'; form-action {app_origin}; \
+         base-uri 'none'; frame-ancestors 'self'"
+    );
+    let mut resp = (StatusCode::OK, body).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&csp) {
+        h.insert(header::CONTENT_SECURITY_POLICY, v);
+    }
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    no_store(resp)
 }
 
 /// Whether an app-session request comes from the app origin itself. An
@@ -873,14 +1156,26 @@ fn html_escape(s: &str) -> String {
     out
 }
 
-/// Whether `path` is one of the handoff routes (`{HANDOFF_PREFIX}{name}` or
-/// `…/{name}/redeem`): any other path under the prefix is not served.
-pub fn is_handoff_route(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix(HANDOFF_PREFIX) else {
-        return false;
+/// The method handoff route `path` is served for (`{HANDOFF_PREFIX}{name}`
+/// and `…/{name}/begin`: `GET`; `…/{name}/redeem`: `POST`), or `None` when
+/// `path` is not a handoff route (any other path under the prefix is not
+/// served).
+pub fn handoff_route_method(path: &str) -> Option<axum::http::Method> {
+    let rest = path.strip_prefix(HANDOFF_PREFIX)?;
+    let (name, method) = if let Some(n) = rest.strip_suffix("/redeem") {
+        (n, axum::http::Method::POST)
+    } else {
+        (
+            rest.strip_suffix("/begin").unwrap_or(rest),
+            axum::http::Method::GET,
+        )
     };
-    let name = rest.strip_suffix("/redeem").unwrap_or(rest);
-    !name.is_empty() && !name.contains('/')
+    (!name.is_empty() && !name.contains('/')).then_some(method)
+}
+
+/// Whether `path` is one of the handoff routes (see [`handoff_route_method`]).
+pub fn is_handoff_route(path: &str) -> bool {
+    handoff_route_method(path).is_some()
 }
 
 /// Whether the app origin serves `path`: a handoff route, or an app-view
@@ -910,12 +1205,16 @@ pub struct OriginGuard {
 
 /// The handoff routes.
 pub fn router(apps: Arc<AppSessions>) -> axum::Router {
-    use axum::routing::get;
+    use axum::routing::{get, post};
     axum::Router::new()
         .route(&format!("{HANDOFF_PREFIX}{{name}}"), get(handoff_start))
         .route(
+            &format!("{HANDOFF_PREFIX}{{name}}/begin"),
+            get(handoff_begin),
+        )
+        .route(
             &format!("{HANDOFF_PREFIX}{{name}}/redeem"),
-            get(handoff_redeem),
+            post(handoff_redeem),
         )
         .with_state(apps)
 }
@@ -941,13 +1240,16 @@ pub async fn origin_guard(
     if path.starts_with(HANDOFF_PREFIX) && !(guard.serves_app_view && is_handoff_route(&path)) {
         return refused(StatusCode::NOT_FOUND, "not found");
     }
-    // The handoff routes are `GET` only: axum would answer `HEAD` with the
-    // `GET` handler, so a link checker's `HEAD` would consume the single-use
-    // token before the browser follows it.
-    if path.starts_with(HANDOFF_PREFIX) && req.method() != axum::http::Method::GET {
+    // Each handoff route has exactly one method: axum would answer `HEAD`
+    // with the `GET` handler, so a link checker's `HEAD` would consume a
+    // single-use handle before the browser follows it.
+    if let Some(m) = handoff_route_method(&path)
+        && req.method() != m
+    {
         let mut resp = refused(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-        resp.headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static("GET"));
+        if let Ok(v) = HeaderValue::from_str(m.as_str()) {
+            resp.headers_mut().insert(header::ALLOW, v);
+        }
         return resp;
     }
     if apps.origin.matches(req.headers(), authority.as_deref()) {
