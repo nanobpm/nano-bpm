@@ -35114,6 +35114,11 @@ impl ServerImpl {
         &self,
         phase: nanobpmn_engine_core::ExportingPhase,
     ) -> Result<(), (u16, String)> {
+        check_exporting_phase_request(
+            phase,
+            legacy_journal_in_use(),
+            self.engine.partition_count() as u64,
+        )?;
         let _serialized = self.exporting_phase_writes.lock().await;
         for node in self.engine.peer_nodes() {
             let link = self.peer_link(node).await.map_err(|(_, m)| {
@@ -35170,6 +35175,13 @@ impl ServerImpl {
     ) -> Result<nanobpmn_engine_core::ExportingPhase, (u16, String)> {
         let key = nanobpmn_engine_core::compose_key(p, 0);
         if let Some(phase) = phase {
+            // Re-checked on the node that PERSISTS the record: a forwarded
+            // `ExportingPhase` frame lands here too (single funnel).
+            check_exporting_phase_request(
+                phase,
+                legacy_journal_in_use(),
+                self.engine.partition_count() as u64,
+            )?;
             let (_events, commit) = self
                 .apply_partition_command_durable_ref(
                     key,
@@ -40253,6 +40265,42 @@ fn check_cluster_variable_journal_mode(
                 "cluster variables unavailable: the journal is unsegmented \
                  (NANOBPMN_JOURNAL_SEGMENTED=0) with {partitions} partitions, and that legacy \
                  format cannot attribute a replicated cluster-variable record to the partition \
+                 that committed it — enable segmented journals (unset \
+                 NANOBPMN_JOURNAL_SEGMENTED or set it to 1) or run single-partition"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Admission check for a replicated exporting-phase change (#3276), run
+/// before any partition is written and again on the persisting node.
+///
+/// - Soft pause is refused: its "export but do not acknowledge" semantics are
+///   not yet safe against compaction and snapshot recovery (follow-ups linked
+///   from the PR), so it is a hard 503 rather than a half-working mode.
+/// - A legacy unsegmented multi-partition journal is refused, for the same
+///   reason as [`check_cluster_variable_journal_mode`]: `ExportingPhaseSet`
+///   carries no partition key, so `demux_legacy_shared_log` would route every
+///   partition's phase to partition 0 on restart.
+fn check_exporting_phase_request(
+    phase: nanobpmn_engine_core::ExportingPhase,
+    legacy_journal: bool,
+    partitions: u64,
+) -> Result<(), (u16, String)> {
+    if phase == nanobpmn_engine_core::ExportingPhase::SoftPaused {
+        return Err((
+            503,
+            "soft pause (soft=true) is not supported yet: use a hard pause".to_string(),
+        ));
+    }
+    if legacy_journal && partitions > 1 {
+        return Err((
+            503,
+            format!(
+                "exporting control unavailable: the journal is unsegmented \
+                 (NANOBPMN_JOURNAL_SEGMENTED=0) with {partitions} partitions, and that legacy \
+                 format cannot attribute a replicated exporting-phase record to the partition \
                  that committed it — enable segmented journals (unset \
                  NANOBPMN_JOURNAL_SEGMENTED or set it to 1) or run single-partition"
             ),
