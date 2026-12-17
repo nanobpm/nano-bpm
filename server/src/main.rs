@@ -25332,7 +25332,7 @@ impl ServerImpl {
         let deployment_key = events
             .iter()
             .find_map(|e| match e {
-                Event::DeploymentCreated { deployment_key } => Some(deployment_key.to_string()),
+                Event::DeploymentCreated { deployment_key, .. } => Some(deployment_key.to_string()),
                 _ => None,
             })
             .unwrap_or_else(|| "0".to_string());

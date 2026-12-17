@@ -231,7 +231,8 @@ const ENTRY_SELECTOR: &str = "key = ?1 AND remaining = 0";
 /// recorded before its owner was exported (backfilled on the owner's
 /// creation), and one whose owner is already archived all go through it
 /// (#3080). A recorded definition that disagrees with the owner's is kept,
-/// and nothing is filled then, so the key and id filters never disagree.
+/// and no definition metadata is filled then, so the key and id filters
+/// never disagree; the instance and element-instance keys are still filled.
 fn enrich_from_owner_rows(
     conn: &rusqlite::Connection,
     owner: OwnerTable,
@@ -241,12 +242,25 @@ fn enrich_from_owner_rows(
 ) -> rusqlite::Result<()> {
     let (table, col) = owner.names();
     let row = format!("FROM {schema}.{table} o WHERE o.key = main.audit_logs.{col}");
+    // Instance and element-instance keys survive a migration unchanged, so
+    // they are filled regardless of definition agreement: a rejection
+    // recorded after a migration whose export still trails names the target
+    // definition while the owner row names the source, and gating these keys
+    // on that would leave the entry unsearchable by exact key for good.
     conn.cexecute(
         &format!(
             "UPDATE main.audit_logs SET \
              process_instance_key = COALESCE(process_instance_key, (SELECT o.instance_key {row})), \
              element_instance_key = COALESCE(element_instance_key, \
-               (SELECT o.element_instance_key {row})), \
+               (SELECT o.element_instance_key {row})) \
+             WHERE {selector} AND {col} IS NOT NULL \
+             AND EXISTS (SELECT 1 {row})"
+        ),
+        params![arg],
+    )?;
+    conn.cexecute(
+        &format!(
+            "UPDATE main.audit_logs SET \
              process_definition_key = COALESCE(process_definition_key, \
                (SELECT CAST(o.process_definition_key AS INTEGER) {row})), \
              process_definition_id = COALESCE(process_definition_id, \
@@ -487,7 +501,9 @@ pub(super) fn project_audit(
         Event::UserTaskCreated { user_task_key, .. } => {
             Some((OwnerTable::UserTask, *user_task_key))
         }
-        Event::JobCreated { job_key, .. } => Some((OwnerTable::Job, *job_key)),
+        Event::JobCreated { job_key, .. }
+        | Event::ExecutionListenerJobCreated { job_key, .. }
+        | Event::TaskListenerJobCreated { job_key, .. } => Some((OwnerTable::Job, *job_key)),
         _ => None,
     };
     if let Some((owner, owner_key)) = owner_created {
@@ -1360,6 +1376,102 @@ mod tests {
             assert_eq!(r.facts.process_definition_id.as_deref(), Some("p"));
         }
         assert_eq!(filtered(&rows, None, Some(eik)).len(), 2);
+    }
+
+    /// #3080: a listener job populates `jobs` too, so a job command rejected
+    /// before an execution- or task-listener job's creation was exported is
+    /// backfilled when that creation arrives.
+    #[test]
+    fn a_rejected_listener_job_command_is_backfilled_on_a_late_export() {
+        for task_listener in [false, true] {
+            let (mut engine, mut log) = engine_with_task();
+            let created = engine.apply_command(Command::create_instance("p")).unwrap();
+            let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+            let mut ids = None;
+            let created: Vec<Event> = created
+                .into_iter()
+                .map(|e| match e {
+                    Event::JobCreated {
+                        job_key,
+                        instance_key,
+                        element_instance_key,
+                        element_id,
+                        job_type,
+                        created_at,
+                        retries,
+                        ..
+                    } => {
+                        ids = Some((job_key, element_instance_key));
+                        if task_listener {
+                            Event::TaskListenerJobCreated {
+                                job_key,
+                                instance_key,
+                                element_instance_key,
+                                element_id,
+                                user_task_key: job_key,
+                                job_type,
+                                event_type: nanobpmn_engine_core::TaskListenerEventType::Creating,
+                                listener_index: 0,
+                                created_at,
+                                retries,
+                            }
+                        } else {
+                            Event::ExecutionListenerJobCreated {
+                                job_key,
+                                instance_key,
+                                element_instance_key,
+                                element_id,
+                                job_type,
+                                event_type: nanobpmn_engine_core::ListenerEventType::Start,
+                                listener_index: 0,
+                                scope: instance_key,
+                                created_at,
+                                retries,
+                            }
+                        }
+                    }
+                    other => other,
+                })
+                .collect();
+            let (job_key, eik) = ids.unwrap();
+            log.extend(created);
+            let store = ReadStore::open(None).unwrap();
+            let cmd = Command::update_job_retries(job_key, -1);
+            assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), Some(pik), 1));
+            assert!(store.audit_logs()[0].facts.element_instance_key.is_none());
+            export(&store, &log);
+            let rows = store.audit_logs();
+            assert_eq!(rows[0].facts.element_instance_key, Some(eik), "{rows:#?}");
+            assert_eq!(filtered(&rows, None, Some(eik)).len(), 1);
+        }
+    }
+
+    /// #3080: a rejection whose recorded definition disagrees with the owner
+    /// row's (a migration whose export still trails) keeps its definition but
+    /// still gets the unchanged instance and element-instance keys.
+    #[test]
+    fn a_definition_mismatch_still_fills_the_element_instance_key() {
+        let mut engine = Engine::new();
+        let (log, pik, utk, eik, pdk) = user_task_instance(&mut engine);
+        let store = ReadStore::open(None).unwrap();
+        let cmd = Command::complete_user_task(utk);
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), Some(pik), 1));
+        let other = pdk as i64 + 1_000_000;
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE audit_logs SET process_definition_key = ?1, process_instance_key = NULL",
+                rusqlite::params![other],
+            )
+            .unwrap();
+        export(&store, &log);
+        let rows = store.audit_logs();
+        assert_eq!(rows[0].facts.element_instance_key, Some(eik), "{rows:#?}");
+        assert_eq!(rows[0].facts.process_instance_key, Some(pik));
+        assert_eq!(rows[0].facts.process_definition_key, Some(other as u64));
+        assert!(rows[0].facts.process_definition_id.is_none());
     }
 
     /// #3080 (from #2994): an identical redeployment returns the existing
