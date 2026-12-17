@@ -16822,6 +16822,61 @@ mod definition_xml_tests {
         );
     }
 
+    /// #3391 review: the A→B (rename `t → t2`) handoff left no log, so the
+    /// follower still holds the settled job on A as `t`. Adopting the B→C
+    /// snapshot must repair it to `t2` on B (the kept entry), as replay has it.
+    #[test]
+    fn kept_entry_repairs_stale_row_after_cleared_rename_log() {
+        use nanobpmn_engine_core::{Command, Engine, Event};
+        let mut engine = Engine::new();
+        let mut events: Vec<Event> = Vec::new();
+        for (id, t) in [("pa", "t"), ("pb", "t2"), ("pc", "t2")] {
+            run_cmd(
+                &mut engine,
+                &mut events,
+                Command::DeployProcess(ids_definition(id, t, "u")),
+            );
+        }
+        run_cmd(&mut engine, &mut events, Command::create_instance("pa"));
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let job_t = *engine.state().jobs.keys().next().unwrap();
+        let seen = events.len();
+        let b = def_key_of(&engine, "pb");
+        run_cmd(
+            &mut engine,
+            &mut events,
+            Command::migrate_instance(inst, b, mapping(&[("t", "t2"), ("u", "u")])),
+        );
+        complete_live_job(&mut engine, &mut events);
+        let mut snap = engine.snapshot();
+        snap.state
+            .instances
+            .get_mut(&inst)
+            .unwrap()
+            .migrations
+            .clear();
+        let mut engine = Engine::from_snapshot(snap);
+        let c = def_key_of(&engine, "pc");
+        run_cmd(
+            &mut engine,
+            &mut events,
+            Command::migrate_instance(inst, c, mapping(&[("u", "u")])),
+        );
+        let follower = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events[..seen].iter().collect();
+        follower.export(&refs).unwrap();
+        follower
+            .reconcile_from_engine_state(engine.state())
+            .unwrap();
+        let job = follower
+            .jobs()
+            .into_iter()
+            .find(|j| j.key == job_t)
+            .unwrap();
+        assert_eq!(job.process_definition_id, "pb");
+        assert_eq!(job.element_id, "t2");
+    }
+
     /// #3391 review: an EXPLICITLY mapped completed job (`t → t`) is moved to
     /// B by event replay; snapshot adoption must agree.
     #[test]
