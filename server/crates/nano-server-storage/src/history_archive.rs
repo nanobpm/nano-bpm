@@ -877,9 +877,10 @@ impl ExporterArchive {
             if !owned {
                 return Err(io::Error::other(ArchiveFenced));
             }
-            self.fence = Fence::Unreserved;
-        }
-        if self.fence != Fence::Unreserved {
+            // Stay `Fenced` until a reservation succeeds: a failed attempt
+            // must re-confirm ownership on the next retry, or a writer that
+            // lost leadership in between could reserve a newer epoch.
+        } else if self.fence != Fence::Unreserved {
             return Ok(());
         }
         let mut url = reqwest::Url::parse(&self.endpoint)
@@ -2503,6 +2504,70 @@ mod tests {
         let again = rx.recv().unwrap().to_ascii_lowercase();
         assert!(again.starts_with("post /archive/epoch"), "{again}");
         assert!(rx.recv().unwrap().contains("generation: 11.1"));
+    }
+
+    /// #3507: a fenced writer whose re-reservation fails (after ownership
+    /// was confirmed) stays fenced, so a later retry after losing
+    /// leadership re-runs the owner check and reserves nothing. Covers every
+    /// failure path out of the reservation: a non-success status and a
+    /// malformed epoch body.
+    #[test]
+    fn a_fenced_writer_whose_reservation_fails_stays_fenced() {
+        for failure in [
+            ("HTTP/1.1 503 Service Unavailable", ""),
+            ("HTTP/1.1 200 OK", "not-an-epoch"),
+        ] {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                scripted(
+                    &listener,
+                    &[
+                        ("HTTP/1.1 200 OK", "7"),
+                        (
+                            "HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: 9.0",
+                            "",
+                        ),
+                        failure,
+                    ],
+                    &tx,
+                );
+            });
+            let leader = std::sync::Arc::new(AtomicBool::new(true));
+            let l = leader.clone();
+            let mut a = ExporterArchive::new(
+                format!("http://{addr}/archive"),
+                None,
+                2,
+                std::time::Duration::from_secs(5),
+                gens("fenced-reserve-fail"),
+            )
+            .unwrap()
+            .with_owner_check(Box::new(move || l.load(Ordering::SeqCst)));
+            let line = [r#"{"instanceKey":1}"#.to_string()];
+            assert!(a.append(&line, 0).is_err());
+            assert_eq!(a.fence, Fence::Fenced);
+            // Ownership confirmed, but the reservation itself fails.
+            assert!(a.append(&line, 0).is_err());
+            assert_eq!(a.fence, Fence::Fenced, "{failure:?}");
+            for _ in 0..3 {
+                assert!(rx.recv().is_ok());
+            }
+            // Leadership lost: the retry is refused locally, nothing sent.
+            leader.store(false, Ordering::SeqCst);
+            let err = a.append(&line, 0).unwrap_err();
+            assert!(
+                err.get_ref().is_some_and(|e| e.is::<ArchiveFenced>()),
+                "{err}"
+            );
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "a deposed owner must not reserve after a failed reservation"
+            );
+        }
     }
 
     /// #3507: without an owner check a fenced writer stays fenced.
