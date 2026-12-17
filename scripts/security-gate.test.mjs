@@ -1,6 +1,6 @@
 // FORKED FROM camunda/sdk-infra — tests/security-gate.test.mjs
-//   upstream: https://github.com/camunda/sdk-infra/blob/1a4d2e5be00d9abddff565b73c64ce954b60e246/tests/security-gate.test.mjs
-//   commit:   1a4d2e5be00d9abddff565b73c64ce954b60e246
+//   upstream: https://github.com/camunda/sdk-infra/blob/be7dff4a340a41241f960f028d469fa03b21c358/tests/security-gate.test.mjs
+//   commit:   be7dff4a340a41241f960f028d469fa03b21c358
 // Intentional changes from upstream:
 //   1. Imports scripts/security-gate.mjs (this repo's layout).
 //   2. Fail-open cases cover only GitHub outages; token and permission
@@ -8,6 +8,9 @@
 //      docs/adr/0069-security-gate-fork.md). Adds isOutage tests.
 //   3. Out-of-order analyses (#2684): movedPast, sarifAlerts and the
 //      collectCodeScanning case where an ancestor's analysis finished last.
+//   4. fakeApi keeps its `history` parameter third (compare and head follow),
+//      and upstream's ancestor-fallback test is dropped (declined; see the
+//      script's change 5): change 3's tests cover that case.
 //
 // Tests for scripts/security-gate.mjs, the decision logic behind
 // .github/workflows/security-gate.yml. A bug here either lets a release
@@ -162,15 +165,15 @@ describe("analysisCoverage", () => {
 describe("movedPast", () => {
   it("reports the commit whose analysis now determines the ref's alerts", () => {
     const analyses = [analysis(NEXT, "js", 40), analysis(SHA, "js", 30), analysis(SHA, "actions", 31)];
-    assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|js", "CodeQL|actions"]), { moved: NEXT, unresolved: [], behind: [] });
-    assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|actions", "CodeQL|go"]), { moved: null, unresolved: ["CodeQL|go"], behind: [] });
+    assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|js", "CodeQL|actions"]), { moved: NEXT, others: [NEXT], unresolved: [], behind: [] });
+    assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|actions", "CodeQL|go"]), { moved: null, others: [], unresolved: ["CodeQL|go"], behind: [] });
   });
 
   it("breaks created_at ties by id, whatever the input order", () => {
     const mine = { ...analysis(SHA, "js", 30), id: 100 };
     const next = { ...analysis(NEXT, "js", 30), id: 101 };
     for (const analyses of [[mine, next], [next, mine]]) {
-      assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|js"]), { moved: NEXT, unresolved: [], behind: [] });
+      assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|js"]), { moved: NEXT, others: [NEXT], unresolved: [], behind: [] });
     }
   });
 });
@@ -179,7 +182,7 @@ describe("movedPast out of order (#2684)", () => {
   it("does not report an ancestor's later-finishing analysis as moved on, and names the commit's own analysis", () => {
     const own = { ...analysis(SHA, "rust", 20), id: 7 };
     const analyses = [analysis(PREV, "rust", 30), own];
-    assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|rust"], HISTORY), { moved: null, unresolved: [], behind: [{ key: "CodeQL|rust", own }] });
+    assert.deepEqual(movedPast(analyses, SHA, ["CodeQL|rust"], HISTORY), { moved: null, others: [], unresolved: [], behind: [{ key: "CodeQL|rust", own }] });
     // A non-ancestor still moves the ref on.
     assert.equal(movedPast([analysis(NEXT, "rust", 30), own], SHA, ["CodeQL|rust"], HISTORY).moved, NEXT);
   });
@@ -334,6 +337,33 @@ describe("evaluate", () => {
     assert.equal(evaluate({ ...base, dependabotScopes: " " }, clean).blocked, true);
   });
 
+  it("passes a superseded run without counting code scanning, but other types still block", () => {
+    const superseded = { status: "superseded", supersededBy: "c".repeat(40), message: "superseded", alerts: [] };
+    const v = evaluate(base, { ...clean, "code-scanning": superseded });
+    assert.equal(v.blocked, false);
+    assert.equal(v.superseded, true);
+    assert.equal(v.outcome, "superseded");
+    assert.match(v.summary, /\| Code scanning \| superseded by c{12}/);
+    const dep = ok([{ number: 9, severity: "critical", package: "x", scope: "runtime" }]);
+    const both = evaluate(base, { ...clean, "code-scanning": superseded, dependabot: dep });
+    assert.equal(both.blocked, true);
+    assert.equal(both.superseded, true);
+  });
+
+  it("describes a code scanning alert with its rule, location, finding and first-seen date", () => {
+    const alert = {
+      number: 28, severity: "high", rule: "js/polynomial-redos", url: "https://x/28",
+      description: "Polynomial regular expression used on uncontrolled data",
+      path: "src/a.ts", line: 677, message: "May run slow on '/'.", firstSeen: "2026-12-12T20:02:33Z",
+    };
+    const v = evaluate(base, { ...clean, "code-scanning": ok([alert]) });
+    assert.equal(v.blocked, true);
+    assert.match(v.summary, /js\/polynomial-redos \(Polynomial regular expression used on uncontrolled data\) at src\/a\.ts:677\. May run slow on '\/'\. First seen 2026-12-12 20:02 UTC\./);
+    // Older results without the extra fields still read as before.
+    const bare = evaluate(base, { ...clean, "code-scanning": ok([{ number: 7, severity: "high", rule: "js/x", path: "src/b.ts" }]) });
+    assert.match(bare.summary, /\| js\/x in src\/b\.ts \|/);
+  });
+
   it("fails closed on invalid configuration", () => {
     assert.equal(evaluate({ ...base, mode: "reprot" }, clean).blocked, true);
     assert.equal(evaluate({ ...base, threshold: "severe" }, clean).blocked, true);
@@ -352,13 +382,15 @@ describe("collectCodeScanning", () => {
    * served 100 per page. The last entry is reused for the re-check made after
    * listing alerts.
    */
-  function fakeApi(polls, dates = DATES, history = HISTORY) {
+  function fakeApi(polls, dates = DATES, history = HISTORY, compare = { ok: true, data: { status: "ahead" } }, head = NEXT) {
     const calls = [];
     let poll = -1;
     const api = (args) => {
       const path = args.at(-1);
       calls.push(path);
       if (path.includes("/commits?")) return { ok: true, data: [SHA, ...history].map((sha) => ({ sha, commit: at(dates[sha]) })) };
+      if (path.includes("/compare/")) return typeof compare === "function" ? compare(path) : compare;
+      if (path.includes("/git/ref/")) return { ok: true, data: { object: { sha: head } } };
       if (path.includes("/alerts")) return { ok: true, data: alertsPage };
       const page = Number(/[?&]page=(\d+)/.exec(path)?.[1] ?? 1);
       if (page === 1) poll = Math.min(poll + 1, polls.length - 1);
@@ -371,11 +403,31 @@ describe("collectCodeScanning", () => {
   const opts = { repo: "camunda/x", ref: "refs/heads/main", sha: SHA, pollSeconds: 1, wait: async () => {} };
   const done = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(OLDER, "js", -100)];
 
+  it("keeps the rule description, location, finding and first-seen date of each alert", async () => {
+    const detailed = [[{
+      number: 28,
+      created_at: "2026-12-12T20:02:33Z",
+      html_url: "u28",
+      rule: { id: "js/polynomial-redos", security_severity_level: "high", description: "Polynomial regular expression used on uncontrolled data" },
+      most_recent_instance: {
+        location: { path: "src/a.ts", start_line: 677 },
+        message: { text: "May run slow on '/'.\nMay run slow on '/'.\nMay run slow on '/'." },
+      },
+    }]];
+    const { api } = fakeApi([done]);
+    const r = await collectCodeScanning({ ...opts, waitMinutes: 0, api: (args) => (args.at(-1).includes("/alerts") ? { ok: true, data: detailed } : api(args)) });
+    assert.deepEqual(r.alerts, [{
+      number: 28, severity: "high", rule: "js/polynomial-redos", url: "u28",
+      description: "Polynomial regular expression used on uncontrolled data",
+      path: "src/a.ts", line: 677, message: "May run slow on '/'.", firstSeen: "2026-12-12T20:02:33Z",
+    }]);
+  });
+
   it("waits for the commit's analysis, then lists the ref's open alerts", async () => {
     const { api, calls } = fakeApi([[analysis(PREV, "js", 10), analysis(OLDER, "js", -100)], done]);
     const r = await collectCodeScanning({ ...opts, waitMinutes: 5, api });
     assert.equal(r.status, "ok", r.message);
-    assert.deepEqual(r.alerts, [{ number: 4, severity: "high", rule: "js/xss", path: undefined, url: "u" }]);
+    assert.deepEqual(r.alerts, [{ number: 4, severity: "high", rule: "js/xss", url: "u" }]);
     // Two polls, then the recheck after listing alerts.
     assert.equal(calls.filter((c) => c.includes("&page=1")).length, 3);
   });
@@ -773,6 +825,141 @@ describe("collectCodeScanning", () => {
       assert.notEqual(r.infra, true);
     });
   }
+
+  const pushRun = { runEvent: "push", runRef: "refs/heads/main" };
+
+  it("reports superseded when a push run's branch moved on to a descendant", async () => {
+    const { api, calls } = fakeApi([done, [analysis(NEXT, "js", 40), ...done]]);
+    const r = await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 5, api });
+    assert.equal(r.status, "superseded", r.message);
+    assert.equal(r.supersededBy, NEXT);
+    assert.deepEqual(r.alerts, []);
+    assert.ok(calls.some((c) => c.includes(`/compare/${SHA}...${NEXT}`)));
+  });
+
+  it("still fails closed on a moved ref outside a push to that branch", async () => {
+    for (const run of [{ runEvent: "workflow_dispatch", runRef: "refs/heads/main" }, { runEvent: "push", runRef: "refs/tags/v1.2.3" }, {}]) {
+      const { api } = fakeApi([done, [analysis(NEXT, "js", 40), ...done]]);
+      const r = await collectCodeScanning({ ...opts, ...run, waitMinutes: 5, api });
+      assert.equal(r.status, "error", JSON.stringify(run));
+      assert.match(r.message, /moved on to c{12}/);
+    }
+  });
+
+  it("still fails closed when the newer commit is not a descendant, or the compare fails", async () => {
+    for (const compare of [{ ok: true, data: { status: "diverged" } }, { ok: false, status: 502, message: "bad gateway" }]) {
+      const { api } = fakeApi([done, [analysis(NEXT, "js", 40), ...done]], DATES, HISTORY, compare);
+      const r = await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 5, api });
+      assert.equal(r.status, "error");
+      assert.match(r.message, /moved on to c{12}/);
+    }
+  });
+
+  it("still fails closed when the branch head no longer descends from the commit", async () => {
+    // The branch was reset back to SHA after NEXT was analysed: NEXT's analysis
+    // lingers, but no newer push exists to publish anything.
+    const { api } = fakeApi([done, [analysis(NEXT, "js", 40), ...done]], DATES, HISTORY, undefined, SHA);
+    const reset = await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 5, api });
+    assert.equal(reset.status, "error");
+    assert.match(reset.message, /moved on to c{12}/);
+    // Or it was reset to a commit that does not descend from SHA.
+    const other = "f".repeat(40);
+    const cmp = (path) => ({ ok: true, data: { status: path.endsWith(`...${other}`) ? "diverged" : "ahead" } });
+    const { api: api2 } = fakeApi([done, [analysis(NEXT, "js", 40), ...done]], DATES, HISTORY, cmp, other);
+    assert.equal((await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 5, api: api2 })).status, "error");
+  });
+
+  it("does not supersede from a partial recheck that left a category unresolved", async () => {
+    // SHA was analysed by js and actions. The recheck's first page shows a
+    // descendant for js only, then the API fails before actions is found.
+    const both = [analysis(SHA, "js", 30), analysis(SHA, "actions", 31), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const page1 = [analysis(NEXT, "js", 40), ...Array.from({ length: 99 }, (_, i) => analysis("e".repeat(40), "other", 39 - i * 0.1))];
+    let poll = 0;
+    const api = (args) => {
+      const path = args.at(-1);
+      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(DATES[sha]) })) };
+      if (path.includes("/alerts")) return { ok: true, data: alertsPage };
+      if (path.includes("/compare/")) return { ok: true, data: { status: "ahead" } };
+      if (path.includes("/git/ref/")) return { ok: true, data: { object: { sha: NEXT } } };
+      if (/[?&]page=1(&|$)/.test(path)) poll += 1;
+      if (poll === 1) return { ok: true, data: both };
+      if (/[?&]page=2/.test(path)) return { ok: false, status: 502, message: "bad gateway" };
+      return { ok: true, data: page1 };
+    };
+    const r = await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 5, api });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /moved on to c{12}/);
+  });
+
+  it("after a timeout, checks the categories that never analysed the commit before superseding", async () => {
+    let t = 0;
+    // js analysed SHA then moved to a descendant; actions never analysed SHA
+    // and its newest analysis is of diverged history.
+    const other = "f".repeat(40);
+    const partial = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const recheck = [analysis(NEXT, "js", 40), analysis(other, "actions", 39), ...partial];
+    const cmp = (path) => ({ ok: true, data: { status: path.endsWith(`...${other}`) ? "diverged" : "ahead" } });
+    const { api } = fakeApi([partial, recheck], DATES, HISTORY, cmp);
+    const r = await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "error");
+    assert.match(r.message, /moved on/);
+    // With actions still on the ancestor, the same run is superseded.
+    t = 0;
+    const { api: api2 } = fakeApi([partial, [analysis(NEXT, "js", 40), ...partial]]);
+    assert.equal((await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 1, api: api2, now: () => (t += 60_000) })).status, "superseded");
+  });
+
+  it("after a timeout, supersedes when only a category that never analysed the commit moved to a descendant", async () => {
+    let t = 0;
+    // js analysed SHA and is still on it; actions never analysed SHA and its
+    // newest analysis is of a descendant the branch has moved on to.
+    const partial = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const { api } = fakeApi([partial, [analysis(NEXT, "actions", 40), ...partial]]);
+    const r = await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "superseded", r.message);
+    assert.equal(r.supersededBy, NEXT);
+    // Not on a push run: no supersession, the ordinary timeout result.
+    t = 0;
+    const { api: api2 } = fakeApi([partial, [analysis(NEXT, "actions", 40), ...partial]]);
+    assert.notEqual((await collectCodeScanning({ ...opts, waitMinutes: 1, api: api2, now: () => (t += 60_000) })).status, "superseded");
+  });
+
+  it("after a timeout with no category analysing the commit, supersedes when the branch moved to a descendant", async () => {
+    let t = 0;
+    const partial = [analysis(PREV, "js", 10)];
+    const { api } = fakeApi([partial, [analysis(NEXT, "js", 40), ...partial]]);
+    const r = await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "superseded", r.message);
+  });
+
+  it("after a timeout, supersedes from a partial recheck when only a never-analysed category moved", async () => {
+    let t = 0;
+    const partial = [analysis(SHA, "js", 30), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const page1 = [analysis(NEXT, "actions", 45), analysis(SHA, "js", 30), ...Array.from({ length: 98 }, (_, i) => analysis("e".repeat(40), "js", 9 - i * 0.01))];
+    let poll = 0;
+    const api = (args) => {
+      const path = args.at(-1);
+      if (path.includes("/commits?")) return { ok: true, data: [SHA, ...HISTORY].map((sha) => ({ sha, commit: at(DATES[sha]) })) };
+      if (path.includes("/alerts")) return { ok: true, data: alertsPage };
+      if (path.includes("/compare/")) return { ok: true, data: { status: "ahead" } };
+      if (path.includes("/git/ref/")) return { ok: true, data: { object: { sha: NEXT } } };
+      if (/[?&]page=1(&|$)/.test(path)) poll += 1;
+      if (poll === 1) return { ok: true, data: partial };
+      if (/[?&]page=2/.test(path)) return { ok: false, status: 502, message: "bad gateway" };
+      return { ok: true, data: page1 };
+    };
+    const r = await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 1, api, now: () => (t += 60_000) });
+    assert.equal(r.status, "superseded", r.message);
+  });
+
+  it("treats a mix of an ancestor and a descendant as moved on", async () => {
+    const both = [analysis(SHA, "js", 30), analysis(SHA, "actions", 31), analysis(PREV, "js", 10), analysis(PREV, "actions", 11)];
+    const recheck = [analysis(NEXT, "actions", 41), analysis(PREV, "js", 40), ...both];
+    const { api } = fakeApi([both, recheck]);
+    assert.equal((await collectCodeScanning({ ...opts, ...pushRun, waitMinutes: 5, api })).status, "superseded");
+    const { api: api2 } = fakeApi([both, recheck]);
+    assert.equal((await collectCodeScanning({ ...opts, waitMinutes: 5, api: api2 })).status, "error");
+  });
 
   it("keeps the alerts it read when the freshness recheck fails", async () => {
     const { api } = fakeApi([done, { ok: false, status: 502, message: "bad gateway" }]);
