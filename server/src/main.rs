@@ -18064,6 +18064,9 @@ impl ServerImpl {
             // deletion there first — the common, modern-key case, one hop.
             let routed = self.read_route(decision_evaluation_key);
             let mut deleted = false;
+            // The routed probe's own success, kept apart from `deleted` so a
+            // peer's success never suppresses the routed node's retry.
+            let mut routed_deleted = false;
             if let Some(node) = routed {
                 match self
                     .forward_decision_instance_deletion(
@@ -18074,7 +18077,10 @@ impl ServerImpl {
                     )
                     .await
                 {
-                    Ok(()) => deleted = true,
+                    Ok(()) => {
+                        deleted = true;
+                        routed_deleted = true;
+                    }
                     Err((404, _)) => {}
                     Err(e) => return Err(e),
                 }
@@ -18092,9 +18098,10 @@ impl ServerImpl {
             // Discovery continues even after a routed success (#3140 review):
             // a legacy key can be held by SEVERAL nodes, and one holder's
             // deletion is scoped to its own owning instances. The routed
-            // node is skipped only when it already deleted.
+            // node is skipped only when ITS OWN probe deleted — never because
+            // another peer did.
             for node in self.engine.peer_nodes() {
-                if deleted && Some(node) == routed {
+                if skip_routed_retry(routed_deleted, Some(node) == routed) {
                     continue;
                 }
                 match self
@@ -44992,5 +44999,28 @@ mod create_placement_tests {
         assert!(!CreatePlacement::Local.pinned_to(Some(2)).may_forward());
         assert!(CreatePlacement::Cluster.pinned_to(None).may_forward());
         assert!(!CreatePlacement::Local.pinned_to(None).may_forward());
+    }
+}
+
+/// #3140 review: during rowless by-key discovery, the routed node is skipped
+/// only when ITS OWN routed probe deleted. A peer's success must never
+/// suppress the routed node's retry: a row projected there after the first
+/// probe would otherwise survive a 204.
+fn skip_routed_retry(routed_probe_deleted: bool, is_routed_node: bool) -> bool {
+    routed_probe_deleted && is_routed_node
+}
+
+#[cfg(test)]
+mod skip_routed_retry_tests {
+    use super::skip_routed_retry;
+
+    #[test]
+    fn routed_node_is_retried_unless_its_own_probe_deleted() {
+        // Routed probe 404'd (a peer may have succeeded): retry it.
+        assert!(!skip_routed_retry(false, true));
+        // Routed probe deleted: skip only the routed node.
+        assert!(skip_routed_retry(true, true));
+        assert!(!skip_routed_retry(true, false));
+        assert!(!skip_routed_retry(false, false));
     }
 }
