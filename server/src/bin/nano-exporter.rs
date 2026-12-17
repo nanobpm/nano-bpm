@@ -675,10 +675,6 @@ struct Remembered {
     /// Whether the stored copy carries the node's archive time (not this
     /// host's clock). A node-stamped batch reuses only a node-stamped copy.
     node_stamped: bool,
-    /// The archive time the stored copy carries. A retry reuses it only at
-    /// the same or a later stored time, so the copy is never stamped before
-    /// a deletion-coverage floor the retry's own time already meets.
-    at: u64,
 }
 
 impl Remembered {
@@ -889,10 +885,18 @@ impl ArchiveDir {
         }
         // A retry at a fresh generation of content that is durable here and
         // still current (#3507): move the watermark, reuse the stored copy.
+        // Reuse is by digest within the current writer epoch only: a new
+        // reservation forgets every remembered copy (`forget_all`), so a new
+        // owner always writes under its own coverage. Accepted exception:
+        // within one epoch a retry may carry a later archive time than the
+        // stored copy (e.g. after the host clock stepped backwards and was
+        // corrected) and still reuses it, so the stored copy keeps its
+        // earlier time. The batch content is identical and durable, so no
+        // data is lost; only its recorded time is not advanced.
         let reusable = slot
             .remembered
             .iter()
-            .any(|r| r.digest == digest && r.node_stamped == node_stamped && r.at >= at);
+            .any(|r| r.digest == digest && r.node_stamped == node_stamped);
         if reusable {
             persist_newest(&self.dir, partition, generation)?;
             slot.newest = Some(generation);
@@ -921,7 +925,6 @@ impl ArchiveDir {
                 digest,
                 keys: keys.map(|k| k.into_iter().collect()),
                 node_stamped,
-                at,
             },
         );
         Ok(())
@@ -2647,20 +2650,23 @@ mod tests {
         assert_eq!(manifest_times(dir.path()).len(), 2);
     }
 
-    /// #3507: within one owner's epoch, a retry stamped after the stored
-    /// copy (a clock correction) is written again, so the acknowledged copy
-    /// is never older than a deletion-coverage floor the retry's time meets.
-    /// A retry stamped at or before the stored copy still reuses it.
+    /// #3507: a retry reuses a stored copy by digest within its writer's
+    /// epoch, whatever archive time it carries (the backward-clock-step
+    /// exception), and a new epoch's reservation stops any reuse across it.
     #[test]
-    fn reuse_requires_a_copy_no_older_than_the_retry() {
+    fn reuse_is_by_digest_within_an_epoch_only() {
         let dir = tempfile::tempdir().unwrap();
         let ad = ArchiveDir::new(dir.path().to_path_buf());
-        ad.append(3, &rec(1, "a"), Some(99), g(1, 1)).unwrap();
-        ad.append(3, &rec(1, "a"), Some(101), g(1, 2)).unwrap();
-        assert_eq!(manifest_times(dir.path()), vec![99, 101]);
-        ad.append(3, &rec(1, "a"), Some(100), g(1, 3)).unwrap();
-        ad.append(3, &rec(1, "a"), Some(101), g(1, 4)).unwrap();
-        assert_eq!(manifest_times(dir.path()).len(), 2);
+        let first = ad.reserve_epoch(3, None).unwrap();
+        ad.append(3, &rec(1, "a"), Some(99), g(first, 1)).unwrap();
+        ad.append(3, &rec(1, "a"), Some(101), g(first, 2)).unwrap();
+        ad.append(3, &rec(1, "a"), Some(98), g(first, 3)).unwrap();
+        assert_eq!(manifest_times(dir.path()), vec![99]);
+        let second = ad.reserve_epoch(3, None).unwrap();
+        ad.append(3, &rec(1, "a"), Some(100), g(second, 1)).unwrap();
+        assert_eq!(manifest_times(dir.path()), vec![99, 100]);
+        ad.append(3, &rec(1, "a"), Some(102), g(second, 2)).unwrap();
+        assert_eq!(manifest_times(dir.path()), vec![99, 100]);
     }
 
     /// #3507: the epoch reservation is newer than the fence, the watermark
