@@ -25,6 +25,7 @@ pub mod history_seal;
 pub mod journal;
 pub mod memory;
 pub mod metrics;
+pub mod migration_progress;
 pub mod readstore;
 pub mod remote_sink;
 pub mod seglog;
