@@ -2165,6 +2165,23 @@ impl PeerSet {
             .is_some_and(|link| link.supports(feature))
     }
 
+    /// The per-member capability verdict every envelope gate consults
+    /// ([`RaftTransport::peer_supports`](crate::raft_net::RaftTransport::peer_supports)).
+    /// Observers (ADR 0072, #3620) always answer `true`, exactly as
+    /// [`all_peers_support`](Self::all_peers_support) skips them: an
+    /// unreachable or unlinked observer must neither block gateway writes nor
+    /// make the batcher strip envelope fields (caller attribution, deadlines,
+    /// …) the gateway already admitted. Their compatibility is enforced
+    /// outbound instead: every AppendEntries records its required features
+    /// before the link is chosen, so an observer that lacks one is refused,
+    /// never streamed an entry it cannot decode.
+    pub async fn member_gate_supports(&self, peer: u32, feature: &str) -> bool {
+        if self.topology.is_observer(peer) {
+            return true;
+        }
+        self.peer_advertises(peer, feature).await
+    }
+
     /// Whether some peer's CURRENT cached link is known NOT to advertise
     /// `feature` (#3209). Never dials: a peer without a link is unknown and
     /// does not count, unlike [`all_peers_support`](Self::all_peers_support),
@@ -3497,6 +3514,49 @@ mod tests {
         peers.seed_link_with_features(2, &[]).await;
         peers.require_feature(F).await;
         assert!(peers.link(2).await.is_err());
+    }
+
+    /// #3620 review: the per-member envelope gate (the batcher's
+    /// `peer_supports`, which decides whether caller attribution, deadlines,
+    /// … stay in an entry) must treat observers exactly as the gateway's
+    /// admission (`all_peers_support`) does. Red before the fix: an unlinked
+    /// observer answered `false` there, so a write the gateway admitted was
+    /// stripped of its caller — and the engine then skipped the permission
+    /// check as internal work.
+    #[tokio::test]
+    async fn envelope_gate_agrees_with_admission_on_observers() {
+        const F: &str = "some-feature";
+        let topology = |observers: Vec<u32>| crate::cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://self-unused".to_string(),
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:1".to_string(),
+            ],
+            num_partitions: 4,
+            replication_factor: 2,
+            observers,
+        };
+        // Observer 2: unlinked, or linked without F — never gates.
+        for linked in [false, true] {
+            let peers = PeerSet::new(topology(vec![2]));
+            peers.seed_link_with_features(1, &[F]).await;
+            if linked {
+                peers.seed_link_with_features(2, &[]).await;
+            }
+            assert!(peers.all_peers_support(F).await);
+            for id in [1, 2] {
+                assert!(
+                    peers.member_gate_supports(id, F).await,
+                    "member {id} (observer linked={linked}) must not gate envelopes"
+                );
+            }
+        }
+        // The same node as a VOTER without a link still gates.
+        let peers = PeerSet::new(topology(Vec::new()));
+        peers.seed_link_with_features(1, &[F]).await;
+        assert!(!peers.member_gate_supports(2, F).await);
+        assert!(peers.member_gate_supports(1, F).await);
     }
 
     /// #3620 item 3: the best-effort digest sends never await writer-queue

@@ -3876,6 +3876,16 @@ fn check_replication_event_sizes(
     Ok(())
 }
 
+/// The events an observer projects into its definition mirror (ADR 0072,
+/// #3620): the deployment seed PLUS every deletion tombstone. The seed keeps
+/// deleted definitions (archived, for historical-key resolution), so without
+/// their `ResourceDeleted` the mirror would keep serving them.
+fn observer_definition_mirror_events(state: &nanobpmn_engine_core::State) -> Vec<Event> {
+    let mut events = deployment_replication_events_from_state(state);
+    events.extend(state.resource_deletion_seed());
+    events
+}
+
 /// The pure state → seed-events derivation behind
 /// [`deployment_replication_events`].
 fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State) -> Vec<Event> {
@@ -27478,7 +27488,7 @@ impl ServerImpl {
         };
         let Some(events) = tokio::time::timeout(
             ENGINE_HEALTH_PROBE_BOUND,
-            handle.try_with(|journal| deployment_replication_events(journal)),
+            handle.try_with(|journal| observer_definition_mirror_events(journal.engine().state())),
         )
         .await
         .ok()

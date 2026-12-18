@@ -896,7 +896,11 @@ impl RaftTransport for PeerTransport {
     }
 
     fn peer_supports<'a>(&'a self, target: NodeId, feature: &'static str) -> BoxFuture<'a, bool> {
-        Box::pin(async move { self.peers.peer_advertises(target as u32, feature).await })
+        Box::pin(async move {
+            self.peers
+                .member_gate_supports(target as u32, feature)
+                .await
+        })
     }
 
     fn local_supports(&self, feature: &'static str) -> bool {

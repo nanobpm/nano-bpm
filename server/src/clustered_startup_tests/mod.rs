@@ -27211,3 +27211,33 @@ async fn scoped_wait_state_search_matches_the_full_scan() {
         }
     }
 }
+
+/// #3620 review: the observer definition mirror carries every deletion
+/// tombstone, so a deleted definition (still in the seed's archive) is not
+/// served by an observer. Red before the fix: the mirror was built from the
+/// deployment seed alone.
+#[test]
+fn observer_definition_mirror_carries_deletion_tombstones() {
+    use nanobpmn_engine_core::DeletedResourceKind;
+    let mut state = nanobpmn_engine_core::State::default();
+    let kinds = [
+        DeletedResourceKind::Process,
+        DeletedResourceKind::DecisionRequirements,
+        DeletedResourceKind::Form,
+        DeletedResourceKind::Resource,
+    ];
+    for (i, kind) in kinds.iter().enumerate() {
+        state.deleted_resources.insert(100 + i as Key, *kind);
+    }
+    let events = crate::observer_definition_mirror_events(&state);
+    for i in 0..kinds.len() {
+        let key = 100 + i as Key;
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::ResourceDeleted { resource_key, .. } if *resource_key == key
+            )),
+            "tombstone for {key} missing from the observer mirror"
+        );
+    }
+}
