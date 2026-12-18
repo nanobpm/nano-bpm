@@ -51,6 +51,125 @@ impl<K, V> Node<K, V> {
     }
 }
 
+impl<K: Ord + fmt::Debug, V> SharedMap<K, V> {
+    /// Checks the structural B+-tree invariants (#3578): keys strictly
+    /// ascending; every separator `keys[i]` bounds its neighbours
+    /// (`children[i]` < `keys[i]` <= `children[i + 1]`); `keys.len() + 1 ==
+    /// children.len()`; every node holds at most `MAX` entries/children and
+    /// every non-root node at least `MIN`; an internal root has at least two
+    /// children; all leaves sit at the same depth; no node is empty; and the
+    /// cached `len` equals the entry count. Returns the first violation.
+    ///
+    /// Test-only: the refinement test asserts it after every operation.
+    #[doc(hidden)]
+    pub fn check_invariants(&self) -> Result<(), String> {
+        let Some(root) = self.root.as_deref() else {
+            return if self.len == 0 {
+                Ok(())
+            } else {
+                Err(format!("empty tree but len = {}", self.len))
+            };
+        };
+        if let Node::Internal { children, .. } = root {
+            if children.len() < 2 {
+                return Err(format!("internal root has {} children", children.len()));
+            }
+        }
+        let mut leaf_depth = None;
+        let mut count = 0usize;
+        check_node(root, true, 0, None, None, &mut leaf_depth, &mut count)?;
+        if count != self.len {
+            return Err(format!("len = {} but tree holds {count}", self.len));
+        }
+        Ok(())
+    }
+}
+
+/// Recursive worker for [`SharedMap::check_invariants`]: `lo` is an inclusive
+/// lower bound and `hi` an exclusive upper bound on every key in `node`.
+fn check_node<K: Ord + fmt::Debug, V>(
+    node: &Node<K, V>,
+    is_root: bool,
+    depth: usize,
+    lo: Option<&K>,
+    hi: Option<&K>,
+    leaf_depth: &mut Option<usize>,
+    count: &mut usize,
+) -> Result<(), String> {
+    let width = node.width();
+    if width == 0 {
+        return Err(format!("empty node at depth {depth}"));
+    }
+    if width > MAX {
+        return Err(format!("node at depth {depth} overfull: {width} > {MAX}"));
+    }
+    if !is_root && width < MIN {
+        return Err(format!("node at depth {depth} underfull: {width} < {MIN}"));
+    }
+    let in_bounds = |k: &K| lo.is_none_or(|l| k >= l) && hi.is_none_or(|h| k < h);
+    match node {
+        Node::Leaf(entries) => {
+            match *leaf_depth {
+                None => *leaf_depth = Some(depth),
+                Some(d) if d != depth => {
+                    return Err(format!("leaves at depths {d} and {depth}"));
+                }
+                Some(_) => {}
+            }
+            for w in entries.windows(2) {
+                if w[0].0 >= w[1].0 {
+                    return Err(format!(
+                        "leaf keys not ascending: {:?} >= {:?}",
+                        w[0].0, w[1].0
+                    ));
+                }
+            }
+            for (k, _) in entries {
+                if !in_bounds(k) {
+                    return Err(format!("leaf key {k:?} outside [{lo:?}, {hi:?})"));
+                }
+            }
+            *count = count.saturating_add(entries.len());
+        }
+        Node::Internal { keys, children } => {
+            if keys.len().saturating_add(1) != children.len() {
+                return Err(format!(
+                    "{} separators for {} children",
+                    keys.len(),
+                    children.len()
+                ));
+            }
+            for w in keys.windows(2) {
+                if w[0] >= w[1] {
+                    return Err(format!(
+                        "separators not ascending: {:?} >= {:?}",
+                        w[0], w[1]
+                    ));
+                }
+            }
+            for k in keys {
+                if !in_bounds(k) {
+                    return Err(format!("separator {k:?} outside [{lo:?}, {hi:?})"));
+                }
+            }
+            for (i, child) in children.iter().enumerate() {
+                let clo = if i == 0 { lo } else { keys.get(i - 1) };
+                let chi = if i == keys.len() { hi } else { keys.get(i) };
+                check_node(
+                    child,
+                    false,
+                    depth.saturating_add(1),
+                    clo,
+                    chi,
+                    leaf_depth,
+                    count,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Index of the child of an internal node that may hold `key`.
 fn child_index<K: Borrow<Q>, Q: Ord + ?Sized>(keys: &[K], key: &Q) -> usize {
     // Number of separators <= key.
@@ -92,6 +211,19 @@ impl<K, V> SharedMap<K, V> {
     /// Whether the map has no entries.
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Number of internal levels above the leaves (0 for a single leaf or an
+    /// empty map). Test-only introspection for boundary tests (#3578).
+    #[doc(hidden)]
+    pub fn depth(&self) -> usize {
+        let mut d = 0usize;
+        let mut node = self.root.as_deref();
+        while let Some(Node::Internal { children, .. }) = node {
+            d = d.saturating_add(1);
+            node = children.first().map(|c| &**c);
+        }
+        d
     }
 
     /// Remove every entry.
@@ -1506,6 +1638,14 @@ impl<T> SharedSet<T> {
     }
 }
 
+impl<T: Ord + fmt::Debug> SharedSet<T> {
+    /// See [`SharedMap::check_invariants`].
+    #[doc(hidden)]
+    pub fn check_invariants(&self) -> Result<(), String> {
+        self.map.check_invariants()
+    }
+}
+
 impl<T: Ord> SharedSet<T> {
     /// Whether `value` is present.
     pub fn contains<Q: Ord + ?Sized>(&self, value: &Q) -> bool
@@ -1688,6 +1828,96 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    /// The invariant checker itself rejects each class of malformed tree, so
+    /// the refinement tests asserting it cannot pass vacuously (#3578).
+    #[test]
+    fn invariant_checker_rejects_malformed_trees() {
+        let leaf =
+            |r: std::ops::Range<u64>| Arc::new(Node::Leaf(r.map(|k| (k, Arc::new(k))).collect()));
+        let map = |root: Node<u64, u64>, len: usize| SharedMap {
+            root: Some(Arc::new(root)),
+            len,
+        };
+        let good = map(
+            Node::Internal {
+                keys: vec![10],
+                children: vec![leaf(0..10), leaf(10..20)],
+            },
+            20,
+        );
+        assert_eq!(good.check_invariants(), Ok(()));
+        let cases: Vec<(SharedMap<u64, u64>, &str)> = vec![
+            (
+                map(
+                    Node::Internal {
+                        keys: vec![10],
+                        children: vec![leaf(0..10), leaf(10..20)],
+                    },
+                    19,
+                ),
+                "len",
+            ),
+            (
+                map(
+                    Node::Internal {
+                        keys: vec![12],
+                        children: vec![leaf(0..10), leaf(10..20)],
+                    },
+                    20,
+                ),
+                "outside",
+            ),
+            (
+                map(
+                    Node::Internal {
+                        keys: vec![10],
+                        children: vec![leaf(0..10), leaf(10..12)],
+                    },
+                    12,
+                ),
+                "underfull",
+            ),
+            (
+                map(
+                    Node::Internal {
+                        keys: vec![],
+                        children: vec![leaf(0..10)],
+                    },
+                    10,
+                ),
+                "internal root",
+            ),
+            (
+                map(Node::Leaf((0..40).map(|k| (k, Arc::new(k))).collect()), 40),
+                "overfull",
+            ),
+            (
+                map(Node::Leaf(vec![(2, Arc::new(2)), (1, Arc::new(1))]), 2),
+                "ascending",
+            ),
+            (
+                map(
+                    Node::Internal {
+                        keys: vec![10],
+                        children: vec![
+                            leaf(0..10),
+                            Arc::new(Node::Internal {
+                                keys: (2..10).map(|i| i * 10).collect(),
+                                children: (1..10).map(|i| leaf(i * 10..i * 10 + 10)).collect(),
+                            }),
+                        ],
+                    },
+                    100,
+                ),
+                "depths",
+            ),
+        ];
+        for (m, want) in cases {
+            let err = m.check_invariants().expect_err(want);
+            assert!(err.contains(want), "{want}: {err}");
+        }
+    }
 
     #[test]
     fn clone_shares_and_writes_do_not_leak() {
