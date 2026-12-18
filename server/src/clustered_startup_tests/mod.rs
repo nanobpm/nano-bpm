@@ -1805,6 +1805,22 @@ async fn identity_gates_on_peer_capability() {
         .await
         .expect_err("a mixed cluster with one v0.24.1 peer must refuse the policy");
     assert_eq!(err.0, 503, "{err:?}");
+    // The lagging peer finishes its upgrade: every peer now advertises
+    // `-v3`, so the same leader accepts the policy.
+    server
+        .peers
+        .seed_link_with_features(
+            2,
+            &[
+                F,
+                nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+            ],
+        )
+        .await;
+    assert!(
+        server.identity_cluster_ready(&policy).await.is_ok(),
+        "a fully upgraded cluster must accept the policy"
+    );
 }
 
 /// #3455 review: the reverse direction of a mixed roll. A v0.24.1 (or
