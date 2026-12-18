@@ -174,7 +174,9 @@ pub struct ArchivedAt {
     /// acknowledged the batch holding the instance: durable append order, not
     /// moved by the clock (#3046). When the record's batch is unknown (an old
     /// manifest without counts) the segment's first entry, so it never reads
-    /// as later than it is.
+    /// as later than it is. `0` (before every entry) when the segment was not
+    /// read completely and consistently (torn tail, record-count mismatch,
+    /// budget stop), since the record's batch is then unprovable.
     pub archived_seq: u64,
 }
 
@@ -956,6 +958,12 @@ fn read_segments(
         // delivered, but the segment is not counted as covered.
         let mut delivered_keys: BTreeSet<u64> = BTreeSet::new();
         let mut satisfied = false;
+        // #3046 review: an incomplete or budget-stopped segment cannot prove
+        // which acknowledged batch a record belongs to (an orphan member from
+        // a failed manifest append shifts every later record), so its records
+        // carry position 0: before every manifest entry, never covered by a
+        // sequence boundary.
+        let positions_known = !incomplete && stop.is_none();
         while let Some((i, rec)) = wanted.pop() {
             if !delivered_keys.insert(rec.instance_key) {
                 continue;
@@ -963,7 +971,11 @@ fn read_segments(
             let at = ArchivedAt {
                 segment: seg.file.clone(),
                 archived_at_ms: seg.archived_at(i),
-                archived_seq: seg.archived_seq(i),
+                archived_seq: if positions_known {
+                    seg.archived_seq(i)
+                } else {
+                    0
+                },
             };
             if on_record(rec, at).is_break() {
                 satisfied = true;
@@ -1670,6 +1682,33 @@ mod tests {
             "{cov:?}"
         );
         assert_eq!(cov.partitions[0].segments_scanned, 0, "{cov:?}");
+    }
+
+    /// #3046 review: a record read from a segment whose manifest counts do
+    /// not match (an orphan member from a failed append) carries position 0,
+    /// so no sequence boundary can cover it.
+    #[test]
+    fn records_of_an_inconsistent_segment_carry_no_position() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(1)], 1_700_000_000_000).unwrap();
+        drop(a);
+        let seg = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|x| x == "gz"))
+            .unwrap();
+        let member = std::fs::read(&seg).unwrap();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&seg).unwrap();
+        std::io::Write::write_all(&mut f, &member).unwrap();
+        drop(f);
+        let mut seen = Vec::new();
+        let cov = scan(d.path(), &all, &ColdBudget::default(), |rec, at| {
+            seen.push((rec.instance_key, at.archived_seq));
+            ControlFlow::Continue(())
+        });
+        assert!(!cov.complete(), "{cov:?}");
+        assert_eq!(seen, vec![(1, 0)]);
     }
 
     /// #3046: a record's manifest position is its batch's entry, in append

@@ -435,17 +435,15 @@ impl ReadModel {
 
     /// Routes [`ReadStore::try_instance_history_deletion_covers`] (#2715,
     /// #3046) to `key`'s owning shard: whether that shard's tombstones cover
-    /// the history archive record of `key` at manifest entry `archived_seq`,
-    /// appended at `archived_at_ms`. A key no local shard owns has no
+    /// the history archive record of `key` at manifest entry `archived_seq`. A key no local shard owns has no
     /// tombstones here to be incomplete.
     pub fn try_instance_history_deletion_covers(
         &self,
         key: Key,
         archived_seq: u64,
-        archived_at_ms: u64,
     ) -> rusqlite::Result<bool> {
         match self.shard_for(key) {
-            Some(shard) => shard.try_instance_history_deletion_covers(archived_seq, archived_at_ms),
+            Some(shard) => shard.try_instance_history_deletion_covers(archived_seq),
             None => Ok(true),
         }
     }

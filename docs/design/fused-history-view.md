@@ -161,7 +161,11 @@ the writer lock and counts the manifest before its first append, or else by
 the first cold read that reads the shard's manifest to its end. Any count
 taken after the upgrade bounds every earlier entry, so the later count is
 still sound, only more conservative. A store whose coverage was started by
-an older build has no boundary and keeps the instant check.
+an older build (an instant, no boundary) is given a pending boundary on
+open, so it too is bounded by manifest position, never by the clock. A
+record read from a segment that was not read completely and consistently
+(torn tail, record-count mismatch, budget stop) carries position `0` and is
+never covered.
 
 ## Follow-ups
 

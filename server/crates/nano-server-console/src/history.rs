@@ -424,7 +424,7 @@ fn instance_history_deleted(
         }
     }
     let covered = store
-        .try_instance_history_deletion_covers(key, at.archived_seq, at.archived_at_ms)
+        .try_instance_history_deletion_covers(key, at.archived_seq)
         .map_err(|e| format!("deletion coverage lookup for instance {key} failed: {e}"))?;
     if !covered {
         return Err(format!(
