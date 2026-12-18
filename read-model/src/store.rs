@@ -5222,8 +5222,21 @@ impl ReadStore {
         // #3046: its append-order boundary is recorded once the archive
         // manifest is next observed; until then nothing archived is covered.
         if table_exists(conn, "meta")? && instance_history_deletion_coverage_from(conn)?.is_none() {
-            stamp_instance_history_deletion_coverage(conn, now_ms())?;
-            set_instance_history_deletion_boundary(conn, COVERAGE_BOUNDARY_PENDING)?;
+            // Pending boundary first, both in one savepoint: an interruption
+            // must never leave the instant stamped without the boundary, or a
+            // reopen would skip this and fall back to timestamp-only coverage.
+            conn.execute_batch("SAVEPOINT deletion_coverage_init")?;
+            let init = set_instance_history_deletion_boundary(conn, COVERAGE_BOUNDARY_PENDING)
+                .and_then(|_| stamp_instance_history_deletion_coverage(conn, now_ms()));
+            match init {
+                Ok(_) => conn.execute_batch("RELEASE deletion_coverage_init")?,
+                Err(e) => {
+                    let _ = conn.execute_batch(
+                        "ROLLBACK TO deletion_coverage_init; RELEASE deletion_coverage_init",
+                    );
+                    return Err(e);
+                }
+            }
         }
         if stored_version == Some(SCHEMA_VERSION) {
             return Ok(());
@@ -16472,6 +16485,33 @@ mod definition_xml_tests {
             rusqlite::params![super::INSTANCE_HISTORY_DELETION_BOUNDARY_KEY],
         )
         .unwrap();
+    }
+
+    /// #3046 review: coverage init writes the pending boundary before the
+    /// instant, atomically. A store left with a pending boundary but no instant
+    /// (or neither) re-initialises on reopen; it never ends up with an instant
+    /// alone, which would fall back to timestamp-only coverage.
+    #[test]
+    fn interrupted_coverage_init_reinitialises_with_a_pending_boundary() {
+        let store = ReadStore::open(None).unwrap();
+        downgrade_to_v31(&store);
+        {
+            let conn = store.conn.lock().unwrap();
+            // Interrupted after the first write: boundary pending, no instant.
+            super::set_instance_history_deletion_boundary(&conn, super::COVERAGE_BOUNDARY_PENDING)
+                .unwrap();
+        }
+        store.ensure_schema().unwrap();
+        let conn = store.conn.lock().unwrap();
+        assert!(
+            super::instance_history_deletion_coverage_from(&conn)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            super::instance_history_deletion_boundary(&conn).unwrap(),
+            Some(super::COVERAGE_BOUNDARY_PENDING)
+        );
     }
 
     /// #3046 regression: the wall clock jumps backward between archiving a

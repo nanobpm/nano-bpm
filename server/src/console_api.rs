@@ -2685,12 +2685,6 @@ mod tests {
         let new: u64 = (pid << 52) | 78;
         let mut archive = DirArchive::open(&dir, pid, 1 << 20).unwrap();
         archive.append(&[record(old)], 1_700_000_100_000).unwrap();
-        let after_upgrade = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 1_000;
-        archive.append(&[record(new)], after_upgrade).unwrap();
         srv.history_cold = ColdSource::Dir(dir.clone());
 
         let host = Host::from(http::uri::Authority::from_static("localhost"));
@@ -2722,6 +2716,14 @@ mod tests {
             ),
             "an unverifiable archived record is unavailable, not served or 404: {old_res:?}"
         );
+        // That first cold lookup observed the manifest (one entry) and recorded
+        // the append-order boundary; `new` is archived after it (#3046).
+        let after_upgrade = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 1_000;
+        archive.append(&[record(new)], after_upgrade).unwrap();
         assert!(matches!(
             get(new).await,
             apis::instances::GetInstanceResponse::Status200_InstanceDetail(_)
