@@ -2425,3 +2425,36 @@ test("rustPathDepDirs: a dotted-key path dependency joins the closure (#2991)", 
   const t = { framework: "nextest", binary: "app", test: "t::x", name: "app t::x" };
   assert.equal(classify(t, ["lib/src/lib.rs"], { repoFiles, crateDirs: dirs }).intermittent, false);
 });
+
+test("missingPathDeps reads package and path from the same entry in every form (#3056)", async () => {
+  const { missingPathDeps } = await import("./intermittent-tests.mjs");
+  const tree = new Map([
+    [
+      "gw",
+      [
+        "[package]",
+        'name = "gw"',
+        "[lib]",
+        'path = "src/lib.rs"',
+        "[dependencies]",
+        'inl = { path = "../g-inline", package = "pkg-inline" }',
+        'dot.path = "../g-dotted"',
+        'dot.package = "pkg-dotted"',
+        'plain = { path = "../g-plain" }',
+        "[dependencies.api]",
+        'package = "nanobpm-console-api"',
+        'path = "../generated-console"',
+        "[dependencies.tab]",
+        'path = "../g-table"',
+        "",
+      ].join("\n"),
+    ],
+  ]);
+  assert.deepEqual(Object.fromEntries(missingPathDeps(tree)), {
+    "g-inline": "pkg-inline",
+    "g-dotted": "pkg-dotted",
+    "g-plain": "plain",
+    "generated-console": "nanobpm-console-api",
+    "g-table": "tab",
+  });
+});

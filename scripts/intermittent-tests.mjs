@@ -1588,26 +1588,51 @@ export function conventionalTargetFiles(manifest) {
  */
 export function missingPathDeps(tree) {
   const out = new Map();
-  const q = (re) => new RegExp(re.source.replace(/STR/g, `(?:"([^"]+)"|'([^']+)')`), re.flags);
+  const str = `(?:"([^"]+)"|'([^']+)')`;
+  const val = (m) => (m ? (m[1] ?? m[2]) : undefined);
   for (const [d, text] of tree) {
-    let header = null;
+    // One entry per dependency, so `path` and `package` are read from the same
+    // parsed entry whichever form declares them: inline table, a
+    // `[dependencies.key]` table, or dotted keys (`key.path`, `key.package`).
+    const entries = new Map();
+    const entry = (id, key) => {
+      if (!entries.has(id)) entries.set(id, { key, path: undefined, pkg: undefined });
+      return entries.get(id);
+    };
+    let header = "";
+    let tableKey = null;
     for (const line of text.split("\n")) {
       const h = line.match(/^\s*\[\s*([^\]]*?)\s*\]\s*(?:#.*)?$/);
       if (h) {
         header = h[1];
+        tableKey = header.match(/dependencies\.["']?([\w-]+)["']?$/)?.[1] ?? null;
         continue;
       }
-      const pm = line.match(q(/\bpath\s*=\s*STR/));
-      if (!pm) continue;
-      const rel = pm[1] ?? pm[2];
-      if (rel.endsWith(".rs")) continue;
-      const dir = resolveRel(d, rel);
+      const dotted = line.match(new RegExp(`^\\s*["']?([\\w-]+)["']?\\.(path|package)\\s*=\\s*${str}`));
+      if (dotted) {
+        entry(`${header}\0${dotted[1]}`, dotted[1])[dotted[2] === "path" ? "path" : "pkg"] = dotted[3] ?? dotted[4];
+        continue;
+      }
+      const path = val(line.match(new RegExp(`\\bpath\\s*=\\s*${str}`)));
+      const pkg = val(line.match(new RegExp(`\\bpackage\\s*=\\s*${str}`)));
+      const inline = line.match(/^\s*["']?([\w-]+)["']?\s*=\s*\{/);
+      if (inline) {
+        const e = entry(`${header}\0${inline[1]}`, inline[1]);
+        if (path !== undefined) e.path = path;
+        if (pkg !== undefined) e.pkg = pkg;
+      } else if (path !== undefined || pkg !== undefined) {
+        // A key of the current table: `[dependencies.key]` or any other
+        // table with a `path` (e.g. `[lib]`), which has no package rename.
+        const e = entry(`${header}\0`, tableKey);
+        if (path !== undefined) e.path = path;
+        if (pkg !== undefined) e.pkg = pkg;
+      }
+    }
+    for (const e of entries.values()) {
+      if (e.path === undefined || e.path.endsWith(".rs")) continue;
+      const dir = resolveRel(d, e.path);
       if (dir === null || tree.has(dir) || out.has(dir)) continue;
-      const pkg = line.match(q(/\bpackage\s*=\s*STR/));
-      const key = line.match(/^\s*["']?([\w-]+)["']?\s*(?:=\s*\{|\.path\s*=)/);
-      const hk = header?.match(/dependencies\.["']?([\w-]+)["']?$/);
-      const name = pkg ? (pkg[1] ?? pkg[2]) : key ? key[1] : hk ? hk[1] : basename(dir);
-      out.set(dir, name);
+      out.set(dir, e.pkg ?? e.key ?? basename(dir));
     }
   }
   return out;
