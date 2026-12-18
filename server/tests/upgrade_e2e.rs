@@ -136,6 +136,8 @@ struct Cluster {
     root: PathBuf,
     nodes: String,
     members: Vec<Member>,
+    /// Extra environment every member boots with (scenario-specific knobs).
+    extra_env: Vec<(&'static str, String)>,
 }
 
 impl Cluster {
@@ -174,6 +176,7 @@ impl Cluster {
             root,
             nodes,
             members,
+            extra_env: Vec::new(),
         }
     }
 
@@ -215,6 +218,7 @@ impl Cluster {
             .env("NANOBPMN_SNAPSHOT_INTERVAL_MS", "3600000")
             // The forced-snapshot endpoint is opt-in (off by default).
             .env("NANOBPMN_DEBUG_JOURNAL_SNAPSHOT", "1")
+            .envs(self.extra_env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(file.try_clone().unwrap())
             .stderr(file);
@@ -2124,4 +2128,140 @@ fn raft_core_crash_recovery_soak() {
             keys.len()
         );
     }
+}
+
+// ---- #3675: snapshot install across a mixed 0.9/0.10-binary cluster ----
+
+/// Per partition, member `id`'s `(snapshot, purged)` indices from
+/// `/debug/raft` (-1 when none). `None` while the member does not answer.
+fn raft_snapshot_status(c: &Cluster, id: usize) -> Option<Vec<(i128, i128)>> {
+    let (code, body) = request(c.port(id), "GET", "/debug/raft", None)?;
+    if code != 200 {
+        return None;
+    }
+    let mut out = vec![(-1i128, -1i128); PARTITIONS as usize];
+    for line in body.lines() {
+        let field = |k: &str| {
+            line.split_whitespace()
+                .find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
+                .and_then(|v| v.parse::<i128>().ok())
+        };
+        let (Some(p), Some(snapshot), Some(purged)) =
+            (field("partition"), field("snapshot"), field("purged"))
+        else {
+            continue;
+        };
+        if let Some(slot) = usize::try_from(p).ok().and_then(|p| out.get_mut(p)) {
+            *slot = (snapshot, purged);
+        }
+    }
+    Some(out)
+}
+
+/// One mixed-binary snapshot catch-up: `sender` (the only other member left
+/// running) must ship a snapshot to `lagger`, restarted EMPTY as `lagger_bin`.
+///
+/// While `lagger` is down, instances are created until `sender` has
+/// compacted and purged its Raft log on every partition, so `lagger` can only
+/// catch up from a snapshot. Then the third member is stopped: `sender` is the
+/// sole up-to-date member and must lead every partition (an empty member can
+/// never win an election against it), so every partition's snapshot crosses
+/// `sender`'s binary -> `lagger_bin`. With `NANOBPMN_RAFT_MAX_RPC_BYTES` at its
+/// 64 KiB floor each chunk carries at most 8 KiB, so every transfer is
+/// multi-chunk. `lagger` must install a snapshot covering `sender`'s purge
+/// point on every partition and answer every instance.
+fn mixed_snapshot_catch_up(
+    c: &mut Cluster,
+    keys: &mut Vec<String>,
+    sender: usize,
+    lagger: usize,
+    lagger_bin: Bin,
+) {
+    let third = (0..NODES).find(|&j| j != sender && j != lagger).unwrap();
+    let sender_bin = c.members[sender].child.as_ref().map(|x| x.1).unwrap();
+    let third_bin = c.members[third].child.as_ref().map(|x| x.1).unwrap();
+    eprintln!("[upgrade] snapshot {sender_bin:?} node {sender} -> {lagger_bin:?} node {lagger}");
+    kill_and_await_reelection(c, lagger);
+
+    // Grow the log past the snapshot threshold until the sender purged it.
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let purged = loop {
+        keys.extend(create_instances(c, sender, 6));
+        if let Some(s) = raft_snapshot_status(c, sender)
+            && s.iter().all(|&(_, purged)| purged > 0)
+        {
+            break s.iter().map(|&(_, purged)| purged).collect::<Vec<_>>();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node {sender} never purged its Raft log on every partition\n{}",
+            tail(&c.all_logs())
+        );
+    };
+    let _ = std::fs::remove_dir_all(&c.members[lagger].data);
+
+    c.kill(third);
+    c.start(lagger, lagger_bin);
+    wait_ready(c, lagger);
+    wait_for(
+        &format!("node {lagger} to install node {sender}'s snapshot on every partition"),
+        Duration::from_secs(180),
+        || {
+            raft_snapshot_status(c, lagger).is_some_and(|s| {
+                s.iter()
+                    .zip(&purged)
+                    .all(|(&(snapshot, _), &p)| snapshot >= p)
+            })
+        },
+        c,
+    );
+    for (p, &(leader, _)) in raft_status(c, lagger).unwrap().iter().enumerate() {
+        assert_eq!(
+            leader, sender as i128,
+            "partition {p}: the snapshot must come from node {sender}"
+        );
+    }
+
+    c.start(third, third_bin);
+    wait_ready(c, third);
+    wait_all_partitions_led(c);
+    keys.extend(create_instances(c, lagger, 3));
+    assert_visible_everywhere(c, keys);
+    c.assert_no_divergence("mixed snapshot catch-up");
+}
+
+/// #3675: the app-side `full_snapshot` sender (openraft 0.10, #3400) and the
+/// 0.9 chunked receiver interoperate across a REAL mixed-binary cluster, in
+/// both directions, with forced multi-chunk transfers: an old (0.9) leader
+/// installs its snapshot into an empty new member, and a new leader installs
+/// its snapshot into an empty old member. The interrupted-transfer and
+/// size-scaled-deadline cases run in-process
+/// (`nano-server-raft` `raft::tests::snapshot_transfer`).
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn snapshot_install_crosses_a_real_mixed_binary_cluster() {
+    let mut c = Cluster::new("snapshot");
+    c.extra_env = vec![
+        // 64 KiB RPC cap (the floor): snapshot chunks of at most 8 KiB.
+        ("NANOBPMN_RAFT_MAX_RPC_BYTES", "65536".into()),
+        // Snapshot and purge the whole log after a handful of entries.
+        ("NANOBPMN_RAFT_SNAPSHOT_LOGS", "8".into()),
+        ("NANOBPMN_RAFT_SNAPSHOT_JITTER_PCT", "0".into()),
+        ("NANOBPMN_RAFT_KEEP_LOGS", "0".into()),
+    ];
+    c.start(0, Bin::New);
+    c.start(1, Bin::Old);
+    c.start(2, Bin::New);
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
+
+    // Old sender -> new receiver.
+    mixed_snapshot_catch_up(&mut c, &mut keys, 1, 2, Bin::New);
+    // New sender -> old receiver.
+    mixed_snapshot_catch_up(&mut c, &mut keys, 0, 2, Bin::Old);
 }

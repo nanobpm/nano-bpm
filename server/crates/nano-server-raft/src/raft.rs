@@ -7768,6 +7768,9 @@ mod tests {
     /// #3133: identity replication across failover and snapshot recovery.
     mod identity_replication;
 
+    /// #3675: the app-side snapshot sender across real Raft groups.
+    mod snapshot_transfer;
+
     use nanobpmn_engine_core::ProcessBuilder;
 
     use super::*;
