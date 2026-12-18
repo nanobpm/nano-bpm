@@ -47,7 +47,9 @@ import { fileURLToPath } from "node:url";
 
 export const LABEL = "intermittent-test";
 export const markerFor = (name) => `<!-- intermittent-test: ${name} -->`;
-const MARKER_RE = /<!-- intermittent-test: (.+?) -->/;
+// Anchored to the whole line and greedy: a name containing ` -->` keeps its
+// full identity instead of collapsing to its prefix (#2965).
+const MARKER_RE = /^<!-- intermittent-test: (.+) -->$/m;
 const RUNS_BEGIN = "<!-- runs:begin -->";
 const RUNS_END = "<!-- runs:end -->";
 
@@ -1679,7 +1681,8 @@ export function planUpsert(issues, t, run) {
     const at = body.indexOf("## Failing runs");
     body = at >= 0 ? `${body.slice(0, at)}${fileLine}\n\n${body.slice(at)}` : `${body}\n\n${fileLine}`;
   }
-  const listed = body.includes(run.url);
+  // A whole-URL match: run `…/runs/123` is not the listed `…/runs/1234` (#2965).
+  const listed = new RegExp(`(?:^|\\s)${escapeRe(run.url)}(?=$|\\s)`, "m").test(body);
   if (listed && !adopt) return { action: "noop", number: existing.number, reason: "run already listed" };
   const line = runLine(run);
   const next = listed ? body : body.includes(RUNS_END) ? body.replace(RUNS_END, `${line}\n${RUNS_END}`) : `${body}\n${line}`;
