@@ -2375,6 +2375,38 @@ mod tests {
         );
     }
 
+    /// #3468: a copy stamped with this host's clock (no node time) is never
+    /// reused for a request carrying node time, nor vice versa.
+    #[test]
+    fn advance_requires_matching_timestamp_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let line = vec![serde_json::json!({"instanceKey": 1}).to_string()];
+        ad.append(3, &line, None, g(1, 1)).unwrap();
+        ad.append(3, &line, Some(NODE_MS + 2), g(1, 2)).unwrap();
+        assert!(manifest_times(dir.path()).contains(&(NODE_MS + 2)));
+        assert_eq!(manifest_times(dir.path()).len(), 2);
+        ad.append(3, &line, None, g(1, 3)).unwrap();
+        assert_eq!(manifest_times(dir.path()).len(), 3);
+    }
+
+    /// #3468: A@g1 -> unordered B -> A@g2 rewrites A, so a cold read returns
+    /// the acknowledged A rather than B.
+    #[test]
+    fn legacy_append_clears_commitment() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let a = vec![serde_json::json!({"instanceKey": 1, "v": "a"}).to_string()];
+        let b = vec![serde_json::json!({"instanceKey": 1, "v": "b"}).to_string()];
+        ad.append(3, &a, Some(NODE_MS), g(1, 1)).unwrap();
+        ad.append(3, &b, Some(NODE_MS + 1), None).unwrap();
+        ad.append(3, &a, Some(NODE_MS + 2), g(1, 2)).unwrap();
+        assert_eq!(
+            manifest_times(dir.path()),
+            vec![NODE_MS, NODE_MS + 1, NODE_MS + 2]
+        );
+    }
+
     /// #2678 durability (crash-ordering): a crash at each point of the
     /// acknowledgement protocol, then recovery. Whatever the crash point, no
     /// acknowledged record is lost, the node's retry (at a fresh, newer
