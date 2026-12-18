@@ -13,7 +13,7 @@
 //! derivation shared by the snapshot-restore rebuild and the test-build drift
 //! assertion.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use super::types::{
     ConditionalSubscription, Job, Key, MessageSubscription, SignalSubscription, State, Timer,
@@ -69,7 +69,7 @@ fn pair<V: ElementOwned>(v: &V) -> (Key, Key, Key) {
 /// The records of `map` resting on `eik` (any instance), ordered by
 /// `(instance_key, record key)`.
 pub fn records_on<'a, V>(
-    map: &'a BTreeMap<Key, V>,
+    map: &'a crate::shared_map::SharedMap<Key, V>,
     index: &'a BTreeSet<(Key, Key, Key)>,
     eik: Key,
 ) -> impl Iterator<Item = &'a V> + 'a {
@@ -82,7 +82,7 @@ pub fn records_on<'a, V>(
 /// ascending record-key order. Use this whenever the scope key may be shared
 /// across instances (the root scope key `0`).
 pub fn records_on_in<'a, V>(
-    map: &'a BTreeMap<Key, V>,
+    map: &'a crate::shared_map::SharedMap<Key, V>,
     index: &'a BTreeSet<(Key, Key, Key)>,
     ik: Key,
     eik: Key,
@@ -92,7 +92,11 @@ pub fn records_on_in<'a, V>(
         .filter_map(move |&(_, _, key)| map.get(&key))
 }
 
-fn put<V: ElementOwned>(map: &mut BTreeMap<Key, V>, index: &mut BTreeSet<(Key, Key, Key)>, v: V) {
+fn put<V: ElementOwned + Clone>(
+    map: &mut crate::shared_map::SharedMap<Key, V>,
+    index: &mut BTreeSet<(Key, Key, Key)>,
+    v: V,
+) {
     let new = pair(&v);
     if let Some(old) = map.insert(v.record_key(), v) {
         index.remove(&pair(&old));
@@ -100,7 +104,9 @@ fn put<V: ElementOwned>(map: &mut BTreeMap<Key, V>, index: &mut BTreeSet<(Key, K
     index.insert(new);
 }
 
-fn derive<V: ElementOwned>(map: &BTreeMap<Key, V>) -> BTreeSet<(Key, Key, Key)> {
+fn derive<V: ElementOwned>(
+    map: &crate::shared_map::SharedMap<Key, V>,
+) -> BTreeSet<(Key, Key, Key)> {
     map.values().map(pair).collect()
 }
 
