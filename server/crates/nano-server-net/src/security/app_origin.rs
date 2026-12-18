@@ -121,7 +121,15 @@ impl AppOrigin {
         if !u.username().is_empty() || u.password().is_some() {
             return Err(invalid("must not carry credentials"));
         }
-        if u.path() != "/" || u.query().is_some() || u.fragment().is_some() {
+        // Check the raw text too: normalisation collapses `/ui/..` to `/`.
+        let raw_rest = raw.trim().split_once("://").map_or("", |(_, rest)| {
+            rest.find(['/', '?', '#']).map_or("", |i| &rest[i..])
+        });
+        if !matches!(raw_rest, "" | "/")
+            || u.path() != "/"
+            || u.query().is_some()
+            || u.fragment().is_some()
+        {
             return Err(invalid(
                 "must be an origin only (no path, query or fragment)",
             ));

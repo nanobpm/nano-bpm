@@ -11,7 +11,9 @@
 //! | `GET  /console/auth/oidc/callback` | exchanges the code, verifies the ID token and starts a session |
 //! | `POST /console/auth/logout` | ends the session and clears the cookie |
 //! | `GET  /console/auth/config` | what the console needs to know: which sign-in methods exist, and the app origin |
-//! | `GET  /console/auth/app-handoff/{name}[/redeem]` | with `app-origin` set: the app UI handoff ([`super::app_origin`], #2854) |
+//! | `GET  /console/auth/app-handoff/{name}` | with `app-origin` set, on the console origin: records a pending app UI handoff, then (with the `begin` handle) mints the token ([`super::app_origin`], #2854) |
+//! | `GET  /console/auth/app-handoff/{name}/begin` | on the app origin: binds the browser's app-origin credential to the handoff and returns to the console |
+//! | `POST /console/auth/app-handoff/{name}/redeem` | on the app origin: redeems the token and sets the app cookie (`GET` answers `405`) |
 //!
 //! Sessions are server-side ([`super::session`]); an OIDC session ends at the
 //! ID token's `exp`. [`login_redirect`] turns a signed-out browser's `401` on

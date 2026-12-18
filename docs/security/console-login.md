@@ -59,8 +59,9 @@ The console reads the user from `GET /v2/authentication/me` (the standalone cons
 | `POST /console/auth/logout` | Ends the session. |
 | `GET /console/auth/session` | The session's user (`username`, `canLogout`); `401` without a live session. |
 | `GET /console/auth/config` | What the console needs to know (which login methods exist, and the `appOrigin`). |
-| `GET /console/auth/app-handoff/<name>` | Console origin, with `app-origin` set: mints a single-use app token and redirects to the app origin ([app-ui-isolation.md](app-ui-isolation.md)). |
-| `GET /console/auth/app-handoff/<name>/redeem` | App origin: redeems the token, sets the app-scoped `nano_app` cookie and lands on the app. |
+| `GET /console/auth/app-handoff/<name>` | Console origin, with `app-origin` set: records a pending handoff and sends the browser to the app origin's `/begin`; called again with the one-time handle `/begin` returns, mints the single-use token and returns a page that `POST`s it to `/redeem` ([app-ui-isolation.md](app-ui-isolation.md)). |
+| `GET /console/auth/app-handoff/<name>/begin` | App origin: sets the app-origin browser credential (`__Host-` cookie) when absent, binds it to the pending handoff and returns the browser to the console, which mints the token and auto-`POST`s it to `/redeem`. |
+| `POST /console/auth/app-handoff/<name>/redeem` | App origin: redeems the token, sets the app-scoped `nano_app` cookie and lands on the app. `GET` answers `405`. |
 
 These routes are exempt from authentication. A browser navigation to a console page without a session is redirected (`303`) to the login page.
 

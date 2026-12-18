@@ -133,8 +133,13 @@ gateway does:
    same-site with the console for the framed requests to carry it.
 2. **TLS.** Serve the app name over HTTPS with a certificate that covers it (a
    SAN or wildcard certificate, or a second certificate on your reverse proxy).
-   `http` is accepted only for loopback (`http://127.0.0.1:<port>`), for local
-   testing.
+   For local testing, use two distinct names under one test domain over
+   HTTPS (for example `nano.test.example` and `apps.nano.test.example` in
+   `/etc/hosts`, with a locally trusted certificate covering both). Plain
+   `http` is accepted only for loopback, but it cannot complete the iframe
+   handoff: distinct loopback hosts are separate browser sites (the
+   `SameSite=Lax` cookies are withheld), and the same host on another port is
+   refused (see below).
 3. **Reverse proxy.** Route the app name to the same gateway and **preserve the
    `Host` header**: the gateway tells the two origins apart by `Host`. "The
    same gateway" means the same gateway **process**, not just the same backend

@@ -575,10 +575,19 @@ fn app_origin_parsing() {
     assert_eq!(o.origin(), "https://apps.example.com");
     let o = AppOrigin::parse("http://127.0.0.1:9000").unwrap();
     assert_eq!(o.origin(), "http://127.0.0.1:9000");
+    let o = AppOrigin::parse("https://apps.example.com/").unwrap();
+    assert_eq!(o.origin(), "https://apps.example.com");
     for bad in [
         "http://apps.example.com",
         "https://apps.example.com/x",
         "https://apps.example.com/?q",
+        // Paths that URL normalisation would collapse to `/`.
+        "https://apps.example.com/ui/..",
+        "https://apps.example.com/.",
+        "https://apps.example.com/%2e",
+        "https://apps.example.com//",
+        "https://apps.example.com#",
+        "https://apps.example.com?",
         "https://u:p@apps.example.com",
         "apps.example.com",
         "ftp://apps.example.com",
