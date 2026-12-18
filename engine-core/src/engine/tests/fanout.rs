@@ -1788,9 +1788,32 @@ fn descendant_teardown_iter_matches_discard_events() {
 /// OLDEST deadlines first (deadlines here run opposite to publish order).
 #[test]
 fn mixed_timer_backlog_shares_one_budget_per_tick() {
-    const MIXED_CAP: usize = 6;
+    drain_four_source_backlog(6);
+}
+
+/// #2817: under a backlog on all four sources larger than the shared budget,
+/// the deferred-start source never fires more than its kernel grant, takes
+/// its oldest deadlines first, and every source progresses each tick, for
+/// every cap, including caps 1-3 (clamped up to the four sources).
+#[test]
+fn deferred_start_truncation_respects_its_grant_for_every_cap() {
+    for cap in 1..=8 {
+        drain_four_source_backlog(cap);
+    }
+}
+
+/// Drains a backlog on all four `TriggerTimers` sources (8 in-instance
+/// timers, 4 start timers, 16 buffered-message expiries, 8 deferred-start
+/// expiries) under fan-out `cap`, asserting the shared-budget properties
+/// tick by tick.
+fn drain_four_source_backlog(cap: usize) {
+    let budget = fanout_budget::tick_budget(cap);
+    assert!(
+        budget >= fanout_budget::TICK_SOURCES,
+        "caps below 4 clamp up"
+    );
     let mut engine = Engine::new();
-    engine.set_fanout_cap(MIXED_CAP);
+    engine.set_fanout_cap(cap);
     engine
         .apply_command(Command::DeployProcess(process_with_timer_boundary()))
         .unwrap();
@@ -1856,7 +1879,9 @@ fn mixed_timer_backlog_shares_one_budget_per_tick() {
     let now = engine.now + 120_000;
     let (mut timers, mut starts, mut expired) = (0, 0, 0);
     let mut removed_ticks: Vec<Vec<Key>> = Vec::new();
-    let mut first = true;
+    // Backlog left per source: timers, start timers, message expiry,
+    // deferred-start expiry.
+    let mut left = [8usize, 4, 16, 8];
     loop {
         let events = engine
             .apply_command(Command::TriggerTimers { now })
@@ -1878,16 +1903,36 @@ fn mixed_timer_backlog_shares_one_budget_per_tick() {
             break;
         }
         assert!(
-            t + s + m + d <= MIXED_CAP,
-            "one budget per tick: {t}+{s}+{m}+{d}"
+            t + s + m + d <= budget,
+            "cap {cap}: one budget per tick: {t}+{s}+{m}+{d}"
         );
-        if first {
+        // The collectors read the expiry sources at most `budget` deep; the
+        // timer sources are read whole. Whatever the rotation, the
+        // deferred-start source fires no more than its kernel grant.
+        let demand = [left[0], left[1], left[2].min(budget), left[3].min(budget)];
+        let max_grant = (0..fanout_budget::TICK_SOURCES)
+            .map(|r| fanout_budget::share_tick_budget(demand, cap, r)[3])
+            .max()
+            .unwrap_or(0);
+        assert!(
+            d <= max_grant,
+            "cap {cap}: deferred starts {d} exceed grant {max_grant}"
+        );
+        // Every source with backlog left progresses in every tick.
+        for (i, got) in [t, s, m, d].into_iter().enumerate() {
             assert!(
-                t > 0 && s > 0 && m > 0 && d > 0,
-                "no source starves another: {t}+{s}+{m}+{d}"
+                left[i] == 0 || got > 0,
+                "cap {cap}: source {i} starved: {t}+{s}+{m}+{d} with {left:?} left"
             );
-            assert!(d < 8, "deferred starts are only partially granted");
-            first = false;
+        }
+        if left[3] > budget.div_ceil(fanout_budget::TICK_SOURCES) && left.iter().all(|&l| l > 0) {
+            assert!(
+                d < left[3],
+                "cap {cap}: deferred starts are only partially granted"
+            );
+        }
+        for (l, got) in left.iter_mut().zip([t, s, m, d]) {
+            *l = l.saturating_sub(got);
         }
         timers += t;
         starts += s;
@@ -1896,7 +1941,11 @@ fn mixed_timer_backlog_shares_one_budget_per_tick() {
     }
     // The 8 deferred start messages are also buffered with their TTL, so
     // they expire as messages too (8 + 8).
-    assert_eq!((timers, starts, expired), (8, 4, 16), "everything drains");
+    assert_eq!(
+        (timers, starts, expired),
+        (8, 4, 16),
+        "cap {cap}: everything drains"
+    );
     // Oldest deadline first: later publishes (higher keys) carry earlier
     // deadlines, so every tick removes keys above all later ticks' keys.
     let flat: Vec<Key> = removed_ticks.concat();
