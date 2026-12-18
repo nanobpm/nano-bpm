@@ -1,19 +1,17 @@
 //! #2992: many concurrent seeded ad-hoc tool completions. One AI-agent turn
 //! activates `N` tools at once, each with a per-call path seed (`toolCall`,
 //! `toolCallResult`); the bench then completes every tool job and times the
-//! drain. Path-seed cleanup is keyed by the tool's `#innerInstance` (#3082), so
-//! the drain must grow ~linearly (O(n log n)); a regression to scanning every
-//! seed per completion shows up as the `seeded` rows growing super-linearly.
+//! drain. The timings are end-to-end: path-seed cleanup is keyed by the tool's
+//! `#innerInstance` (#3082), but the drain also includes per-completion scans
+//! and output-collection copying (tracked in #3562), so the `seeded` rows can
+//! grow super-linearly without any seed-cleanup regression. The seed-cleanup
+//! correctness check is the assertion that no path seed survives the drain.
 //!
 //! The `legacy` rows run the legacy (pre-#2906) ad-hoc semantics, which
 //! differ in more than seed bookkeeping: they record no path seed, collect the
 //! activation-time `toolCallResult` instead of the completed one, and skip the
 //! seed-capture scan. The gap between the rows is therefore legacy-versus-current
-//! semantics, not the cost of path seeds alone; read the `seeded` rows' growth
-//! curve, not the row difference.
-//!
-//! The legacy rows themselves still grow super-linearly from per-completion scans
-//! outside path-seed handling (tracked in #3562).
+//! semantics, not the cost of path seeds alone.
 //!
 //! `cargo run --release --example adhoc_path_seed_bench -- [N...]`
 //! (default sizes: 250 500 1000).
