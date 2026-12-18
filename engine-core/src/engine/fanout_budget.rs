@@ -172,6 +172,34 @@ pub fn admit_listener_start(spent: u64, budget: Option<u64>, emitted: usize) -> 
     }
 }
 
+/// How many of a scope-teardown chunk's members (#3559) to terminate, given
+/// each member's measured teardown bytes in emission order (`member_bytes`)
+/// and the chunk `budget`: the longest prefix whose total fits the budget,
+/// and always at least the first member (progress: one member whose own
+/// teardown exceeds the budget still goes, alone). Zero only when there is
+/// no member. Total.
+pub fn plan_scope_teardown_chunk(member_bytes: &[u64], budget: u64) -> usize {
+    let mut spent: u64 = 0;
+    let mut taken: usize = 0;
+    let mut i: usize = 0;
+    while i < member_bytes.len() {
+        let bytes = match member_bytes.get(i) {
+            Some(b) => *b,
+            None => return taken,
+        };
+        // An overflowing total does not fit any budget.
+        let total = spent.checked_add(bytes);
+        let fits = matches!(total, Some(t) if t <= budget);
+        if taken > 0 && !fits {
+            return taken;
+        }
+        spent = total.unwrap_or(u64::MAX);
+        taken = taken.saturating_add(1);
+        i = i.saturating_add(1);
+    }
+    taken
+}
+
 /// How many of `len` candidates a truncating fan-out processes under `cap`
 /// (zero treated as one, like [`plan_chunk`]). Total.
 pub fn truncate(len: usize, cap: usize) -> usize {

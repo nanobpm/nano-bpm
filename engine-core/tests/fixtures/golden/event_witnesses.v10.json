@@ -450,6 +450,20 @@
     }
   },
   {
+    "FanoutContinuationRecorded": {
+      "continuation": {
+        "ScopeTeardown": {
+          "instance_key": 41,
+          "operation_reference": null,
+          "scope_element_instance_key": 43,
+          "subscription_key": 42
+        }
+      },
+      "key": 42,
+      "partition": 0
+    }
+  },
+  {
     "FanoutContinuationCleared": {
       "key": 40,
       "partition": 0
