@@ -1505,14 +1505,14 @@ impl<T: Ord> SharedSet<T> {
         SetRange(self.map.range(range))
     }
     /// Keep only the elements for which `f` returns true.
+    ///
+    /// Delegates to [`SharedMap::retain`], so removals use its linear-time
+    /// bulk rebuild rather than one root lookup per rejected element.
     pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut f: F)
     where
         T: Clone,
     {
-        let drop: Vec<T> = self.iter().filter(|t| !f(t)).cloned().collect();
-        for t in drop {
-            self.map.remove(&t);
-        }
+        self.map.retain(|k, _| f(k));
     }
 }
 
@@ -1661,5 +1661,19 @@ mod tests {
         assert!(s.iter().rev().eq(b.iter().rev()));
         assert!(s.range(100..30_000).eq(b.range(100..30_000)));
         assert_eq!(s.len(), b.len());
+    }
+
+    #[test]
+    fn set_retain_matches_btreeset_and_preserves_clone() {
+        use std::collections::BTreeSet;
+        let mut s: SharedSet<u64> = (0..5000).collect();
+        let snap = s.clone();
+        let mut b: BTreeSet<u64> = (0..5000).collect();
+        s.retain(|x| x % 3 != 0 && *x < 4000);
+        b.retain(|x| x % 3 != 0 && *x < 4000);
+        assert!(s.iter().eq(b.iter()));
+        assert_eq!(s.len(), b.len());
+        assert_eq!(snap.len(), 5000);
+        assert!(snap.iter().copied().eq(0..5000));
     }
 }
