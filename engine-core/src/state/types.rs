@@ -2592,6 +2592,26 @@ pub enum FanoutContinuation {
         )]
         forced: bool,
     },
+    /// A same-instance scope teardown an interrupting signal recipient's
+    /// trigger would emit, split across commands (#3559) because it exceeds
+    /// the fan-out byte budget on its own. Keyed by the recipient's signal
+    /// subscription. While it is pending, the scope (`scope_element_instance_key`
+    /// and everything inside it; `0` is the whole instance) is halted:
+    /// commands against its elements are rejected and its triggers do not
+    /// fire, while the instance itself stays active. Each chunk terminates the
+    /// innermost live members within the budget; the broadcast delivers the
+    /// trigger once what is left fits, and clears this continuation first.
+    ScopeTeardown {
+        instance_key: Key,
+        /// The interrupted scope: the attached activity of an interrupting
+        /// boundary, or the host scope of an interrupting event sub-process.
+        scope_element_instance_key: Key,
+        /// The recipient's signal subscription (also the continuation key).
+        subscription_key: Key,
+        /// As [`FanoutContinuation::SignalBroadcast::operation_reference`].
+        #[cfg_attr(feature = "serde", serde(default))]
+        operation_reference: Option<i64>,
+    },
 }
 
 /// An open **signal** subscription holding a token on a signal catch element (or

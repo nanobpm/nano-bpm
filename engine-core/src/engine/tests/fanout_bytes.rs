@@ -154,8 +154,8 @@ fn engine_with_vars(
     engine
 }
 
-/// Drives a broadcast and its continuation chain; returns each command's
-/// output.
+/// Drives a broadcast and its continuation chain (the lowest pending key
+/// first); returns each command's output.
 fn drive(engine: &mut Engine, variables: &BTreeMap<String, Value>) -> Vec<Vec<Event>> {
     let mut commands = vec![engine.apply_command(broadcast(variables)).unwrap()];
     while let Some(key) = engine.pending_fanout_keys().first().copied() {
@@ -167,6 +167,36 @@ fn drive(engine: &mut Engine, variables: &BTreeMap<String, Value>) -> Vec<Vec<Ev
         assert!(commands.len() < 1_000, "the chain terminates");
     }
     commands
+}
+
+/// Drives a broadcast and its continuation chain like the leader's tick
+/// (#3559): each round proposes a `ContinueFanout` for every pending key,
+/// in key order, so a continuation that waits on another one (a scope
+/// teardown waiting for its trigger) cannot starve it.
+fn drive_rounds(engine: &mut Engine, variables: &BTreeMap<String, Value>) -> Vec<Vec<Event>> {
+    let mut commands = vec![engine.apply_command(broadcast(variables)).unwrap()];
+    continue_all(engine, &mut commands);
+    commands
+}
+
+/// Runs tick rounds until no continuation is pending, appending each
+/// command's output to `commands`.
+fn continue_all(engine: &mut Engine, commands: &mut Vec<Vec<Event>>) {
+    let start = commands.len();
+    loop {
+        let keys = engine.pending_fanout_keys();
+        if keys.is_empty() {
+            return;
+        }
+        for key in keys {
+            commands.push(
+                engine
+                    .apply_command(Command::ContinueFanout { key })
+                    .unwrap(),
+            );
+        }
+        assert!(commands.len() - start < 1_000, "the chain terminates");
+    }
 }
 
 fn correlated(events: &[Event]) -> usize {
@@ -985,6 +1015,18 @@ fn drive_teardown(
     cap: usize,
     split: bool,
 ) -> (Engine, Vec<Vec<Event>>, Vec<Event>) {
+    drive_teardown_with(def, n, budget, cap, split, drive)
+}
+
+/// [`drive_teardown`] with the chain driven by `driver`.
+fn drive_teardown_with(
+    def: &ProcessDefinition,
+    n: usize,
+    budget: u64,
+    cap: usize,
+    split: bool,
+    driver: fn(&mut Engine, &BTreeMap<String, Value>) -> Vec<Vec<Event>>,
+) -> (Engine, Vec<Vec<Event>>, Vec<Event>) {
     let mut engine = Engine::new();
     engine.set_fanout_cap(cap);
     engine.set_fanout_byte_budget(budget);
@@ -1010,7 +1052,7 @@ fn drive_teardown(
                 .unwrap(),
         );
     }
-    let commands = drive(&mut engine, &BTreeMap::new());
+    let commands = driver(&mut engine, &BTreeMap::new());
     for out in &commands {
         log.extend(out.iter().cloned());
     }
@@ -1251,7 +1293,7 @@ fn teardown_registration_is_bounded() {
             ))
             .unwrap(),
     );
-    let commands = drive(&mut engine, &BTreeMap::new());
+    let commands = drive_rounds(&mut engine, &BTreeMap::new());
     for out in &commands {
         log.extend(out.iter().cloned());
         let bytes = bytes_without_trailing_continuation(out);
@@ -1525,4 +1567,242 @@ fn initial_cancel_chunk_counts_the_terminating_record() {
         }
         assert!(engine.state().pending_fanouts.is_empty());
     }
+}
+
+/// #3559: `WIDE` parallel user tasks forked inside a sub-process `sub`
+/// (`in_sub`) or at the process root (`!in_sub`), so tearing the scope down
+/// emits more than a small byte budget within ONE instance. With
+/// `outside`, a sibling user task `outside` runs in parallel to the
+/// sub-process, outside the interrupted scope.
+fn wide_scope(in_sub: bool, outside: bool) -> ProcessDefinition {
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .parallel_gateway("fork")
+        .parallel_gateway("join")
+        .end_event("end")
+        .end_event("after");
+    for i in 0..WIDE {
+        let t = format!("t{i}");
+        b = b
+            .user_task(t.clone())
+            .connect("fork", t.clone())
+            .connect(t.clone(), "join");
+        if in_sub {
+            b = b.contained_in(t, "sub");
+        }
+    }
+    if in_sub {
+        b = b
+            .sub_process("sub", "sub_start")
+            .start_event("sub_start")
+            .end_event("sub_end")
+            .connect("sub_start", "fork")
+            .connect("join", "sub_end")
+            .contained_in("sub_start", "sub")
+            .contained_in("fork", "sub")
+            .contained_in("join", "sub")
+            .contained_in("sub_end", "sub")
+            .signal_boundary_event("sig", "sub", "all-clear")
+            .connect("sig", "after");
+        if outside {
+            b = b
+                .parallel_gateway("top")
+                .user_task("outside")
+                .end_event("outside_end")
+                .connect("start", "top")
+                .connect("top", "sub")
+                .connect("top", "outside")
+                .connect("outside", "outside_end")
+                .connect("sub", "end");
+        } else {
+            b = b.connect("start", "sub").connect("sub", "end");
+        }
+        b.build().unwrap()
+    } else {
+        b.connect("start", "fork")
+            .connect("join", "end")
+            .event_sub_process(
+                "esp",
+                "esp_start",
+                crate::model::EventSubProcessTrigger::Signal {
+                    signal_name: "all-clear".into(),
+                },
+                true,
+            )
+            .start_event("esp_start")
+            .end_event("esp_end")
+            .connect("esp_start", "esp_end")
+            .contained_in("esp_start", "esp")
+            .contained_in("esp_end", "esp")
+            .build()
+            .unwrap()
+    }
+}
+
+/// Red/green for #3559: one interrupting recipient whose SAME-INSTANCE
+/// subtree teardown alone exceeds the byte budget (a sub-process, or the
+/// process root under an interrupting event sub-process, holding many
+/// parallel user tasks). Without the split the recipient goes alone in one
+/// command over budget; with it, a `ScopeTeardown` continuation tears the
+/// subtree down in bounded chunks and then the trigger is delivered: every
+/// command stays within the budget, each recipient is correlated exactly
+/// once, each instance leaves through its handler, and replay rebuilds the
+/// same state.
+#[test]
+fn an_oversized_same_instance_teardown_is_split_across_commands() {
+    const N: usize = 2;
+    const CAP: usize = 4;
+    const BUDGET: u64 = 8 * 1024;
+    for (shape, def) in [
+        ("boundary on a wide sub-process", wide_scope(true, false)),
+        (
+            "interrupting event sub-process on a wide root",
+            wide_scope(false, false),
+        ),
+    ] {
+        let (_, legacy, _) = drive_teardown_with(&def, N, BUDGET, CAP, false, drive_rounds);
+        assert!(
+            legacy
+                .iter()
+                .any(|out| bytes_without_continuation(out) > BUDGET),
+            "{shape}: one recipient's teardown alone must exceed the budget"
+        );
+
+        let (engine, commands, log) = drive_teardown_with(&def, N, BUDGET, CAP, true, drive_rounds);
+        assert!(commands.len() > N, "{shape}: split");
+        assert!(
+            log.iter().any(|e| matches!(
+                e,
+                Event::FanoutContinuationRecorded {
+                    continuation: crate::state::FanoutContinuation::ScopeTeardown { .. },
+                    ..
+                }
+            )),
+            "{shape}: a scope teardown continuation ran"
+        );
+        for out in &commands {
+            let bytes = bytes_without_continuation(out);
+            assert!(
+                bytes <= BUDGET,
+                "{shape}: a command emitted {bytes} > budget {BUDGET}"
+            );
+        }
+        let total: usize = commands.iter().map(|c| correlated(c)).sum();
+        assert_eq!(total, N, "{shape}: exactly once each");
+        let completed = log
+            .iter()
+            .filter(|e| matches!(e, Event::ProcessInstanceCompleted { .. }))
+            .count();
+        assert_eq!(completed, N, "{shape}");
+        // Each user task was cancelled exactly once.
+        let mut canceled: Vec<Key> = log
+            .iter()
+            .filter_map(|e| match e {
+                Event::UserTaskCanceled { user_task_key, .. } => Some(*user_task_key),
+                _ => None,
+            })
+            .collect();
+        let all = canceled.len();
+        canceled.sort_unstable();
+        canceled.dedup();
+        assert_eq!(canceled.len(), all, "{shape}: once each");
+        assert_eq!(all, N * WIDE, "{shape}");
+        assert!(engine.state().pending_fanouts.is_empty());
+        assert!(engine
+            .state()
+            .instances
+            .values()
+            .all(|i| i.active.is_empty()));
+        let replayed = Engine::replay(log.iter().cloned());
+        assert_eq!(replayed.state().instances, engine.state().instances);
+        assert_eq!(replayed.state().user_tasks, engine.state().user_tasks);
+        assert_eq!(
+            replayed.state().pending_fanouts,
+            engine.state().pending_fanouts
+        );
+    }
+}
+
+/// #3559: with the split enabled, a same-instance teardown that fits is
+/// delivered exactly as before (one command, same records).
+#[test]
+fn a_fitting_same_instance_teardown_is_unchanged_by_the_split() {
+    for def in [wide_scope(true, false), wide_scope(false, false)] {
+        let budget = crate::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND;
+        let (_, off, _) = drive_teardown(&def, 3, budget, 10_000, false);
+        let (_, on, _) = drive_teardown(&def, 3, budget, 10_000, true);
+        assert_eq!(on, off);
+    }
+}
+
+/// #3559: while a scope teardown is pending, the halted scope makes no
+/// progress (commands against its elements are rejected, so it cannot
+/// complete between chunks), while the rest of the instance does.
+#[test]
+fn a_halted_scope_rejects_its_elements_but_not_the_rest_of_the_instance() {
+    const BUDGET: u64 = 8 * 1024;
+    let def = wide_scope(true, true);
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(4);
+    engine.set_fanout_byte_budget(BUDGET);
+    engine.set_fanout_teardown_continuations(true);
+    let mut log = Vec::new();
+    log.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+    log.extend(
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::new(),
+            ))
+            .unwrap(),
+    );
+    log.extend(engine.apply_command(broadcast(&BTreeMap::new())).unwrap());
+    assert!(engine
+        .state()
+        .pending_fanouts
+        .values()
+        .any(|c| matches!(c, crate::state::FanoutContinuation::ScopeTeardown { .. })));
+    let task_of = |engine: &Engine, element: &str| {
+        engine
+            .state()
+            .user_tasks
+            .values()
+            .find(|t| t.element_id == element && t.state == crate::state::UserTaskState::Created)
+            .map(|t| t.key)
+    };
+    // Inside the halted scope: rejected as gone.
+    let inside = task_of(&engine, "t0").unwrap();
+    assert_eq!(
+        engine.apply_command(Command::CompleteUserTask {
+            user_task_key: inside,
+            variables: BTreeMap::new(),
+        }),
+        Err(EngineError::UserTaskNotFound {
+            user_task_key: inside
+        })
+    );
+    // Outside it: completes as usual.
+    let outside = task_of(&engine, "outside").unwrap();
+    log.extend(
+        engine
+            .apply_command(Command::CompleteUserTask {
+                user_task_key: outside,
+                variables: BTreeMap::new(),
+            })
+            .unwrap(),
+    );
+    // Drive the chain to the end: the scope leaves through the boundary.
+    let mut commands = Vec::new();
+    continue_all(&mut engine, &mut commands);
+    log.extend(commands.into_iter().flatten());
+    assert_eq!(correlated(&log), 1);
+    assert!(log
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceCompleted { .. })));
+    assert!(log.iter().all(|e| !matches!(
+        e,
+        Event::ElementCompleted { element_id, .. } if element_id == "sub"
+    )));
+    let replayed = Engine::replay(log.iter().cloned());
+    assert_eq!(replayed.state().instances, engine.state().instances);
 }
