@@ -69,7 +69,7 @@ fn redirect_uri_follows_the_host() {
     let h = |host: &str| {
         let mut m = HeaderMap::new();
         m.insert(header::HOST, host.parse().unwrap());
-        default_redirect_uri(&m)
+        default_redirect_uri(&m, None, &[])
     };
     assert_eq!(
         h("localhost:8080").as_deref(),
@@ -84,7 +84,49 @@ fn redirect_uri_follows_the_host() {
         Some("https://nano.example.com/console/auth/oidc/callback")
     );
     assert_eq!(h("user@evil.example"), None);
-    assert_eq!(default_redirect_uri(&HeaderMap::new()), None);
+    assert_eq!(default_redirect_uri(&HeaderMap::new(), None, &[]), None);
+}
+
+/// #3325: a TLS-terminating proxy in `NANOBPM_TRUSTED_PROXIES` that serves
+/// `https://localhost:<port>` gets an `https` redirect URI; the same header
+/// from an untrusted peer (or no peer) is ignored.
+#[test]
+fn redirect_uri_honours_a_trusted_proxys_forwarded_proto() {
+    let proxy: std::net::IpAddr = "10.0.0.9".parse().unwrap();
+    let mapped: std::net::IpAddr = "::ffff:10.0.0.9".parse().unwrap();
+    let h = |host: &str, proto: &str, peer: Option<std::net::IpAddr>| {
+        let mut m = HeaderMap::new();
+        m.insert(header::HOST, host.parse().unwrap());
+        m.insert("x-forwarded-proto", proto.parse().unwrap());
+        default_redirect_uri(&m, peer, &[proxy])
+    };
+    assert_eq!(
+        h("localhost:8443", "https", Some(proxy)).as_deref(),
+        Some("https://localhost:8443/console/auth/oidc/callback")
+    );
+    assert_eq!(
+        h("localhost:8443", "HTTPS, http", Some(mapped)).as_deref(),
+        Some("https://localhost:8443/console/auth/oidc/callback")
+    );
+    assert_eq!(
+        h("nano.example.com", "http", Some(proxy)).as_deref(),
+        Some("http://nano.example.com/console/auth/oidc/callback")
+    );
+    // Untrusted or unknown peer: the header is ignored.
+    let other: std::net::IpAddr = "10.0.0.7".parse().unwrap();
+    assert_eq!(
+        h("localhost:8443", "https", Some(other)).as_deref(),
+        Some("http://localhost:8443/console/auth/oidc/callback")
+    );
+    assert_eq!(
+        h("localhost:8443", "https", None).as_deref(),
+        Some("http://localhost:8443/console/auth/oidc/callback")
+    );
+    // A trusted proxy reporting a non-HTTP scheme falls back to the default.
+    assert_eq!(
+        h("localhost:8443", "ftp", Some(proxy)).as_deref(),
+        Some("http://localhost:8443/console/auth/oidc/callback")
+    );
 }
 
 #[test]
