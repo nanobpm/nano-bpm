@@ -23,8 +23,10 @@ pauses short (for example, the length of a backup) and always resume.
 
 To watch it:
 
-- The gauge `nanobpm_exporting_paused_held_bytes` reports the encoded bytes
-  currently held across all partitions on the node. It returns to `0` on resume.
+- The gauge `nanobpm_exporting_paused_held_bytes` reports the JSON-encoded bytes
+  of the events currently held across all partitions on the node, including
+  boot-tail events held after a restart during a hard pause. It returns to `0`
+  on resume.
 - The exporter logs a warning when a partition's held bytes first reach 16 MiB
   and again each time they double.
 
