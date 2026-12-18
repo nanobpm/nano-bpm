@@ -27096,6 +27096,7 @@ async fn an_incomplete_seed_merge_is_not_acknowledged_until_refreshed() {
             .await;
         assert!(has_bob, "the refreshed seed delivered the missed user");
     }
+}
 
 /// #3276 review: the exporting-control rolling-upgrade gate checks EVERY
 /// cluster member, not just static partition owners: with one partition at

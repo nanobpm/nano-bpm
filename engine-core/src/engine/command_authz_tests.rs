@@ -1048,6 +1048,7 @@ fn resource_deletion_grant_suffices_for_history_cleanup() {
             None,
         )
         .expect("internal decision history cleanup is not checked");
+}
 
 /// #3276 review: pause / soft pause / resume need `EXPORTER:PAUSE`
 /// (`spec/exporting.yaml`); a caller without it changes nothing.
