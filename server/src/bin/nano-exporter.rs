@@ -2437,6 +2437,25 @@ mod tests {
         );
     }
 
+    /// #3468: a split eviction of more chunks than the old 16-entry cache,
+    /// retried in full through a persistent downstream failure, never
+    /// rewrites an earlier chunk.
+    #[test]
+    fn large_split_eviction_retries_never_rewrite_earlier_chunks() {
+        const CHUNKS: u64 = 40;
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let chunk = |k: u64| vec![serde_json::json!({"instanceKey": k}).to_string()];
+        let mut seq = 0;
+        for _retry in 0..5 {
+            for k in 0..CHUNKS {
+                seq += 1;
+                ad.append(3, &chunk(k), Some(NODE_MS), g(1, seq)).unwrap();
+            }
+        }
+        assert_eq!(manifest_times(dir.path()).len(), CHUNKS as usize);
+    }
+
     /// #2678 durability (crash-ordering): a crash at each point of the
     /// acknowledgement protocol, then recovery. Whatever the crash point, no
     /// acknowledged record is lost, the node's retry (at a fresh, newer
