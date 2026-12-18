@@ -1,5 +1,5 @@
 //! The Raft network (stage 3 milestone C): a transport-abstracted
-//! [`RaftNetwork`] that replaces the milestone-A `Unreachable` stub and lets a
+//! [`RaftNetworkV2`] that replaces the milestone-A `Unreachable` stub and lets a
 //! partition's replicas exchange AppendEntries / Vote / InstallSnapshot, raising
 //! the replication factor from 1 to 3.
 //!
@@ -32,12 +32,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use openraft::BasicNode;
-use openraft::error::{NetworkError, RPCError, RaftError, Unreachable};
+use openraft::error::{NetworkError, RPCError, Unreachable};
+use openraft::error::{ReplicationClosed, StreamingError};
+use openraft::network::v2::RaftNetworkV2;
 use openraft::network::{RPCOption, RaftNetworkFactory};
-use openraft::raft::{AppendEntriesRequest, VoteRequest, VoteResponse};
+use openraft::raft::{
+    AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
+};
 use openraft_legacy::network_v1::{
-    Adapter, AppendEntriesResponse, ChunkedSnapshotReceiver, InstallSnapshotError,
-    InstallSnapshotRequest, InstallSnapshotResponse, RaftNetwork,
+    AppendEntriesResponse, ChunkedSnapshotReceiver, InstallSnapshotRequest, InstallSnapshotResponse,
 };
 use serde::{Deserialize, Serialize};
 
@@ -565,7 +568,7 @@ pub async fn dispatch(
 /// catch-up loop a leader-observable "install is actively transferring" signal, so
 /// it can *extend* the deadline while bytes flow instead of aborting (ADR 0019
 /// snapshot-transfer-aware deadline). Written by
-/// [`PartitionConnection::install_snapshot`] after each acknowledged chunk; read
+/// [`PartitionConnection::full_snapshot`] after each acknowledged chunk; read
 /// via [`crate::raft::RaftPartition::snapshot_bytes_sent`].
 #[derive(Default)]
 pub struct SnapshotSendProgress {
@@ -637,18 +640,19 @@ impl PartitionNetwork {
 }
 
 impl RaftNetworkFactory<RaftConfig> for PartitionNetwork {
-    /// The v1 (chunked `InstallSnapshot`) connection behind openraft-legacy's
-    /// v2 adapter, so the wire stays the 0.9 RPC set (#3399 step a1).
-    type Network = Adapter<RaftConfig, PartitionConnection, crate::raft::SnapshotFile>;
+    /// A native [`RaftNetworkV2`] connection (#3400): the snapshot is sent by
+    /// the app-side [`PartitionConnection::full_snapshot`], which still chunks
+    /// it into the 0.9 `InstallSnapshot` RPCs, so the wire is unchanged.
+    type Network = PartitionConnection;
 
     async fn new_client(&mut self, target: NodeId, _node: &BasicNode) -> Self::Network {
-        Adapter::new(PartitionConnection {
+        PartitionConnection {
             transport: self.transport.clone(),
             partition: self.partition,
             target,
             snapshot_progress: self.snapshot_progress.clone(),
             outbound_open: self.outbound_open.clone(),
-        })
+        }
     }
 }
 
@@ -707,10 +711,7 @@ impl PartitionConnection {
     }
 
     /// Maps a [`SendFailure`] to the openraft error it surfaces as.
-    fn failed<E: std::error::Error + 'static>(
-        &self,
-        f: SendFailure,
-    ) -> RPCError<RaftConfig, RaftError<RaftConfig, E>> {
+    fn failed(&self, f: SendFailure) -> RPCError<RaftConfig> {
         match f {
             SendFailure::Transport(e) => self.unreachable(e),
             SendFailure::Parked(e) => RPCError::Network(NetworkError::<RaftConfig>::new(&e)),
@@ -718,18 +719,13 @@ impl PartitionConnection {
     }
 
     /// Maps a transport failure to a retryable openraft [`Unreachable`] error.
-    fn unreachable<E: std::error::Error + 'static>(
-        &self,
-        e: TransportError,
-    ) -> RPCError<RaftConfig, RaftError<RaftConfig, E>> {
+    fn unreachable(&self, e: TransportError) -> RPCError<RaftConfig> {
         RPCError::Unreachable(Unreachable::new(&NetworkError::<RaftConfig>::new(&e)))
     }
 
     /// A response of the wrong RPC kind is a protocol bug; surface it as a
     /// retryable network error rather than panicking the raft core.
-    fn mismatch<E: std::error::Error + 'static>(
-        &self,
-    ) -> RPCError<RaftConfig, RaftError<RaftConfig, E>> {
+    fn mismatch(&self) -> RPCError<RaftConfig> {
         let e = TransportError(format!(
             "raft transport returned a mismatched response kind (partition {}, target {})",
             self.partition, self.target
@@ -755,8 +751,7 @@ impl PartitionConnection {
         req: AppendEntriesRequest<RaftConfig>,
         option: &RPCOption,
         cap: usize,
-    ) -> Result<AppendEntriesResponse<RaftConfig>, RPCError<RaftConfig, RaftError<RaftConfig>>>
-    {
+    ) -> Result<AppendEntriesResponse<RaftConfig>, RPCError<RaftConfig>> {
         let mut next = req;
         // `Some(last)` once `next` is a strict prefix of the original request.
         let mut truncated: Option<Option<crate::oraft::LogId>> = None;
@@ -766,9 +761,7 @@ impl PartitionConnection {
                 tokio::task::spawn_blocking(move || check_append_entries_size(rpc, cap))
                     .await
                     .map_err(|e| {
-                        self.unreachable::<openraft::error::Infallible>(TransportError(format!(
-                            "raft rpc size task: {e}"
-                        )))
+                        self.unreachable(TransportError(format!("raft rpc size task: {e}")))
                     })?
             } else {
                 Ok(rpc)
@@ -782,24 +775,19 @@ impl PartitionConnection {
                             next = head;
                         }
                         None => {
-                            return Err(self.unreachable::<openraft::error::Infallible>(
-                                TransportError(
-                                    "raft append-entries split produced no smaller request".into(),
-                                ),
-                            ));
+                            return Err(self.unreachable(TransportError(
+                                "raft append-entries split produced no smaller request".into(),
+                            )));
                         }
                     }
                 }
-                Err((_, _)) => return Err(self.mismatch::<openraft::error::Infallible>()),
+                Err((_, _)) => return Err(self.mismatch()),
             }
         };
-        let resp = self
-            .send(rpc, option)
-            .await
-            .map_err(|e| self.failed::<openraft::error::Infallible>(e))?;
+        let resp = self.send(rpc, option).await.map_err(|e| self.failed(e))?;
         match resp {
             RaftRpcResponse::AppendEntries(r) => Ok(prefix_response(r, truncated)),
-            _ => Err(self.mismatch::<openraft::error::Infallible>()),
+            _ => Err(self.mismatch()),
         }
     }
 }
@@ -822,22 +810,112 @@ pub(crate) fn prefix_response(
     }
 }
 
-impl RaftNetwork<RaftConfig> for PartitionConnection {
+/// Converts the wire's v1 [`AppendEntriesResponse`] into openraft 0.10's
+/// [`AppendResult`] for a request with `prev_log_id` / `last_log_id` (#3400).
+/// Total, unlike openraft-legacy's `into_append_result` (which unwraps): a
+/// `Conflict` on a request with no `prev_log_id` is impossible from a correct
+/// follower (the empty prefix always matches), so it is reported as `None`, a
+/// protocol fault the caller maps to a retryable network error.
+pub(crate) fn append_result(
+    resp: AppendEntriesResponse<RaftConfig>,
+    prev_log_id: Option<crate::oraft::LogId>,
+    last_log_id: Option<crate::oraft::LogId>,
+) -> Option<AppendResult<RaftConfig>> {
+    Some(match resp {
+        AppendEntriesResponse::Success => Ok(last_log_id),
+        AppendEntriesResponse::PartialSuccess(log_id) => Ok(log_id),
+        AppendEntriesResponse::Conflict => Err(AppendError::Conflict {
+            log_id: prev_log_id?,
+            hint: None,
+        }),
+        AppendEntriesResponse::HigherVote(vote) => Err(AppendError::HigherVote(vote)),
+    })
+}
+
+/// The deadline of one `InstallSnapshot` chunk RPC sent by
+/// [`PartitionConnection::full_snapshot`] (#3400). `per_chunk` is openraft's
+/// `install_snapshot_timeout` (the RPC's `hard_ttl`). A non-final chunk only
+/// transfers, so it gets `per_chunk`. The FINAL chunk's RPC returns only after
+/// the receiver has applied the whole snapshot, so its deadline scales with the
+/// snapshot size: `per_chunk * ceil(total / chunk)` (at least `per_chunk`).
+/// This restores the size-scaled final-segment deadline the vendored 0.9
+/// transport carried; a fixed one aborts and restarts a large install forever.
+pub(crate) fn snapshot_chunk_deadline(
+    per_chunk: std::time::Duration,
+    total: u64,
+    chunk: u64,
+    done: bool,
+) -> std::time::Duration {
+    if !done {
+        return per_chunk;
+    }
+    let chunks = if chunk == 0 {
+        1
+    } else {
+        total.div_ceil(chunk).max(1)
+    };
+    per_chunk.saturating_mul(u32::try_from(chunks).unwrap_or(u32::MAX))
+}
+
+impl PartitionConnection {
+    /// Sends one `InstallSnapshot` chunk within `deadline` and records its
+    /// acknowledged bytes (the hand-off catch-up loop reads that progress).
+    async fn install_snapshot_chunk(
+        &self,
+        req: InstallSnapshotRequest<RaftConfig>,
+        deadline: std::time::Duration,
+    ) -> Result<InstallSnapshotResponse<RaftConfig>, StreamingError<RaftConfig>> {
+        let chunk_len = req.data.len();
+        let option = RPCOption::new(deadline);
+        let sent = tokio::time::timeout(
+            deadline,
+            self.send(RaftRpcRequest::InstallSnapshot(req), &option),
+        )
+        .await;
+        let resp = match sent {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(f)) => return Err(self.failed(f).into()),
+            Err(_) => {
+                let e = TransportError(format!(
+                    "install-snapshot chunk timed out after {deadline:?} (partition {}, target {})",
+                    self.partition, self.target
+                ));
+                return Err(StreamingError::Network(NetworkError::<RaftConfig>::new(&e)));
+            }
+        };
+        match resp {
+            RaftRpcResponse::InstallSnapshot(r) => {
+                // Record the acknowledged chunk so the hand-off catch-up loop sees
+                // the install actively transferring and extends its deadline.
+                self.snapshot_progress.record(self.target, chunk_len);
+                Ok(r)
+            }
+            _ => Err(self.mismatch().into()),
+        }
+    }
+}
+
+impl RaftNetworkV2<RaftConfig> for PartitionConnection {
+    type SnapshotData = crate::raft::SnapshotFile;
+
     async fn append_entries(
         &mut self,
         req: AppendEntriesRequest<RaftConfig>,
         option: RPCOption,
-    ) -> Result<AppendEntriesResponse<RaftConfig>, RPCError<RaftConfig, RaftError<RaftConfig>>>
-    {
-        self.append_entries_capped(req, &option, max_rpc_payload_bytes())
-            .await
+    ) -> Result<AppendResult<RaftConfig>, RPCError<RaftConfig>> {
+        let prev_log_id = req.prev_log_id;
+        let last_log_id = req.entries.last().map(|e| e.log_id).or(prev_log_id);
+        let resp = self
+            .append_entries_capped(req, &option, max_rpc_payload_bytes())
+            .await?;
+        append_result(resp, prev_log_id, last_log_id).ok_or_else(|| self.mismatch())
     }
 
     async fn vote(
         &mut self,
         req: VoteRequest<RaftConfig>,
         option: RPCOption,
-    ) -> Result<VoteResponse<RaftConfig>, RPCError<RaftConfig, RaftError<RaftConfig>>> {
+    ) -> Result<VoteResponse<RaftConfig>, RPCError<RaftConfig>> {
         let resp = self
             .send(RaftRpcRequest::Vote(req), &option)
             .await
@@ -848,27 +926,101 @@ impl RaftNetwork<RaftConfig> for PartitionConnection {
         }
     }
 
-    async fn install_snapshot(
+    /// App-side snapshot transfer (#3400): reads the snapshot file in
+    /// `snapshot_max_chunk_size` chunks and sends each as a 0.9-wire
+    /// `InstallSnapshot` RPC, which the target's [`dispatch`] feeds to
+    /// openraft-legacy's chunked receiver — so a 0.9 peer and a 0.10 peer
+    /// interoperate during a rolling upgrade. Unlike openraft-legacy's sender,
+    /// a failed chunk is returned to openraft (which retries the whole
+    /// transfer under a fresh snapshot id) rather than retried in place: an
+    /// in-place retry against a receiver that lost its partial state would
+    /// loop on a mismatched offset until cancelled.
+    async fn full_snapshot(
         &mut self,
-        req: InstallSnapshotRequest<RaftConfig>,
+        vote: crate::oraft::Vote,
+        snapshot: crate::oraft::Snapshot,
+        cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
         option: RPCOption,
-    ) -> Result<
-        InstallSnapshotResponse<RaftConfig>,
-        RPCError<RaftConfig, RaftError<RaftConfig, InstallSnapshotError>>,
-    > {
-        let chunk_len = req.data.len();
-        let resp = self
-            .send(RaftRpcRequest::InstallSnapshot(req), &option)
+    ) -> Result<SnapshotResponse<RaftConfig>, StreamingError<RaftConfig>> {
+        let chunk_size = option.snapshot_chunk_size().unwrap_or_else(|| {
+            usize::try_from(snapshot_chunk_bytes_for_cap(max_rpc_payload_bytes()))
+                .unwrap_or(usize::MAX)
+        });
+        self.send_snapshot_chunked(vote, snapshot, cancel, option.hard_ttl(), chunk_size)
             .await
-            .map_err(|e| self.failed(e))?;
-        match resp {
-            RaftRpcResponse::InstallSnapshot(r) => {
-                // Record the acknowledged chunk so the hand-off catch-up loop sees
-                // the install actively transferring and extends its deadline.
-                self.snapshot_progress.record(self.target, chunk_len);
-                Ok(r)
+    }
+}
+
+impl PartitionConnection {
+    /// The body of [`RaftNetworkV2::full_snapshot`], with the chunk size and
+    /// per-chunk deadline explicit (openraft's `RPCOption` hides its chunk-size
+    /// setter, so tests drive this directly).
+    async fn send_snapshot_chunked(
+        &self,
+        vote: crate::oraft::Vote,
+        mut snapshot: crate::oraft::Snapshot,
+        cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
+        per_chunk: std::time::Duration,
+        chunk_size: usize,
+    ) -> Result<SnapshotResponse<RaftConfig>, StreamingError<RaftConfig>> {
+        use std::io::SeekFrom;
+
+        use futures_util::FutureExt;
+        use openraft::{ErrorSubject, ErrorVerb, ToStorageResult};
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+        // One id per transfer: a retransmission must never be taken for the
+        // continuation of an earlier aborted transfer.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let snapshot_id = format!(
+            "{}-{}-{nanos}",
+            snapshot.meta.last_log_id.map(|l| l.index).unwrap_or(0),
+            std::process::id(),
+        );
+        let meta =
+            openraft_legacy::network_v1::SnapshotMeta::new(snapshot.meta.clone(), snapshot_id);
+        let subject = || {
+            (
+                ErrorSubject::Snapshot(Some(snapshot.meta.signature())),
+                ErrorVerb::Read,
+            )
+        };
+        let chunk_size = chunk_size.max(1);
+        let file = &mut snapshot.snapshot;
+        let end = file.seek(SeekFrom::End(0)).await.sto_res(subject)?;
+        file.seek(SeekFrom::Start(0)).await.sto_res(subject)?;
+
+        let mut cancel = std::pin::pin!(cancel);
+        let mut offset: u64 = 0;
+        loop {
+            if let Some(closed) = cancel.as_mut().now_or_never() {
+                return Err(closed.into());
             }
-            _ => Err(self.mismatch()),
+            let mut buf = Vec::with_capacity(chunk_size);
+            while buf.len() < chunk_size {
+                if file.read_buf(&mut buf).await.sto_res(subject)? == 0 {
+                    break;
+                }
+            }
+            let n_read = buf.len() as u64;
+            let done = offset.saturating_add(n_read) >= end;
+            let req = InstallSnapshotRequest {
+                vote,
+                meta: meta.clone(),
+                offset,
+                data: buf,
+                done,
+            };
+            let deadline = snapshot_chunk_deadline(per_chunk, end, chunk_size as u64, done);
+            let resp = self.install_snapshot_chunk(req, deadline).await?;
+            // A higher vote ends the transfer: openraft turns it into HigherVote.
+            if resp.vote != vote || done {
+                return Ok(SnapshotResponse::new(resp.vote));
+            }
+            offset = offset.saturating_add(n_read);
         }
     }
 }
@@ -2935,6 +3087,169 @@ mod codec_tests {
             prefix_response(AppendEntriesResponse::Conflict, Some(id)),
             AppendEntriesResponse::Conflict
         );
+    }
+
+    #[test]
+    fn append_result_maps_every_v1_response() {
+        let prev_id = crate::oraft::LogId::new(crate::oraft::leader_id(1, 0), 2);
+        let prev = Some(prev_id);
+        let last = Some(crate::oraft::LogId::new(crate::oraft::leader_id(1, 0), 5));
+        let vote = crate::oraft::Vote::new(9, 3);
+        assert_eq!(
+            append_result(AppendEntriesResponse::Success, prev, last),
+            Some(Ok(last))
+        );
+        assert_eq!(
+            append_result(AppendEntriesResponse::PartialSuccess(prev), prev, last),
+            Some(Ok(prev))
+        );
+        assert_eq!(
+            append_result(AppendEntriesResponse::Conflict, prev, last),
+            Some(Err(AppendError::Conflict {
+                log_id: prev_id,
+                hint: None
+            }))
+        );
+        assert_eq!(
+            append_result(AppendEntriesResponse::HigherVote(vote), prev, last),
+            Some(Err(AppendError::HigherVote(vote)))
+        );
+        // openraft-legacy's adapter panics here; ours reports a protocol fault.
+        assert_eq!(
+            append_result(AppendEntriesResponse::Conflict, None, last),
+            None
+        );
+    }
+
+    #[test]
+    fn final_snapshot_chunk_deadline_scales_with_size() {
+        let unit = std::time::Duration::from_secs(2);
+        assert_eq!(snapshot_chunk_deadline(unit, 10_000, 100, false), unit);
+        assert_eq!(snapshot_chunk_deadline(unit, 10_000, 100, true), unit * 100);
+        assert_eq!(snapshot_chunk_deadline(unit, 10_001, 100, true), unit * 101);
+        assert_eq!(snapshot_chunk_deadline(unit, 0, 100, true), unit);
+        assert_eq!(snapshot_chunk_deadline(unit, 10, 0, true), unit);
+        assert_eq!(
+            snapshot_chunk_deadline(unit, u64::MAX, 1, true),
+            unit.saturating_mul(u32::MAX)
+        );
+    }
+
+    /// Answers every InstallSnapshot chunk with `vote`, recording the chunks.
+    struct SnapshotSink {
+        chunks: Mutex<Vec<InstallSnapshotRequest<RaftConfig>>>,
+        vote: crate::oraft::Vote,
+    }
+
+    impl RaftTransport for SnapshotSink {
+        fn send<'a>(
+            &'a self,
+            _target: NodeId,
+            _partition: u64,
+            req: RaftRpcRequest,
+        ) -> BoxFuture<'a, Result<RaftRpcResponse, TransportError>> {
+            Box::pin(async move {
+                match req {
+                    RaftRpcRequest::InstallSnapshot(r) => {
+                        self.chunks
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(r);
+                        Ok(RaftRpcResponse::InstallSnapshot(InstallSnapshotResponse {
+                            vote: self.vote,
+                        }))
+                    }
+                    _ => Err(TransportError("unexpected rpc".into())),
+                }
+            })
+        }
+    }
+
+    async fn send_snapshot_through(
+        data: &[u8],
+        chunk: usize,
+        reply_vote: crate::oraft::Vote,
+    ) -> (
+        Result<SnapshotResponse<RaftConfig>, StreamingError<RaftConfig>>,
+        Vec<InstallSnapshotRequest<RaftConfig>>,
+        Arc<SnapshotSendProgress>,
+    ) {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "nb-raft-net-snap-{}-{}.bin",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::SeqCst)
+        ));
+        std::fs::write(&path, data).expect("write");
+        let snapshot = crate::oraft::Snapshot {
+            meta: Default::default(),
+            snapshot: crate::raft::SnapshotFile::open_for_test(path.clone())
+                .await
+                .expect("open"),
+        };
+        let sink = Arc::new(SnapshotSink {
+            chunks: Mutex::new(Vec::new()),
+            vote: reply_vote,
+        });
+        let progress = Arc::new(SnapshotSendProgress::default());
+        let conn = PartitionConnection {
+            transport: sink.clone(),
+            partition: 0,
+            target: 2,
+            snapshot_progress: progress.clone(),
+            outbound_open: Arc::new(AtomicBool::new(true)),
+        };
+        let leader = crate::oraft::Vote::new_committed(1, 0);
+        let res = conn
+            .send_snapshot_chunked(
+                leader,
+                snapshot,
+                std::future::pending(),
+                std::time::Duration::from_secs(5),
+                chunk,
+            )
+            .await;
+        let _ = std::fs::remove_file(&path);
+        let chunks = std::mem::take(&mut *sink.chunks.lock().unwrap_or_else(|e| e.into_inner()));
+        (res, chunks, progress)
+    }
+
+    /// #3400: the app-side `full_snapshot` ships the file as contiguous
+    /// 0.9-wire chunks of one transfer, the last flagged `done`, and records
+    /// every acknowledged byte as transfer progress.
+    #[tokio::test]
+    async fn full_snapshot_sends_contiguous_v1_chunks() {
+        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let leader = crate::oraft::Vote::new_committed(1, 0);
+        let (res, chunks, progress) = send_snapshot_through(&data, 300, leader).await;
+        assert_eq!(res.expect("sent").vote, leader);
+        assert_eq!(chunks.len(), 4);
+        let mut joined = Vec::new();
+        for (i, c) in chunks.iter().enumerate() {
+            assert_eq!(c.offset, joined.len() as u64, "chunk {i} is contiguous");
+            assert_eq!(c.done, i == 3, "only the last chunk is done");
+            assert_eq!(c.vote, leader);
+            assert_eq!(c.meta.snapshot_id, chunks[0].meta.snapshot_id);
+            joined.extend_from_slice(&c.data);
+        }
+        assert_eq!(joined, data);
+        assert_eq!(progress.bytes_sent(2), Some(1000));
+    }
+
+    /// An empty snapshot is still one `done` chunk; a higher vote from the
+    /// target ends the transfer at once and is reported back.
+    #[tokio::test]
+    async fn full_snapshot_edge_cases() {
+        let leader = crate::oraft::Vote::new_committed(1, 0);
+        let (res, chunks, _) = send_snapshot_through(&[], 300, leader).await;
+        assert!(res.is_ok());
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].done && chunks[0].data.is_empty());
+
+        let higher = crate::oraft::Vote::new(7, 2);
+        let (res, chunks, _) = send_snapshot_through(&[1u8; 900], 300, higher).await;
+        assert_eq!(res.expect("answered").vote, higher);
+        assert_eq!(chunks.len(), 1, "a higher vote stops the transfer");
     }
 
     thread_local! {
