@@ -231,6 +231,13 @@ impl Topology {
         self.is_observer(self.node_id)
     }
 
+    /// The voting nodes (every node that is not an observer), ascending.
+    pub fn voters(&self) -> Vec<u32> {
+        (0..self.num_nodes())
+            .filter(|&n| !self.is_observer(n))
+            .collect()
+    }
+
     /// Number of voting nodes (every node that is not an observer). Never 0:
     /// [`parse_observers`] refuses an all-observer set.
     pub fn num_voters(&self) -> u32 {
