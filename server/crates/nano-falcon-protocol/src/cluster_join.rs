@@ -444,7 +444,18 @@ pub const FEATURE_IDENTITY: &str = "identity-v1";
 /// therefore excludes them. The previous token is still advertised
 /// ([`FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE`]) so an older leader that
 /// requires it keeps admitting this binary during a rolling upgrade.
-pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v2";
+///
+/// `-v3` (#3455): this binary also reads policy-bearing entries stamped
+/// `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2` and snapshots written at
+/// snapshot format 11. v0.24.1 advertises `-v2` but refuses both, so the
+/// gates exclude it too; `-v2` is still advertised
+/// ([`FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE`]) for its leaders' gates.
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v3";
+
+/// The #2828 enforcement-policy token (enforces, but reads only the previous
+/// policy stamp and snapshot format): advertised for older peers' gates,
+/// never required by this build.
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE: &str = "authz-enforcement-policy-v2";
 
 /// The pre-#2828 enforcement-policy token (decode only, no per-command
 /// checks): advertised for older peers' gates, never required by this build.
@@ -541,6 +552,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_IDENTITY,
     FEATURE_CALLER_ATTRIBUTION,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+    FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY,
     FEATURE_IDENTITY_REVISION,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
@@ -905,6 +917,26 @@ mod tests {
         );
         assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY));
         assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE));
+    }
+
+    /// #3455: v0.24.1 advertises `-v2` but cannot read the policy stamp and
+    /// snapshot format this build writes, so every policy gate requires a
+    /// newer token; this binary still advertises `-v2` so a v0.24.1 leader
+    /// admits it during a rolling upgrade.
+    #[test]
+    fn enforcement_gate_excludes_releases_without_the_policy_stamp() {
+        assert_eq!(
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+            "authz-enforcement-policy-v2"
+        );
+        for previous in [
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+        ] {
+            assert_ne!(FEATURE_AUTHZ_ENFORCEMENT_POLICY, previous);
+            assert!(LOCAL_CLUSTER_FEATURES.contains(&previous));
+        }
+        assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY));
     }
 
     /// #2471: a withholding header is the local one minus exactly the named

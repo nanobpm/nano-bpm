@@ -206,20 +206,29 @@ own log like other identity records and folds into `IdentityState::enforcement`.
   silently drop.
 - **Versioned through `CLUSTER_VERSION`.** An entry carrying the policy (the
   command, or an install of its record, as `Command::carries_enforcement_policy`
-  derives) is stamped `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY` (7), so a
-  previous release refuses it on log reload (downgrade refused). The command is
-  refused 503 until every peer advertises `authz-enforcement-policy-v2`, and
-  such an entry never replicates to a peer that does not. `-v2` marks a
-  binary that also enforces the policy per command (#2828); v0.21–v0.23
-  advertise only `-v1` (decode, no checks), so enforcement cannot be enabled,
-  nor a policy-bearing log replicated, while one of them is a peer. This
-  binary still advertises `-v1` for older leaders' admission gates.
+  derives) is stamped `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2` (13)
+  whatever other latch is set (#3455), so every release that does not enforce
+  the policy per command (v0.21 through v0.24.0, and v0.24.1, which supports
+  at most 12) refuses it on log reload (downgrade refused) instead of applying
+  attributed commands unchecked. Entries committed under the previous stamp,
+  `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY` (7), still reload. The command is
+  refused 503 until every peer advertises `authz-enforcement-policy-v3`, and
+  such an entry never replicates to a peer that does not. `-v2` marks a binary
+  that enforces the policy per command (#2828) and `-v3` one that also reads
+  the #3455 stamp and snapshot format; v0.21–v0.24.0 advertise only `-v1`
+  (decode, no checks) and v0.24.1 `-v1` and `-v2`, so enforcement cannot be
+  enabled, nor a policy-bearing log replicated, while one of them is a peer.
+  This binary still advertises `-v1` and `-v2` for older leaders' admission
+  gates.
 - **Fenced in snapshots too.** Once a partition has applied or staged the
   policy (`State::enforcement_policy_required`, sticky), its snapshots are
-  written at `SNAPSHOT_FORMAT_VERSION` 8 under the `policy_control` streaming
-  key, so a previous release refuses a snapshot whose policy-bearing entries
-  were compacted away instead of dropping the policy. The host re-derives the
-  `authz-enforcement-policy-v2` peer requirement from the same predicate after
+  written at `SNAPSHOT_FORMAT_VERSION` 11 under the `enforcement_control`
+  streaming key, whatever other latch is set (#3455), so every
+  pre-enforcement release (which read at most format 10) refuses a snapshot
+  whose policy-bearing entries were compacted away instead of dropping the
+  policy or applying commands unchecked. (Format 8 / `policy_control`, written
+  by v0.21–v0.24.1, is still read.) The host re-derives the
+  `authz-enforcement-policy-v3` peer requirement from the same predicate after
   a snapshot-only restart, so such a snapshot is never sent to an older peer.
   Install chunk sizing charges the policy stamp to the records that carry it.
 

@@ -94,7 +94,8 @@ pub(crate) struct ControlFrame {
         alias = "fanout_control",
         alias = "policy_control",
         alias = "revision_control",
-        alias = "script_tools_control"
+        alias = "script_tools_control",
+        alias = "enforcement_control"
     )]
     control: EngineSnapshot,
     /// The rebase-floor identity this snapshot was stamped with (#1405), see
@@ -110,7 +111,9 @@ pub(crate) struct ControlFrame {
 /// fan-out continuation ever was, `policy_control` once the authorization
 /// enforcement policy was ever applied or staged (#2827), `revision_control`
 /// once the state depends on identity revisions (#2803), `script_tools_control`
-/// once a script-task ad-hoc tool definition ever was (#2906). A reader
+/// once a script-task ad-hoc tool definition ever was (#2906),
+/// `enforcement_control` once the enforcement policy ever was (#3455, which
+/// supersedes `policy_control`: no longer written, still read). A reader
 /// predating a latch requires one of
 /// the keys it knows, so it REFUSES a post-latch snapshot (missing field)
 /// instead of silently dropping the latched state (pending dispatches and
@@ -145,6 +148,8 @@ impl serde::Serialize for KeyedControlFrame<'_> {
 fn control_frame_key(state: &nanobpmn_engine_core::State) -> &'static str {
     let version = state.snapshot_format_version();
     if version >= nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION {
+        "enforcement_control"
+    } else if version >= nanobpmn_engine_core::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION {
         "script_tools_control"
     } else if version >= nanobpmn_engine_core::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION {
         "revision_control"
@@ -1447,6 +1452,22 @@ mod tests {
             )]
             control: EngineSnapshot,
         }
+        /// Byte-for-byte the pre-#3455 (#2906, v0.21 through v0.24.1)
+        /// control frame shape: the readers a node downgraded onto a
+        /// policy-bearing snapshot would run.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreEnforcementV2ControlFrame {
+            covered_events: u64,
+            #[serde(
+                alias = "latched_control",
+                alias = "fanout_control",
+                alias = "policy_control",
+                alias = "revision_control",
+                alias = "script_tools_control"
+            )]
+            control: EngineSnapshot,
+        }
         for mask in 0u8..32 {
             let (start_ack, fanout, policy, revision, script) = (
                 mask & 1 != 0,
@@ -1511,14 +1532,23 @@ mod tests {
             let pre_revision = serde_json::from_str::<PreRevisionControlFrame>(control_line);
             assert_eq!(
                 pre_revision.is_err(),
-                revision || script,
-                "a pre-#2803 reader must refuse iff revisions are held or the script-tool latch is set"
+                policy || revision || script,
+                "a pre-#2803 reader must refuse iff the policy, revisions or script-tool latch is set"
             );
             let pre_script = serde_json::from_str::<PreScriptToolsControlFrame>(control_line);
             assert_eq!(
                 pre_script.is_err(),
-                script,
-                "a pre-#2906 reader must refuse iff the script-tool latch is set"
+                policy || script,
+                "a pre-#2906 reader must refuse iff the policy or script-tool latch is set"
+            );
+            // #3455: a release that does not enforce the policy per command
+            // must never install a policy-bearing snapshot.
+            let pre_enforcement =
+                serde_json::from_str::<PreEnforcementV2ControlFrame>(control_line);
+            assert_eq!(
+                pre_enforcement.is_err(),
+                policy,
+                "a pre-#3455 reader must refuse iff the policy is latched"
             );
             let restored = read_streaming_engine_snapshot(&path).expect("this build reads it");
             assert_eq!(restored.state.start_dispatch_ack_latched, start_ack);

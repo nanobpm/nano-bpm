@@ -1728,6 +1728,27 @@ async fn identity_gates_on_peer_capability() {
         .await
         .expect_err("decode-only (pre-enforcement) peers must refuse the policy");
     assert_eq!(err.0, 503, "{err:?}");
+    // #3455: a v0.24.1 peer enforces (`-v2`) but cannot read the policy
+    // stamp or snapshot format this build writes, so it must refuse too.
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    for node in [1, 2] {
+        server
+            .peers
+            .seed_link_with_features(
+                node,
+                &[
+                    F,
+                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+                ],
+            )
+            .await;
+    }
+    let err = server
+        .identity_cluster_ready(&policy)
+        .await
+        .expect_err("v0.24.1 peers must refuse the policy");
+    assert_eq!(err.0, 503, "{err:?}");
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
         server
@@ -2922,7 +2943,7 @@ async fn raft_start_requires_fanout_bounds_from_a_recovered_fanout_latch() {
 
 /// #2827 review: a node restarted from a snapshot whose policy-bearing
 /// entries were compacted away re-establishes the sticky
-/// `authz-enforcement-policy-v1` requirement (from the policy in the
+/// `authz-enforcement-policy` requirement (from the policy in the
 /// recovered state) before Raft start / peer admission, so an older
 /// identity-capable peer is never admitted and handed a snapshot whose
 /// enforcement policy it would silently drop.

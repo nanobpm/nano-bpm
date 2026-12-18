@@ -26,6 +26,29 @@ in Camunda 8.10. Upgrade workers (including `c8ctl-plugin-nano`) to a release
 that reads `jobLeaseToken` before upgrading the gateway. The legacy `leaseToken`
 request field on job commands is still accepted.
 
+## Cluster version 14: authorization enforcement policy stamp (#3455)
+
+The release that ships #3455 bumps the supported cluster version to **14**
+(`CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2`, capability
+`authz-enforcement-policy-v3`) and the snapshot format to **11**. Releases
+v0.21 through v0.24.0 decode the replicated authorization enforcement policy
+but do not check commands against it, so a node downgraded to one of them
+would apply commands its peers refuse. This release fences the policy so that
+cannot happen:
+
+- **Every new entry that carries the policy** (the policy command, or an
+  install of its record) carries cluster version 14. v0.21 through v0.24.1
+  refuse such an entry on log reload. Entries written by an earlier release
+  under the previous stamp (7) still reload.
+- **Once a partition has applied or staged the policy**, its snapshots are
+  written at format 11, which those releases refuse. Snapshots written by
+  them at format 8 are still read.
+- **While any member advertises only `authz-enforcement-policy-v2` or
+  older** (v0.24.1 and earlier), the policy command is refused with a
+  retryable `503`, and a policy-bearing entry or snapshot is never sent to
+  that member. Once the policy is in force, such a member can no longer
+  join. Roll the whole cluster forward before enabling enforcement.
+
 ## Cluster version 13: reused definition on identical redeployment (#3080)
 
 The release that ships #3080 bumps the supported cluster version to **13**
