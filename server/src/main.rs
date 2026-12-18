@@ -3880,6 +3880,74 @@ fn check_replication_event_sizes(
 /// #3620): the deployment seed PLUS every deletion tombstone. The seed keeps
 /// deleted definitions (archived, for historical-key resolution), so without
 /// their `ResourceDeleted` the mirror would keep serving them.
+/// A cheap change token over everything [`observer_definition_mirror_events`]
+/// derives from (#3620): the key sets of every retained/latest/archived
+/// definition map, the deletion tombstones and the suspension state. A
+/// definition version is immutable under its key, so equal tokens mean an
+/// unchanged mirror. Hashing keys only lets the one-second observer pass skip
+/// the deep catalog clone on the single-writer engine actor when nothing
+/// changed (deployment, suspension, deletion or snapshot replacement all move
+/// a key).
+fn observer_definition_mirror_token(state: &nanobpmn_engine_core::State) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let section = |h: &mut std::collections::hash_map::DefaultHasher,
+                   tag: u8,
+                   keys: &mut dyn Iterator<Item = Key>| {
+        tag.hash(h);
+        let mut n = 0u64;
+        for k in keys {
+            k.hash(h);
+            n = n.wrapping_add(1);
+        }
+        n.hash(h);
+    };
+    let a = &state.deleted_resource_archive;
+    section(&mut h, 1, &mut state.process_versions.keys().copied());
+    section(&mut h, 2, &mut state.processes.values().map(|d| d.key));
+    section(&mut h, 3, &mut a.processes.keys().copied());
+    section(&mut h, 4, &mut state.decision_versions.keys().copied());
+    section(&mut h, 5, &mut state.decisions.values().map(|d| d.key));
+    section(&mut h, 6, &mut a.decisions.keys().copied());
+    section(
+        &mut h,
+        7,
+        &mut state.decision_requirements_versions.keys().copied(),
+    );
+    section(
+        &mut h,
+        8,
+        &mut state.decision_requirements.values().map(|d| d.key),
+    );
+    section(&mut h, 9, &mut a.drgs.keys().copied());
+    section(&mut h, 10, &mut state.form_versions.keys().copied());
+    section(&mut h, 11, &mut state.forms.values().map(|f| f.key));
+    section(&mut h, 12, &mut a.forms.keys().copied());
+    section(&mut h, 13, &mut state.resource_versions.keys().copied());
+    section(&mut h, 14, &mut state.resources.values().map(|r| r.key));
+    section(&mut h, 15, &mut a.resources.keys().copied());
+    section(
+        &mut h,
+        16,
+        &mut state.suspended_process_definitions.iter().copied(),
+    );
+    section(
+        &mut h,
+        17,
+        &mut state.history_cleanup_intents.iter().copied(),
+    );
+    for (k, kind) in &state.deleted_resources {
+        k.hash(&mut h);
+        (*kind as u8).hash(&mut h);
+    }
+    18u8.hash(&mut h);
+    for (k, rev) in &state.process_definition_suspension_revisions {
+        k.hash(&mut h);
+        rev.hash(&mut h);
+    }
+    h.finish()
+}
+
 fn observer_definition_mirror_events(state: &nanobpmn_engine_core::State) -> Vec<Event> {
     let mut events = deployment_replication_events_from_state(state);
     events.extend(state.resource_deletion_seed());
@@ -27435,13 +27503,18 @@ impl ServerImpl {
     /// not yet a learner of the group (a bootstrap `add_learner` that could not
     /// land). In `leader-durable` mode the recovery tick already does this
     /// (`reconcile_leader_durable_learners`). No-op without observers.
+    ///
+    /// It runs on OBSERVERS too: an observer that received a stale voting
+    /// membership after startup and then won an election must demote itself
+    /// (the reconciliation's first step), since no other node reconciles while
+    /// it leads.
     fn spawn_observer_learner_reconcile(&self) {
         let topology = self.engine.topology().clone();
-        if !raft_enabled()
-            || topology.observers.is_empty()
-            || topology.is_local_observer()
-            || self.replication_mode == ReplicationMode::LeaderDurable
-        {
+        if !observer_learner_reconcile_runs(
+            raft_enabled(),
+            !topology.observers.is_empty(),
+            self.replication_mode,
+        ) {
             return;
         }
         let server = self.clone();
@@ -27482,24 +27555,33 @@ impl ServerImpl {
 
     /// One pass of [`Self::spawn_observer_definition_mirror`]: rebuilds the
     /// mirror when the replica's deployment set differs from `last`.
-    async fn sync_observer_definition_mirror(&self, last: &mut Option<Vec<Event>>) {
+    async fn sync_observer_definition_mirror(&self, last: &mut Option<u64>) {
         let Some(handle) = self.engine_handle_for(0) else {
             return;
         };
-        let Some(events) = tokio::time::timeout(
+        // Only the cheap token is computed on the engine actor unless it moved,
+        // so an unchanged catalog never deep-clones the retained deployments.
+        let prev = *last;
+        let Some((token, events)) = tokio::time::timeout(
             ENGINE_HEALTH_PROBE_BOUND,
-            handle.try_with(|journal| observer_definition_mirror_events(journal.engine().state())),
+            handle.try_with(move |journal| {
+                let state = journal.engine().state();
+                let token = observer_definition_mirror_token(state);
+                let events =
+                    (prev != Some(token)).then(|| observer_definition_mirror_events(state));
+                (token, events)
+            }),
         )
         .await
         .ok()
         .flatten() else {
             return;
         };
-        if last.as_ref() == Some(&events) {
+        let Some(events) = events else {
             return;
-        }
+        };
         match self.store.replace_definition_mirror(&events) {
-            Ok(()) => *last = Some(events),
+            Ok(()) => *last = Some(token),
             Err(e) => tracing::warn!("observer definition mirror rebuild failed: {e}"),
         }
     }
@@ -41122,6 +41204,14 @@ fn observer_recovered_as_voter(me: u64, p: u64, voters: &[u64]) -> Option<String
 /// the voters minus every observer — or `None` when no observer votes (or
 /// demoting would leave no voter, which a valid topology never produces).
 /// Pure, so the decision is unit-tested.
+/// Whether the quorum-mode observer learner reconciliation loop runs on this
+/// node (ADR 0072, #3620). Deliberately independent of whether the LOCAL node
+/// is an observer: a stale-voting observer that becomes leader is the only node
+/// able to reconcile (demote itself), so excluding observers would strand it.
+fn observer_learner_reconcile_runs(raft: bool, has_observers: bool, mode: ReplicationMode) -> bool {
+    raft && has_observers && mode != ReplicationMode::LeaderDurable
+}
+
 fn voters_without_observers(voters: &[u64], observers: &[u32]) -> Option<Vec<u64>> {
     let is_observer = |v: &u64| observers.iter().any(|o| u64::from(*o) == *v);
     if !voters.iter().any(is_observer) {

@@ -1146,3 +1146,16 @@ fn voters_without_observers_demotes_only_observers() {
     assert_eq!(crate::voters_without_observers(&[3], &[3]), None);
     assert_eq!(crate::voters_without_observers(&[], &[3]), None);
 }
+
+/// #3620 review: the quorum-mode reconciliation (whose first step demotes
+/// observer voters) must also run on an observer, so a stale-voting observer
+/// that wins an election demotes itself. Red before the fix: local observers
+/// were excluded.
+#[test]
+fn observer_learner_reconcile_runs_on_any_node_with_observers() {
+    use crate::{ReplicationMode as M, observer_learner_reconcile_runs as runs};
+    assert!(runs(true, true, M::Quorum));
+    assert!(!runs(false, true, M::Quorum));
+    assert!(!runs(true, false, M::Quorum));
+    assert!(!runs(true, true, M::LeaderDurable));
+}
