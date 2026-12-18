@@ -7428,6 +7428,15 @@ impl ReadStore {
         &self,
         manifest_entries: u64,
     ) -> rusqlite::Result<bool> {
+        // Skip the write entirely once recorded: even a zero-row UPDATE takes
+        // SQLite's writer lock.
+        if !self.instance_history_deletion_boundary_pending()? {
+            return Ok(false);
+        }
+        // Lock order: write_lock -> conn -> SQLite, like every other
+        // main-connection writer, so this never contends with the pruner's
+        // checkpoint while holding `conn`.
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let n = conn.execute(
             "UPDATE meta SET v = ?2 WHERE k = ?1 AND v < 0",
