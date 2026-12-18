@@ -620,4 +620,58 @@ mod completion_date_tests {
         ));
         assert!(!super::match_user_task_fields(&open, &exists, &vars));
     }
+
+    /// #2960 review: an ascending `completionDate` search returns tasks in
+    /// completion order even when key order disagrees (the higher key
+    /// finished first), with the exact projected instants on the results.
+    #[test]
+    fn search_sorts_by_completion_date_not_key() {
+        let store = readstore::ReadStore::open(None).unwrap();
+        store
+            .export(&[&created(1, 10), &created(2, 20), &created(3, 30)])
+            .unwrap();
+        store
+            .export(&[
+                &Event::UserTaskCompleted {
+                    user_task_key: 1,
+                    instance_key: 10,
+                    completed_at: 9_000,
+                },
+                &Event::UserTaskCanceled {
+                    user_task_key: 2,
+                    instance_key: 20,
+                    canceled_at: 7_000,
+                },
+                &Event::UserTaskCompleted {
+                    user_task_key: 3,
+                    instance_key: 30,
+                    completed_at: 5_000,
+                },
+            ])
+            .unwrap();
+        let roots = readstore::RootResolver::new(|k| store.process_instance(k));
+        let expected: Vec<_> = [3, 2, 1]
+            .into_iter()
+            .map(|k| {
+                let row = store.user_task(k).unwrap();
+                super::user_task_result(&row, &roots).completion_date
+            })
+            .collect();
+        for (k, at) in [(3, 5_000), (2, 7_000), (1, 9_000)] {
+            assert_eq!(store.user_task(k).unwrap().completion_date_ms, Some(at));
+        }
+        for order in ["ASC", "DESC"] {
+            let body: models::UserTaskSearchQuery = serde_json::from_value(serde_json::json!({
+                "sort": [{"field": "completionDate", "order": order}]
+            }))
+            .unwrap();
+            let res = super::search_user_tasks(&store, Some(&body));
+            let got: Vec<_> = res.items.iter().map(|t| t.completion_date).collect();
+            let mut want = expected.clone();
+            if order == "DESC" {
+                want.reverse();
+            }
+            assert_eq!(got, want, "{order} completionDate order");
+        }
+    }
 }

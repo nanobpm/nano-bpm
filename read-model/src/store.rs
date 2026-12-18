@@ -3255,10 +3255,35 @@ fn element_instance_state_from(code: i64) -> ElementInstanceState {
 /// milliseconds) are identical, so the projection code above is unchanged.
 #[cfg(not(target_arch = "wasm32"))]
 fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(fixed) = test_clock::fixed() {
+        return fixed;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Test-only observation-time override for [`now_ms`] (#2960 review): pins
+/// the batch clock per thread so fallback-instant tests assert exact values
+/// instead of wall-clock windows (which a backwards clock step breaks).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod test_clock {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FIXED: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn fixed() -> Option<u64> {
+        FIXED.with(Cell::get)
+    }
+
+    /// Sets (or clears, with `None`) this thread's projection clock.
+    pub(super) fn set(at: Option<u64>) {
+        FIXED.with(|c| c.set(at));
+    }
 }
 
 /// `wasm32-unknown-unknown` has no platform clock — `std::time::SystemTime::now()`
@@ -29209,18 +29234,19 @@ mod read_surface_tests {
     /// pre-field record, `0`) falls back to the projecting batch's clock, for
     /// COMPLETED and CANCELED alike, and the snapshot reseed of a pre-field
     /// terminal task (`terminal_at: None`) does the same. The fallback values
-    /// are pinned to the wall-clock window of their batch, and terminal tasks
+    /// are exactly their batch's observation time (clock pinned), and terminal tasks
     /// projected in later batches carry strictly later dates, so ordering by
     /// `completionDate` follows the order the tasks finished in.
     #[test]
     fn user_task_fallback_completion_dates_follow_projection_order() {
-        let clock = || {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock after epoch")
-                .as_millis() as u64
-        };
-        let pause = || std::thread::sleep(std::time::Duration::from_millis(5));
+        // Fixed observation times: the fallback is exactly the batch clock.
+        struct ClearClock;
+        impl Drop for ClearClock {
+            fn drop(&mut self) {
+                super::test_clock::set(None);
+            }
+        }
+        let _clear = ClearClock;
         let store = ReadStore::open(None).expect("in-memory read store opens");
         let mut created = user_task_created(100, 1, "review");
         if let Event::UserTaskCreated { created_at, .. } = &mut created {
@@ -29230,7 +29256,7 @@ mod read_surface_tests {
             .export(&[&created, &user_task_created(101, 2, "approve")])
             .expect("project tasks");
 
-        let before_done = clock();
+        super::test_clock::set(Some(7_000));
         store
             .export(&[&Event::UserTaskCompleted {
                 user_task_key: 100,
@@ -29238,9 +29264,7 @@ mod read_surface_tests {
                 completed_at: 0,
             }])
             .expect("complete");
-        let after_done = clock();
-        pause();
-        let before_cancel = clock();
+        super::test_clock::set(Some(8_000));
         store
             .export(&[&Event::UserTaskCanceled {
                 user_task_key: 101,
@@ -29248,19 +29272,11 @@ mod read_surface_tests {
                 canceled_at: 0,
             }])
             .expect("cancel");
-        let after_cancel = clock();
 
         let done_at = store.user_task(100).unwrap().completion_date_ms.unwrap();
         let cancel_at = store.user_task(101).unwrap().completion_date_ms.unwrap();
-        assert!(
-            (before_done..=after_done).contains(&done_at),
-            "COMPLETED fallback {done_at} is its batch time [{before_done}, {after_done}]"
-        );
-        assert!(
-            (before_cancel..=after_cancel).contains(&cancel_at),
-            "CANCELED fallback {cancel_at} is its batch time [{before_cancel}, {after_cancel}]"
-        );
-        assert!(done_at < cancel_at, "later terminal batch dates later");
+        assert_eq!(done_at, 7_000, "COMPLETED fallback is its batch time");
+        assert_eq!(cancel_at, 8_000, "CANCELED fallback is its batch time");
 
         // Chronological order of the scan sorted by completion date.
         let mut terminal: Vec<_> = store
@@ -29304,13 +29320,12 @@ mod read_surface_tests {
             );
         }
         let reseeded = ReadStore::open(None).expect("in-memory read store opens");
-        let before_seed = clock();
+        super::test_clock::set(Some(9_000));
         reseeded.seed_from_engine_state(&state).expect("reseed");
-        let after_seed = clock();
-        let seeded_done = reseeded.user_task(200).unwrap().completion_date_ms.unwrap();
-        assert!(
-            (before_seed..=after_seed).contains(&seeded_done),
-            "reseed fallback {seeded_done} is the reseed time [{before_seed}, {after_seed}]"
+        assert_eq!(
+            reseeded.user_task(200).unwrap().completion_date_ms,
+            Some(9_000),
+            "reseed fallback is the reseed time"
         );
         assert_eq!(
             reseeded.user_task(201).unwrap().completion_date_ms,
