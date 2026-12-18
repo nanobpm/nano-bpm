@@ -38549,9 +38549,15 @@ fn wait_state_scope(
             // instance, or — for a process-level event sub-process wait
             // (`wait_host_key`) — the process instance itself, which has no
             // element-instance row and scopes to its own key.
-            .filter_map(|k| instance_of(k).or_else(|| is_process_instance(k).then_some(k)))
-            .collect::<Vec<_>>()
-    });
+            //
+            // A host this node cannot resolve (e.g. a local MESSAGE
+            // subscription whose host lives on another node) leaves the
+            // element-derived scope unbounded, so the scoped read never drops
+            // a wait the full scan would return (fail open to the full scan).
+            .map(|k| instance_of(k).or_else(|| is_process_instance(k).then_some(k)))
+            .collect::<Option<Vec<_>>>()
+    })
+    .flatten();
     let mut keys = match (by_instance, by_element) {
         (None, None) => return None,
         (Some(k), None) | (None, Some(k)) => k,

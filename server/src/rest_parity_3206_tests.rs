@@ -514,9 +514,15 @@ fn wait_state_scope_bounds_only_by_key_equalities() {
         scope(serde_json::json!({"elementInstanceKey": "14"})),
         Some(vec![4])
     );
+    assert_eq!(scope(serde_json::json!({"elementInstanceKey": "99"})), None);
+    // Cross-node host (unresolvable locally): the process-instance bound stays.
     assert_eq!(
-        scope(serde_json::json!({"elementInstanceKey": "99"})),
-        Some(vec![])
+        scope(serde_json::json!({"elementInstanceKey": "99", "processInstanceKey": "3"})),
+        Some(vec![3])
+    );
+    assert_eq!(
+        scope(serde_json::json!({"elementInstanceKey": {"$in": ["14", "99"]}})),
+        None
     );
     assert_eq!(
         scope(serde_json::json!({"elementInstanceKey": "14", "processInstanceKey": "4"})),
