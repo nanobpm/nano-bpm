@@ -2714,13 +2714,15 @@ impl Engine {
             .adhoc_tool_io(instance_key, &container_element_id, &tool_element_id)
             .outputs
             .is_empty();
-        let has_outputs = explicit_outputs
-            || (precomputed_output.is_some()
-                && !self.adhoc_tool_propagates_all_child(
-                    instance_key,
-                    &container_element_id,
-                    &tool_element_id,
-                ));
+        let has_outputs = super::equal_write::handoff_has_outputs(
+            explicit_outputs,
+            precomputed_output.is_some(),
+            self.adhoc_tool_propagates_all_child(
+                instance_key,
+                &container_element_id,
+                &tool_element_id,
+            ),
+        );
         let precomputed_ref = precomputed_output.clone();
         let output_updates = match precomputed_output {
             // Call-activity tool bridge (#1159): the output mapping was already
@@ -3630,23 +3632,6 @@ impl Engine {
         is_tool.then_some((container_key, inner_key))
     }
 
-    /// Completes a `callActivity` ad-hoc tool (issue #1159) once its spawned
-    /// child process instance finished. Unlike a service-task tool — whose result
-    /// variables are written into the tool child's own scope by the agent's job
-    /// completion — a call-activity tool's results live in a *separate* child
-    /// instance and cross back through the tool's output mapping (and, with
-    /// `propagateAllChildVariables`, the whole child scope). This bridges the
-    /// gap: it evaluates the tool's `zeebe:output` mappings against what the child
-    /// actually produced (`child_variables`) and writes both those projected
-    /// results and — when propagation is on — the raw child variables into the
-    /// tool child's LOCAL scope, then hands off to the shared
-    /// `complete_adhoc_tool` leaf path (via `Step::Complete`). That way the
-    /// container's `outputElement` sees the real projected result before it is
-    /// collected, and the tool's output mapping projects into the container scope
-    /// exactly as for any other tool — no more all-null manufactured answer. The
-    /// tool child's local scope is torn down on completion, so the raw child
-    /// variables never leak past the intended projections when propagation is
-    /// off.
     /// Whether an ad-hoc tool's catalog entry propagates all child variables
     /// (`propagateAllChildVariables`, Zeebe default `true`). `true` for every
     /// non-call-activity tool. The single lookup shared by the call-activity
@@ -3673,6 +3658,23 @@ impl Engine {
             .unwrap_or(true)
     }
 
+    /// Completes a `callActivity` ad-hoc tool (issue #1159) once its spawned
+    /// child process instance finished. Unlike a service-task tool — whose result
+    /// variables are written into the tool child's own scope by the agent's job
+    /// completion — a call-activity tool's results live in a *separate* child
+    /// instance and cross back through the tool's output mapping (and, with
+    /// `propagateAllChildVariables`, the whole child scope). This bridges the
+    /// gap: it evaluates the tool's `zeebe:output` mappings against what the child
+    /// actually produced (`child_variables`) and writes both those projected
+    /// results and — when propagation is on — the raw child variables into the
+    /// tool child's LOCAL scope, then hands off to the shared
+    /// `complete_adhoc_tool` leaf path (via `Step::Complete`). That way the
+    /// container's `outputElement` sees the real projected result before it is
+    /// collected, and the tool's output mapping projects into the container scope
+    /// exactly as for any other tool — no more all-null manufactured answer. The
+    /// tool child's local scope is torn down on completion, so the raw child
+    /// variables never leak past the intended projections when propagation is
+    /// off.
     pub(super) fn complete_adhoc_call_activity_tool(
         &mut self,
         instance_key: Key,

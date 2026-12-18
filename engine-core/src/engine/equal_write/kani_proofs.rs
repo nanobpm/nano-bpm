@@ -44,3 +44,26 @@ fn seeded_result_scope_follows_scope_captures() {
     kani::cover!(scope == SeededResultScope::Inner);
     kani::cover!(scope == SeededResultScope::Propagate);
 }
+
+/// The hand-off routing (#2981): explicit output mappings always own the
+/// result; otherwise only a non-propagating call-activity bridge does, and
+/// an unbridged unmapped tool never does.
+#[kani::proof]
+fn handoff_has_outputs_is_exact() {
+    let explicit: bool = kani::any();
+    let bridged: bool = kani::any();
+    let propagate: bool = kani::any();
+    let owns = handoff_has_outputs(explicit, bridged, propagate);
+    if explicit {
+        assert!(owns);
+    }
+    if !bridged {
+        assert_eq!(owns, explicit);
+    }
+    if !explicit && bridged {
+        assert_eq!(owns, !propagate);
+    }
+    kani::cover!(!explicit && bridged && propagate && !owns);
+    kani::cover!(!explicit && bridged && !propagate && owns);
+    kani::cover!(explicit && owns);
+}

@@ -90,6 +90,20 @@ pub fn seeded_result_scope(
     }
 }
 
+/// Whether an ad-hoc tool's completion hand-off treats the tool as owning
+/// its result through output mappings (#2906, #2981), so the hand-off carries
+/// the projection instead of reading names from the tool scope.
+///
+/// `explicit_outputs`: the tool declares `zeebe:output` mappings; `bridged`:
+/// a call-activity bridge supplied a precomputed projection (always, even an
+/// empty one); `propagate_all`: the tool propagates all child variables
+/// (`propagateAllChildVariables`). A bridged tool with propagation on wrote
+/// the child's values into the tool scope, so without explicit mappings it
+/// hands off like any unmapped tool (#2981).
+pub fn handoff_has_outputs(explicit_outputs: bool, bridged: bool, propagate_all: bool) -> bool {
+    explicit_outputs || (bridged && !propagate_all)
+}
+
 #[cfg(test)]
 mod tests;
 
