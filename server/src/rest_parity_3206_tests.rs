@@ -298,6 +298,42 @@ async fn pause_and_resume_exporting_set_the_reported_phase() {
     assert_eq!(status().await, models::ExportingStatusCode::Exporting);
 }
 
+/// #3276 review: with authorizations enforced, an authenticated caller
+/// without `EXPORTER:PAUSE` cannot read the exporting status: the read is
+/// refused as `FORBIDDEN` (answered `403` by `engine_forbidden`) and the body
+/// carries no phase.
+#[tokio::test]
+async fn exporting_status_read_needs_exporter_pause() {
+    use apis::exporting::GetExportingStatusResponse as Status;
+    use nano_server_storage::caller_scope;
+    use nanobpmn_engine_core::CallerClaims;
+    use nanobpmn_engine_core::identity::IdentityCommand;
+    use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+    let server = ServerImpl::default();
+    server
+        .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }))
+        .await
+        .expect("policy applies");
+    let alice = Some(CallerClaims::user("alice"));
+    let resp = caller_scope::scope(alice.clone(), server.get_exporting_status_impl())
+        .await
+        .expect("handler");
+    let Status::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem) = &resp else {
+        panic!("expected the FORBIDDEN problem, got {resp:?}");
+    };
+    let body = serde_json::to_vec(problem).expect("problem json");
+    assert!(engine_forbidden::is_forbidden_problem(&body), "{resp:?}");
+    for phase in ["EXPORTING", "PAUSED", "SOFT_PAUSED", "MIXED"] {
+        assert!(
+            !String::from_utf8_lossy(&body).contains(phase),
+            "a refused read must not reveal the phase: {resp:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn call_hierarchy_rejects_bad_and_unknown_keys() {
     use apis::process_instance::GetProcessInstanceCallHierarchyResponse as Resp;
