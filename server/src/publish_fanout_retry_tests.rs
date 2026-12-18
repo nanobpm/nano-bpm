@@ -162,18 +162,24 @@ async fn keyed_targets_thread_the_first_minted_signal_key() {
         applied,
         failed,
         rejected,
-    } = apply_keyed_targets(vec![0, 1, 2, 3], None, signal_key_of, |target, key| {
-        handed.push((target, key));
-        let outcome = if target == 1 {
-            RoutedApply::NotHere
-        } else {
-            RoutedApply::Applied(vec![Event::SignalBroadcast {
-                signal_key: key.unwrap_or(100 + target),
-                signal_name: "go".into(),
-            }])
-        };
-        async move { outcome }
-    })
+    } = apply_keyed_targets(
+        vec![0, 1, 2, 3],
+        None,
+        signal_key_of,
+        super::is_definite_rejection,
+        |target, key| {
+            handed.push((target, key));
+            let outcome = if target == 1 {
+                RoutedApply::NotHere
+            } else {
+                RoutedApply::Applied(vec![Event::SignalBroadcast {
+                    signal_key: key.unwrap_or(100 + target),
+                    signal_name: "go".into(),
+                }])
+            };
+            async move { outcome }
+        },
+    )
     .await;
     assert_eq!(
         handed,
@@ -276,10 +282,16 @@ fn retries_only_on_definite_non_delivery() {
 async fn a_definite_rejection_is_not_an_indeterminate_failure() {
     use super::{RoutedApply, apply_keyed_targets, signal_key_of};
     let mut handed = Vec::new();
-    let out = apply_keyed_targets(vec![0, 1], None, signal_key_of, |target, key| {
-        handed.push((target, key));
-        std::future::ready(RoutedApply::Failed(400, "too deep".into()))
-    })
+    let out = apply_keyed_targets(
+        vec![0, 1],
+        None,
+        signal_key_of,
+        super::is_definite_rejection,
+        |target, key| {
+            handed.push((target, key));
+            std::future::ready(RoutedApply::Failed(400, "too deep".into()))
+        },
+    )
     .await;
     assert!(out.failed.is_empty(), "a 4xx is not indeterminate");
     assert_eq!(out.rejected, Some((400, "too deep".to_string())));
@@ -287,9 +299,13 @@ async fn a_definite_rejection_is_not_an_indeterminate_failure() {
     assert_eq!(handed, vec![(0, None)], "the loop stops at the rejection");
 
     // A 5xx stays indeterminate.
-    let out = apply_keyed_targets(vec![0], None, signal_key_of, |_, _| {
-        std::future::ready(RoutedApply::Failed(500, "timed out".into()))
-    })
+    let out = apply_keyed_targets(
+        vec![0],
+        None,
+        signal_key_of,
+        super::is_definite_rejection,
+        |_, _| std::future::ready(RoutedApply::Failed(500, "timed out".into())),
+    )
     .await;
     assert_eq!(out.failed, vec![0]);
     assert!(out.rejected.is_none());
@@ -414,4 +430,34 @@ fn signal_peer_reply_status_reports_definite_rejections() {
     assert_eq!(status(false, Some(400)), 400);
     assert_eq!(status(true, Some(400)), 503);
     assert_eq!(status(true, None), 503);
+}
+
+/// #3535 review: a signal peer's 403 is not a definite rejection, so it
+/// neither ends the broadcast fan-out nor is reported as a rejection.
+#[tokio::test]
+async fn a_signal_403_does_not_end_the_broadcast() {
+    use super::{RoutedApply, apply_keyed_targets, signal_key_of};
+    let mut handed = Vec::new();
+    let out = apply_keyed_targets(
+        vec![0, 1],
+        Some(9),
+        signal_key_of,
+        super::is_definite_rejection,
+        |target, key| {
+            handed.push((target, key));
+            std::future::ready(if target == 0 {
+                RoutedApply::Failed(403, "forbidden".into())
+            } else {
+                RoutedApply::Applied(Vec::new())
+            })
+        },
+    )
+    .await;
+    assert!(out.rejected.is_none(), "a signal 403 is not a rejection");
+    assert_eq!(out.failed, vec![0]);
+    assert_eq!(
+        handed,
+        vec![(0, Some(9)), (1, Some(9))],
+        "later partitions still tried"
+    );
 }

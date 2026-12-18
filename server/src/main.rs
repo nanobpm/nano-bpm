@@ -13310,7 +13310,7 @@ impl ServerImpl {
                         "message dedup pre-flight to node {node}: status {}, not applied",
                         res.status
                     );
-                    if is_definite_rejection(res.status) {
+                    if is_definite_message_rejection(res.status) {
                         // A definite refusal applied nothing (#2609): answer
                         // it, never an "unknown" / retryable outcome.
                         return Err(peer_publish_rejection(res.status, body));
@@ -13647,7 +13647,7 @@ impl ServerImpl {
                             // nowhere, so answer the rejection rather than an
                             // ambiguous outcome.
                             Ok(res)
-                                if is_definite_rejection(res.status)
+                                if is_definite_message_rejection(res.status)
                                     && message_key.is_none()
                                     && instance.is_none()
                                     && completed.is_empty() =>
@@ -13742,14 +13742,20 @@ impl ServerImpl {
         operation_reference: Option<i64>,
         signal_key: Option<u64>,
     ) -> KeyedApply {
-        let out = apply_keyed_targets(partitions, signal_key, signal_key_of, |target, key| {
-            let command = Command::BroadcastSignal {
-                signal_name: signal_name.clone(),
-                variables: variables.clone(),
-                signal_key: key,
-            };
-            self.apply_routed_command(target, command, operation_reference)
-        })
+        let out = apply_keyed_targets(
+            partitions,
+            signal_key,
+            signal_key_of,
+            is_definite_rejection,
+            |target, key| {
+                let command = Command::BroadcastSignal {
+                    signal_name: signal_name.clone(),
+                    variables: variables.clone(),
+                    signal_key: key,
+                };
+                self.apply_routed_command(target, command, operation_reference)
+            },
+        )
         .await;
         // A correlated token may advance onto a catch whose subscription lives
         // on another partition. Those follow-ups are NOT routed here: this
@@ -44293,7 +44299,14 @@ where
     F: FnMut(u64, Option<u64>) -> Fut,
     Fut: std::future::Future<Output = RoutedApply>,
 {
-    let out = apply_keyed_targets(targets, message_key, message_key_of, apply).await;
+    let out = apply_keyed_targets(
+        targets,
+        message_key,
+        message_key_of,
+        is_definite_message_rejection,
+        apply,
+    )
+    .await;
     // A rejection after an apply, or after an ambiguous failure (which may
     // have committed, e.g. a 503 with a supplied key — #3001 review), leaves
     // the publication possibly delivered: never report it as a rejection.
@@ -44383,14 +44396,22 @@ fn buffered_deadline_of(events: &[Event]) -> Option<u64> {
 /// task) may have committed. The same split [`RouteAttempt::from_status`]
 /// makes for routed follow-ups.
 ///
-/// 400 (invalid data), 409 (a duplicate/conflict) and 403 (an engine
-/// authorization denial, #3440: checked before planning, so nothing was
-/// committed) qualify. Any other 4xx is NOT definite: 408/429 are transient
+/// 400 (invalid data) and 409 (a duplicate/conflict) qualify; message
+/// paths add 403 via [`is_definite_message_rejection`]. Any other 4xx is NOT definite: 408/429 are transient
 /// back-pressure (falcon answers 429 when the submission window or await cap
 /// is exhausted) and must stay retryable, and a 404 from a peer is a routing
 /// fault, not "invalid data".
 fn is_definite_rejection(status: u16) -> bool {
-    matches!(status, 400 | 409) || engine_forbidden::is_forbidden_status(status)
+    matches!(status, 400 | 409)
+}
+
+/// [`is_definite_rejection`] for a message publication or correlation, which
+/// also treats an engine authorization denial (403, #3440) as definite: it is
+/// checked before planning, so nothing was committed. A signal broadcast does
+/// NOT use this (#3535 review): a 403 from one signal peer must not end the
+/// fan-out before later partitions are tried, nor surface as 400.
+fn is_definite_message_rejection(status: u16) -> bool {
+    is_definite_rejection(status) || engine_forbidden::is_forbidden_status(status)
 }
 
 #[cfg(test)]
@@ -44442,6 +44463,7 @@ async fn apply_keyed_targets<F, Fut>(
     targets: Vec<u64>,
     mut key: Option<u64>,
     key_of: fn(&[Event]) -> Option<u64>,
+    definite: fn(u16) -> bool,
     mut apply: F,
 ) -> KeyedApply
 where
@@ -44470,7 +44492,7 @@ where
                 out.events.extend(events)
             }
             RoutedApply::NotHere => {}
-            RoutedApply::Failed(status, message) if is_definite_rejection(status) => {
+            RoutedApply::Failed(status, message) if definite(status) => {
                 tracing::debug!("keyed apply on partition {target} rejected ({status}): {message}");
                 out.rejected = Some((status, message));
                 break;
