@@ -167,7 +167,12 @@ the resource it targets:
 | identity commands | `USER`/`GROUP`/`ROLE`/`TENANT`/`MAPPING_RULE` `CREATE`/`UPDATE`/`DELETE` on the id, `AUTHORIZATION` × op (`*`), membership changes `UPDATE` on the group/role/tenant; Camunda's bare rejection reason |
 
 A command whose target does not exist is not checked; the command answers its
-own `NOT_FOUND`, as Camunda looks the record up first. Engine- and
+own not-found rejection, as Camunda looks the record up first. That covers an
+unknown process id, pinned version or definition key on create, and an unknown
+decision id or key on evaluate (#3518). The history cleanup of a
+`deleteHistory` resource deletion is authorized by the deletion's own resource
+grant: its batch items run as internal work, so the caller needs no
+`DELETE_PROCESS_INSTANCE` / `DELETE_DECISION_INSTANCE` grant for them. Engine- and
 cluster-generated commands (timers, job expiry, routed and distributed copies,
 deployment installs, the identity bootstrap and the policy itself) are never
 checked, nor is a command applied without caller claims: the host attaches the

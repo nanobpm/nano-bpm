@@ -22067,10 +22067,16 @@ impl ServerImpl {
                 let key = self.drive_process_instance_batch(
                     models::BatchOperationTypeEnum::DeleteProcessInstance,
                     items,
-                    move |server, instance| async move {
-                        server
-                            .delete_history_batch_item(instance, operation_reference)
-                            .await
+                    // #3518: the cleanup is authorized by the deletion's
+                    // own resource grant (checked above), so its items run
+                    // as internal work, never re-checked against the
+                    // caller's `DELETE_PROCESS_INSTANCE` grants.
+                    move |server, instance| {
+                        nano_server_storage::caller_scope::internal(async move {
+                            server
+                                .delete_history_batch_item(instance, operation_reference)
+                                .await
+                        })
                     },
                 );
                 types::Nullable::Present(models::BatchOperationCreatedResult::new(
@@ -22098,9 +22104,11 @@ impl ServerImpl {
                 let key = self.drive_process_instance_batch(
                     models::BatchOperationTypeEnum::DeleteDecisionInstance,
                     items,
+                    // #3518: authorized by the deletion's resource grant,
+                    // like the process-history batch above.
                     move |server, evaluation| {
                         let owners = holders.get(&evaluation).cloned().unwrap_or_default();
-                        async move {
+                        nano_server_storage::caller_scope::internal(async move {
                             server
                                 .delete_decision_history_item(
                                     evaluation,
@@ -22109,7 +22117,7 @@ impl ServerImpl {
                                 )
                                 .await
                                 .map_err(|(_, detail)| detail)
-                        }
+                        })
                     },
                 );
                 types::Nullable::Present(models::BatchOperationCreatedResult::new(

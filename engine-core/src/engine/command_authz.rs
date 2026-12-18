@@ -258,11 +258,9 @@ impl Engine {
             Command::EvaluateDecision { decision, .. } => {
                 let id = match decision {
                     // An unknown id is rejected by the command itself (404).
-                    crate::command::DecisionReference::Id(id) => self
-                        .state
-                        .decisions
-                        .get(id)
-                        .map(|d| d.decision_id.as_str()),
+                    crate::command::DecisionReference::Id(id) => {
+                        self.state.decisions.get(id).map(|d| d.decision_id.as_str())
+                    }
                     crate::command::DecisionReference::Key(k) => self
                         .state
                         .decision_by_key(*k)

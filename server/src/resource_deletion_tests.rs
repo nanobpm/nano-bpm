@@ -1904,3 +1904,131 @@ async fn warn_if_stalled_reports_the_bound_and_still_completes() {
         (3, false)
     );
 }
+
+/// #3518 RED/GREEN: under enforcement, the resource-deletion grant alone
+/// suffices for the `deleteHistory` cleanup it triggers. The batch items
+/// (`DeleteDecisionInstance` here, `DeleteProcessInstanceHistory` for a
+/// process) are internal work authorized by the deletion, not separate
+/// requests of the caller, so a caller without any
+/// `DELETE_*_INSTANCE` grant still gets a fully completed batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resource_deletion_grant_suffices_for_history_cleanup() {
+    use apis::batch_operation::GetBatchOperationResponse as GetResp;
+    use nanobpm_gateway_rest::apis::decision_definition::EvaluateDecisionResponse as EvalResp;
+    use nanobpmn_engine_core::CallerClaims;
+    use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+    use nanobpmn_engine_core::identity::{
+        AuthorizationResourceType, AuthorizationSpec, IdentityCommand, OwnerType, PermissionType,
+        ResourceMatcher,
+    };
+    let server = ServerImpl::default();
+    let dmn = r##"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="greeting-drg" name="greeting-drg">
+          <decision id="greeting" name="greeting">
+            <decisionTable hitPolicy="UNIQUE">
+              <input id="i1"><inputExpression id="e1" typeRef="string"><text>lang</text></inputExpression></input>
+              <output id="o1" name="result" typeRef="string" />
+              <rule id="r1"><inputEntry id="ie1"><text>"en"</text></inputEntry>
+                <outputEntry id="oe1"><text>"hello"</text></outputEntry></rule>
+            </decisionTable>
+          </decision>
+        </definitions>"##;
+    let drg = nanobpmn_engine_core::dmn::parse_dmn(dmn).expect("valid DMN");
+    let mut drg_names = std::collections::HashMap::new();
+    drg_names.insert(drg.id.clone(), "greeting-drg.dmn".to_string());
+    server
+        .deploy_resources_locally(
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            vec![drg],
+            &drg_names,
+            "<default>",
+        )
+        .await
+        .expect("dmn deploy succeeds");
+    let drd_key = || {
+        server
+            .store
+            .decision_requirements()
+            .into_iter()
+            .find(|d| d.drg_id == "greeting-drg")
+            .map(|d| d.drg_key)
+    };
+    eventually("drd projects", || drd_key().is_some()).await;
+    let drd = drd_key().expect("drd projected");
+    for _ in 0..2 {
+        let mut variables = std::collections::HashMap::new();
+        variables.insert(
+            "lang".to_string(),
+            nanobpm_gateway_rest::types::Object(serde_json::json!("en")),
+        );
+        let mut by_id = models::DecisionEvaluationById::new("greeting".to_string());
+        by_id.variables = Some(variables);
+        let body = models::DecisionEvaluationInstruction::DecisionEvaluationById(by_id);
+        match server
+            .evaluate_decision_impl(&body)
+            .await
+            .expect("response")
+        {
+            EvalResp::Status200_TheDecisionWasEvaluated(_) => {}
+            other => panic!("expected 200 evaluation, got {other:?}"),
+        }
+    }
+    let instances = || {
+        server
+            .store
+            .decision_instances()
+            .into_iter()
+            .filter(|r| r.decision_requirements_key == drd)
+            .count()
+    };
+    eventually("decision instances project", || instances() == 2).await;
+    server
+        .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }))
+        .await
+        .expect("policy applies");
+    server
+        .apply_identity_command(IdentityCommand::CreateAuthorization(AuthorizationSpec {
+            owner_type: OwnerType::User,
+            owner_id: "alice".into(),
+            resource_type: AuthorizationResourceType::Resource,
+            resource: ResourceMatcher::Any,
+            permissions: [PermissionType::DeleteResource].into_iter().collect(),
+        }))
+        .await
+        .expect("grant applies");
+    let batch = match nano_server_storage::caller_scope::scope(
+        Some(CallerClaims::user("alice")),
+        delete(&server, &drd.to_string(), true),
+    )
+    .await
+    {
+        Resp::Status200_TheResourceIsDeleted(r) => match r.batch_operation {
+            types::Nullable::Present(b) => b,
+            types::Nullable::Null => panic!("deleteHistory on a DRD returns a batch"),
+        },
+        other => panic!("the resource grant authorizes the deletion, got {other:?}"),
+    };
+    let path = models::GetBatchOperationPathParams {
+        batch_operation_key: batch.batch_operation_key,
+    };
+    let mut settled = None;
+    for _ in 0..2_000 {
+        let GetResp::Status200_TheBatchOperationWasFound(r) =
+            server.get_batch_operation_impl(&path).await.unwrap()
+        else {
+            panic!("batch must be found");
+        };
+        if r.state != models::BatchOperationStateEnum::Active {
+            settled = Some(r);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let settled = settled.expect("batch settles");
+    assert_eq!(settled.operations_failed_count, 0, "{settled:?}");
+    assert_eq!(settled.state, models::BatchOperationStateEnum::Completed);
+    eventually("the DRD's decision history is gone", || instances() == 0).await;
+}
