@@ -402,3 +402,53 @@ async fn a_denied_local_job_retries_update_is_403() {
     let res = caller_scope::scope(alice(), server.update_job_retries_local(job, 1, None)).await;
     assert!(matches!(res, Err((403, _))), "got {res:?}");
 }
+
+/// #3440 review: a BUFFERED publication entering through a gateway whose hash
+/// partition lives on a peer is applied there first (the dedup pre-flight).
+/// The owner's authorization denial (`403`) applied nothing, so the gateway
+/// answers it as `403 FORBIDDEN` — never the retryable `503` of an unknown
+/// outcome — and sends the publication nowhere else: the same `messageId`
+/// published afterwards by an authorized (internal) caller is fresh, not a
+/// duplicate.
+#[tokio::test]
+async fn a_denied_buffered_publication_preflight_is_forbidden() {
+    let (n0, n1) = super::subscription_placement_tests::two_node_cluster().await;
+    for node in [&n0, &n1] {
+        node.apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }))
+        .await
+        .expect("policy applies");
+    }
+    // A correlation key whose hash partition the PEER (node 0) writes, so the
+    // gateway (node 1) runs the pre-flight against it.
+    let key = (0..1000)
+        .map(|i| format!("k{i}"))
+        .find(|k| {
+            let p = nanobpmn_engine_core::subscription_partition(k, 4);
+            p != 0 && n1.partition_write_node(p) == 0
+        })
+        .expect("a key hashed to a peer-written partition");
+    let body = serde_json::json!({
+        "name": "m",
+        "correlationKey": key,
+        "timeToLive": 60_000,
+        "messageId": "denied-buffered",
+    });
+    let publish: models::MessagePublicationRequest =
+        serde_json::from_value(body).expect("publish body");
+    let resp = caller_scope::scope(alice(), n1.publish_message_impl(&publish))
+        .await
+        .expect("publish");
+    assert_forbidden("buffered publish pre-flight", &resp);
+    // Nothing was buffered anywhere: the same id is not a duplicate.
+    let resp = n1.publish_message_impl(&publish).await.expect("publish");
+    assert!(
+        matches!(
+            resp,
+            apis::message::PublishMessageResponse::Status200_TheMessageWasPublished(_)
+        ),
+        "the denied publication was sent nowhere, got {resp:?}"
+    );
+}
