@@ -143,10 +143,25 @@ without tombstones, and the engine state does not keep them, so they cannot
 be backfilled (https://github.com/nanobpm/nano-bpm/issues/2715). The upgrade
 records its instant in `meta` (`instance_history_deletion_coverage_from_ms`,
 carried across every schema rebuild). A cold read of a record archived before
-that instant cannot prove the instance was not deleted, so it reports the
+the upgrade cannot prove the instance was not deleted, so it reports the
 record as unavailable: get-by-key answers 503, and `include=archive` hides it
 and marks the page incomplete. Records archived after the upgrade are served
 normally, and the pre-upgrade ones age out with archive retention.
+
+"Before the upgrade" is decided by append order, not by the wall clock
+(https://github.com/nanobpm/nano-bpm/issues/3046): a clock that jumped
+backward across the upgrade would otherwise date a pre-upgrade record after
+it. The upgrade also records a durable boundary in `meta`
+(`instance_history_deletion_coverage_from_seq`): the number of entries the
+shard's archive manifest held, which never rotates. Each cold-read record
+carries the manifest position of the entry that acknowledged its batch, and
+is covered only past the boundary. The boundary starts pending (`-1`, nothing
+covered) and is set once: by the pruner of a directory archive, which holds
+the writer lock and counts the manifest before its first append, or else by
+the first cold read that reads the shard's manifest to its end. Any count
+taken after the upgrade bounds every earlier entry, so the later count is
+still sound, only more conservative. A store whose coverage was started by
+an older build has no boundary and keeps the instant check.
 
 ## Follow-ups
 

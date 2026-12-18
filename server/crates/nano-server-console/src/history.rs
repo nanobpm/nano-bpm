@@ -321,6 +321,7 @@ pub(crate) async fn archived_instance_detail(
     let (found, coverage) = run_cold(ColdBudget::default(), move |b| {
         let (found, coverage) =
             history_cold::find_instance_in(&archive, &|p| store.owns_partition(p), key, b);
+        store.record_instance_history_deletion_boundaries(&coverage.manifest_entries);
         (
             found.map(|(rec, at)| (decode_archived(key, &rec, &at), at)),
             coverage,
@@ -336,9 +337,7 @@ pub(crate) async fn archived_instance_detail(
     };
     // The archive is append-only: explicitly deleted history (#1948) stays in
     // its segments, so the read model's deletion tombstone decides (#1783).
-    if instance_history_deleted(server.store(), key, at.archived_at_ms)
-        .map_err(ArchiveLookupIncomplete)?
-    {
+    if instance_history_deleted(server.store(), key, &at).map_err(ArchiveLookupIncomplete)? {
         return Ok(None);
     }
     let (row, variables, incidents) = decoded?;
@@ -395,17 +394,18 @@ fn decode_archived(
     Ok((row, variables, incidents))
 }
 
-/// Whether the archived record of `key`, appended at `archived_at_ms`, is
-/// explicitly deleted history (#1783). Every cold read path goes through this
+/// Whether the archived record of `key`, archived `at`, is explicitly
+/// deleted history (#1783). Every cold read path goes through this
 /// one check, so deleted history cannot reappear from the append-only archive
 /// on any of them. `Err` when it cannot be decided: the tombstone lookup
 /// failed, or the record predates the store's deletion coverage (archived
 /// before a v31->v32 upgrade, whose earlier deletions left no tombstone,
-/// #2715) — callers report such a record as unavailable, never serve it.
+/// #2715; decided by the record's manifest position, #3046) — callers report
+/// such a record as unavailable, never serve it.
 fn instance_history_deleted(
     store: &nano_server_storage::readstore::ReadModel,
     key: u64,
-    archived_at_ms: u64,
+    at: &ArchivedAt,
 ) -> Result<bool, String> {
     match store.try_is_instance_history_deleted(key) {
         Ok(Some(true)) => return Ok(true),
@@ -424,7 +424,7 @@ fn instance_history_deleted(
         }
     }
     let covered = store
-        .try_instance_history_deletion_covers(key, archived_at_ms)
+        .try_instance_history_deletion_covers(key, at.archived_seq, at.archived_at_ms)
         .map_err(|e| format!("deletion coverage lookup for instance {key} failed: {e}"))?;
     if !covered {
         return Err(format!(
@@ -677,11 +677,7 @@ pub async fn instances_with_archive(
                         history_cold::scan_in_with_generation(&dir, &owned, b, |rec, at| {
                             match rec.process_instance_row() {
                                 Some(row) => {
-                                    match instance_history_deleted(
-                                        &store,
-                                        row.key,
-                                        at.archived_at_ms,
-                                    ) {
+                                    match instance_history_deleted(&store, row.key, &at) {
                                         // Deleted history (#1948) is not archive history.
                                         Ok(true) => {}
                                         // Unknown: never show it; count it as unreadable so
@@ -711,6 +707,7 @@ pub async fn instances_with_archive(
                             ControlFlow::Continue(())
                         });
                     coverage.corrupt_records = coverage.corrupt_records.saturating_add(undecodable);
+                    store.record_instance_history_deletion_boundaries(&coverage.manifest_entries);
                     (rows, deferred, coverage, generation)
                 })
                 .await;
@@ -743,9 +740,7 @@ pub async fn instances_with_archive(
     );
     // A deferred row's history may have been deleted after the scan: it then
     // left the hot store, but must not rejoin from the archive (#1783).
-    let (kept, unknown) = filter_deleted(back, |k, at| {
-        instance_history_deleted(store, k, at.archived_at_ms)
-    });
+    let (kept, unknown) = filter_deleted(back, |k, at| instance_history_deleted(store, k, at));
     cold.extend(kept);
     let mut notice = notice;
     if unknown > 0 {
@@ -850,6 +845,7 @@ mod tests {
         ArchivedAt {
             segment: "history-p1-20231114-0000.ndjson.gz".into(),
             archived_at_ms: ms,
+            archived_seq: 1,
         }
     }
 
@@ -1018,6 +1014,7 @@ mod tests {
             corrupt_records: 0,
             archive_unreadable: None,
             coverage_starts_at_ms: None,
+            manifest_entries: Default::default(),
         };
         let json = serde_json::to_value(ArchiveCompletenessDto::from_coverage(&c)).unwrap();
         assert_eq!(json["complete"], false);
@@ -1444,8 +1441,11 @@ mod tests {
         let owned = nanobpmn_engine_core::compose_key(1, 7);
         let foreign = nanobpmn_engine_core::compose_key(2, 7);
         assert_eq!(nanobpmn_engine_core::partition_of(foreign), 2);
-        assert_eq!(instance_history_deleted(&store, owned, u64::MAX), Ok(false));
-        let err = instance_history_deleted(&store, foreign, u64::MAX).unwrap_err();
+        assert_eq!(
+            instance_history_deleted(&store, owned, &at(u64::MAX)),
+            Ok(false)
+        );
+        let err = instance_history_deleted(&store, foreign, &at(u64::MAX)).unwrap_err();
         assert!(err.contains("not owned"), "{err}");
     }
 

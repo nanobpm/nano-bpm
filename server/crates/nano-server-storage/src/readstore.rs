@@ -433,18 +433,48 @@ impl ReadModel {
         self.slot_by_partition.contains_key(&pid)
     }
 
-    /// Routes [`ReadStore::try_instance_history_deletion_covers`] (#2715) to
-    /// `key`'s owning shard: whether that shard's tombstones cover a history
-    /// archive record of `key` appended at `archived_at_ms`. A key no local
-    /// shard owns has no tombstones here to be incomplete.
+    /// Routes [`ReadStore::try_instance_history_deletion_covers`] (#2715,
+    /// #3046) to `key`'s owning shard: whether that shard's tombstones cover
+    /// the history archive record of `key` at manifest entry `archived_seq`,
+    /// appended at `archived_at_ms`. A key no local shard owns has no
+    /// tombstones here to be incomplete.
     pub fn try_instance_history_deletion_covers(
         &self,
         key: Key,
+        archived_seq: u64,
         archived_at_ms: u64,
     ) -> rusqlite::Result<bool> {
         match self.shard_for(key) {
-            Some(shard) => shard.try_instance_history_deletion_covers(archived_at_ms),
+            Some(shard) => shard.try_instance_history_deletion_covers(archived_seq, archived_at_ms),
             None => Ok(true),
+        }
+    }
+
+    /// Records each owned shard's pending deletion-coverage boundary (#3046)
+    /// from the archive manifest entry counts a cold read observed in full
+    /// (partition -> entries). A shard whose boundary is already known, or
+    /// was started by an older build, is left as is. Best effort: a failed
+    /// write leaves the boundary pending (fail closed) and is logged.
+    pub fn record_instance_history_deletion_boundaries(
+        &self,
+        manifest_entries: &BTreeMap<u64, u64>,
+    ) {
+        for (pid, entries) in manifest_entries {
+            let Some(shard) = self.shard_for_partition(*pid) else {
+                continue;
+            };
+            match shard.record_instance_history_deletion_boundary(*entries) {
+                Ok(true) => tracing::info!(
+                    partition = pid,
+                    entries,
+                    "history deletion coverage: append-order boundary recorded"
+                ),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(
+                    partition = pid,
+                    "history deletion coverage: recording the boundary failed: {e}"
+                ),
+            }
         }
     }
 

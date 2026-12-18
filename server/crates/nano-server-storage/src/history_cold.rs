@@ -170,6 +170,12 @@ pub struct ArchivedAt {
     pub segment: String,
     /// When the batch holding the instance was archived (ms since epoch).
     pub archived_at_ms: u64,
+    /// 1-based position, in its partition's manifest, of the entry that
+    /// acknowledged the batch holding the instance: durable append order, not
+    /// moved by the clock (#3046). When the record's batch is unknown (an old
+    /// manifest without counts) the segment's first entry, so it never reads
+    /// as later than it is.
+    pub archived_seq: u64,
 }
 
 /// What one partition's part of a cold read covered.
@@ -244,6 +250,10 @@ pub struct Coverage {
     /// unreachable or refusing exporter, an unreadable directory): nothing of
     /// it was readable, as opposed to a partially readable archive.
     pub archive_unreadable: Option<String>,
+    /// Entry count of each partition manifest read to its end (#3046):
+    /// absent for a manifest the read could not finish (a budget stop, an
+    /// unreadable or oversized line), whose count would be a lower bound.
+    pub manifest_entries: BTreeMap<u64, u64>,
     /// Set when the archive covers only records archived from this time
     /// (unix ms) on: earlier history is held elsewhere (an exporter's
     /// downstream target, #2678), so a miss is not definitive.
@@ -273,6 +283,8 @@ struct Batch {
     hi: u64,
     at_ms: u64,
     instances: Option<u64>,
+    /// 1-based manifest line of this batch's entry (#3046).
+    seq: u64,
 }
 
 /// One segment as described by its manifest batches.
@@ -317,17 +329,62 @@ impl Segment {
     /// counts (an old manifest) or past them, the record's batch is unknown and
     /// the segment's last archive time is the best bound.
     fn archived_at(&self, index: u64) -> u64 {
+        self.batch_of(index)
+            .map_or_else(|| self.last_ms(), |b| b.at_ms)
+    }
+    /// Manifest position (#3046) of the record at 0-based `index`: its own
+    /// batch's entry, or, when that batch is unknown, the segment's earliest
+    /// entry — the conservative bound for deletion coverage, which covers
+    /// only entries past a boundary.
+    fn archived_seq(&self, index: u64) -> u64 {
+        self.batch_of(index).map_or_else(
+            || self.batches.iter().map(|b| b.seq).min().unwrap_or(0),
+            |b| b.seq,
+        )
+    }
+    /// The batch holding the record at 0-based `index`, located by the
+    /// per-batch `instances` counts; `None` without counts or past them.
+    fn batch_of(&self, index: u64) -> Option<&Batch> {
         let mut end = 0u64;
         for b in &self.batches {
-            let Some(n) = b.instances else {
-                return self.last_ms();
-            };
-            end = end.saturating_add(n);
+            end = end.saturating_add(b.instances?);
             if index < end {
-                return b.at_ms;
+                return Some(b);
             }
         }
-        self.last_ms()
+        None
+    }
+}
+
+/// The number of entries (lines) `partition`'s manifest in the archive
+/// directory `dir` holds now, numbered as cold reads number them
+/// ([`ArchivedAt::archived_seq`]): a trailing line without its `\n` counts.
+/// `0` when there is no manifest yet. Streams the file: one pass, constant
+/// memory. Used to record a read model's deletion-coverage boundary (#3046).
+pub fn manifest_entry_count(dir: &Path, partition: u64) -> io::Result<u64> {
+    let path = dir.join(format!("manifest-p{partition}.ndjson"));
+    let file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut reader = io::BufReader::new(file);
+    let mut lines = 0u64;
+    let mut open_line = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok(lines.saturating_add(u64::from(open_line)));
+        }
+        let newlines = chunk.iter().filter(|b| **b == b'\n').count();
+        lines = lines.saturating_add(u64::try_from(newlines).unwrap_or(u64::MAX));
+        open_line = chunk.last().is_some_and(|b| *b != b'\n');
+        let n = chunk.len();
+        reader.consume(n);
     }
 }
 
@@ -554,7 +611,12 @@ fn load_segments(
             }
             let expired = || started.elapsed() >= budget.timeout;
             match read_bounded_line(&mut reader, MAX_MANIFEST_LINE, &mut buf, expired) {
-                Ok(BoundedLine::Eof) => break,
+                Ok(BoundedLine::Eof) => {
+                    coverage
+                        .manifest_entries
+                        .insert(partition, u64::try_from(line_no).unwrap_or(u64::MAX));
+                    break;
+                }
                 // Checked once a further line is known to exist, so manifests
                 // holding exactly the budget are indexed in full.
                 Ok(BoundedLine::Line) if entries_read >= budget.max_manifest_entries => {
@@ -594,7 +656,7 @@ fn load_segments(
             if line.trim().is_empty() {
                 continue;
             }
-            match parse_manifest_line(&line) {
+            match parse_manifest_line(&line, u64::try_from(line_no).unwrap_or(u64::MAX)) {
                 Some((seg, batch)) => {
                     running_ms = running_ms.max(batch.at_ms);
                     let s = segments.entry(seg.clone()).or_insert_with(|| Segment {
@@ -631,7 +693,7 @@ fn load_segments(
     out
 }
 
-fn parse_manifest_line(line: &str) -> Option<(String, Batch)> {
+fn parse_manifest_line(line: &str, seq: u64) -> Option<(String, Batch)> {
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     let file = v.get("file")?.as_str()?;
     // Only bare file names: a manifest must never point outside the archive.
@@ -652,6 +714,7 @@ fn parse_manifest_line(line: &str) -> Option<(String, Batch)> {
             hi,
             at_ms: v.get("archivedAtMs")?.as_u64()?,
             instances: v.get("instances").and_then(serde_json::Value::as_u64),
+            seq,
         },
     ))
 }
@@ -900,6 +963,7 @@ fn read_segments(
             let at = ArchivedAt {
                 segment: seg.file.clone(),
                 archived_at_ms: seg.archived_at(i),
+                archived_seq: seg.archived_seq(i),
             };
             if on_record(rec, at).is_break() {
                 satisfied = true;
@@ -1501,12 +1565,14 @@ mod tests {
     fn a_manifest_cannot_point_outside_the_archive() {
         assert!(
             parse_manifest_line(
-                r#"{"file":"../etc/passwd","minKey":1,"maxKey":2,"archivedAtMs":3}"#
+                r#"{"file":"../etc/passwd","minKey":1,"maxKey":2,"archivedAtMs":3}"#,
+                1
             )
             .is_none()
         );
         assert!(parse_manifest_line(
-            r#"{"file":"history-p1-20260101-0000.ndjson.gz","minKey":1,"maxKey":2,"archivedAtMs":3}"#
+            r#"{"file":"history-p1-20260101-0000.ndjson.gz","minKey":1,"maxKey":2,"archivedAtMs":3}"#,
+            1
         )
         .is_some());
     }
@@ -1518,8 +1584,8 @@ mod tests {
                 r#"{{"file":"history-p1-20260101-0000.ndjson.gz","minKey":{lo},"maxKey":{hi},"archivedAtMs":3}}"#
             )
         };
-        assert!(parse_manifest_line(&line(20, 10)).is_none());
-        assert!(parse_manifest_line(&line(10, 10)).is_some());
+        assert!(parse_manifest_line(&line(20, 10), 1).is_none());
+        assert!(parse_manifest_line(&line(10, 10), 1).is_some());
     }
 
     #[test]
@@ -1604,6 +1670,66 @@ mod tests {
             "{cov:?}"
         );
         assert_eq!(cov.partitions[0].segments_scanned, 0, "{cov:?}");
+    }
+
+    /// #3046: a record's manifest position is its batch's entry, in append
+    /// order whatever its `archivedAtMs` (here the clock rolled back), and a
+    /// read reports each fully read manifest's entry count, which
+    /// [`manifest_entry_count`] reproduces from the directory.
+    #[test]
+    fn records_carry_their_manifest_position_across_a_clock_rollback() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(1)], 1_700_000_000_000 + 9).unwrap();
+        a.append(&[record(2)], 1_700_000_000_000).unwrap();
+        drop(a);
+        let mut seen = Vec::new();
+        let cov = scan(d.path(), &all, &ColdBudget::default(), |rec, at| {
+            seen.push((rec.instance_key, at.archived_seq, at.archived_at_ms));
+            ControlFlow::Continue(())
+        });
+        assert!(cov.complete(), "{cov:?}");
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            vec![(1, 1, 1_700_000_000_000 + 9), (2, 2, 1_700_000_000_000)]
+        );
+        assert_eq!(cov.manifest_entries.get(&1), Some(&2), "{cov:?}");
+        assert_eq!(manifest_entry_count(d.path(), 1).unwrap(), 2);
+        assert_eq!(manifest_entry_count(d.path(), 9).unwrap(), 0);
+        let (found, _) = find_instance(d.path(), &all, 2, &ColdBudget::default());
+        assert_eq!(found.unwrap().1.archived_seq, 2);
+    }
+
+    /// #3046: a manifest the read did not finish reports no entry count (it
+    /// would only be a lower bound), and a torn tail line still counts, so a
+    /// recorded count never undercounts.
+    #[test]
+    fn manifest_entry_counts_never_undercount() {
+        let d = tmp();
+        let mut a = DirArchive::open(d.path(), 1, 1 << 20).unwrap();
+        a.append(&[record(1)], 1_700_000_000_000).unwrap();
+        a.append(&[record(2)], 1_700_000_000_000).unwrap();
+        drop(a);
+        let cov = scan(
+            d.path(),
+            &all,
+            &ColdBudget {
+                max_manifest_entries: 1,
+                ..ColdBudget::default()
+            },
+            |_, _| ControlFlow::Continue(()),
+        );
+        assert_eq!(cov.truncated, Some(Truncation::Manifest), "{cov:?}");
+        assert!(cov.manifest_entries.is_empty(), "{cov:?}");
+        let manifest = d.path().join("manifest-p1.ndjson");
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&manifest)
+            .unwrap();
+        std::io::Write::write_all(&mut f, b"{\"file\":").unwrap();
+        drop(f);
+        assert_eq!(manifest_entry_count(d.path(), 1).unwrap(), 3);
     }
 
     #[test]

@@ -5950,6 +5950,46 @@ fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Records `store`'s pending deletion-coverage boundary (#3046) from the
+/// entry count of `partition`'s manifest in the archive directory `dir`. Call
+/// only while holding the directory's writer lock before any append, so the
+/// count is the archive's extent when coverage started. Best effort: on
+/// failure the boundary stays pending (fail closed) and the first cold read
+/// records it.
+fn record_deletion_coverage_boundary(store: &ReadStore, dir: &std::path::Path, partition: u64) {
+    match store.instance_history_deletion_boundary_pending() {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            tracing::warn!(
+                partition,
+                "history deletion coverage: boundary check failed: {e}"
+            );
+            return;
+        }
+    }
+    let recorded = nano_server_storage::history_cold::manifest_entry_count(dir, partition)
+        .map_err(|e| e.to_string())
+        .and_then(|n| {
+            store
+                .record_instance_history_deletion_boundary(n)
+                .map(|r| (n, r))
+                .map_err(|e| e.to_string())
+        });
+    match recorded {
+        Ok((entries, true)) => tracing::info!(
+            partition,
+            entries,
+            "history deletion coverage: append-order boundary recorded"
+        ),
+        Ok((_, false)) => {}
+        Err(e) => tracing::warn!(
+            partition,
+            "history deletion coverage: recording the boundary failed: {e}"
+        ),
+    }
+}
+
 /// The durable archive-epoch file of a shard's exporter archive target
 /// (#2678): next to the shard's database, so it is per partition and survives
 /// a restart. An in-memory shard has no durable place for it, so the archive
@@ -6040,6 +6080,15 @@ fn spawn_adaptive_pruner(
             }
         },
     };
+    // #3046: a shard whose deletion coverage started in this build awaits
+    // its append-order boundary. This pruner holds the directory archive's
+    // writer lock and has appended nothing yet, so the manifest's entry count
+    // now is exactly the pre-upgrade extent. Other targets record it at the
+    // first cold read instead (a later, still sound, count).
+    let boundary_dir = match archive_target {
+        Some(ArchiveTarget::Dir(dir)) if archive.is_some() => Some(dir.clone()),
+        _ => None,
+    };
     let mut conn = match store.prune_connection() {
         Ok(Some(c)) => c,
         // In-memory store (tests): a second connection is a distinct database, so
@@ -6053,6 +6102,9 @@ fn spawn_adaptive_pruner(
     std::thread::Builder::new()
         .name("nanobpmn-pruner".into())
         .spawn(move || {
+            if let Some(dir) = boundary_dir {
+                record_deletion_coverage_boundary(&store, &dir, partition);
+            }
             let mut archive_failing = false;
             // Last time this shard's archive acknowledged a batch (or the
             // pruner started): the base of the archive-lag gauge (#2270).
