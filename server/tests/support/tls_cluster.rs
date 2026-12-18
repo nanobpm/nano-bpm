@@ -125,8 +125,18 @@ impl Node {
 
     /// The `/cluster` TLS link counter lines of `/metrics`
     /// (`nanobpm_cluster_tls_links_total{direction=…,peer_signature=…}`).
+    ///
+    /// Fails closed: panics (with the log) unless `/metrics` answers 200, so
+    /// an unreachable or crashed node can never read as "no links".
     pub fn tls_links(&self) -> Vec<String> {
-        let (_, body) = self.request_until("GET", "/metrics", None, |s, _| s == 200);
+        let (status, body) = self.request_until("GET", "/metrics", None, |s, _| s == 200);
+        assert_eq!(
+            status,
+            200,
+            "node {} did not serve /metrics (status {status}); refusing to read it as no TLS links\nlog:\n{}",
+            self.port,
+            self.log_text()
+        );
         body.lines()
             .filter(|l| l.starts_with("nanobpm_cluster_tls_links_total{"))
             .map(str::to_string)
