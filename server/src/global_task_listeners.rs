@@ -479,36 +479,30 @@ pub(crate) fn search_global_task_listeners(
                 && query::match_global_listener_source(&f.source, l.source.as_str())
         }
     });
-    matched.sort_by(|a, b| a.id.cmp(&b.id));
     let sort = query::sort_keys(
         body.and_then(|q| q.sort.as_ref()),
         |r: &models::GlobalTaskListenerSearchQuerySortRequest| (r.field.clone(), r.order),
     );
-    let index: std::collections::BTreeMap<String, u64> = matched
-        .iter()
-        .enumerate()
-        .map(|(i, l)| (l.id.clone(), i as u64))
-        .collect();
-    let position = |l: &GlobalTaskListener| index.get(&l.id).copied().unwrap_or(u64::MAX);
-    query::sort_items(
-        &mut matched,
+    let project = |l: &GlobalTaskListener, field: &str| match field {
+        "id" => query::SortVal::Str(l.id.clone()),
+        "type" => query::SortVal::Str(l.job_type.clone()),
+        "afterNonGlobal" => query::SortVal::Num(i128::from(l.after_non_global)),
+        "priority" => query::SortVal::Num(i128::from(l.priority)),
+        "source" => query::SortVal::Str(l.source.as_str().to_string()),
+        _ => query::SortVal::Str(l.id.clone()),
+    };
+    // Ties break on the (unique) listener id, and the cursor encodes the sort
+    // values plus that id, so paging stays stable when listeners are created
+    // or deleted between pages (#3607) — an ordinal cursor would skip or
+    // repeat rows.
+    query::sort_items(&mut matched, &sort, project, |l| l.id.clone());
+    let page = query::paginate_seek(
+        matched,
+        body.and_then(|q| q.page.as_ref()),
         &sort,
-        |l, field| match field {
-            "id" => query::SortVal::Str(l.id.clone()),
-            "type" => query::SortVal::Str(l.job_type.clone()),
-            "afterNonGlobal" => query::SortVal::Num(i128::from(l.after_non_global)),
-            "priority" => query::SortVal::Num(i128::from(l.priority)),
-            "source" => query::SortVal::Str(l.source.as_str().to_string()),
-            _ => query::SortVal::Str(l.id.clone()),
-        },
-        position,
+        project,
+        |l| l.id.clone(),
     );
-    let sorted: Vec<(u64, GlobalTaskListener)> = matched
-        .into_iter()
-        .enumerate()
-        .map(|(i, l)| (i as u64, l))
-        .collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()));
     let items = page.items.iter().map(global_task_listener_result).collect();
     (items, page.response)
 }
