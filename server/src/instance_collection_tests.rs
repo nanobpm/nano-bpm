@@ -359,3 +359,94 @@ fn deletion_ancestry_deep_chain_ascending_is_full() {
         );
     }
 }
+
+/// #3434: the definition statistics resolve process names and
+/// `hasMultipleVersions` from the replicated deployment state, so every
+/// gateway answers the same metadata — even one whose read model has not
+/// projected the deployment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn statistics_metadata_is_cluster_wide() {
+    use apis::process_definition::{
+        GetProcessDefinitionInstanceStatisticsResponse as Resp,
+        GetProcessDefinitionInstanceVersionStatisticsResponse as VResp,
+    };
+    let (n0, n1) = two_node_cluster().await;
+    let keys = parked_instances(&n0, &n1, 4).await;
+    // Withhold the v2 deployment from n1's read model: every n1 exporter is
+    // re-wired to a channel that is dropped, as a gateway that has not
+    // projected the deployment would be.
+    let mut originals = Vec::new();
+    for handle in n1.engine.all() {
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<ExportBatch>();
+        let original = handle
+            .with(move |journal: &mut Journal| {
+                let original = journal.exporter_sender().expect("an exporter is wired");
+                journal.set_exporter(held_tx, Arc::new(AtomicU64::new(0)));
+                original
+            })
+            .await;
+        originals.push((handle.clone(), held_rx, original));
+    }
+    n0.deploy_centralized(
+        vec![(
+            "await-payment.bpmn".into(),
+            MESSAGE_CATCH_BPMN.replace(
+                r#"<bpmn:process id="await-payment">"#,
+                r#"<bpmn:process id="await-payment" name="Await payment">"#,
+            ),
+        )],
+        "<default>".into(),
+    )
+    .await
+    .expect("deploy v2");
+    for (handle, held, (tx, queued)) in originals {
+        handle
+            .with(move |journal: &mut Journal| {
+                drop(held);
+                journal.set_exporter(tx, queued);
+            })
+            .await;
+    }
+    assert!(
+        n1.store
+            .process_definitions()
+            .iter()
+            .all(|d| d.process_id != "await-payment" || d.version == 1),
+        "precondition: n1's read model has not projected v2"
+    );
+    for gateway in [&n0, &n1] {
+        let Resp::Status200_TheProcessDefinitionInstanceStatisticResult(r) = gateway
+            .get_process_definition_instance_statistics_impl(&None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected 200");
+        };
+        assert_eq!(r.items.len(), 1);
+        let item = &r.items[0];
+        assert!(item.has_multiple_versions, "{item:?}");
+        assert_eq!(
+            item.latest_process_definition_name,
+            types::Nullable::Present("Await payment".to_string())
+        );
+        let body: models::ProcessDefinitionInstanceVersionStatisticsQuery = serde_json::from_value(
+            serde_json::json!({"filter": {"processDefinitionId": "await-payment"}}),
+        )
+        .expect("valid query");
+        let VResp::Status200_TheProcessDefinitionInstanceVersionStatisticResult(v) = gateway
+            .get_process_definition_instance_version_statistics_impl(&body)
+            .await
+            .unwrap()
+        else {
+            panic!("expected 200");
+        };
+        let total: i64 = v
+            .items
+            .iter()
+            .map(|i| {
+                i.active_instances_with_incident_count + i.active_instances_without_incident_count
+            })
+            .sum();
+        assert_eq!(total, keys.len() as i64);
+    }
+}
