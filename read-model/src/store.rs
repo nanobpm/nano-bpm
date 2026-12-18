@@ -936,9 +936,16 @@ impl InstanceCounter {
 }
 
 /// Reads a triggered instance counter, falling back to its live scan if the
-/// counter cannot be installed.
+/// counter cannot be installed. A failed (re)install — e.g. after a rebuild
+/// dropped `process_instances` and its triggers — is logged (#2929), so the
+/// O(n) scan fallback never silently hides it.
 fn instance_count_on(conn: &Connection, which: InstanceCounter) -> usize {
-    counter_on(conn, which).map(|(n, _)| n).unwrap_or_else(|_| {
+    counter_on(conn, which).map(|(n, _)| n).unwrap_or_else(|e| {
+        tracing::warn!(
+            error = %e,
+            "read-model instance counter could not be (re)installed; \
+             falling back to an O(instances) scan"
+        );
         conn.query_row(which.scan_sql(), [], |r| r.get::<_, i64>(0))
             .map(|n| n.max(0) as usize)
             .unwrap_or(0)
@@ -34052,6 +34059,77 @@ mod active_counter_tests {
             large <= small.saturating_mul(2),
             "instance_count is O(backlog): {small} VM steps at 50, {large} at 5000"
         );
+    }
+
+    /// #2929: a destructive rebuild drops `process_instances` and with it the
+    /// `TEMP` counter triggers; the next count must reinstall them (not stay
+    /// on the scan fallback) and keep tracking the rebuilt table.
+    #[test]
+    fn counter_triggers_are_reinstalled_after_a_store_rebuild() {
+        let store = ReadStore::open(None).unwrap();
+        for k in 1..=8u64 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        assert_eq!(store.active_count_pair(), (8, 8));
+        assert!(
+            crate::store::active_counter_installed(&store.conn.lock().unwrap())
+                .unwrap()
+                .0
+        );
+        store.reset().unwrap();
+        assert!(
+            !crate::store::active_counter_installed(&store.conn.lock().unwrap())
+                .unwrap()
+                .0,
+            "the rebuild drops the triggers with the table"
+        );
+        assert_eq!(store.active_count_pair(), (0, 0));
+        assert_eq!(store.total_count_pair(), (0, 0));
+        // Reinstalled by the count, not served by the scan fallback.
+        assert!(
+            crate::store::active_counter_installed(&store.conn.lock().unwrap())
+                .unwrap()
+                .0
+        );
+        store
+            .active_count_vm_steps()
+            .expect("counter must be reinstalled after a rebuild");
+        for k in 1..=5u64 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 2 }])
+            .unwrap();
+        assert_eq!(store.active_count_pair(), (4, 4));
+        assert_eq!(store.total_count_pair(), (5, 5));
+    }
+
+    /// #2929: a failed reinstall surfaces as an error from the counter path
+    /// (and is logged by `instance_count_on`) instead of being silently
+    /// replaced by the scan fallback; the count itself stays correct.
+    #[test]
+    fn failed_counter_reinstall_is_reported_not_hidden() {
+        let store = ReadStore::open(None).unwrap();
+        for k in 1..=3u64 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        {
+            let conn = store.conn.lock().unwrap();
+            // A TEMP view squatting on the counter's name makes
+            // `DROP TABLE IF EXISTS temp.nano_active_count` fail.
+            conn.execute_batch(
+                "DROP TRIGGER temp.nano_active_ins; DROP TABLE temp.nano_active_count;
+                 CREATE TEMP VIEW nano_active_count AS SELECT 0 AS n, 0 AS t",
+            )
+            .unwrap();
+            assert!(
+                crate::store::counter_on(&conn, crate::store::InstanceCounter::Active).is_err()
+            );
+            assert!(!crate::store::active_counter_installed(&conn).unwrap().0);
+        }
+        assert!(store.active_count_vm_steps().is_err());
+        assert_eq!(store.active_count_pair(), (3, 3));
+        assert_eq!(store.total_count_pair(), (3, 3));
     }
 
     #[test]
