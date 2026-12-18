@@ -637,16 +637,22 @@ async fn leader_durable_reclaim_while_observer_disconnected_readds_it() {
     );
     deploy_obs(&nodes[0]).await;
     create_obs_on(&nodes[0], 0).await;
-    // The survivor must promote from a warm replica.
+    // The survivor must promote from a warm replica, and the observer must
+    // hold the initial instance before it is isolated: receiver seeding of a
+    // fresh lineage is not yet full-state (#3689), so an observer that missed
+    // it could end up with only the post-reclaim instance.
     let mut warm = false;
     for _ in 0..LEADER_SHIP_POLL_ITERS {
-        if obs_jobs(&nodes[1], 0).await == 1 {
+        if obs_jobs(&nodes[1], 0).await == 1 && obs_jobs(observer, 0).await == 1 {
             warm = true;
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(warm, "the create ships to node 1 before the outage");
+    assert!(
+        warm,
+        "the create ships to node 1 and the observer before the outage"
+    );
 
     isolate_observer(&nodes).await;
     // Owner outage (dial-able afterwards so it can rejoin).
