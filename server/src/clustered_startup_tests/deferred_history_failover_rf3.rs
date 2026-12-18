@@ -228,7 +228,11 @@ async fn rf3_deferred_history_cleanup_keeps_operation_reference_across_failover(
     assert!(released, "the completion write returns");
     applied_barrier(&nodes).await;
 
-    let records = journal_records(&root, node_id(p0));
+    // Only each node's statically owned partition is disk-backed: the new
+    // leader's partition-0 journal is in memory. Read the ORIGINAL owner's
+    // persisted partition-0 copy, which replicated the new leader's records
+    // (the applied barrier above covers it, since it rejoined).
+    let records = journal_records(&root, dead as u32);
     let completions: Vec<&nanobpmn_engine_core::Record> = records
         .iter()
         .filter(|r| {
@@ -237,7 +241,7 @@ async fn rf3_deferred_history_cleanup_keeps_operation_reference_across_failover(
         .collect();
     assert!(
         !completions.is_empty(),
-        "the new leader journals the completion"
+        "the original owner's persisted copy holds the new leader's completion"
     );
     assert!(
         completions
@@ -254,7 +258,7 @@ async fn rf3_deferred_history_cleanup_keeps_operation_reference_across_failover(
         .collect();
     assert!(
         !history.is_empty(),
-        "the new leader journals the history deletion"
+        "the original owner's persisted copy holds the new leader's history deletion"
     );
     assert!(
         history.iter().all(|r| *r == Some(DELETE_REF)),
