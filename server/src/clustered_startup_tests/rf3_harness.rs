@@ -304,8 +304,14 @@ fn transfer_leadership_reads_state_after_queued_elections() {
         "no metrics-watch state read"
     );
     // #3486 review: non-target replicas must not campaign during a transfer.
+    // Scope the search to the `set_heartbeats` body so this test's own
+    // literal cannot satisfy it.
+    let hb = &src[src
+        .find("fn set_heartbeats(")
+        .expect("set_heartbeats exists")..];
+    let hb = &hb[..hb.find("\n}\n").expect("set_heartbeats end")];
     assert!(
-        src.contains("runtime_config().elect(enabled)"),
+        hb.contains("runtime_config().elect(enabled)"),
         "pause non-target automatic elections"
     );
 }
