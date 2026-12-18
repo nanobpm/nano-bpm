@@ -13125,6 +13125,7 @@ impl ServerImpl {
         Ok(LocalPublish {
             message_key,
             instance,
+            correlated: correlation_delivered(events),
             deadline: buffered_deadline_of(events),
             applied: outcome.applied,
             failed: outcome.failed,
@@ -13239,6 +13240,9 @@ impl ServerImpl {
         let mut completed: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut pre_key: Option<u64> = None;
         let mut pre_instance: Option<u64> = None;
+        // Whether any target delivered the message (#3454): an instance OR a
+        // dispatched start (see `correlation_delivered`).
+        let mut correlated = false;
         let hash_partition = nanobpmn_engine_core::subscription_partition(
             &correlation_key,
             self.engine.topology().num_partitions,
@@ -13436,6 +13440,7 @@ impl ServerImpl {
                     if res.status == 200 && (key.is_some() || inst.is_some()) {
                         pre_key = key;
                         pre_instance = inst;
+                        correlated |= peer_reply_correlated(body);
                         pre_deadline = field(PEER_MESSAGE_DEADLINE_FIELD);
                         applied = true;
                         break;
@@ -13507,6 +13512,7 @@ impl ServerImpl {
                         }
                         pre_key = local.message_key;
                         pre_instance = local.instance;
+                        correlated |= local.correlated;
                         pre_deadline = local.deadline;
                     }
                 }
@@ -13565,9 +13571,10 @@ impl ServerImpl {
                 // applied without correlating anything (and none failed)
                 // delivered nothing either: the refusal stands, rather than
                 // the 404 of an empty match.
+                correlated |= local.correlated;
                 let correlated_nothing = buffering.synchronous_correlation
                     && pre_instance.is_none()
-                    && local.instance.is_none()
+                    && !correlated
                     && !local.failed;
                 let partial_rejection = match local.rejected {
                     Some((status, detail)) if completed.is_empty() || correlated_nothing => {
@@ -13762,6 +13769,7 @@ impl ServerImpl {
                                         .and_then(|v| v.as_str())
                                         .and_then(|s| s.parse::<u64>().ok());
                                 }
+                                correlated |= peer_reply_correlated(body);
                                 if instance.is_none() {
                                     instance = body
                                         .and_then(|b| b.get("correlatedInstanceKey"))
@@ -13804,6 +13812,7 @@ impl ServerImpl {
                                         && (is_definite_rejection(res.status)
                                             || res.status == 403)
                                         && instance.is_none()
+                                        && !correlated
                                         && !ambiguous) =>
                             {
                                 return Err(peer_publish_rejection(
@@ -38808,6 +38817,30 @@ fn message_key_of(events: &[Event]) -> Option<u64> {
     })
 }
 
+/// Whether a peer's `PublishMessage` reply body reports delivery (#3454):
+/// a correlated instance key, or [`PEER_MESSAGE_CORRELATED_FIELD`].
+fn peer_reply_correlated(body: Option<&serde_json::Value>) -> bool {
+    body.is_some_and(|b| {
+        b.get("correlatedInstanceKey")
+            .is_some_and(|v| v.as_str().is_some())
+            || b.get(PEER_MESSAGE_CORRELATED_FIELD)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+    })
+}
+
+/// Whether `events` delivered a message to anything (#3454): a correlated
+/// instance, or a message start dispatched to another partition
+/// ([`Event::StartInstanceDispatched`], which carries no local instance and
+/// so is invisible to [`correlated_instance_of`]). The one test a
+/// synchronous correlation uses before reporting a later refusal as definite.
+fn correlation_delivered(events: &[Event]) -> bool {
+    correlated_instance_of(events).is_some()
+        || events
+            .iter()
+            .any(|e| matches!(e, Event::StartInstanceDispatched { .. }))
+}
+
 /// The first instance a `CorrelateMessage`'s events correlated to: an open
 /// subscription's (`MessageCorrelated`), a cross-partition correlation
 /// recorded here (`RemoteMessageCorrelation`: the instance advanced on its own
@@ -44982,8 +45015,8 @@ where
     // A synchronous correlation (`reauthorize_each`, #3454) whose applied
     // targets correlated nothing delivered nothing, so a later partition's
     // refusal (its caller lacks the matched process's permission) stands.
-    let delivered = !out.applied.is_empty()
-        && !(reauthorize_each && correlated_instance_of(&out.events).is_none());
+    let delivered =
+        !out.applied.is_empty() && !(reauthorize_each && !correlation_delivered(&out.events));
     let partial = out.rejected.is_some() && (delivered || !out.failed.is_empty());
     let rejected = if partial { None } else { out.rejected };
     (
@@ -45021,6 +45054,12 @@ struct PublishApply {
 pub(crate) struct LocalPublish {
     pub(crate) message_key: Option<u64>,
     pub(crate) instance: Option<u64>,
+    /// Whether the apply delivered the message to anything (#3454): it
+    /// correlated an instance OR dispatched a message start to another
+    /// partition ([`correlation_delivered`]). A dispatched start returns no
+    /// instance key, so `instance.is_none()` alone does not prove a
+    /// synchronous correlation delivered nothing.
+    pub(crate) correlated: bool,
     /// The absolute deadline the hash partition fixed when it buffered the
     /// publication here (#1943 review), if it did.
     pub(crate) deadline: Option<u64>,
@@ -45037,6 +45076,12 @@ pub(crate) struct LocalPublish {
 /// (#1943 review), the one spelling the peer handler writes and the
 /// originating gateway's pre-flight reads.
 pub(crate) const PEER_MESSAGE_DEADLINE_FIELD: &str = "messageDeadline";
+
+/// The peer `PublishMessage` reply field carrying [`LocalPublish::correlated`]
+/// (#3454), the one spelling the peer handler writes and the originating
+/// gateway reads. Absent (an older peer) reads as `false`; such a peer never
+/// receives a synchronous correlation (it lacks the capability).
+pub(crate) const PEER_MESSAGE_CORRELATED_FIELD: &str = "correlated";
 
 /// The publication key a local apply reports (#1943 review): the key its
 /// events minted; else, when a target applied without minting (a resumed

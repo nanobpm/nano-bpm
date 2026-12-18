@@ -1684,6 +1684,21 @@ impl Command {
         }
     }
 
+    /// Whether this is a synchronous message correlation (#3454): a
+    /// [`Command::CorrelateMessage`] marked `synchronous_correlation`, whose
+    /// authorization a release without the flag would read as a plain
+    /// publication. The Raft layer stamps such an entry with its own cluster
+    /// version so an older binary refuses it on log reload.
+    pub fn carries_synchronous_correlation(&self) -> bool {
+        matches!(
+            self,
+            Command::CorrelateMessage {
+                synchronous_correlation: true,
+                ..
+            }
+        )
+    }
+
     /// Whether this command carries a process definition holding an
     /// [`crate::model::ElementKind::ReceiveTask`] (#2751): a deploy command
     /// whose processes hold one, or an install whose records (nested staged

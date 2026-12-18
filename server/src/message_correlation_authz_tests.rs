@@ -304,3 +304,59 @@ async fn a_refused_message_start_after_an_unmatched_hash_partition_is_forbidden(
         "{response:?}"
     );
 }
+
+/// A message start partition 0 dispatched to another partition: delivery
+/// with no local instance key (#3454 review).
+fn dispatched_start() -> Event {
+    Event::StartInstanceDispatched {
+        process_id: "p".into(),
+        start_element_id: "start".into(),
+        variables: Default::default(),
+        tags: Vec::new(),
+        business_id: None,
+        target_partition: 1,
+        message_start: None,
+        delivery_key: 7,
+        source_definition_key: 0,
+        ack_protocol: true,
+    }
+}
+
+/// #3454 review: a dispatched start is delivery even though it carries no
+/// instance key, so a later refusal of the same correlation stays partial
+/// (ambiguous), never a definite rejection. Covers the local events and the
+/// peer reply that carries the same fact.
+#[tokio::test]
+async fn a_correlation_refused_after_a_dispatched_start_is_partial() {
+    assert!(correlation_delivered(&[dispatched_start()]));
+    assert!(!correlation_delivered(&[]));
+    let (_, _, failed, rejected) = apply_publish_targets(vec![0, 3], Some(9), true, |t, _| {
+        std::future::ready(if t == 0 {
+            RoutedApply::Applied(vec![dispatched_start()])
+        } else {
+            RoutedApply::Failed(403, "forbidden".into())
+        })
+    })
+    .await;
+    assert!(failed, "partition 0 dispatched a start: partial");
+    assert!(rejected.is_none());
+
+    let reply = |correlated: serde_json::Value| {
+        serde_json::json!({
+            "messageKey": "9",
+            "correlatedInstanceKey": null,
+            (PEER_MESSAGE_CORRELATED_FIELD): correlated,
+        })
+    };
+    assert!(peer_reply_correlated(Some(&reply(serde_json::json!(true)))));
+    assert!(!peer_reply_correlated(Some(&reply(serde_json::json!(
+        false
+    )))));
+    assert!(!peer_reply_correlated(Some(
+        &serde_json::json!({ "messageKey": "9" })
+    )));
+    assert!(peer_reply_correlated(Some(
+        &serde_json::json!({ "correlatedInstanceKey": "42" })
+    )));
+    assert!(!peer_reply_correlated(None));
+}

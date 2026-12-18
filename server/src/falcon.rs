@@ -2573,6 +2573,7 @@ async fn handle_client_frame_body(
             let crate::LocalPublish {
                 message_key,
                 instance,
+                correlated,
                 deadline: message_deadline,
                 failed: local_failed,
                 rejected,
@@ -2638,6 +2639,9 @@ async fn handle_client_frame_body(
                     // The buffered publication's absolute deadline (#1943
                     // review), so the originator's partition-0 delivery keeps it.
                     (crate::PEER_MESSAGE_DEADLINE_FIELD): message_deadline.map(|d| d.to_string()),
+                    // Delivery including a dispatched start (#3454), so the
+                    // originator never reports a later refusal as definite.
+                    (crate::PEER_MESSAGE_CORRELATED_FIELD): correlated,
                 })),
             });
         }
