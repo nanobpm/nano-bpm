@@ -16,6 +16,14 @@
 //! must return a new capability string (`"model-<element>-v1"`) that is
 //! also listed in [`MODEL_CAPABILITIES`]; the server advertises every
 //! entry of that list, and a test there pins that it does.
+//!
+//! **Audit of the pre-registry additions (#3014).** Error end events
+//! (`ErrorEndEvent`) and event sub-processes (`EventSubProcess`) shipped in
+//! v0.0.28 and `activityRef` compensation (`CompensationActivityThrowEvent`)
+//! in v0.20.0: all predate the v0.21.0 supported floor, so every supported
+//! peer decodes them and they stay in the baseline with no gate. Receive
+//! tasks (#2751) are the first gated shape; their per-element predicates
+//! (`carries_receive_task`) are derived from this table, not hand-matched.
 
 use crate::model::{ElementKind, ProcessDefinition};
 
@@ -310,6 +318,39 @@ mod tests {
             .connect("a", "e")
             .build()
             .unwrap()
+    }
+
+    /// #3014: the receive-task predicate behind the cluster-version stamp,
+    /// the latch and admission is derived from the registry: it holds
+    /// exactly when the registry requires `receive-task-v1`.
+    #[test]
+    fn receive_task_predicate_is_derived_from_the_registry() {
+        let rt = ProcessBuilder::new("p")
+            .start_event("s")
+            .receive_task("r", "m", "=k")
+            .end_event("e")
+            .connect("s", "r")
+            .connect("r", "e")
+            .build()
+            .unwrap();
+        assert!(rt.carries_receive_task());
+        for d in [rt, def(true), def(false)] {
+            assert_eq!(
+                d.carries_receive_task(),
+                d.required_model_capabilities()
+                    .contains(&RECEIVE_TASK_CAPABILITY)
+            );
+        }
+    }
+
+    /// #3014: every capability the registry can return is a distinct,
+    /// resolvable entry of `MODEL_CAPABILITIES`.
+    #[test]
+    fn every_model_capability_resolves_to_itself() {
+        for (i, cap) in MODEL_CAPABILITIES.iter().enumerate() {
+            assert_eq!(resolve_model_capability(cap), *cap);
+            assert!(!MODEL_CAPABILITIES[..i].contains(cap), "duplicate {cap}");
+        }
     }
 
     #[test]
