@@ -89,6 +89,42 @@ pub fn admit_recipient(spent: u64, budget: u64, delivered: usize) -> bool {
     delivered == 0 || spent < budget
 }
 
+/// What a byte-bounded broadcast chunk does with an interrupting recipient
+/// whose trigger tears down call-activity descendants (#3049).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RecipientTeardown {
+    /// The teardown fits what the chunk has left: deliver as usual.
+    Deliver,
+    /// It does not fit what is left, but would fit a fresh chunk: end this
+    /// chunk and retry the recipient first in the next one.
+    Defer,
+    /// It exceeds a whole chunk on its own: tear the descendants down through
+    /// their own chunked-cancel continuations first, and retry the recipient
+    /// once what is left of them fits.
+    ChunkTeardown,
+}
+
+/// Decides [`RecipientTeardown`] from the measured journal bytes the
+/// recipient's call-activity descendant teardown would emit (`teardown`),
+/// the bytes the chunk has already spent and the chunk `budget`. A recipient
+/// whose teardown fits what is left is delivered; the first recipient of a
+/// chunk is otherwise chunked (it would never fit), a later one deferred to
+/// a fresh chunk. Total.
+pub fn plan_recipient_teardown(
+    teardown: u64,
+    spent: u64,
+    budget: u64,
+    delivered: usize,
+) -> RecipientTeardown {
+    if teardown == 0 || teardown <= budget.saturating_sub(spent) {
+        RecipientTeardown::Deliver
+    } else if delivered > 0 && teardown <= budget {
+        RecipientTeardown::Defer
+    } else {
+        RecipientTeardown::ChunkTeardown
+    }
+}
+
 /// How many of `len` candidates a truncating fan-out processes under `cap`
 /// (zero treated as one, like [`plan_chunk`]). Total.
 pub fn truncate(len: usize, cap: usize) -> usize {

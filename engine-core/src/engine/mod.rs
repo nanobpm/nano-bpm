@@ -452,6 +452,13 @@ pub struct Engine {
     /// (unbounded) for an entry a pre-#2584 leader wrote. Host-set per
     /// command from the Raft entry, never persisted.
     fanout_byte_budget: u64,
+    /// Whether a byte-bounded broadcast chunk tears an interrupting
+    /// recipient's oversized call-activity descendants down through their own
+    /// chunked-cancel continuations before delivering it (#3049; see
+    /// [`fanout_budget::plan_recipient_teardown`]). Off by default: a host
+    /// enables it per command only once every replica applies it alike.
+    /// Host-set, never persisted.
+    fanout_teardown_continuations: bool,
     /// Whether the next command runs the #632 ad-hoc tool-boundary semantics
     /// (`CLUSTER_VERSION` 8): an interrupting boundary on a tool takes over
     /// the tool's execution path (releasing the tool and re-driving the
