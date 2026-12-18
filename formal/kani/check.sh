@@ -110,6 +110,7 @@ ALL_HARNESSES=(
   cluster_tls_leaf_decision_bounds_signatures
   cluster_tls_handshake_bucket_is_bounded
   cluster_tls_pq_node_trusts_no_classical_ca_by_default
+  offheap_rows_to_check_covers_unvalidated
 )
 # Harnesses outside engine-core, mapped to their crate dir (relative to the
 # repo root). Every other harness runs in engine-core. A `server/` workspace
@@ -124,6 +125,7 @@ harness_crate() {
       cluster_tls_leaf_decision_bounds_signatures | \
       cluster_tls_handshake_bucket_is_bounded | \
       cluster_tls_pq_node_trusts_no_classical_ca_by_default | cluster_channel_never_public) echo server/crates/nano-server-net ;;
+    offheap_rows_to_check_covers_unvalidated) echo server/crates/nano-server-storage ;;
     *) echo engine-core ;;
   esac
 }
