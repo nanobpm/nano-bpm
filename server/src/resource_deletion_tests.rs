@@ -2032,3 +2032,73 @@ async fn resource_deletion_grant_suffices_for_history_cleanup() {
     assert_eq!(settled.state, models::BatchOperationStateEnum::Completed);
     eventually("the DRD's decision history is gone", || instances() == 0).await;
 }
+
+/// #3518 RED/GREEN: the process-history half of the cleanup. Under
+/// enforcement, a caller holding only `RESOURCE DELETE_RESOURCE` (no
+/// `DELETE_PROCESS_INSTANCE`) drives a resource deletion's history
+/// cleanup item for a nonempty history, and the history is deleted. The
+/// item step is the exact one the immediate and retry `deleteHistory`
+/// paths hand to the batch driver, so dropping its internal scope fails
+/// this test with a permission denial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resource_deletion_grant_suffices_for_process_history_cleanup() {
+    use nanobpmn_engine_core::CallerClaims;
+    use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+    use nanobpmn_engine_core::identity::{
+        AuthorizationResourceType, AuthorizationSpec, IdentityCommand, OwnerType, PermissionType,
+        ResourceMatcher,
+    };
+    let server = ServerImpl::default();
+    deploy(&server, model("straight", false, "e")).await;
+    let a = create(&server, "straight").await;
+    let b = create(&server, "straight").await;
+    eventually("both instances complete", || {
+        [a, b].iter().all(|k| {
+            server
+                .store
+                .process_instance(*k)
+                .is_some_and(|r| r.state == ProcessInstanceState::Completed)
+        })
+    })
+    .await;
+    server
+        .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }))
+        .await
+        .expect("policy applies");
+    server
+        .apply_identity_command(IdentityCommand::CreateAuthorization(AuthorizationSpec {
+            owner_type: OwnerType::User,
+            owner_id: "alice".into(),
+            resource_type: AuthorizationResourceType::Resource,
+            resource: ResourceMatcher::Any,
+            permissions: [PermissionType::DeleteResource].into_iter().collect(),
+        }))
+        .await
+        .expect("grant applies");
+    // Control: the bare item, as alice, is denied (she has no
+    // DELETE_PROCESS_INSTANCE grant), so the test exercises enforcement.
+    let bare = nano_server_storage::caller_scope::scope(
+        Some(CallerClaims::user("alice")),
+        server.delete_history_batch_item(a, None),
+    )
+    .await;
+    assert!(
+        bare.is_err(),
+        "enforcement must deny the bare item: {bare:?}"
+    );
+    for instance in [a, b] {
+        let r = nano_server_storage::caller_scope::scope(
+            Some(CallerClaims::user("alice")),
+            server.resource_history_cleanup_item(instance, None),
+        )
+        .await;
+        assert_eq!(r, Ok(()), "the resource grant authorizes the cleanup");
+    }
+    eventually("history is gone", || {
+        server.store.process_instance(a).is_none() && server.store.process_instance(b).is_none()
+    })
+    .await;
+}
