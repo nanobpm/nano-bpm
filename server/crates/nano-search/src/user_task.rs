@@ -623,7 +623,7 @@ mod completion_date_tests {
 
     /// #2960 review: `completionDate` searches (ASC and DESC) return tasks in
     /// completion order even when key order matches neither direction, with
-    /// the exact projected instants on the results.
+    /// the exact projected instants on the results — at millisecond precision.
     #[test]
     fn search_sorts_by_completion_date_not_key() {
         let store = readstore::ReadStore::open(None).unwrap();
@@ -640,30 +640,32 @@ mod completion_date_tests {
                 &Event::UserTaskCompleted {
                     user_task_key: 4,
                     instance_key: 40,
-                    completed_at: 6_000,
+                    completed_at: 43_200_500,
                 },
                 &Event::UserTaskCompleted {
                     user_task_key: 1,
                     instance_key: 10,
-                    completed_at: 9_000,
+                    completed_at: 43_200_900,
                 },
                 &Event::UserTaskCanceled {
                     user_task_key: 2,
                     instance_key: 20,
-                    canceled_at: 7_000,
+                    canceled_at: 43_200_600,
                 },
                 &Event::UserTaskCompleted {
                     user_task_key: 3,
                     instance_key: 30,
-                    completed_at: 5_000,
+                    completed_at: 43_200_100,
                 },
             ])
             .unwrap();
         // Built from the fixture's millisecond constants, not the result
         // mapper, so a unit-conversion bug that preserves order still fails.
-        // Key order (1, 2, 3, 4) gives 9000, 7000, 5000, 6000: neither the
+        // All four instants fall in the same whole second (1970-01-01T12:00:00)
+        // and differ only in milliseconds, so a sort truncated to seconds fails.
+        // Key order (1, 2, 3, 4) gives .900, .600, .100, .500: neither the
         // ascending nor the descending order, so ignoring the sort fails both.
-        let expected: Vec<_> = [5_000_i64, 6_000, 7_000, 9_000]
+        let expected: Vec<_> = [43_200_100_i64, 43_200_500, 43_200_600, 43_200_900]
             .into_iter()
             .map(|ms| {
                 types::Nullable::Present(
@@ -671,7 +673,12 @@ mod completion_date_tests {
                 )
             })
             .collect();
-        for (k, at) in [(3, 5_000), (4, 6_000), (2, 7_000), (1, 9_000)] {
+        for (k, at) in [
+            (3, 43_200_100),
+            (4, 43_200_500),
+            (2, 43_200_600),
+            (1, 43_200_900),
+        ] {
             assert_eq!(store.user_task(k).unwrap().completion_date_ms, Some(at));
         }
         for order in ["ASC", "DESC"] {
