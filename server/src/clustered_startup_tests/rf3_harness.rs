@@ -141,15 +141,29 @@ pub(super) fn campaign_step(
 /// campaign that is still in flight (see [`CampaignStep::Wait`]).
 pub(super) async fn transfer_leadership(nodes: &[&ServerImpl], p: u64, to: usize) {
     let target = to as u64;
+    // A live leader's heartbeats keep refreshing the followers' leader lease,
+    // so they reject `to`'s votes and it stays a Candidate. Pause heartbeats
+    // on every other replica for the transfer, and restore them after.
+    set_heartbeats(nodes, p, to, false);
     for _ in 0..LEADER_SHIP_POLL_ITERS {
         let all_agree = nodes.iter().all(|n| leader_view(n, p) == Some(target));
         let Some(part) = nodes[to].raft_registry().get(p) else {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             continue;
         };
-        let state = part.raft.metrics().borrow().state;
+        // Read through the Raft API channel, not the metrics watch: that
+        // channel is FIFO with the queued `elect()`, so a poll after a trigger
+        // observes the Candidate state instead of a stale `Follower` while the
+        // vote is still being persisted. A Fatal read waits, never triggers.
+        let Ok(state) = part.raft.with_raft_state(|st| st.server_state).await else {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            continue;
+        };
         match campaign_step(all_agree, state, leader_view(nodes[to], p), target) {
-            CampaignStep::Done => return,
+            CampaignStep::Done => {
+                set_heartbeats(nodes, p, to, true);
+                return;
+            }
             CampaignStep::Campaign => {
                 part.raft.trigger().elect().await.ok();
             }
@@ -157,8 +171,21 @@ pub(super) async fn transfer_leadership(nodes: &[&ServerImpl], p: u64, to: usize
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    set_heartbeats(nodes, p, to, true);
     let views: Vec<Option<u64>> = nodes.iter().map(|n| leader_view(n, p)).collect();
     panic!("node {to} never became the agreed leader of partition {p}: views {views:?}");
+}
+
+/// Enables or disables heartbeats for partition `p` on every replica but `to`.
+fn set_heartbeats(nodes: &[&ServerImpl], p: u64, to: usize, enabled: bool) {
+    for (i, n) in nodes.iter().enumerate() {
+        if i == to {
+            continue;
+        }
+        if let Some(part) = n.raft_registry().get(p) {
+            part.raft.runtime_config().heartbeat(enabled);
+        }
+    }
 }
 
 #[test]
@@ -209,5 +236,26 @@ fn only_the_harness_triggers_elections_in_clustered_tests() {
     assert!(
         offenders.is_empty(),
         "use rf3_harness::transfer_leadership in {offenders:?}"
+    );
+}
+
+#[test]
+fn transfer_leadership_reads_state_after_queued_elections() {
+    // #3486 review: the metrics watch lags a queued `elect()`, so a poll may
+    // see `Follower` mid-campaign and re-trigger. The state must be read via
+    // the FIFO API channel (`with_raft_state`).
+    let src = include_str!("rf3_harness.rs");
+    let start = src
+        .find("pub(super) async fn transfer_leadership")
+        .expect("helper exists");
+    let body = &src[start..];
+    let body = &body[..body.find("\n}\n").expect("helper end")];
+    assert!(
+        body.contains("with_raft_state"),
+        "read state via with_raft_state"
+    );
+    assert!(
+        !body.contains(["metrics()", ".borrow().state"].concat().as_str()),
+        "no metrics-watch state read"
     );
 }
