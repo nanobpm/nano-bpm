@@ -29292,6 +29292,27 @@ mod read_surface_tests {
             vec![100, 101]
         );
 
+        // A live terminal transition whose batch clock is BEHIND creation
+        // (clock skew) is floored at the creation instant, never earlier.
+        let mut late = user_task_created(102, 3, "late");
+        if let Event::UserTaskCreated { created_at, .. } = &mut late {
+            *created_at = 50_000;
+        }
+        store.export(&[&late]).expect("project late task");
+        super::test_clock::set(Some(9_000));
+        store
+            .export(&[&Event::UserTaskCompleted {
+                user_task_key: 102,
+                instance_key: 3,
+                completed_at: 0,
+            }])
+            .expect("complete late task");
+        assert_eq!(
+            store.user_task(102).unwrap().completion_date_ms,
+            Some(50_000),
+            "live fallback is floored at creation"
+        );
+
         // Snapshot reseed of pre-field terminal tasks (no instant) falls back
         // to the reseed time, bounded below by creation.
         let mut state = nanobpmn_engine_core::State::default();
