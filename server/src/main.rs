@@ -27142,6 +27142,11 @@ impl ServerImpl {
                 (last, targets)
             };
             for (node, matched) in targets {
+                // Observers are non-voting learners (ADR 0072): their lag on a
+                // slow link must never throttle the voting cluster's admission.
+                if topology.is_observer(node as u32) {
+                    continue;
+                }
                 let lag = last.saturating_sub(matched);
                 let bytes = part.snapshot_bytes_sent(node).unwrap_or(0);
                 let progress = matched as u128 + bytes as u128;

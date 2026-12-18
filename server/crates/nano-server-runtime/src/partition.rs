@@ -141,7 +141,14 @@ impl PartitionRouter {
         match self.owners.get(p.0 as usize) {
             Some(Owner::Local(i)) => Location::Local(&self.local[*i]),
             Some(Owner::Remote(n)) => Location::Remote(*n),
-            None => Location::Local(&self.local[0]),
+            // Fall back through partition 0's *ownership slot*, not
+            // `self.local[0]`: an observer owns no partition, so its local
+            // list is empty and indexing it would panic.
+            None => match self.owners.first() {
+                Some(Owner::Local(i)) => Location::Local(&self.local[*i]),
+                Some(Owner::Remote(n)) => Location::Remote(*n),
+                None => unreachable!("PartitionRouter::new asserts at least one partition"),
+            },
         }
     }
 
@@ -732,6 +739,28 @@ mod tests {
         assert!(parts.try_for_create().is_none());
         let parts = spawn_partitions(2);
         assert!(parts.try_for_create().is_some());
+    }
+
+    #[test]
+    fn out_of_range_partition_on_an_observer_resolves_without_panicking() {
+        // #3593 review: an observer owns no partition, so the out-of-range
+        // fallback must go through partition 0's ownership slot rather than
+        // index the empty local list.
+        let topology = Topology {
+            node_id: 3,
+            peers: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            num_partitions: 3,
+            replication_factor: 3,
+            observers: vec![3],
+        };
+        assert!(topology.local_partitions().is_empty());
+        let parts = Partitions::with_topology(topology, Vec::new());
+        for p in [0u64, 9, u64::MAX] {
+            assert!(matches!(
+                parts.router.resolve(PartitionId(p)),
+                Location::Remote(_)
+            ));
+        }
     }
 
     #[test]
