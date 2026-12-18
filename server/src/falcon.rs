@@ -6014,6 +6014,9 @@ mod asyncapi_spec_guard {
         map_values: Option<Box<Shape>>,
         /// `additionalProperties: false` — the object rejects unknown keys.
         closed_map: bool,
+        /// A tagged object union (`#[serde(tag = "…")]`): discriminator value
+        /// (`prop=value`) → that variant's fields, compared field by field.
+        variants: Option<BTreeMap<String, Message>>,
     }
 
     fn spec_json() -> Value {
@@ -6062,9 +6065,10 @@ mod asyncapi_spec_guard {
                     items: None,
                     map_values: None,
                     closed_map: false,
+                    variants: None,
                 },
-                // A tagged object union: an object whose inner shape this guard
-                // does not compare, but whose type and nullability it does.
+                // A tagged object union: each variant is compared field by
+                // field, keyed by its discriminator value.
                 many if many.iter().all(|m| m.types.contains("object")) => Shape {
                     types: BTreeSet::from(["object".to_string()]),
                     nullable: false,
@@ -6074,18 +6078,16 @@ mod asyncapi_spec_guard {
                     items: None,
                     map_values: None,
                     closed_map: false,
+                    variants: Some(tagged_variants(root, members)),
                 },
-                // Any other mixed union is treated as unrestricted.
-                _ => Shape {
-                    types: BTreeSet::new(),
-                    nullable: false,
-                    format: None,
-                    unsigned: false,
-                    values: None,
-                    items: None,
-                    map_values: None,
-                    closed_map: false,
-                },
+                // Any other union (mixed scalar types, scalars mixed with
+                // objects, an untagged object union) has no comparison here.
+                // Fail closed: silently treating it as "any value" would let
+                // its documentation drift unchecked (#2561).
+                _ => panic!(
+                    "union shape the drift guard cannot compare: {schema}; \
+                     teach `shape` this union before using it in a frame"
+                ),
             };
             s.nullable |= nullable;
             return s;
@@ -6135,11 +6137,51 @@ mod asyncapi_spec_guard {
                 .filter(|a| a.is_object())
                 .map(|a| Box::new(shape(root, a))),
             closed_map: schema.get("additionalProperties") == Some(&Value::Bool(false)),
+            variants: None,
         }
     }
 
+    /// Discriminator value (`prop=value`) → variant message, for a tagged
+    /// object union. The discriminator is the property every variant pins to a
+    /// single `const`; a union without one is untagged and fails closed.
+    fn tagged_variants(root: &Value, members: &[Value]) -> BTreeMap<String, Message> {
+        let msgs: Vec<Message> = members
+            .iter()
+            .filter(|m| m.get("type").and_then(Value::as_str) != Some("null"))
+            .map(|m| message(root, m))
+            .collect();
+        let tag_of = |m: &Message, prop: &str| {
+            m.fields
+                .get(prop)
+                .and_then(|f| f.values.as_ref())
+                .filter(|v| v.len() == 1)
+                .and_then(|v| v.iter().next().cloned())
+        };
+        let prop = msgs
+            .first()
+            .and_then(|first| {
+                first
+                    .fields
+                    .keys()
+                    .find(|p| msgs.iter().all(|m| tag_of(m, p).is_some()))
+                    .cloned()
+            })
+            .unwrap_or_else(|| {
+                panic!("object union without a const discriminator (untagged): {members:?}")
+            });
+        let mut out = BTreeMap::new();
+        for m in msgs {
+            let key = format!("{prop}={}", tag_of(&m, &prop).unwrap_or_default());
+            assert!(
+                out.insert(key.clone(), m).is_none(),
+                "duplicate union discriminator {key}"
+            );
+        }
+        out
+    }
+
     /// One message's fields and required set.
-    #[derive(Debug)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     struct Message {
         fields: BTreeMap<String, Shape>,
         required: BTreeSet<String>,
@@ -6319,10 +6361,37 @@ mod asyncapi_spec_guard {
                     items: None,
                     map_values: None,
                     closed_map: false,
+                    variants: None,
                 };
                 compare(&format!("{at}{{}}"), dv, &any, out);
             }
             _ => out.push(format!("{at}: map values documented differently from code")),
+        }
+        // A tagged object union: same variants, each with the same fields.
+        match (&d.variants, &c.variants) {
+            (Some(dv), Some(cv)) => {
+                for k in cv.keys().filter(|k| !dv.contains_key(*k)) {
+                    out.push(format!(
+                        "{at}: union variant {k} in code but not documented"
+                    ));
+                }
+                for k in dv.keys().filter(|k| !cv.contains_key(*k)) {
+                    out.push(format!(
+                        "{at}: union variant {k} documented but not in code"
+                    ));
+                }
+                for (k, cm) in cv {
+                    if let Some(dm) = dv.get(k) {
+                        diff(&format!("{at}<{k}>"), dm, cm, out);
+                    }
+                }
+            }
+            (None, None) => {}
+            _ => out.push(format!(
+                "{at}: documented as {} a tagged union, but code is {}",
+                if d.variants.is_some() { "" } else { "not" },
+                if c.variants.is_some() { "one" } else { "not" }
+            )),
         }
         // A closed object (`additionalProperties: false`) rejects keys the
         // code accepts (or vice versa), so closedness must match too.
@@ -6390,6 +6459,7 @@ mod asyncapi_spec_guard {
             items: None,
             map_values: None,
             closed_map: false,
+            variants: None,
         };
         let with = |f: fn(&mut Shape)| {
             let mut d = any.clone();
@@ -6413,6 +6483,7 @@ mod asyncapi_spec_guard {
                     items: None,
                     map_values: None,
                     closed_map: false,
+                    variants: None,
                 }))
             }),
             with(|d| {
@@ -6425,6 +6496,7 @@ mod asyncapi_spec_guard {
                     items: None,
                     map_values: None,
                     closed_map: false,
+                    variants: None,
                 }))
             }),
         ];
@@ -6473,8 +6545,8 @@ mod asyncapi_spec_guard {
             &root,
             &json!({"anyOf": [
                 {"oneOf": [
-                    {"type": "object", "properties": {"a": {"type": "string"}}},
-                    {"type": "object", "properties": {"b": {"type": "string"}}}
+                    {"type": "object", "properties": {"k": {"const": "a"}, "a": {"type": "string"}}},
+                    {"type": "object", "properties": {"k": {"const": "b"}, "b": {"type": "string"}}}
                 ]},
                 {"type": "null"}
             ]}),
@@ -6493,6 +6565,180 @@ mod asyncapi_spec_guard {
         assert!(
             !out.is_empty(),
             "non-nullable doc of a nullable union passed"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Union shapes (#2561): every `anyOf`/`oneOf` the frame types derive must
+    // be a shape `shape` compares, and each shape must catch its own drift.
+    // ------------------------------------------------------------------
+
+    /// The union shapes `shape` knows how to compare.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum UnionKind {
+        /// `Option<T>`: `anyOf: [T, null]`.
+        Optional,
+        /// A unit-only enum: string `const`s / `enum`s (possibly mixed).
+        StringValues,
+        /// `#[serde(tag = …)]` enum: objects with a const discriminator.
+        TaggedObjects,
+    }
+
+    /// Every union in a derived schema, classified (panics on an unknown one).
+    fn unions(root: &Value, node: &Value, out: &mut Vec<UnionKind>) {
+        match node {
+            Value::Object(o) => {
+                if let Some(members) = o.get("anyOf").or(o.get("oneOf")).and_then(Value::as_array) {
+                    let s = shape(root, node);
+                    let non_null = members
+                        .iter()
+                        .filter(|m| m.get("type").and_then(Value::as_str) != Some("null"))
+                        .count();
+                    out.push(if s.variants.is_some() {
+                        UnionKind::TaggedObjects
+                    } else if non_null == 1 {
+                        UnionKind::Optional
+                    } else {
+                        assert!(s.values.is_some(), "unclassified union {node}");
+                        UnionKind::StringValues
+                    });
+                }
+                o.values().for_each(|v| unions(root, v, out));
+            }
+            Value::Array(a) => a.iter().for_each(|v| unions(root, v, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn every_derived_union_shape_is_compared() {
+        let mut kinds = Vec::new();
+        for root in [
+            nano_falcon_protocol::client_frame_schema(),
+            nano_falcon_protocol::server_frame_schema(),
+        ] {
+            unions(&root, &root, &mut kinds);
+        }
+        let seen: BTreeSet<UnionKind> = kinds.into_iter().collect();
+        // Each known shape is really exercised by the frame types, so the
+        // drift tests below cover live shapes, not hypothetical ones.
+        assert_eq!(
+            seen,
+            BTreeSet::from([
+                UnionKind::Optional,
+                UnionKind::StringValues,
+                UnionKind::TaggedObjects
+            ])
+        );
+    }
+
+    fn drifts(doc: &Value, code: &Value) -> Vec<String> {
+        let root = json!({});
+        let mut out = Vec::new();
+        compare("f", &shape(&root, doc), &shape(&root, code), &mut out);
+        out
+    }
+
+    #[test]
+    fn optional_union_drift_is_caught() {
+        let code = json!({"anyOf": [{"type": "integer", "format": "int64"}, {"type": "null"}]});
+        assert!(
+            drifts(
+                &json!({"type": "integer", "format": "int64", "nullable": true}),
+                &code
+            )
+            .is_empty()
+        );
+        assert!(
+            drifts(
+                &json!({"type": ["integer", "null"], "format": "int64"}),
+                &code
+            )
+            .is_empty()
+        );
+        for bad in [
+            json!({"type": "integer", "format": "int64"}),
+            json!({"type": "string", "nullable": true}),
+            json!({"type": "integer", "format": "int32", "nullable": true}),
+        ] {
+            assert!(!drifts(&bad, &code).is_empty(), "{bad} passed");
+        }
+    }
+
+    #[test]
+    fn string_value_union_drift_is_caught() {
+        // Mixed `enum` + `const` members, as schemars derives for an enum with
+        // documented and undocumented unit variants.
+        let code = json!({"oneOf": [
+            {"type": "string", "enum": ["a", "b"]},
+            {"type": "string", "const": "c"}
+        ]});
+        assert!(drifts(&json!({"type": "string", "enum": ["a", "b", "c"]}), &code).is_empty());
+        for bad in [
+            json!({"type": "string", "enum": ["a", "b"]}),
+            json!({"type": "string", "enum": ["a", "b", "c", "d"]}),
+            json!({"type": "string"}),
+            json!({"type": "string", "enum": ["a", "b", "c"], "nullable": true}),
+        ] {
+            assert!(!drifts(&bad, &code).is_empty(), "{bad} passed");
+        }
+    }
+
+    #[test]
+    fn tagged_object_union_drift_is_caught() {
+        let code = json!({"oneOf": [
+            {"type": "object", "required": ["by", "key"],
+             "properties": {"by": {"const": "key"}, "key": {"type": "integer", "minimum": 0}}},
+            {"type": "object", "required": ["by", "id"],
+             "properties": {"by": {"const": "id"}, "id": {"type": "string"}}}
+        ]});
+        assert!(drifts(&code, &code).is_empty());
+        let bad = [
+            // A variant missing.
+            json!({"oneOf": [
+                {"type": "object", "required": ["by", "key"],
+                 "properties": {"by": {"const": "key"}, "key": {"type": "integer", "minimum": 0}}}
+            ]}),
+            // A variant's field type drifted.
+            json!({"oneOf": [
+                {"type": "object", "required": ["by", "key"],
+                 "properties": {"by": {"const": "key"}, "key": {"type": "integer"}}},
+                {"type": "object", "required": ["by", "id"],
+                 "properties": {"by": {"const": "id"}, "id": {"type": "string"}}}
+            ]}),
+            // A variant's required set drifted.
+            json!({"oneOf": [
+                {"type": "object", "required": ["by"],
+                 "properties": {"by": {"const": "key"}, "key": {"type": "integer", "minimum": 0}}},
+                {"type": "object", "required": ["by", "id"],
+                 "properties": {"by": {"const": "id"}, "id": {"type": "string"}}}
+            ]}),
+            // Documented as a plain object.
+            json!({"type": "object"}),
+        ];
+        for b in &bad {
+            assert!(!drifts(b, &code).is_empty(), "{b} passed");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "union shape the drift guard cannot compare")]
+    fn mixed_scalar_union_fails_closed() {
+        shape(
+            &json!({}),
+            &json!({"oneOf": [{"type": "string"}, {"type": "integer"}]}),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "untagged")]
+    fn untagged_object_union_fails_closed() {
+        shape(
+            &json!({}),
+            &json!({"oneOf": [
+                {"type": "object", "properties": {"a": {"type": "string"}}},
+                {"type": "object", "properties": {"b": {"type": "string"}}}
+            ]}),
         );
     }
 
@@ -6630,14 +6876,117 @@ mod asyncapi_spec_guard {
             }
             other => panic!("welcome_frame built {other:?}"),
         }
-        // Prose mentions of the defaults stay in step with the pinned values.
-        for (k, v) in [
-            ("maxConnections", default("maxConnections")),
-            ("livenessTimeoutMs", default("livenessTimeoutMs")),
+        // Every documented limit is pinned above: a new key would otherwise
+        // be documented with nothing checking it.
+        let keys: BTreeSet<&str> = limits
+            .as_object()
+            .expect("x-nano-limits is a map")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from([
+                "submissionWindow",
+                "heartbeatMs",
+                "livenessTimeoutMs",
+                "maxConnections",
+                "maxSubscriptions",
+                "maxAwaits",
+                "defaultJobLockMs",
+                "apiToken",
+            ]),
+            "x-nano-limits keys changed: pin each new one to its Rust constant"
+        );
+        let stale = stale_limit_prose(&spec);
+        assert!(
+            stale.is_empty(),
+            "stale limit prose:\n  {}",
+            stale.join("\n  ")
+        );
+    }
+
+    /// HTTP statuses and the uncorrelated `corr`, which prose quotes next to
+    /// limits but which are not limit values.
+    const NON_LIMIT_NUMBERS: &[u64] = &[0, 101, 400, 401, 403, 429, 503];
+
+    /// Drift between the spec's prose and its pinned `x-nano-limits` (#2561).
+    /// For each paragraph that names a limit (by env var, or `heartbeatMs`),
+    /// every number in it must be the default of a limit that paragraph names,
+    /// and each named limit's default must appear in it. Every env var the
+    /// spec mentions must be a pinned limit's.
+    fn stale_limit_prose(spec: &Value) -> Vec<String> {
+        let limits = spec["channels"]["falcon"]["x-nano-limits"]
+            .as_object()
+            .expect("x-nano-limits is a map");
+        let mut out = Vec::new();
+        let envs: BTreeSet<&str> = limits.values().filter_map(|l| l["env"].as_str()).collect();
+        let text = spec.to_string();
+        for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if (word.starts_with("NANOBPMN_") || word.starts_with("NANOBPM_"))
+                && !envs.contains(word)
+            {
+                out.push(format!(
+                    "{word}: mentioned but not a pinned x-nano-limits env"
+                ));
+            }
+        }
+        let description = spec["info"]["description"].as_str().unwrap_or_default();
+        for para in description.split("\n\n") {
+            let named: Vec<(&String, u64)> = limits
+                .iter()
+                .filter(|(k, l)| {
+                    l["env"].as_str().is_some_and(|e| para.contains(e))
+                        || (k.as_str() == "heartbeatMs" && para.contains("heartbeatMs"))
+                })
+                .filter_map(|(k, l)| l["default"].as_u64().map(|d| (k, d)))
+                .collect();
+            if named.is_empty() {
+                continue;
+            }
+            let numbers: Vec<u64> = para
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            for n in &numbers {
+                if !NON_LIMIT_NUMBERS.contains(n) && !named.iter().any(|(_, d)| d == n) {
+                    out.push(format!(
+                        "{n} in a paragraph about {:?} is not one of their defaults",
+                        named.iter().map(|(k, _)| k).collect::<Vec<_>>()
+                    ));
+                }
+            }
+            for (k, d) in &named {
+                if !numbers.contains(d) {
+                    out.push(format!("{k}: named in prose without its default {d}"));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn stale_limit_prose_is_caught() {
+        let mut spec = spec_json();
+        assert!(stale_limit_prose(&spec).is_empty());
+        let desc = spec["info"]["description"].as_str().unwrap().to_string();
+        for (from, to) in [
+            ("default 4096", "default 2048"),
+            ("At most 256 distinct", "At most 128 distinct"),
+            (
+                "`NANOBPMN_FALCON_MAX_AWAITS`",
+                "`NANOBPMN_FALCON_MAX_AWAIT`",
+            ),
+            ("45000 ms", "60000 ms"),
         ] {
             assert!(
-                SPEC.contains(&v.to_string()),
-                "{k} default {v} not mentioned in the spec"
+                desc.contains(from),
+                "fixture text {from:?} gone from the spec"
+            );
+            spec["info"]["description"] = json!(desc.replace(from, to));
+            assert!(
+                !stale_limit_prose(&spec).is_empty(),
+                "{from:?} -> {to:?} passed"
             );
         }
     }
