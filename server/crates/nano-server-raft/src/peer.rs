@@ -1616,19 +1616,30 @@ impl PeerLink {
     /// request is bounded by `deadline` plus the fast write-forward margin.
     /// Answered 200 with `{"readIndex": n}`, or 503 when the peer does not
     /// lead with a live majority.
+    ///
+    /// Sent on the dedicated RAFT lane, never the app lane: the probe is
+    /// issued while serving a forwarded request (a `deleteHistory` cleanup
+    /// enumerating history), and the leader may be the very node whose app
+    /// socket reader is awaiting that forwarded request inline. On the app
+    /// lane the probe would queue behind its own caller and time out; the
+    /// Raft lane's reader spawns every request, so it is always served.
     pub async fn raft_read_index(
         &self,
         partition: u64,
         deadline: Duration,
     ) -> Result<PeerResult, PeerError> {
         let deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
-        self.request_within(await_pending_opens_budget(deadline), |corr| {
-            ClientFrame::RaftReadIndex {
+        self.request_on(
+            &self.out_raft,
+            &self.pending_raft,
+            &self.raft_connected,
+            await_pending_opens_budget(deadline),
+            |corr| ClientFrame::RaftReadIndex {
                 corr,
                 partition,
                 deadline_ms,
-            }
-        })
+            },
+        )
         .await
     }
 
@@ -3028,6 +3039,36 @@ mod tests {
         // Port 1 is privileged/unused — connect must fail, not hang.
         let err = PeerLink::connect("http://127.0.0.1:1").await;
         assert!(matches!(err, Err(PeerError::Connect(_))));
+    }
+
+    /// #3529 review: the follower read-index probe rides the RAFT lane, so
+    /// it is served even while the leader's app socket reader is awaiting
+    /// the forwarded `deleteHistory` that issued it (a self-deadlock on the
+    /// app lane). It must work with the app lane down and never touch it.
+    #[tokio::test]
+    async fn raft_read_index_rides_the_raft_lane() {
+        let (out_app, mut rx_app) = mpsc::channel::<Message>(4);
+        let (out_raft, mut rx_raft) = mpsc::channel::<Message>(4);
+        let mut link = stalled_link();
+        link.out_app = out_app;
+        link.out_raft = out_raft;
+        link.app_connected.store(false, Ordering::Relaxed);
+
+        let probe =
+            tokio::spawn(async move { link.raft_read_index(3, Duration::from_millis(20)).await });
+        let queued = tokio::time::timeout(Duration::from_secs(5), rx_raft.recv())
+            .await
+            .expect("the probe must be queued on the raft lane promptly");
+        probe.abort();
+        let Some(Message::Text(txt)) = queued else {
+            panic!("the probe must be a text frame on the raft lane");
+        };
+        let frame: ClientFrame = serde_json::from_str(&txt).expect("decodes");
+        assert!(matches!(
+            frame,
+            ClientFrame::RaftReadIndex { partition: 3, .. }
+        ));
+        assert!(rx_app.try_recv().is_err(), "the app lane is never used");
     }
 
     fn stalled_link() -> PeerLink {

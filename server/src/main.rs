@@ -22428,10 +22428,33 @@ impl ServerImpl {
         leader: u64,
         deadline: tokio::time::Instant,
     ) -> Result<Option<u64>, String> {
+        // The WHOLE remote call (connect, admission, response) is bounded by
+        // `deadline`: neither a stalled dial nor the transport margin may hold
+        // history enumeration past the fence's timeout.
+        match tokio::time::timeout_at(
+            deadline,
+            self.remote_leader_read_index_unbounded(partition, leader, deadline),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(format!(
+                "read index from leader {leader} did not answer before the fence deadline"
+            )),
+        }
+    }
+
+    async fn remote_leader_read_index_unbounded(
+        &self,
+        partition: u64,
+        leader: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<Option<u64>, String> {
         let node = u32::try_from(leader).map_err(|_| format!("leader {leader} is out of range"))?;
+        // The Raft lane (#3529 review): see `PeerLink::raft_read_index`.
         let link = self
             .peers
-            .link(node)
+            .raft_link(node)
             .await
             .map_err(|e| format!("leader {leader} unreachable: {e:?}"))?;
         if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_RAFT_READ_INDEX) {
