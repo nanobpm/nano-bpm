@@ -5120,7 +5120,7 @@ pub struct ReadStore {
     /// so this reader closes first and `conn`, the last connection, can
     /// checkpoint and remove the `-wal`/`-shm` files on a clean shutdown.
     search_conn: Mutex<Option<Connection>>,
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
     /// In-process write-coordination lock shared by the two independent SQLite
     /// writers on this shard's WAL file: the exporter (`export`, on `conn`) and
     /// the decoupled adaptive pruner (`adaptive_prune_once`, on the separate
@@ -5250,6 +5250,12 @@ impl ReadStore {
         // model. Probe writability now so that case fails fast at startup.
         if path.is_some() {
             store.check_writable()?;
+        }
+        // ADR 0072: each search family's declared indexes, applied idempotently
+        // (outside SCHEMA and the migration list, so families never edit them).
+        {
+            let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
+            crate::query::resources::apply_indexes(&conn)?;
         }
         // One-time capture of any terminal history that predates the archive, so
         // it is durable from the first boot of this fix (issue #831).

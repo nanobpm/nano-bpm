@@ -1,0 +1,223 @@
+//! The two-phase read API: narrow, then fetch.
+//!
+//! Phase 1 selects only `(key, sort)` through the compiled query, in keyset
+//! chunks, evaluating residual predicates in memory until a page of `n + 1`
+//! matches is found or the explicit [`RowBudget`] is spent. Phase 2 hands only
+//! the page's keys to the caller's `fetch`, so wide columns are read for the
+//! returned page and nothing else.
+
+use rusqlite::Connection;
+
+use super::ReadModelError;
+use super::compiler::{Cursor, PageDirection, Predicate, QuerySpec, compile};
+use super::field::{ResourceDecl, Value};
+
+/// Candidate rows read per phase-1 chunk when residual predicates must be
+/// evaluated in memory.
+pub const RESIDUAL_CHUNK: usize = 256;
+
+/// The maximum number of candidate rows phase 1 may scan. Exceeding it is an
+/// error ([`ReadModelError::RowBudgetExceeded`]), never a silent full scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowBudget(pub usize);
+
+/// Per-query options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadOptions {
+    pub budget: RowBudget,
+    /// Record `EXPLAIN QUERY PLAN` of the phase-1 query in [`QueryStats::plan`].
+    pub explain: bool,
+}
+
+/// What one search cost: the metrics-bench task wires these into per-route
+/// rows-scanned/returned metrics and the slow-query WARN.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryStats {
+    /// Candidate rows phase 1 read from SQLite.
+    pub rows_scanned: u64,
+    /// Rows on the returned page.
+    pub rows_returned: u64,
+    /// Phase-1 statements executed (keyset chunks).
+    pub statements: u64,
+    /// Predicates evaluated in memory instead of SQL.
+    pub residual_predicates: u64,
+    /// `EXPLAIN QUERY PLAN` detail lines of the first phase-1 statement
+    /// (empty unless [`ReadOptions::explain`]).
+    pub plan: Vec<String>,
+}
+
+/// One page of results.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Page<T> {
+    /// Rows in sort order, as `fetch` returned them.
+    pub items: Vec<T>,
+    /// The page's positions `(sort value, key)` in sort order; their keys are
+    /// what `fetch` was given.
+    pub rows: Vec<Cursor>,
+    /// More rows exist beyond this page in the walk direction.
+    pub has_more: bool,
+    /// Cursor of the first / last row (for `searchBefore` / `searchAfter`).
+    pub first: Option<Cursor>,
+    pub last: Option<Cursor>,
+}
+
+/// `EXPLAIN QUERY PLAN` detail lines for `sql`.
+pub fn explain(
+    conn: &Connection,
+    sql: &str,
+    params: &[Value],
+) -> Result<Vec<String>, ReadModelError> {
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+        r.get::<_, String>(3)
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Runs a search: phase 1 narrows to the page's keys, phase 2 `fetch`es them.
+///
+/// `residual(conn, key, predicates)` decides residual predicates for one
+/// candidate (only called when the compiler left some). `fetch(conn, keys)`
+/// must return the rows for `keys` in the order given.
+pub fn select_page<T>(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    opts: ReadOptions,
+    mut residual: impl FnMut(&Connection, i64, &[Predicate]) -> Result<bool, ReadModelError>,
+    fetch: impl FnOnce(&Connection, &[i64]) -> Result<Vec<T>, ReadModelError>,
+) -> Result<(Page<T>, QueryStats), ReadModelError> {
+    let want = spec.limit.saturating_add(1);
+    let mut stats = QueryStats::default();
+    let mut hits: Vec<(i64, Value)> = Vec::new();
+    let mut cursor = spec.cursor.clone();
+    let budget = opts.budget.0;
+    let mut scanned = 0usize;
+    let has_residual = !compile(resource, spec, None, 0)?.residual.is_empty();
+    loop {
+        // Conservative: a full chunk that ends exactly on the budget errors
+        // even if the table happened to end there too.
+        let left = budget.saturating_sub(scanned);
+        if left == 0 {
+            return Err(ReadModelError::RowBudgetExceeded { budget });
+        }
+        let chunk = if has_residual {
+            want.max(RESIDUAL_CHUNK)
+        } else {
+            want.saturating_sub(hits.len())
+        };
+        let fetch_n = chunk.min(left);
+        let q = compile(resource, spec, cursor.as_ref(), fetch_n)?;
+        if stats.statements == 0 {
+            stats.residual_predicates = q.residual.len() as u64;
+            if opts.explain {
+                stats.plan = explain(conn, &q.sql, &q.params)?;
+            }
+        }
+        stats.statements += 1;
+        let rows: Vec<(i64, Value)> = {
+            let mut stmt = conn.prepare_cached(&q.sql)?;
+            let mut out = Vec::new();
+            let mut rs = stmt.query(rusqlite::params_from_iter(q.params.iter()))?;
+            while let Some(r) = rs.next()? {
+                let k: i64 = r.get(0)?;
+                let s = Value::from_sql(r.get_ref(1)?, resource.key_column)?;
+                out.push((k, s));
+            }
+            out
+        };
+        scanned += rows.len();
+        stats.rows_scanned = scanned as u64;
+        let full_chunk = rows.len() == fetch_n;
+        let mut done = false;
+        for (k, s) in rows {
+            cursor = Some(Cursor {
+                sort_value: s.clone(),
+                key: k,
+            });
+            if q.residual.is_empty() || residual(conn, k, &q.residual)? {
+                hits.push((k, s));
+                if hits.len() >= want {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        if done || !full_chunk {
+            break;
+        }
+    }
+    let has_more = hits.len() > spec.limit;
+    hits.truncate(spec.limit);
+    if spec.direction == PageDirection::Before {
+        hits.reverse();
+    }
+    let rows: Vec<Cursor> = hits
+        .into_iter()
+        .map(|(key, sort_value)| Cursor { sort_value, key })
+        .collect();
+    let first = rows.first().cloned();
+    let last = rows.last().cloned();
+    let keys: Vec<i64> = rows.iter().map(|c| c.key).collect();
+    let items = if keys.is_empty() {
+        Vec::new()
+    } else {
+        fetch(conn, &keys)?
+    };
+    stats.rows_returned = items.len() as u64;
+    Ok((
+        Page {
+            items,
+            rows,
+            has_more,
+            first,
+            last,
+        },
+        stats,
+    ))
+}
+
+/// Merges per-shard key pages of the same `spec` into one page, as if the
+/// shards were one table: the gateway's sharded read model runs the search on
+/// every shard (each bounded by the same page size) and merges here.
+pub fn merge_key_pages(
+    spec: &QuerySpec,
+    pages: Vec<(Page<i64>, QueryStats)>,
+) -> (Page<i64>, QueryStats) {
+    let mut stats = QueryStats::default();
+    let mut rows: Vec<Cursor> = Vec::new();
+    let mut has_more = false;
+    for (page, s) in pages {
+        if stats.statements == 0 {
+            stats.plan = s.plan;
+        }
+        stats.rows_scanned = stats.rows_scanned.saturating_add(s.rows_scanned);
+        stats.statements = stats.statements.saturating_add(s.statements);
+        stats.residual_predicates = stats.residual_predicates.max(s.residual_predicates);
+        has_more |= page.has_more;
+        rows.extend(page.rows);
+    }
+    rows.sort_by(|a, b| (&a.sort_value, a.key).cmp(&(&b.sort_value, b.key)));
+    if spec.sort.as_ref().is_some_and(|s| s.descending) {
+        rows.reverse();
+    }
+    if rows.len() > spec.limit {
+        has_more = true;
+        match spec.direction {
+            PageDirection::After => rows.truncate(spec.limit),
+            PageDirection::Before => {
+                rows.drain(..rows.len() - spec.limit);
+            }
+        }
+    }
+    let items: Vec<i64> = rows.iter().map(|c| c.key).collect();
+    stats.rows_returned = items.len() as u64;
+    let page = Page {
+        first: rows.first().cloned(),
+        last: rows.last().cloned(),
+        items,
+        rows,
+        has_more,
+    };
+    (page, stats)
+}
