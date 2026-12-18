@@ -1557,6 +1557,26 @@ mod tests {
             assert_eq!(restored.state.enforcement_policy_required(), policy);
             assert_eq!(restored.state.identity_revision_required(), revision);
             assert_eq!(restored.state.instances.len(), 3);
+            // #3455: a format-8 snapshot keyed `policy_control` (written by a
+            // release before `enforcement_control` superseded it) must still
+            // restore its policy through the production streaming reader.
+            if policy {
+                let key = format!("\"{}\":", control_frame_key(&restored.state));
+                assert!(control_line.contains(&key), "frame keyed by {key}");
+                let legacy_line = control_line.replacen(&key, "\"policy_control\":", 1);
+                let legacy_text = text.replacen(control_line, &legacy_line, 1);
+                assert_ne!(legacy_text, text, "the legacy key was substituted");
+                let legacy_path = tmp_path(&format!(
+                    "legacy-policy-{start_ack}-{fanout}-{revision}-{script}"
+                ));
+                std::fs::write(&legacy_path, legacy_text).expect("write legacy");
+                let legacy = read_streaming_engine_snapshot(&legacy_path)
+                    .expect("this build reads the legacy policy_control key");
+                assert!(legacy.state.enforcement_policy_required());
+                assert!(legacy.state.identity.enforcement.authorizations_enabled);
+                assert_eq!(legacy.state.instances.len(), 3);
+                let _ = std::fs::remove_file(&legacy_path);
+            }
             let _ = std::fs::remove_file(&path);
         }
     }
