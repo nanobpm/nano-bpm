@@ -35,6 +35,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::shared_map::SharedMap;
+
 /// Width of one ledger interval, in milliseconds (1 minute): the granularity
 /// of a `getUsageMetrics` window, and the bound on the ledger's memory.
 pub const USAGE_BUCKET_MS: u64 = 60 * 1000;
@@ -62,7 +64,10 @@ pub struct UsageBucket {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct UsageLedger {
-    pub buckets: BTreeMap<u64, BTreeMap<String, UsageBucket>>,
+    /// Structurally shared (#3357 review): the ledger is never pruned, so a
+    /// snapshot capture clones it in O(1) instead of deep-copying every
+    /// retained bucket. Serializes exactly like a `BTreeMap`.
+    pub buckets: SharedMap<u64, BTreeMap<String, UsageBucket>>,
     /// The bucket-aligned instant (ms) from which this ledger holds every
     /// usage record: `0` for a ledger that saw its partition's whole history,
     /// [`COVERAGE_UNKNOWN`] while no such instant is known. Only moves
@@ -80,7 +85,7 @@ impl Default for UsageLedger {
     /// coverage starts at `0`.
     fn default() -> Self {
         Self {
-            buckets: BTreeMap::new(),
+            buckets: SharedMap::default(),
             coverage_starts_at: 0,
             untimed_gap: false,
         }
@@ -104,7 +109,7 @@ impl UsageLedger {
     /// instants, so coverage stays unknown for good (see [`Self::record`]).
     pub fn unknown_coverage() -> Self {
         Self {
-            buckets: BTreeMap::new(),
+            buckets: SharedMap::default(),
             coverage_starts_at: COVERAGE_UNKNOWN,
             untimed_gap: false,
         }

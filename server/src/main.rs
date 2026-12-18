@@ -36113,9 +36113,22 @@ impl ServerImpl {
         // (#3357 review): sustained high-priority traffic must not starve
         // the read into a hang instead of an unavailable answer.
         let deadline = tokio::time::Instant::now() + USAGE_METRICS_FENCE_TIMEOUT;
-        self.owned_partitions_raft_fence(USAGE_METRICS_FENCE_TIMEOUT)
-            .await
-            .map_err(|(status, detail)| (status, format!("usage metrics: {detail}")))?;
+        // The shared deadline wraps the whole fence too: the fence's own
+        // per-partition timeout restarts for each owned partition, so on its
+        // own it would let N slow partitions add up past the deadline.
+        tokio::time::timeout_at(
+            deadline,
+            self.owned_partitions_raft_fence(USAGE_METRICS_FENCE_TIMEOUT),
+        )
+        .await
+        .map_err(|_| {
+            (
+                503,
+                "usage metrics: the owned partitions' Raft fence did not finish in time"
+                    .to_string(),
+            )
+        })?
+        .map_err(|(status, detail)| (status, format!("usage metrics: {detail}")))?;
         tokio::time::timeout_at(deadline, self.engine.usage_totals(start, end))
             .await
             .map_err(|_| {
