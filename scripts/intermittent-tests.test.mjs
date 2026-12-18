@@ -1803,6 +1803,7 @@ test("a change to a Rust path dependency of the test's crate is not intermittent
     "server/crates/nano-tls/Cargo.toml": '[dependencies]\nnanobpmn-read-model = { path = "../../../read-model" }\n',
     "engine-core/Cargo.toml": "[dependencies]\n",
     "read-model/Cargo.toml": "[dependencies]\n",
+    "processos/Cargo.toml": '[package]\nname = "processos"\n',
   };
   const read = (p) => manifests[p] ?? null;
   const crateDirs = rustPathDepDirs("nano-server-storage", repoFiles, read);
@@ -1813,8 +1814,8 @@ test("a change to a Rust path dependency of the test's crate is not intermittent
   assert.match(c.reason, /path dependency/);
   // A crate outside the dependency closure still classifies as intermittent.
   assert.equal(classify(t, ["processos/src/main.rs"], { repoFiles, crateDirs }).intermittent, true);
-  // An unreadable manifest makes the closure unknown.
-  assert.equal(rustPathDepDirs("nano-server-storage", repoFiles, () => null), undefined);
+  // An unreadable manifest makes the closure unknown: it throws (a real red), never shrinks (#2991).
+  assert.throws(() => rustPathDepDirs("nano-server-storage", repoFiles, () => null), /closure is uncertain/);
 });
 
 // Review of PR 2934: a crate whose package name differs from its directory, and
@@ -2234,4 +2235,72 @@ test("classifyFailures: a real red in one test never suppresses an unrelated sus
   assert.equal(by("a.test.mjs", "suite > leaf"), false);
   assert.equal(by("b.test.mjs", "suite > leaf"), true);
   assert.equal(by("a.test.mjs", "suite > leaf extra"), true);
+});
+
+// #2991: Cargo manifests are read with a real TOML parser, so every TOML
+// spelling of a dependency means what Cargo reads, and anything uncertain is
+// a real red (a throw), never a silently smaller closure.
+test("parseCargoDeps reads dotted keys, inline tables and legacy table names (#2991)", () => {
+  const { deps, workspaceDeps, patches, packageName } = parseCargoDeps(
+    [
+      "package.name = 'dotted'",
+      "[dependencies]",
+      "a.path = '../a'",
+      "b.path = \"../b\"",
+      "b.package = 'bee'",
+      "c = { workspace = true }",
+      "[dev_dependencies]",
+      "d = { path = '../d' }",
+      "[target.'cfg(windows)'.build-dependencies]",
+      "e = { path = '../e' }",
+      "[workspace]",
+      "dependencies = { w = { path = 'w' } }",
+      "[patch.\"https://example.com/x\".p]",
+      "path = 'vendor/p'",
+      "[lib]",
+      "path = 'src/notadep.rs'",
+    ].join("\n"),
+  );
+  assert.equal(packageName, "dotted");
+  assert.equal(deps.find((d) => d.key === "a")?.path, "../a");
+  assert.equal(deps.find((d) => d.key === "b")?.pkg, "bee");
+  assert.equal(deps.find((d) => d.key === "c")?.workspace, true);
+  assert.equal(deps.find((d) => d.key === "d")?.dev, true);
+  assert.equal(deps.find((d) => d.key === "e")?.path, "../e");
+  assert.equal(workspaceDeps.find((d) => d.key === "w")?.path, "w");
+  assert.equal(patches.find((d) => d.key === "p")?.path, "vendor/p");
+  assert.ok(!deps.some((d) => d.path === "src/notadep.rs"));
+});
+
+test("parseCargoDeps: a comment-like '#' inside a string is not a comment (#2991)", () => {
+  const { deps } = parseCargoDeps('[dependencies]\nx = { path = "../x#y" } # trailing\n');
+  assert.equal(deps[0].path, "../x#y");
+});
+
+test("parseCargoDeps fails closed on invalid TOML and unexpected shapes (#2991)", () => {
+  assert.throws(() => parseCargoDeps("[dependencies\na = 1\n"));
+  assert.throws(() => parseCargoDeps('[dependencies]\na = { path = 1 }\n'), /path is not a string/);
+  assert.throws(() => parseCargoDeps("dependencies = 3\n"), /not a table/);
+  assert.throws(() => parseCargoDeps("[dependencies]\na = 3\n"), /neither a version string nor a table/);
+});
+
+test("rustPathDepDirs: an unparsable manifest in the closure is uncertain, never dropped (#2991)", () => {
+  const manifests = {
+    "app/Cargo.toml": '[package]\nname = "app"\n[dependencies]\nlib = { path = "../lib" }\n',
+    "lib/Cargo.toml": '[package\nname = "lib"\n',
+  };
+  const repoFiles = Object.keys(manifests);
+  assert.throws(() => rustPathDepDirs("app", repoFiles, (p) => manifests[p] ?? null), /cannot parse lib\/Cargo.toml/);
+});
+
+test("rustPathDepDirs: a dotted-key path dependency joins the closure (#2991)", () => {
+  const manifests = {
+    "app/Cargo.toml": 'package.name = "app"\ndependencies.lib.path = "../lib"\n',
+    "lib/Cargo.toml": '[package]\nname = "lib"\n',
+  };
+  const repoFiles = Object.keys(manifests);
+  const dirs = rustPathDepDirs("app", repoFiles, (p) => manifests[p] ?? null);
+  assert.deepEqual([...dirs].sort(), ["app", "lib"]);
+  const t = { framework: "nextest", binary: "app", test: "t::x", name: "app t::x" };
+  assert.equal(classify(t, ["lib/src/lib.rs"], { repoFiles, crateDirs: dirs }).intermittent, false);
 });
