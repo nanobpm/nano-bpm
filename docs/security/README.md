@@ -179,7 +179,7 @@ The gateway authorizer does not check tenants. `[security.authorizations] multi-
 
 Refusing the option keeps the gateway fail-closed instead of advertising a check it cannot enforce. The refusal is pinned by `tenant_checks_refuse_startup_until_mapping_carries_tenants` (`security/authorizer.rs`).
 
-Tenant isolation is enforced by the **engine**, not the gateway: the replicated enforcement policy (`IdentityCommand::SetEnforcementPolicy`, see [authorizations.md](authorizations.md#replicated-enforcement-policy-adr-0071-rule-4-2827)) turns on Camunda's `CslTenantCheck` for every client command against the tenant memberships in replicated identity state. Use that when you need tenant checks. The gateway option is lifted only once the mapping resolves target tenants.
+No tenant isolation is enforced today, by the gateway or the engine. The engine's replicated enforcement policy (`IdentityCommand::SetEnforcementPolicy`, see [authorizations.md](authorizations.md#replicated-enforcement-policy-adr-0071-rule-4-2827)) has a tenant-check flag (`multi_tenancy_checks_enabled`), and the authorization kernel implements Camunda's `CslTenantCheck`, but command authorization (`engine-core/src/engine/command_authz.rs`) does not yet supply a target tenant, so the kernel skips the membership check even when the flag is on. Both the engine policy and the gateway option await target-tenant integration. The gateway option is lifted only once the mapping resolves target tenants.
 
 ## CLI
 
