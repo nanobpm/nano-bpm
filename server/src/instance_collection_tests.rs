@@ -507,3 +507,54 @@ async fn statistics_metadata_is_cluster_wide() {
         assert_eq!(r.items[0].active_instances_with_error_count, 1);
     }
 }
+
+/// #3626: a live partition actor stalled on journal I/O must not hang the
+/// statistics endpoints. Every actor-backed read is bounded by the statistics
+/// deadline, whose expiry answers the structured statistics-unavailable 500.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn statistics_fail_closed_when_a_partition_actor_stalls() {
+    use apis::incident::GetProcessInstanceStatisticsByDefinitionResponse as ByDefinition;
+    use apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse as Resp;
+    let server = crate::subscription_placement_tests::single_node_multi_partition();
+    server
+        .statistics_read_timeout_ms
+        .store(200, Ordering::Relaxed);
+    // Park one live partition actor (alive, but never answers) until released.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    server.engine.all()[0].spawn_job(move |_journal| {
+        let _ = release_rx.recv();
+    });
+    let started = std::time::Instant::now();
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        server.get_process_definition_instance_statistics_impl(&None),
+    )
+    .await
+    .expect("the statistics request must not hang on a stalled actor")
+    .unwrap();
+    let Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem) = answered else {
+        panic!("expected the structured statistics-unavailable 500");
+    };
+    assert_eq!(problem.title, "Statistics unavailable");
+    assert!(
+        problem.detail.contains("did not answer within"),
+        "{problem:?}"
+    );
+    let by_definition = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        server.get_process_instance_statistics_by_definition_impl(
+            &models::IncidentProcessInstanceStatisticsByDefinitionQuery::new(
+                models::IncidentProcessInstanceStatisticsByDefinitionFilter::new(0),
+            ),
+        ),
+    )
+    .await
+    .expect("the incident statistics request must not hang on a stalled actor")
+    .unwrap();
+    assert!(matches!(
+        by_definition,
+        ByDefinition::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(_)
+    ));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    release_tx.send(()).expect("release the parked actor");
+}
