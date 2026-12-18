@@ -92,6 +92,15 @@ impl ExportingGate {
     /// Applies the boot tail: returns the events to redeliver now (everything
     /// up to the first hard pause still in effect) and holds the rest.
     pub(crate) fn boot(&mut self, tail: Vec<Event>, sink: &dyn ProjectionSink) -> Vec<Event> {
+        // Fast path: nothing to hold or record, so hand the tail back as is
+        // instead of rebuilding it into a second full-size allocation.
+        if !self.paused
+            && !tail
+                .iter()
+                .any(|e| matches!(e, Event::ExportingPhaseSet { .. }))
+        {
+            return tail;
+        }
         let mut now = Vec::new();
         for event in tail {
             let change = match &event {
@@ -290,6 +299,21 @@ mod tests {
         assert_eq!(drain(&mut gate), ["SoftPaused", "Paused"]);
         gate.intake(phase(ExportingPhase::SoftPaused), &sink);
         assert_eq!(drain(&mut gate), ["e1", "SoftPaused"]);
+    }
+
+    #[test]
+    fn boot_tail_without_phase_changes_is_returned_uncopied() {
+        let sink = Recorder::default();
+        let mut gate = ExportingGate::new(&sink);
+        let tail = vec![marker(1), marker(2)];
+        let ptr = tail.as_ptr();
+        let now = gate.boot(tail, &sink);
+        assert_eq!(
+            now.as_ptr(),
+            ptr,
+            "an unpaused, phase-free tail is not copied"
+        );
+        assert_eq!(now.len(), 2);
     }
 
     #[test]

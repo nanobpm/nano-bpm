@@ -30952,6 +30952,13 @@ impl ServerImpl {
     /// Partition 0's bounded linearizable read barrier: `true` once this
     /// leader has applied every entry committed before its term.
     async fn partition0_read_barrier(&self) -> bool {
+        self.partition_read_barrier(0).await
+    }
+
+    /// Partition `p`'s bounded linearizable read barrier: `true` once this
+    /// node is confirmed (quorum round-trip) as `p`'s leader and has applied
+    /// every entry committed before its term.
+    async fn partition_read_barrier(&self, p: u64) -> bool {
         #[cfg(test)]
         if self
             .fail_reconcile_barrier_for_test
@@ -30959,7 +30966,7 @@ impl ServerImpl {
         {
             return false;
         }
-        let Some(part) = self.raft.get(0) else {
+        let Some(part) = self.raft.get(p) else {
             return false;
         };
         matches!(
@@ -36410,22 +36417,20 @@ impl ServerImpl {
             self.engine.partition_count() as u64,
         )?;
         let _serialized = self.exporting_phase_writes.lock().await;
-        for node in self.engine.peer_nodes() {
-            let link = self.peer_link(node).await.map_err(|(_, m)| {
-                (
-                    503,
-                    format!("exporting control unavailable: peer {node} unreachable: {m}"),
-                )
-            })?;
-            if !link.supports(falcon::cluster_join::FEATURE_EXPORTING_CONTROL) {
-                return Err((
-                    503,
-                    format!(
-                        "exporting control unavailable: peer {node} does not support \
-                         replicated exporting control yet (rolling upgrade in progress)"
-                    ),
-                ));
-            }
+        // Every cluster member, not just static partition owners: with one
+        // partition at RF 3 the owner set is this node alone, yet every
+        // replica applies the record.
+        if !self
+            .peers
+            .all_peers_support(falcon::cluster_join::FEATURE_EXPORTING_CONTROL)
+            .await
+        {
+            return Err((
+                503,
+                "exporting control unavailable: a cluster member is unreachable or does not \
+                 support replicated exporting control yet (rolling upgrade in progress)"
+                    .to_string(),
+            ));
         }
         for p in 0..self.engine.partition_count() as u64 {
             self.exporting_phase_on(p, Some(phase)).await?;
@@ -36481,6 +36486,14 @@ impl ServerImpl {
                 .await?;
             commit.wait().await;
             return Ok(phase);
+        }
+        // A former leader reached through stale routing must not serve a
+        // phase its successor already changed: confirm leadership first.
+        if self.raft_replicated() && !self.partition_read_barrier(p).await {
+            return Err((
+                503,
+                format!("exporting status unavailable: leadership of partition {p} not confirmed"),
+            ));
         }
         let Some(handle) = self.engine_handle_for(p) else {
             return Err((503, format!("partition {p} is not hosted on this node")));
