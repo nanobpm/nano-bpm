@@ -1450,11 +1450,12 @@ impl Engine {
         // operation instead of a B-tree deletion per lifted record, and rebuild
         // it below from only what stays in the control half.
         state.element_resources = Default::default();
-        let keys: Vec<Key> = instances.keys().copied().collect();
         // Group every owned-entity map by owning instance in ONE pass each, so
         // decomposition is linear in (instances + entities) — a per-instance
         // `drain_owned` rescan would be quadratic with a backlog (#1476).
-        let owners: BTreeSet<Key> = keys.iter().copied().collect();
+        // The owner set is built straight from the map's keys: no intermediate
+        // key buffer is materialized alongside it (#3424).
+        let owners: BTreeSet<Key> = instances.keys().copied().collect();
         let mut timers_by = group_owned(&mut state.timers, &owners);
         for timer in timers_by.values().flatten() {
             state.armed_timers_by_due.remove(&(timer.due_at, timer.key));
@@ -1464,7 +1465,7 @@ impl Engine {
         let mut cond_by = group_owned(&mut state.conditional_subscriptions, &owners);
         let mut ut_by = group_owned(&mut state.user_tasks, &owners);
         let mut inc_by = group_owned(&mut state.incidents, &owners);
-        let mut out = Vec::with_capacity(keys.len());
+        let mut out = Vec::with_capacity(instances.len());
         for (key, instance) in instances {
             // Every job this instance owns, gathered without disturbing the
             // control half's `jobs` map membership for other instances. Each job
