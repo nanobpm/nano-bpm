@@ -148,6 +148,13 @@ impl ClusterTls {
         matches!(self, Self::Files(_) | Self::Auto(_))
     }
 
+    /// Whether TLS is enabled but not enforced (#3045): the internal listener
+    /// also serves admitted plaintext peers, and the dialler falls back to
+    /// plaintext when a peer cannot complete a TLS handshake.
+    pub fn accepts_plaintext_peers(&self) -> bool {
+        matches!(self, Self::Auto(a) if !a.enforce)
+    }
+
     /// Whether the listener requires client certificates.
     pub fn is_mutual(&self) -> bool {
         match self {
@@ -411,6 +418,18 @@ pub fn from_config(
         ClusterTlsError::Pem { path, detail } => ConfigError::File { path, detail },
         other => ConfigError::Invalid(format!("cluster TLS: {other}")),
     };
+    // A single node without peers has nothing to enforce; `off` and `files`
+    // contradict it (no TLS at all; files mode has no relaxed stage).
+    if !ctx.auto_options.enforce
+        && matches!(
+            decision,
+            kernel::ModeDecision::Off | kernel::ModeDecision::Files
+        )
+    {
+        return Err(ConfigError::Invalid(format!(
+            "cluster TLS: {CLUSTER_TLS_ENFORCE_ENV}=false applies only to auto mode (enabled but not enforced during a rolling mTLS rollout); see {CLUSTER_TLS_DOCS}"
+        )));
+    }
     match decision {
         kernel::ModeDecision::Plaintext => Ok(ClusterTls::Plaintext),
         kernel::ModeDecision::Off => {
@@ -445,6 +464,11 @@ pub fn from_config(
                 ctx.auto_options,
             )
             .map_err(to_config_error)?;
+            if !ctx.auto_options.enforce {
+                tracing::warn!(
+                    "CLUSTER TLS IS NOT ENFORCED ({CLUSTER_TLS_ENFORCE_ENV}=false): this node prefers mutual TLS but also accepts PLAINTEXT peer links and falls back to plaintext for peers without TLS, where the cluster secret travels in the clear. Use this only during a rolling mTLS rollout, then remove it on every node; see {CLUSTER_TLS_DOCS}"
+                );
+            }
             tracing::info!(
                 signature = cluster_ca::sig_alg_name(ctx.auto_options.alg),
                 leaf_max_signatures = ctx.auto_options.max_signatures,
@@ -515,6 +539,7 @@ pub struct AutoTls {
     identity: Arc<RotatingIdentity>,
     trust: Arc<AutoTrust>,
     trust_legacy: bool,
+    enforce: bool,
     state: std::sync::Mutex<AutoState>,
 }
 
@@ -545,6 +570,13 @@ pub struct AutoOptions {
     /// (`NANOBPMN_CLUSTER_TLS_TRUST_LEGACY`), for a rolling upgrade only.
     /// While set, cluster authentication is not post-quantum.
     pub trust_legacy: bool,
+    /// Whether the internal listener refuses plaintext peers
+    /// (`NANOBPMN_CLUSTER_TLS_ENFORCE`, default `true`). `false` is the
+    /// enabled-but-not-enforced rollout stage (#3045): the node presents and
+    /// prefers mutual TLS, but also serves admitted plaintext peers and falls
+    /// back to plaintext when a peer cannot speak TLS. For a rolling mTLS
+    /// rollout only: plaintext links carry the secret in the clear.
+    pub enforce: bool,
 }
 
 impl Default for AutoOptions {
@@ -553,6 +585,7 @@ impl Default for AutoOptions {
             alg: kernel::DEFAULT_SIG_ALG,
             max_signatures: kernel::DEFAULT_LEAF_MAX_SIGNATURES,
             trust_legacy: false,
+            enforce: true,
         }
     }
 }
@@ -565,6 +598,22 @@ pub const CLUSTER_TLS_LEAF_MAX_SIGNATURES_ENV: &str = "NANOBPMN_CLUSTER_TLS_LEAF
 /// Lets an `mldsa65` node also trust the classical P-384 auto CA during a
 /// rolling upgrade (default `false`). Remove it once every node has rotated.
 pub const CLUSTER_TLS_TRUST_LEGACY_ENV: &str = "NANOBPMN_CLUSTER_TLS_TRUST_LEGACY";
+/// `false` runs auto mode enabled-but-not-enforced during a rolling mTLS
+/// rollout (#3045, default `true`). Remove it once every node runs TLS.
+pub const CLUSTER_TLS_ENFORCE_ENV: &str = "NANOBPMN_CLUSTER_TLS_ENFORCE";
+
+/// Parses a boolean switch: `true`/`1`/`false`/`0` (any case), else an error
+/// naming `name`. `None` (unset or blank) is `default`.
+fn parse_bool_env(name: &str, v: Option<String>, default: bool) -> Result<bool, String> {
+    match v {
+        None => Ok(default),
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Ok(true),
+            "false" | "0" => Ok(false),
+            _ => Err(format!("{name} must be `true` or `false`")),
+        },
+    }
+}
 
 impl AutoOptions {
     /// Reads [`CLUSTER_TLS_SIG_ENV`] and [`CLUSTER_TLS_LEAF_MAX_SIGNATURES_ENV`]
@@ -589,22 +638,17 @@ impl AutoOptions {
                     format!("{CLUSTER_TLS_LEAF_MAX_SIGNATURES_ENV} must be a whole number >= 1")
                 })?,
         };
-        let trust_legacy = match get(CLUSTER_TLS_TRUST_LEGACY_ENV) {
-            None => false,
-            Some(v) => match v.trim().to_ascii_lowercase().as_str() {
-                "true" | "1" => true,
-                "false" | "0" => false,
-                _ => {
-                    return Err(format!(
-                        "{CLUSTER_TLS_TRUST_LEGACY_ENV} must be `true` or `false`"
-                    ));
-                }
-            },
-        };
+        let trust_legacy = parse_bool_env(
+            CLUSTER_TLS_TRUST_LEGACY_ENV,
+            get(CLUSTER_TLS_TRUST_LEGACY_ENV),
+            false,
+        )?;
+        let enforce = parse_bool_env(CLUSTER_TLS_ENFORCE_ENV, get(CLUSTER_TLS_ENFORCE_ENV), true)?;
         Ok(Self {
             alg,
             max_signatures,
             trust_legacy,
+            enforce,
         })
     }
 }
@@ -703,6 +747,7 @@ impl AutoTls {
                 rejects_legacy: rejects_legacy(options.alg, options.trust_legacy),
             }),
             trust_legacy: options.trust_legacy,
+            enforce: options.enforce,
             state: std::sync::Mutex::new(AutoState {
                 fingerprint: secrets_fingerprint(&set),
                 issued_at: now.unix_timestamp(),
@@ -1723,20 +1768,55 @@ impl tokio::io::AsyncWrite for ServedStream {
 /// listener opted in. An IPv4-mapped IPv6 peer (`::ffff:127.0.0.1`, how a
 /// dual-stack `::` listener sees IPv4 loopback) counts as loopback. The single classification rule of [`TlsListener`].
 pub fn classify_first_byte(first: u8, peer: SocketAddr, loopback_plaintext: bool) -> Option<bool> {
+    let policy = if loopback_plaintext {
+        PlaintextPolicy::Loopback
+    } else {
+        PlaintextPolicy::Never
+    };
+    classify(first, peer, policy)
+}
+
+/// Which non-TLS connections a [`TlsListener`] serves as plaintext.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaintextPolicy {
+    /// TLS only.
+    Never,
+    /// Plaintext from a loopback peer (the public listener, #2627).
+    Loopback,
+    /// Plaintext from any peer the cluster [`Admission`] gate admits: the
+    /// enabled-but-not-enforced cluster TLS rollout stage (#3045).
+    AdmittedPeers,
+}
+
+/// [`classify_first_byte`] under any [`PlaintextPolicy`]: the single
+/// classification rule of [`TlsListener`].
+fn classify(first: u8, peer: SocketAddr, policy: PlaintextPolicy) -> Option<bool> {
     if first == TLS_HANDSHAKE_RECORD {
         Some(true)
-    } else if plaintext_eligible(peer, loopback_plaintext) {
+    } else if plaintext_eligible(peer, policy) {
         Some(false)
     } else {
         None
     }
 }
 
-/// Whether `peer` may ever be served plaintext by a [`TlsListener`]: only a
-/// loopback peer (IPv4-mapped included) on a listener that opted in. The
-/// single source for both admission (slot before spawn) and classification.
-fn plaintext_eligible(peer: SocketAddr, loopback_plaintext: bool) -> bool {
-    loopback_plaintext && peer.ip().to_canonical().is_loopback()
+/// Whether `peer` may ever be served plaintext by a [`TlsListener`] under
+/// `policy` (an admitted-peers listener still gates each plaintext peer
+/// through its [`Admission`] before serving it).
+fn plaintext_eligible(peer: SocketAddr, policy: PlaintextPolicy) -> bool {
+    match policy {
+        PlaintextPolicy::Never => false,
+        PlaintextPolicy::Loopback => peer.ip().to_canonical().is_loopback(),
+        PlaintextPolicy::AdmittedPeers => true,
+    }
+}
+
+/// Whether a connection from `peer` skips the handshake-slot reservation
+/// before its first byte is read: only loopback-plaintext on the public
+/// listener, so remote clients (plaintext or not) are always bounded by the
+/// cap before a task is spawned.
+fn skips_early_slot(peer: SocketAddr, policy: PlaintextPolicy) -> bool {
+    policy == PlaintextPolicy::Loopback && plaintext_eligible(peer, policy)
 }
 
 /// An [`axum::serve::Listener`] that terminates TLS on every accepted
@@ -1768,7 +1848,12 @@ impl TlsListener {
     /// Every connection passes the installed [`Admission`] gate (peer source
     /// address, per-source handshake rate) before its handshake (#2454).
     pub fn new(listener: TcpListener, config: Arc<rustls::ServerConfig>) -> std::io::Result<Self> {
-        Self::build(listener, config, false, Some(Admission::effective()))
+        Self::build(
+            listener,
+            config,
+            PlaintextPolicy::Never,
+            Some(Admission::effective()),
+        )
     }
 
     /// [`Self::new`] with an explicit admission gate.
@@ -1777,7 +1862,7 @@ impl TlsListener {
         config: Arc<rustls::ServerConfig>,
         admission: Arc<Admission>,
     ) -> std::io::Result<Self> {
-        Self::build(listener, config, false, Some(admission))
+        Self::build(listener, config, PlaintextPolicy::Never, Some(admission))
     }
 
     /// Like [`Self::new`], but a connection from a loopback peer that does not
@@ -1795,7 +1880,32 @@ impl TlsListener {
         listener: TcpListener,
         config: Arc<rustls::ServerConfig>,
     ) -> std::io::Result<Self> {
-        Self::build(listener, config, true, None)
+        Self::build(listener, config, PlaintextPolicy::Loopback, None)
+    }
+
+    /// Like [`Self::new`], but a peer the installed [`Admission`] gate admits
+    /// may also connect in plaintext (#3045): cluster TLS enabled but not
+    /// enforced (`NANOBPMN_CLUSTER_TLS_ENFORCE=false`), so a node that has
+    /// not enabled TLS yet keeps its links during a rolling mTLS rollout.
+    pub fn with_plaintext_peers(
+        listener: TcpListener,
+        config: Arc<rustls::ServerConfig>,
+    ) -> std::io::Result<Self> {
+        Self::with_plaintext_peers_admission(listener, config, Admission::effective())
+    }
+
+    /// [`Self::with_plaintext_peers`] with an explicit admission gate.
+    pub fn with_plaintext_peers_admission(
+        listener: TcpListener,
+        config: Arc<rustls::ServerConfig>,
+        admission: Arc<Admission>,
+    ) -> std::io::Result<Self> {
+        Self::build(
+            listener,
+            config,
+            PlaintextPolicy::AdmittedPeers,
+            Some(admission),
+        )
     }
 
     /// `admission` is `Some` for a cluster listener (gate + link accounting)
@@ -1803,7 +1913,7 @@ impl TlsListener {
     fn build(
         listener: TcpListener,
         config: Arc<rustls::ServerConfig>,
-        loopback_plaintext: bool,
+        plaintext: PlaintextPolicy,
         admission: Option<Arc<Admission>>,
     ) -> std::io::Result<Self> {
         let local_addr = listener.local_addr()?;
@@ -1830,7 +1940,7 @@ impl TlsListener {
                 // peek). A loopback-plaintext-eligible peer is classified first
                 // and only takes a slot for TLS, so idle or stalled remote
                 // clients holding every slot never delay loopback plaintext.
-                let early_permit = if plaintext_eligible(addr, loopback_plaintext) {
+                let early_permit = if skips_early_slot(addr, plaintext) {
                     None
                 } else {
                     match Arc::clone(&slots).try_acquire_owned() {
@@ -1845,9 +1955,26 @@ impl TlsListener {
                     if !matches!(peeked, Ok(Ok(1))) {
                         return;
                     }
-                    let served = match classify_first_byte(first[0], addr, loopback_plaintext) {
+                    let served = match classify(first[0], addr, plaintext) {
                         None => return,
-                        Some(false) => ServedStream::Plain(stream),
+                        Some(false) => {
+                            // An admitted-peers listener gates plaintext peers
+                            // like TLS ones (source filter, rate) before any
+                            // HTTP is read; the slot is released once served.
+                            if plaintext == PlaintextPolicy::AdmittedPeers {
+                                let Some(gate) = admission.as_deref() else {
+                                    return;
+                                };
+                                let admitted =
+                                    tokio::time::timeout(HANDSHAKE_TIMEOUT, gate.admit(addr.ip()))
+                                        .await;
+                                if !matches!(admitted, Ok(Ok(_))) {
+                                    return;
+                                }
+                            }
+                            drop(early_permit);
+                            ServedStream::Plain(stream)
+                        }
                         Some(true) => {
                             let _permit = match early_permit {
                                 Some(permit) => permit,
@@ -2332,6 +2459,38 @@ mod tests {
                 ..peers.clone()
             };
             assert!(super::super::from_config(&none, &files, &bogus).is_err());
+            // #3045: enabled but not enforced is an auto-mode stage only.
+            let relaxed = crate::cluster_tls::AutoOptions {
+                enforce: false,
+                ..crate::cluster_tls::AutoOptions::default()
+            };
+            assert!(got.is_enabled() && !got.accepts_plaintext_peers());
+            let auto_relaxed = ClusterTlsContext {
+                auto_options: relaxed,
+                ..peers.clone()
+            };
+            let got = super::super::from_config(&none, &files, &auto_relaxed).unwrap();
+            assert!(got.is_enabled() && got.is_mutual() && got.accepts_plaintext_peers());
+            let off_relaxed = ClusterTlsContext {
+                env_mode: Some("off".into()),
+                auto_options: relaxed,
+                ..peers.clone()
+            };
+            let e = super::super::from_config(&none, &files, &off_relaxed).unwrap_err();
+            assert!(
+                e.to_string()
+                    .contains(crate::cluster_tls::CLUSTER_TLS_ENFORCE_ENV),
+                "{e}"
+            );
+            let single_relaxed = ClusterTlsContext {
+                has_peers: false,
+                auto_options: relaxed,
+                ..Default::default()
+            };
+            assert!(matches!(
+                super::super::from_config(&none, &files, &single_relaxed).unwrap(),
+                ClusterTls::Plaintext
+            ));
             // The file's mode wins over the env shorthand.
             let file_auto = ClusterMtlsSection {
                 mode: Some(ClusterMtlsMode::Auto),
@@ -2847,10 +3006,25 @@ mod tests {
         let lo: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let mapped: SocketAddr = "[::ffff:127.0.0.1]:1".parse().unwrap();
         let remote: SocketAddr = "10.0.0.1:1".parse().unwrap();
-        assert!(plaintext_eligible(lo, true));
-        assert!(plaintext_eligible(mapped, true));
-        assert!(!plaintext_eligible(lo, false));
-        assert!(!plaintext_eligible(remote, true));
+        assert!(plaintext_eligible(lo, PlaintextPolicy::Loopback));
+        assert!(plaintext_eligible(mapped, PlaintextPolicy::Loopback));
+        assert!(!plaintext_eligible(lo, PlaintextPolicy::Never));
+        assert!(!plaintext_eligible(remote, PlaintextPolicy::Loopback));
+        // #3045: enabled-but-not-enforced serves any (admitted) peer, but
+        // never lets a remote peer skip the handshake-slot cap.
+        assert!(plaintext_eligible(remote, PlaintextPolicy::AdmittedPeers));
+        assert!(skips_early_slot(lo, PlaintextPolicy::Loopback));
+        assert!(!skips_early_slot(lo, PlaintextPolicy::AdmittedPeers));
+        assert!(!skips_early_slot(remote, PlaintextPolicy::AdmittedPeers));
+        assert_eq!(
+            classify(b'G', remote, PlaintextPolicy::AdmittedPeers),
+            Some(false)
+        );
+        assert_eq!(classify(b'G', remote, PlaintextPolicy::Never), None);
+        assert_eq!(
+            classify(0x16, remote, PlaintextPolicy::AdmittedPeers),
+            Some(true)
+        );
     }
 
     /// The internal cluster listener (`TlsListener::new`, #2674) must also
@@ -2864,7 +3038,13 @@ mod tests {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let _tls = TlsListener::build(listener, flood_fixture_config(), false, None).unwrap();
+        let _tls = TlsListener::build(
+            listener,
+            flood_fixture_config(),
+            PlaintextPolicy::Never,
+            None,
+        )
+        .unwrap();
         let mut held = Vec::new();
         for _ in 0..MAX_CONCURRENT_HANDSHAKES {
             let mut s = TcpStream::connect(addr).await.unwrap();
@@ -2950,6 +3130,7 @@ mod pq_signing_tests {
                 alg: cluster_ca::SigAlg::MlDsa65,
                 max_signatures: cap,
                 trust_legacy: false,
+                enforce: true,
             },
         )
         .unwrap()

@@ -231,6 +231,23 @@ To replace a P-256 CA: create a new one with `cluster-tls init`, issue new node 
 
 Auto mode is a **breaking default for multi-node clusters**: a node on the new release refuses plaintext from a node on an older release. **Upgrade all nodes at once** (stop all, upgrade, start all). A rolling upgrade is not possible across v0.19.0 in any mode: that release also moved `/cluster` to the dedicated internal port (https://github.com/nanobpm/nano-bpm/issues/2674, [ADR 0070](../adr/0070-dedicated-internal-cluster-listener.md)), so older and newer nodes dial different ports.
 
+### Rolling mTLS rollout (enabled but not enforced)
+
+To move a running cluster from `off` (or from a release that runs it without cluster TLS) to mutual TLS **without stopping every node**, use the enabled-but-not-enforced stage, `NANOBPMN_CLUSTER_TLS_ENFORCE=false` (https://github.com/nanobpm/nano-bpm/issues/3045). It applies to auto mode only: with `off` or `files` the node refuses to start; a single node with no peers ignores it. Values are `true` (default) or `false`; anything else refuses to start.
+
+A node with the flag runs auto mode and:
+
+- serves peers that present the cluster CA over mutual TLS, **and** peers that dial in plaintext on the internal listener. Plaintext peers still pass the [non-peer and handshake-rate admission](#threat-model-run-cluster-on-a-private-network) and the cluster secret check;
+- dials each peer over TLS first and, when that link fails (the peer does not speak TLS yet), falls back to a plaintext link, with a warning naming the peer;
+- logs `CLUSTER TLS IS NOT ENFORCED` at startup.
+
+While any node runs with the flag, the cluster secret can travel in the clear and an active attacker can force a plaintext link: it is a rollout stage, not a configuration. Roll in this order, one node at a time, checking the cluster after each restart:
+
+1. Restart (or upgrade) each node with auto mode and `NANOBPMN_CLUSTER_TLS_ENFORCE=false` (remove `NANOBPMN_CLUSTER_TLS=off`). Nodes still without TLS keep linking in plaintext; pairs of upgraded nodes link over mutual TLS.
+2. Once every node runs with the flag, restart each node again **without** it. Enforcing nodes refuse plaintext, but every peer already dials TLS first, so no link is lost.
+
+Pinned against the previous release by `old_release_without_mtls_rolls_to_enforced_mtls_with_head` in `server/tests/cluster_tls_interop_e2e.rs` (old node `off`, new node not enforced, then the old node upgraded, then enforcement switched on node by node).
+
 Clusters already on files mode, and single nodes, need nothing. A files-mode cluster with a P-256 CA must replace it first ([No P-256](#no-p-256)).
 
 Tests: `server/crates/nano-server-net/src/cluster_tls_kernel.rs` (mode, curve, expiry and rotation kernels, Kani harnesses), `cluster_ca.rs` (derivation and issuance), `cluster_tls.rs` (`mtls` unit tests: auto-mode handshakes, rotation, P-256 refusal), and `server/tests/security_cluster_mtls.rs` (real binary).

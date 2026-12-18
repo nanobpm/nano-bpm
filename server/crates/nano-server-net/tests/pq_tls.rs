@@ -131,6 +131,7 @@ fn node_with(secret: &[u8], label: &str, alg: SigAlg, cap: u64, trust_legacy: bo
             alg,
             max_signatures: cap,
             trust_legacy,
+            enforce: true,
         },
     )
     .unwrap()
@@ -740,4 +741,102 @@ fn default_node_signs_with_ml_dsa_65() {
         cluster_ca::cert_sig_alg(&n.current_leaf()).unwrap(),
         Some(SigAlg::MlDsa65)
     );
+}
+
+/// Accepts one connection on `listener` within a short deadline; `None` when
+/// none was served.
+async fn accept_one(listener: &mut TlsListener) -> Option<ServedStream> {
+    use axum::serve::Listener as _;
+    tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .ok()
+        .map(|(served, _)| served)
+}
+
+/// #3045, enabled but not enforced (`NANOBPMN_CLUSTER_TLS_ENFORCE=false`):
+/// the internal listener serves a plaintext peer (a node that has not enabled
+/// cluster TLS yet) AND a mutual-TLS peer on one port; the enforced listener
+/// drops the same plaintext peer before any HTTP is read.
+#[tokio::test]
+async fn not_enforced_listener_serves_plaintext_and_tls_enforced_drops_plaintext() {
+    let a = node(b"rollout", "0", SigAlg::MlDsa65, 1000);
+    let b = node(b"rollout", "1", SigAlg::MlDsa65, 1000);
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let mut relaxed = TlsListener::with_plaintext_peers_admission(
+        tcp,
+        a.server_config(PqMode::Prefer).unwrap(),
+        Arc::new(Admission::default()),
+    )
+    .unwrap();
+    // A plaintext peer (an old or `off` node) is served as plaintext.
+    let mut plain = tokio::net::TcpStream::connect(addr).await.unwrap();
+    plain.write_all(b"GET /cluster HTTP/1.1\r\n").await.unwrap();
+    assert!(matches!(
+        accept_one(&mut relaxed).await,
+        Some(ServedStream::Plain(_))
+    ));
+    // A TLS peer is still authenticated with mutual TLS on the same port.
+    let (dialled, accepted) = tokio::join!(
+        dial(addr, b.client_config(PqMode::Prefer).unwrap()),
+        accept_echo(&mut relaxed)
+    );
+    let (mut tls, _) = dialled.expect("a TLS peer links to a not-enforced node");
+    assert!(echo(&mut tls).await);
+    assert_eq!(accepted.peer_signature, "ML_DSA_65");
+
+    // Enforced (the default): the same plaintext peer is dropped.
+    let (addr2, mut enforced) = cluster_listener(
+        a.server_config(PqMode::Prefer).unwrap(),
+        Admission::default(),
+    )
+    .await;
+    let mut plain2 = tokio::net::TcpStream::connect(addr2).await.unwrap();
+    plain2
+        .write_all(b"GET /cluster HTTP/1.1\r\n")
+        .await
+        .unwrap();
+    assert!(accept_one(&mut enforced).await.is_none());
+}
+
+/// #3045: a not-enforced listener still gates plaintext peers through the
+/// cluster admission (non-peer source filter), so relaxing TLS never opens
+/// `/cluster` to arbitrary sources.
+#[tokio::test]
+async fn not_enforced_listener_refuses_a_plaintext_non_peer() {
+    let a = node(b"rollout", "0", SigAlg::MlDsa65, 1000);
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    // The only peer is 10.0.0.9: loopback is not a peer source.
+    let admission = Admission::peers_only(&["http://10.0.0.9:8080".to_string()], vec![], 100, 100);
+    let mut relaxed = TlsListener::with_plaintext_peers_admission(
+        tcp,
+        a.server_config(PqMode::Prefer).unwrap(),
+        Arc::new(admission),
+    )
+    .unwrap();
+    let mut plain = tokio::net::TcpStream::connect(addr).await.unwrap();
+    plain.write_all(b"GET /cluster HTTP/1.1\r\n").await.unwrap();
+    assert!(accept_one(&mut relaxed).await.is_none());
+}
+
+/// `NANOBPMN_CLUSTER_TLS_ENFORCE` defaults on, parses `true`/`false`/`1`/`0`
+/// and refuses anything else (#3045).
+#[test]
+fn enforce_env_parsing() {
+    let parse = |v: Option<&str>| {
+        AutoOptions::from_lookup(|n| {
+            (n == nano_server_net::cluster_tls::CLUSTER_TLS_ENFORCE_ENV)
+                .then_some(v)
+                .flatten()
+                .map(String::from)
+        })
+    };
+    assert!(parse(None).unwrap().enforce);
+    assert!(parse(Some(" ")).unwrap().enforce);
+    assert!(!parse(Some("FALSE")).unwrap().enforce);
+    assert!(!parse(Some("0")).unwrap().enforce);
+    assert!(parse(Some("true")).unwrap().enforce);
+    let e = parse(Some("maybe")).unwrap_err();
+    assert!(e.contains("NANOBPMN_CLUSTER_TLS_ENFORCE"), "{e}");
 }

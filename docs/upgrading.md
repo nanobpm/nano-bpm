@@ -254,7 +254,11 @@ only peers that present a certificate from the cluster CA, so enable it on
 the `[cluster.mtls]` section on every node first, then restart them together.
 Do not restart one node at a time: a node with mTLS and a node without it
 cannot talk to each other, so a partial rollout splits the cluster. See
-[Cluster security](security/cluster.md#mutual-tls-clustermtls).
+[Cluster security](security/cluster.md#mutual-tls-clustermtls). To move to
+auto-mode mTLS one node at a time instead, roll every node with
+`NANOBPMN_CLUSTER_TLS_ENFORCE=false` first (mTLS enabled, plaintext peers
+still accepted), then roll again without it; see
+[Rolling mTLS rollout](security/cluster.md#rolling-mtls-rollout-enabled-but-not-enforced).
 
 See [Cluster configuration](../README.md#cluster-configuration) for every
 variable.
