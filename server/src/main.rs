@@ -22352,7 +22352,9 @@ impl ServerImpl {
             };
             let me = u64::from(self.engine.topology().node_id);
             let leader = live_current_leader(&part.raft.metrics().borrow());
-            let confirmed = async {
+            // Boxed: the follower arm nests a peer probe and an apply wait;
+            // inlining it bloats every caller's future (stack overflow).
+            let confirmed = Box::pin(async {
                 match leader {
                     // The owner leads: a local read barrier.
                     Some(l) if l == me => part
@@ -22375,7 +22377,7 @@ impl ServerImpl {
                     }
                     None => Err("no live leader".to_string()),
                 }
-            };
+            });
             match tokio::time::timeout(timeout, confirmed).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
