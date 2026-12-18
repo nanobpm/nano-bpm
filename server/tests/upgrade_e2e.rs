@@ -1509,17 +1509,21 @@ fn deploy_attempt(c: &Cluster, via: usize, filename: &str, content: &str) -> Opt
 /// another partition. Returns the keys.
 fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<String> {
     let mut keys = Vec::new();
-    let mut covered = vec![false; PARTITIONS as usize];
+    let mut landed = vec![0usize; PARTITIONS as usize];
+    let mut refused: Vec<String> = Vec::new();
     let body = format!(r#"{{"processDefinitionId":"{process}"}}"#);
     let mut attempts = 0;
-    while !covered.iter().all(|c| *c) {
+    while landed.contains(&0) {
         attempts += 1;
-        assert!(
-            attempts <= 20 * PARTITIONS as usize,
-            "creates of {process} through node {via} never covered every partition \
-             ({covered:?})\n{}",
-            tail(&c.all_logs())
-        );
+        if attempts > 20 * PARTITIONS as usize {
+            panic!(
+                "creates of {process} through node {via} never covered every partition \
+                 (creates landed per partition: {landed:?}; refused attempts: {refused:?})\n\
+                 {}\n{}",
+                placement_diagnostics(c),
+                tail(&c.all_logs())
+            );
+        }
         let mut key = None;
         wait_for(
             &format!("a committed create of {process} through node {via}"),
@@ -1530,16 +1534,43 @@ fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<Stri
                     key = v["processInstanceKey"].as_str().map(str::to_string);
                     key.is_some()
                 }
-                _ => false,
+                other => {
+                    // Keep the first few refusals verbatim: a create that never
+                    // reaches a partition is either refused here or rerouted.
+                    if refused.len() < 8 {
+                        refused.push(format!("{other:?}"));
+                    }
+                    false
+                }
             },
             c,
         );
         let key = key.unwrap();
         let p = nanobpmn_engine_core::partition_of(key.parse::<u64>().unwrap());
-        covered[p as usize] = true;
+        landed[p as usize] += 1;
         keys.push(key);
     }
     keys
+}
+
+/// Every member's view of create placement, for a coverage failure: who leads
+/// each partition (`/debug/raft`) and the gossiped peer create-load that
+/// weighted placement reads (`/debug/peers`). A partition that creates never
+/// reach is either led somewhere the ingress does not forward to, or its leader
+/// is weighted out (gossiped as shedding) or unreachable from the ingress
+/// (#3592). Unreachable members are reported as such.
+fn placement_diagnostics(c: &Cluster) -> String {
+    let mut out = String::from("placement diagnostics (#3592):");
+    for id in 0..NODES {
+        for path in ["/debug/raft", "/debug/peers"] {
+            let answer = match request(c.port(id), "GET", path, None) {
+                Some((code, body)) => format!("{code} {body}"),
+                None => "no answer".to_string(),
+            };
+            out.push_str(&format!("\n  node {id} {path}: {answer}"));
+        }
+    }
+    out
 }
 
 /// #2284: deployments delivered through every partition's own Raft log stay
