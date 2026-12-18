@@ -22576,7 +22576,11 @@ impl ServerImpl {
             let deadline = tokio::time::Instant::now() + timeout;
             let read_index = match leader {
                 None => Err("it has no live leader".to_string()),
-                Some(l) => self.remote_leader_read_index(p, l, deadline).await,
+                // Boxed: polled inline, the peer round-trip's debug-build poll
+                // frames pushed callers of this fence (the forwarded-mutation
+                // and partition-rebuild paths) past the 2 MiB test-thread /
+                // tokio-worker stack (stack overflow in CI, #3533).
+                Some(l) => Box::pin(self.remote_leader_read_index(p, l, deadline)).await,
             };
             let read_index = read_index.map_err(|why| {
                 (
