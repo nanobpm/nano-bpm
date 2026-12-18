@@ -35324,7 +35324,7 @@ mod agent_instance_search_tests {
             .unwrap();
         assert_eq!(found.len(), 1);
         assert!(
-            matches!(*store.search_conn.lock().unwrap(), Some(_)),
+            store.search_conn.lock().unwrap().is_some(),
             "the search must have opened its own connection"
         );
         drop(store);
