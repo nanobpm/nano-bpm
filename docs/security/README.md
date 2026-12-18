@@ -170,6 +170,17 @@ If a module's section is absent from the file, `from_config` returns `Ok(None)`.
 
 `WatchedFileFactory::watch(path, parse)` loads a file and re-reads it on a fixed poll period. The period defaults to 2 s and is clamped between 10 ms and 60 s. If a reload finds the file malformed or unreadable, the last good value is kept and the error is logged without the file's contents. Readers get an `Arc` snapshot of the current value.
 
+## Known limitation: gateway tenant checks (#3040)
+
+The gateway authorizer does not check tenants. `[security.authorizations] multi-tenancy-checks-enabled = true` is **refused at startup** with `not yet supported: security.authorizations.multi-tenancy-checks-enabled`, because:
+
+- the REST route / Falcon frame mapping (`server/src/security_mapping.rs`) does not resolve a request's target tenant, so every resource reaches the authorizer tenant-less and the check would pass every request (fail open);
+- the identity mapping carries no tenant from OIDC (`[[security.oidc]]` sets no tenants); only basic users (users file) and static tokens carry tenants.
+
+Refusing the option keeps the gateway fail-closed instead of advertising a check it cannot enforce. The refusal is pinned by `tenant_checks_refuse_startup_until_mapping_carries_tenants` (`security/authorizer.rs`).
+
+Tenant isolation is enforced by the **engine**, not the gateway: the replicated enforcement policy (`IdentityCommand::SetEnforcementPolicy`, see [authorizations.md](authorizations.md#replicated-enforcement-policy-adr-0071-rule-4-2827)) turns on Camunda's `CslTenantCheck` for every client command against the tenant memberships in replicated identity state. Use that when you need tenant checks. The gateway option is lifted only once the mapping resolves target tenants.
+
 ## CLI
 
 ```sh
