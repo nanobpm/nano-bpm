@@ -233,6 +233,116 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
     }
     applied_to_leader_index().await;
 
+    // #3591: the observer's lag is exported by each partition's leader — as a
+    // `/metrics` gauge, in `GET /v2/topology` and in the console topology.
+    for p in 0..3u64 {
+        let leader = leader_view(&nodes[0], p).expect("leader") as usize;
+        assert!(
+            eventually(|| crate::observer_replication_lag(&nodes[leader], p, OBSERVER).is_some())
+                .await,
+            "the leader of p{p} reports the observer's lag"
+        );
+        for (i, node) in nodes.iter().enumerate() {
+            assert_eq!(
+                crate::observer_replication_lag(node, p, i as u32),
+                None,
+                "node {i} is not an observer (p{p})"
+            );
+            if i != leader {
+                assert_eq!(
+                    crate::observer_replication_lag(node, p, OBSERVER),
+                    None,
+                    "only p{p}'s leader knows the lag, not node {i}"
+                );
+            }
+        }
+        let body = crate::metrics_body(&nodes[leader]).await;
+        assert!(
+            body.contains(&format!(
+                "nanobpm_observer_replication_lag_entries{{partition=\"{p}\",observer=\"{OBSERVER}\"}} "
+            )),
+            "the leader of p{p} exports the lag gauge"
+        );
+    }
+    assert!(
+        !crate::metrics_body(observer)
+            .await
+            .contains("nanobpm_observer_replication_lag_entries{"),
+        "the observer leads nothing, so it exports no lag series"
+    );
+
+    use apis::cluster::GetTopologyResponse as Resp;
+    let gateway = &nodes[0];
+    let led_by_gateway: Vec<u64> = (0..3u64)
+        .filter(|p| leader_view(gateway, *p) == Some(0))
+        .collect();
+    assert!(!led_by_gateway.is_empty(), "node 0 leads a partition");
+    let t = match gateway.get_topology_impl().await.expect("topology") {
+        Resp::Status200_ObtainsTheCurrentTopologyOfTheClusterTheGatewayIsPartOf(t) => t,
+        other => panic!("expected 200 topology, got {other:?}"),
+    };
+    assert_eq!(t.brokers.len(), 4, "the observer is a broker");
+    for b in &t.brokers {
+        if b.node_id == OBSERVER as i32 {
+            assert_eq!(b.nano_observer, Some(true));
+            assert_eq!(
+                b.partitions
+                    .iter()
+                    .map(|p| p.partition_id)
+                    .collect::<Vec<_>>(),
+                vec![1, 2, 3],
+                "the observer lists every partition"
+            );
+            for part in &b.partitions {
+                assert_eq!(part.role, "follower", "an observer never leads");
+                let led = led_by_gateway.contains(&((part.partition_id - 1) as u64));
+                assert_eq!(
+                    part.nano_replication_lag.is_some(),
+                    led,
+                    "lag is reported exactly for partitions the gateway leads"
+                );
+            }
+        } else {
+            assert_eq!(b.nano_observer, None);
+            assert!(
+                b.partitions
+                    .iter()
+                    .all(|p| p.nano_replication_lag.is_none())
+            );
+        }
+    }
+
+    #[cfg(feature = "console")]
+    {
+        let console = serde_json::to_value(nano_server_console::topology(gateway)).expect("json");
+        let nodes_json = console["nodes"].as_array().expect("nodes");
+        for n in nodes_json {
+            assert_eq!(
+                n["is_observer"].as_bool(),
+                Some(n["node_id"] == OBSERVER),
+                "console node {n}"
+            );
+        }
+        for part in console["partitions"].as_array().expect("partitions") {
+            let p = part["partition_id"].as_u64().expect("id") - 1;
+            assert!(
+                !part["replicas"]
+                    .as_array()
+                    .expect("replicas")
+                    .contains(&serde_json::json!(OBSERVER)),
+                "an observer is never a replica of p{p}"
+            );
+            let observers = part["observers"].as_array().expect("observers");
+            assert_eq!(observers.len(), 1);
+            assert_eq!(observers[0]["node_id"], OBSERVER);
+            assert_eq!(
+                observers[0]["replication_lag"].is_u64(),
+                led_by_gateway.contains(&p),
+                "console lag for p{p}"
+            );
+        }
+    }
+
     for node in &nodes {
         for p in 0..3u64 {
             if let Some(part) = node.raft_registry().get(p) {

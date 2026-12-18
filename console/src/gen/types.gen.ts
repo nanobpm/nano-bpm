@@ -8,6 +8,19 @@ export type NodeInfo = {
     node_id: number;
     address: string;
     is_self: boolean;
+    /**
+     * A non-voting observer node (ADR 0072); it never owns, leads or votes.
+     */
+    is_observer: boolean;
+};
+
+export type ObserverReplica = {
+    node_id: number;
+    /**
+     * Raft log entries the observer is behind the partition leader. Only the leader knows it, so null when the answering gateway does not lead the partition.
+     *
+     */
+    replication_lag: number | null;
 };
 
 export type PartitionInfo = {
@@ -17,6 +30,10 @@ export type PartitionInfo = {
     leader: number | null;
     raft_term: number | null;
     recovering: boolean;
+    /**
+     * Observer nodes replicating this partition as learners (never in `replicas`).
+     */
+    observers: Array<ObserverReplica>;
 };
 
 export type Topology = {

@@ -361,6 +361,8 @@ the overlay in sync.
 |---|---|---|---|
 | `CreateProcessInstanceResult` | `processCompleted` | `createProcessInstance` | Tells the caller whether the instance completed (an `awaitCompletion` timeout returns `200` + `false`, not `504`). |
 | `AgentInstanceHistoryItemResult` | `jobLease` | `searchAgentInstanceHistory` | Deprecated alias of `jobLeaseToken`, kept for workers that still read it. (The `activateJobs` `leaseToken` alias was retired in https://github.com/nanobpm/nano-bpm/issues/3230.) |
+| `BrokerInfo` | `nanoObserver` | `getTopology` | Optional; `true` on a non-voting observer broker ([ADR 0072](adr/0072-observer-nodes.md)), which lists every partition as `follower`. |
+| `Partition` | `nanoReplicationLag` | `getTopology` | Optional; an observer replica's Raft lag in log entries ([ADR 0072](adr/0072-observer-nodes.md)), reported by the partition leader. |
 | `TopologyResponse` | `nano` | `getTopology` | Optional; its presence tells an SDK it talks to a nanobpmn gateway (Falcon upgrade). |
 | `JobSearchResult` | `fetchedVariables` | `searchJobs` | The worker's declared read-set (#986), engine-native read provenance. |
 

@@ -229,6 +229,12 @@ pub trait ConsoleServer: Send + Sync + 'static {
     /// group (the caller then falls back to the static topology leader).
     fn raft_partition_metrics(&self, partition: u64) -> Option<(Option<u32>, u64)>;
 
+    /// Replication lag (Raft log entries behind the leader) of observer `node`
+    /// on `partition` (ADR 0072, #3591). Known only on the partition's leader,
+    /// so `None` when this node does not lead it or has no replication record
+    /// for the observer yet.
+    fn observer_replication_lag(&self, partition: u64, node: u32) -> Option<u64>;
+
     /// Overlay the live engine `Activated` lease state onto a set of job keys for
     /// the instance-detail view. Returns an empty map when this node does not
     /// host the partition (non-leader) — the caller then leaves the read-model
@@ -881,6 +887,18 @@ struct NodeDto {
     /// `http://host:port` base URL (empty for self in a single-node cluster).
     address: String,
     is_self: bool,
+    /// A non-voting observer node (ADR 0072): it replicates every partition as
+    /// a Raft learner and never owns, leads or votes.
+    is_observer: bool,
+}
+
+/// One observer's replica of a partition (ADR 0072, #3591).
+#[derive(Serialize)]
+struct ObserverReplicaDto {
+    node_id: u32,
+    /// Raft log entries behind the leader. Only the partition's leader knows
+    /// it, so `None` when the answering gateway does not lead the partition.
+    replication_lag: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -902,6 +920,9 @@ struct PartitionDto {
     /// meaningful for partitions this node hosts a Raft group for; `false`
     /// otherwise (this node can't observe their live leader).
     recovering: bool,
+    /// The observer nodes replicating this partition as learners (ADR 0072),
+    /// with their lag. Observers are never in `replicas`.
+    observers: Vec<ObserverReplicaDto>,
 }
 
 /// `GET /console/api/topology` — the cluster/topology view's data source.
@@ -916,6 +937,7 @@ pub fn topology(server: &dyn ConsoleServer) -> TopologyDto {
             node_id: node,
             address: topology.peer_addr(node).unwrap_or("").to_string(),
             is_self: node == topology.node_id,
+            is_observer: topology.is_observer(node),
         })
         .collect();
 
@@ -939,6 +961,14 @@ pub fn topology(server: &dyn ConsoleServer) -> TopologyDto {
                 leader,
                 raft_term: term,
                 recovering,
+                observers: topology
+                    .observers
+                    .iter()
+                    .map(|&node_id| ObserverReplicaDto {
+                        node_id,
+                        replication_lag: server.observer_replication_lag(p, node_id),
+                    })
+                    .collect(),
             }
         })
         .collect();

@@ -120,6 +120,34 @@
     nano:
       $ref: '#/components/schemas/NanoEngineInfo'
 
+# Observer replication lag (#3591, ADR 0072). An observer broker lists every
+# partition as a `follower` (never `leader`; observers are openraft learners
+# and the upstream role enum has no `learner`). `nanoReplicationLag` is the
+# observer's lag in Raft log entries behind the partition leader, reported only
+# when the answering gateway leads that partition (openraft keeps replication
+# progress on the leader). `nanoObserver` marks the observer broker itself.
+# Both optional and absent on stock Camunda.
+- file: cluster.yaml
+  target: components.schemas.Partition.properties
+  merge:
+    nanoReplicationLag:
+      description: |
+        nanobpmn only. Replication lag of an observer replica, in Raft log
+        entries behind the partition leader. Present only on observer
+        partitions whose leader is the answering gateway.
+      type: integer
+      format: int64
+      minimum: 0
+- file: cluster.yaml
+  target: components.schemas.BrokerInfo.properties
+  merge:
+    nanoObserver:
+      description: |
+        nanobpmn only. `true` on a non-voting observer broker (ADR 0072): it
+        replicates every partition as a learner and never owns, leads or votes.
+        Absent on voting brokers and on stock Camunda.
+      type: boolean
+
 # --- job lease token rename (#1283): legacy-name deprecation window --------
 #
 # Camunda 8.10 renamed the job lease token at the API boundary to `jobLeaseToken`
