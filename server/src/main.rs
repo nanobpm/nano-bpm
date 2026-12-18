@@ -15,6 +15,9 @@ mod console_api;
 mod identity_api;
 mod identity_forward;
 mod identity_init;
+mod instance_collection;
+#[cfg(test)]
+mod instance_collection_tests;
 mod keep_alive;
 mod route_metrics;
 // Always built (not console-gated): the REST poll registry feeds the published
@@ -25,6 +28,7 @@ mod consumers;
 mod decision_instance_filter_date_tests;
 mod deploy_leader_probe;
 mod documents;
+mod engine_forbidden;
 mod error_parity;
 mod falcon;
 #[cfg(test)]
@@ -41,6 +45,7 @@ mod publication_gate;
 mod publication_gate_retry_after_tests;
 #[cfg(test)]
 mod request_field_guard;
+mod resource_deletion_disposition;
 mod response_contract;
 #[cfg(test)]
 mod rest_json_nesting_advisory_tests;
@@ -1425,6 +1430,8 @@ impl ServerImpl {
 
 #[cfg(test)]
 mod cluster_variable_tests;
+
+mod global_task_listeners;
 
 #[cfg(test)]
 mod converted_lock_poison_tests;
@@ -4091,15 +4098,139 @@ fn identity_sync_reply_outcome(status: u16) -> Result<(), String> {
     }
 }
 
+/// A peer's reply status for an install whose identity whole-state sync
+/// merged incompletely (#3053): durable, but it refused a legacy entity the
+/// peer missed, so it is NOT an acknowledgment. Distinct from the retryable
+/// 503 so the sender refreshes its captured seed before resending rather
+/// than replaying the same stale capture.
+pub(crate) const IDENTITY_SYNC_INCOMPLETE_STATUS: u16 = 422;
+
+/// How the sender of a startup-seed batch treats a peer's reply (#3053).
+#[derive(Debug, PartialEq, Eq)]
+enum SeedBatchReply {
+    /// Delivered: move to the next batch.
+    Acknowledged,
+    /// The identity sync merged incompletely: recapture the seed and resend.
+    Incomplete,
+    /// Refused or not durable: resend the same batch.
+    Retry(String),
+}
+
 /// Classifies a startup-seed batch reply (#3166 review): the same rule as
-/// the identity sync, so a transient sliced-install refusal is retried.
-fn seed_batch_reply_outcome(status: u16) -> Result<(), String> {
-    identity_sync_reply_outcome(status)
+/// the identity sync, so a transient sliced-install refusal is retried, and
+/// an incomplete identity merge asks for a fresher capture (#3053).
+fn seed_batch_reply_outcome(status: u16) -> SeedBatchReply {
+    if status == IDENTITY_SYNC_INCOMPLETE_STATUS {
+        return SeedBatchReply::Incomplete;
+    }
+    match identity_sync_reply_outcome(status) {
+        Ok(()) => SeedBatchReply::Acknowledged,
+        Err(e) => SeedBatchReply::Retry(e),
+    }
+}
+
+/// Delivers a startup seed's batches to one peer, in order, until every batch
+/// is acknowledged (#3053 review). A refused batch is resent on its own after
+/// `pause`; an incomplete identity merge replaces `batches` with a fresh
+/// capture from `refresh` and restarts delivery from batch zero, because the
+/// stale capture can never complete. Generic over the batch and the I/O so the
+/// sender's sequencing is testable without a cluster.
+async fn deliver_seed_batches<B, S, SF, R, RF, P, PF>(
+    batches: &mut Vec<B>,
+    mut send: S,
+    mut refresh: R,
+    mut pause: P,
+) where
+    B: Clone,
+    S: FnMut(B) -> SF,
+    SF: std::future::Future<Output = SeedBatchReply>,
+    R: FnMut() -> RF,
+    RF: std::future::Future<Output = Vec<B>>,
+    P: FnMut() -> PF,
+    PF: std::future::Future<Output = ()>,
+{
+    let mut batch_idx = 0;
+    while let Some(batch) = batches.get(batch_idx) {
+        match send(batch.clone()).await {
+            SeedBatchReply::Acknowledged => {
+                batch_idx += 1;
+                continue;
+            }
+            SeedBatchReply::Incomplete => {
+                *batches = refresh().await;
+                batch_idx = 0;
+            }
+            SeedBatchReply::Retry(_) => {}
+        }
+        pause().await;
+    }
 }
 
 #[cfg(test)]
 mod identity_sync_reply_tests {
     use super::*;
+
+    /// #3053 review: a 422 after an earlier batch was acknowledged makes the
+    /// sender recapture and restart from batch zero with the FRESH batches,
+    /// never resending the stale one or resuming at the old index.
+    #[tokio::test]
+    async fn an_incomplete_seed_merge_recaptures_and_restarts_from_batch_zero() {
+        let sent = std::sync::Mutex::new(Vec::<&str>::new());
+        let refreshes = std::sync::Mutex::new(0usize);
+        let mut batches = vec!["stale-0", "stale-1", "stale-2"];
+        deliver_seed_batches(
+            &mut batches,
+            |b| {
+                let mut log = sent.lock().unwrap_or_else(|e| e.into_inner());
+                log.push(b);
+                let reply = match b {
+                    "stale-1" => SeedBatchReply::Incomplete,
+                    _ => SeedBatchReply::Acknowledged,
+                };
+                async move { reply }
+            },
+            || {
+                *refreshes.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                async { vec!["fresh-0", "fresh-1"] }
+            },
+            || async {},
+        )
+        .await;
+        assert_eq!(*refreshes.lock().unwrap_or_else(|e| e.into_inner()), 1);
+        assert_eq!(
+            *sent.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["stale-0", "stale-1", "fresh-0", "fresh-1"]
+        );
+        assert_eq!(batches, vec!["fresh-0", "fresh-1"]);
+    }
+
+    /// A plain refusal resends the same batch without recapturing.
+    #[tokio::test]
+    async fn a_refused_seed_batch_is_resent_without_refresh() {
+        let sent = std::sync::Mutex::new(Vec::<&str>::new());
+        let mut batches = vec!["a", "b"];
+        deliver_seed_batches(
+            &mut batches,
+            |b| {
+                let mut log = sent.lock().unwrap_or_else(|e| e.into_inner());
+                let first_b = b == "b" && !log.contains(&"b");
+                log.push(b);
+                let reply = if first_b {
+                    SeedBatchReply::Retry("503".into())
+                } else {
+                    SeedBatchReply::Acknowledged
+                };
+                async move { reply }
+            },
+            || async { panic!("a refusal must not recapture") },
+            || async {},
+        )
+        .await;
+        assert_eq!(
+            *sent.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["a", "b", "b"]
+        );
+    }
 
     #[test]
     fn only_a_200_install_acknowledges() {
@@ -4111,10 +4242,19 @@ mod identity_sync_reply_tests {
 
     #[test]
     fn a_seed_batch_is_acknowledged_only_by_200() {
-        assert!(seed_batch_reply_outcome(200).is_ok());
+        assert_eq!(seed_batch_reply_outcome(200), SeedBatchReply::Acknowledged);
         for status in [400, 409, 413, 500, 503] {
-            assert!(seed_batch_reply_outcome(status).is_err(), "{status}");
+            assert!(
+                matches!(seed_batch_reply_outcome(status), SeedBatchReply::Retry(_)),
+                "{status}"
+            );
         }
+        // #3053: an incomplete identity merge is never an acknowledgment.
+        assert!(identity_sync_reply_outcome(IDENTITY_SYNC_INCOMPLETE_STATUS).is_err());
+        assert_eq!(
+            seed_batch_reply_outcome(IDENTITY_SYNC_INCOMPLETE_STATUS),
+            SeedBatchReply::Incomplete
+        );
     }
 
     #[test]
@@ -6762,6 +6902,23 @@ const LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS: u64 = 3000;
 /// recovery pass waiting on a reply that never comes.
 const ENGINE_HEALTH_PROBE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Maps the deletion authorization preflight's verdict (`None`: the
+/// partition was unreadable or the read timed out) to the owner's answer.
+/// Fails closed: only a definite allow lets the attempt and its fences be
+/// committed, so a stalled preflight holds nothing shared (#2828 review).
+fn deletion_preflight_outcome(
+    verdict: Option<Result<(), nanobpmn_engine_core::EngineError>>,
+) -> Result<(), (u16, String)> {
+    match verdict {
+        Some(Ok(())) => Ok(()),
+        Some(Err(e)) => Err((e.problem_kind().status(), e.to_string())),
+        None => Err((
+            503,
+            "the deletion authorization check could not be completed; retry".to_string(),
+        )),
+    }
+}
+
 /// A rebuild refused to reconstruct partition `partition` from a LEGACY
 /// single-file journal shared by `num_partitions` partitions (#1473): that
 /// layout's `RaftEntryApplied` records carry no partition attribution, so the
@@ -8995,6 +9152,30 @@ fn create_instance_rejection_response(
 }
 
 #[cfg(test)]
+mod deletion_preflight_outcome_tests {
+    use nanobpmn_engine_core::EngineError;
+    use nanobpmn_engine_core::identity::authz::AuthorizationRejectionType;
+
+    use super::deletion_preflight_outcome;
+
+    /// #2828 review: an unauthorized caller fails fast with 403, and a
+    /// preflight that times out or cannot read the partition refuses (503)
+    /// instead of letting the deletion attempt and its fences — which block
+    /// instance creation for everyone — be committed.
+    #[test]
+    fn refuses_unauthorized_and_fails_closed_on_timeout() {
+        let refused = deletion_preflight_outcome(Some(Err(EngineError::AuthorizationRejected {
+            kind: AuthorizationRejectionType::Forbidden,
+            message: "no DELETE_PROCESS".into(),
+        })));
+        assert_eq!(refused.map_err(|(s, _)| s), Err(403));
+        let timed_out = deletion_preflight_outcome(None);
+        assert_eq!(timed_out.map_err(|(s, _)| s), Err(503));
+        assert_eq!(deletion_preflight_outcome(Some(Ok(()))), Ok(()));
+    }
+}
+
+#[cfg(test)]
 mod create_instance_rejection_tests {
     use apis::process_instance::CreateProcessInstanceResponse as Resp;
     use nanobpmn_engine_core::EngineError;
@@ -9032,6 +9213,13 @@ mod create_instance_rejection_tests {
                     (p.status, p.title)
                 }
                 Resp::Status503_TheServiceIsCurrentlyUnavailable(p) => (p.status, p.title),
+                // No 403 variant: the body keeps its 403 status and
+                // `engine_forbidden::layer` answers it with HTTP 403 (#2828).
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)
+                    if kind == ProblemKind::Forbidden =>
+                {
+                    (p.status, p.title)
+                }
                 other => panic!("{kind:?}: unexpected variant {other:?}"),
             };
             match kind {
@@ -9805,6 +9993,12 @@ impl ServerImpl {
                     detail,
                 ))
             }
+            CancelInstanceOutcome::Forbidden(detail) => {
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                    ProblemKind::Forbidden,
+                    detail,
+                ))
+            }
             CancelInstanceOutcome::Internal(detail) => {
                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
                     "Internal error",
@@ -9852,6 +10046,12 @@ impl ServerImpl {
                 }
                 TransitionInstanceOutcome::Unavailable(d) => {
                     Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(ProblemKind::Unavailable, d))
+                }
+                TransitionInstanceOutcome::Forbidden(d) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
+                        d,
+                    ))
                 }
                 TransitionInstanceOutcome::Internal(d) => {
                     Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
@@ -9901,6 +10101,7 @@ impl ServerImpl {
                     Ok(r) if r.status == 409 => Out::Conflict(peer_detail(&r)),
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry: deleting already-deleted
                     // history is a deterministic 404 / idempotent no-op (#1931).
@@ -10056,6 +10257,12 @@ impl ServerImpl {
                     detail,
                 ))
             }
+            TransitionInstanceOutcome::Forbidden(detail) => {
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                    ProblemKind::Forbidden,
+                    detail,
+                ))
+            }
             TransitionInstanceOutcome::Internal(detail) => {
                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
                     "Internal error",
@@ -10110,6 +10317,12 @@ impl ServerImpl {
             TransitionInstanceOutcome::Unavailable(detail) => {
                 Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                     ProblemKind::Unavailable,
+                    detail,
+                ))
+            }
+            TransitionInstanceOutcome::Forbidden(detail) => {
+                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                    ProblemKind::Forbidden,
                     detail,
                 ))
             }
@@ -10205,6 +10418,12 @@ impl ServerImpl {
                         detail,
                     ))
                 }
+                MigrateInstanceOutcome::Forbidden(detail) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
+                        detail,
+                    ))
+                }
                 MigrateInstanceOutcome::Internal(detail) => {
                     Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
                         "Internal error",
@@ -10269,6 +10488,12 @@ impl ServerImpl {
                 ModifyInstanceOutcome::Unavailable(detail) => {
                     Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                         ProblemKind::Unavailable,
+                        detail,
+                    ))
+                }
+                ModifyInstanceOutcome::Forbidden(detail) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
                         detail,
                     ))
                 }
@@ -11664,6 +11889,7 @@ impl ServerImpl {
                     Ok(r) if is_ok_status(r.status) => Out::Canceled,
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry here: this keyed command is
                     // idempotent on the owner (a re-apply is a no-op or a
@@ -11687,6 +11913,7 @@ impl ServerImpl {
             Ok(_) => Out::Canceled,
             Err((404, detail)) => Out::NotFound(detail),
             Err((503, detail)) => Out::Unavailable(detail),
+            Err((403, detail)) => Out::Forbidden(detail),
             Err((_, detail)) => Out::Internal(detail),
         }
     }
@@ -11712,6 +11939,7 @@ impl ServerImpl {
                     Ok(r) if r.status == 409 => Out::Conflict(peer_detail(&r)),
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry here: this keyed command is
                     // idempotent on the owner (a re-apply is a no-op or a
@@ -11748,6 +11976,7 @@ impl ServerImpl {
                     Ok(r) if r.status == 409 => Out::Conflict(peer_detail(&r)),
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry here: this keyed command is
                     // idempotent on the owner (a re-apply is a no-op or a
@@ -11844,6 +12073,7 @@ impl ServerImpl {
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 409 => Out::Conflict(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // A migration is not deduplicated: re-applying mappings to
                     // an already-migrated instance (e.g. `a→b, b→a`) can move
@@ -11870,6 +12100,7 @@ impl ServerImpl {
             Err((404, detail)) => Out::NotFound(detail),
             Err((409, detail)) => Out::Conflict(detail),
             Err((503, detail)) => Out::Unavailable(detail),
+            Err((403, detail)) => Out::Forbidden(detail),
             Err((_, detail)) => Out::Internal(detail),
         }
     }
@@ -11987,6 +12218,7 @@ impl ServerImpl {
                     Ok(r) if r.status == 404 => Out::NotFound(peer_detail(&r)),
                     Ok(r) if r.status == 409 => Out::NotResolvable(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry here: this keyed command is
                     // idempotent on the owner (a re-apply is a no-op or a
@@ -12016,6 +12248,7 @@ impl ServerImpl {
             Err((404, detail)) => Out::NotFound(detail),
             Err((409, detail)) => Out::NotResolvable(detail),
             Err((503, detail)) => Out::Unavailable(detail),
+            Err((403, detail)) => Out::Forbidden(detail),
             Err((_, detail)) => Out::Internal(detail),
         }
     }
@@ -12127,6 +12360,7 @@ impl ServerImpl {
                     Ok(r) if is_ok_status(r.status) => Out::Updated,
                     Ok(r) if r.status == 400 => Out::ScopeNotFound(peer_detail(&r)),
                     Ok(r) if r.status == 503 => Out::Unavailable(peer_detail(&r)),
+                    Ok(r) if r.status == 403 => Out::Forbidden(peer_detail(&r)),
                     Ok(r) => Out::Internal(peer_detail(&r)),
                     // Unknown outcome is safe to retry here: this keyed command is
                     // idempotent on the owner (a re-apply is a no-op or a
@@ -12154,6 +12388,7 @@ impl ServerImpl {
             Ok(_) => Out::Updated,
             Err((400, detail)) => Out::ScopeNotFound(detail),
             Err((503, detail)) => Out::Unavailable(detail),
+            Err((403, detail)) => Out::Forbidden(detail),
             Err((_, detail)) => Out::Internal(detail),
         }
     }
@@ -12203,6 +12438,12 @@ impl ServerImpl {
                 ResolveIncidentOutcome::Unavailable(detail) => {
                     Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                         ProblemKind::Unavailable,
+                        detail,
+                    ))
+                }
+                ResolveIncidentOutcome::Forbidden(detail) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
                         detail,
                     ))
                 }
@@ -12265,6 +12506,12 @@ impl ServerImpl {
                 SetVariablesOutcome::Unavailable(detail) => {
                     Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                         ProblemKind::Unavailable,
+                        detail,
+                    ))
+                }
+                SetVariablesOutcome::Forbidden(detail) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
                         detail,
                     ))
                 }
@@ -13411,8 +13658,11 @@ impl ServerImpl {
             if local_scope.as_ref().is_some_and(|s| s.is_empty()) {
                 (None, None, false)
             } else {
-                let local = self
-                    .correlate_message_local_tracked(
+                // A pre-flight that already delivered the hash partition
+                // accepted the request: partition 0 continues it (#2828 review).
+                let local = continue_if_accepted(
+                    !completed.is_empty(),
+                    self.correlate_message_local_tracked(
                         name.clone(),
                         correlation_key.clone(),
                         engine_vars,
@@ -13422,8 +13672,9 @@ impl ServerImpl {
                         // Partition 0 records the key the hash partition minted.
                         pre_key,
                         &buffering,
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
                 // Only a local target that PROVABLY applied is delivered: a
                 // failed apply is indeterminate even though this node stays
                 // its writer (#1943 review).
@@ -13572,8 +13823,12 @@ impl ServerImpl {
                                  buffering; not sending a buffered publication to it"
                             )
                         }
-                        Ok(link) => match link
-                            .publish_message(
+                        // Once any partition provably applied (locally or on
+                        // an earlier send), the rest continues an accepted
+                        // publication and is sent unattributed (#2828 review).
+                        Ok(link) => match continue_if_accepted(
+                            !completed.is_empty(),
+                            link.publish_message(
                                 name.clone(),
                                 correlation_key.clone(),
                                 variables.clone(),
@@ -13587,8 +13842,9 @@ impl ServerImpl {
                                 buffering.time_to_live,
                                 buffering.message_id.clone(),
                                 buffering.deadline,
-                            )
-                            .await
+                            ),
+                        )
+                        .await
                         {
                             // The peer owning the hash partition rejected a
                             // duplicate `message_id` (#1943): nothing applied
@@ -21842,11 +22098,11 @@ impl ServerImpl {
         {
             return Ok(fail(e));
         }
-        let kind = match self
+        let (kind, owner_deferred) = match self
             .apply_resource_deletion(resource_key, operation_reference, delete_history)
             .await
         {
-            Ok(kind) => kind,
+            Ok(r) => r,
             Err(e) => return Ok(fail(e)),
         };
         // #2306 review: `EvaluateDecision` is not fenced by the resource
@@ -21881,7 +22137,9 @@ impl ServerImpl {
         }
         // The kind comes from the deciding command on partition 0, so the
         // history batch is chosen by the authoritative classification, never
-        // by a (possibly lagging) gateway view.
+        // by a (possibly lagging) gateway view. Likewise the cleanup
+        // disposition (#3476): the owner reports whether partition 0 holds a
+        // deferred cleanup, never a lagging replica's or a capability guess.
         // #3407 (Camunda 8.10): a drain-stamped `deleteHistory` deletion of a
         // process definition deferred its history cleanup on the deployment
         // partition; the deployment-partition leader schedules the batch once
@@ -21894,17 +22152,28 @@ impl ServerImpl {
         // idempotent).
         let deferred = delete_history
             && matches!(kind, nanobpmn_engine_core::DeletedResourceKind::Process)
-            && match self.deferred_history_cleanup_pending(resource_key).await {
-                // This node replicates partition 0: its state decides (a
-                // re-trigger after the deferral completed gets a batch).
-                Some(pending) => pending,
-                // A gateway without partition 0: the stamp it predicted.
+            && match owner_deferred {
+                // #3476: the owner's authoritative disposition.
+                Some(_) => crate::resource_deletion_disposition::history_cleanup_deferred(
+                    owner_deferred,
+                    None,
+                    false,
+                ),
+                // An older owner answered the bare kind (rolling upgrade):
+                // fall back to this node's view — its partition-0 replica's
+                // state (a re-trigger after the deferral completed gets a
+                // batch), else, without partition 0, the stamp it predicted.
                 None => {
-                    drain
+                    let replica = self.deferred_history_cleanup_pending(resource_key).await;
+                    let predicted = replica.is_none()
+                        && drain
                         && matches!(
                             self.resource_deletion_cluster_ready(delete_history).await,
                             Ok(true)
-                        )
+                        );
+                    crate::resource_deletion_disposition::history_cleanup_deferred(
+                        None, replica, predicted,
+                    )
                 }
             };
         let batch_operation = match (delete_history, kind) {
@@ -21931,9 +22200,13 @@ impl ServerImpl {
                 let key = self.drive_process_instance_batch(
                     models::BatchOperationTypeEnum::DeleteProcessInstance,
                     items,
+                    // #3518: the cleanup is authorized by the deletion's
+                    // own resource grant (checked above), so its items run
+                    // as internal work, never re-checked against the
+                    // caller's `DELETE_PROCESS_INSTANCE` grants.
                     move |server, instance| async move {
                         server
-                            .delete_history_batch_item(instance, operation_reference)
+                            .resource_history_cleanup_item(instance, operation_reference)
                             .await
                     },
                 );
@@ -21962,9 +22235,11 @@ impl ServerImpl {
                 let key = self.drive_process_instance_batch(
                     models::BatchOperationTypeEnum::DeleteDecisionInstance,
                     items,
+                    // #3518: authorized by the deletion's resource grant,
+                    // like the process-history batch above.
                     move |server, evaluation| {
                         let owners = holders.get(&evaluation).cloned().unwrap_or_default();
-                        async move {
+                        nano_server_storage::caller_scope::internal(async move {
                             server
                                 .delete_decision_history_item(
                                     evaluation,
@@ -21973,7 +22248,7 @@ impl ServerImpl {
                                 )
                                 .await
                                 .map_err(|(_, detail)| detail)
-                        }
+                        })
                     },
                 );
                 types::Nullable::Present(models::BatchOperationCreatedResult::new(
@@ -22600,6 +22875,22 @@ impl ServerImpl {
         Ok(())
     }
 
+    /// The per-item step of a resource deletion's `deleteHistory` process
+    /// cleanup (#3518): [`Self::delete_history_batch_item`] run as internal
+    /// work. The deletion's own resource grant authorizes the cleanup, so the
+    /// item is never re-checked against the caller's
+    /// `DELETE_PROCESS_INSTANCE` grants.
+    async fn resource_history_cleanup_item(
+        &self,
+        instance: u64,
+        operation_reference: Option<i64>,
+    ) -> Result<(), String> {
+        nano_server_storage::caller_scope::internal(
+            self.delete_history_batch_item(instance, operation_reference),
+        )
+        .await
+    }
+
     /// The per-item step of every `DELETE_PROCESS_INSTANCE` batch (#1948,
     /// #1954): delete one ended instance's history through
     /// [`Self::delete_process_instance_history_core`]. The instance was
@@ -22618,23 +22909,28 @@ impl ServerImpl {
             TransitionInstanceOutcome::Ok | TransitionInstanceOutcome::NotFound(_) => Ok(()),
             TransitionInstanceOutcome::Conflict(d)
             | TransitionInstanceOutcome::Unavailable(d)
-            | TransitionInstanceOutcome::Internal(d) => Err(d),
+            | TransitionInstanceOutcome::Internal(d)
+            | TransitionInstanceOutcome::Forbidden(d) => Err(d),
         }
     }
 
     /// Deletes `resource_key` on the deploy-partition owner (#1954),
     /// forwarding over the peer link when this node is not the owner.
+    /// Returns the deleted kind and the owner's `deleteHistory` cleanup
+    /// disposition (#3476): `Some(deferred)` from this node as the owner or
+    /// an upgraded owner, `None` from an older owner (bare-kind reply).
     pub(crate) async fn apply_resource_deletion(
         &self,
         resource_key: u64,
         operation_reference: Option<i64>,
         delete_history: bool,
-    ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
+    ) -> Result<(nanobpmn_engine_core::DeletedResourceKind, Option<bool>), (u16, String)> {
         let owner = self.deploy_target_node();
         if owner == self.engine.topology().node_id {
             return self
-                .delete_resource_local(resource_key, operation_reference, delete_history)
-                .await;
+                .delete_resource_owned(resource_key, operation_reference, delete_history)
+                .await
+                .map(|o| (o.kind, Some(o.history_cleanup_deferred)));
         }
         let order = self.deploy_forward_order();
         deploy_leader_probe::probe_forward(&order, |owner| {
@@ -22655,7 +22951,7 @@ impl ServerImpl {
         resource_key: u64,
         operation_reference: Option<i64>,
         delete_history: bool,
-    ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
+    ) -> Result<(nanobpmn_engine_core::DeletedResourceKind, Option<bool>), (u16, String)> {
         let link = self.peers.link(owner).await.map_err(|e| {
             (
                 503,
@@ -22682,8 +22978,47 @@ impl ServerImpl {
             502u16,
             "owner returned no resource deletion body".to_string(),
         ))?;
-        serde_json::from_value(body)
+        crate::resource_deletion_disposition::decode_forwarded_deletion(body)
             .map_err(|e| (502u16, format!("malformed resource deletion response: {e}")))
+    }
+
+    /// [`Self::delete_resource_local`] plus the owner's `deleteHistory`
+    /// cleanup disposition (#3476), read from this owner's partition 0 after
+    /// the deletion: whether it holds a pending deferred cleanup of
+    /// `resource_key`. Only a `deleteHistory` deletion of a process
+    /// definition can defer. Fails closed (503) when partition 0 cannot be
+    /// read: the deletion is done and its cleanup intent durable, so a retry
+    /// re-drives it (`recover_history_cleanup_retry`) rather than guessing.
+    pub(crate) async fn delete_resource_owned(
+        &self,
+        resource_key: u64,
+        operation_reference: Option<i64>,
+        delete_history: bool,
+    ) -> Result<crate::resource_deletion_disposition::ResourceDeletionOutcome, (u16, String)> {
+        let kind = self
+            .delete_resource_local(resource_key, operation_reference, delete_history)
+            .await?;
+        let history_cleanup_deferred = if delete_history
+            && matches!(kind, nanobpmn_engine_core::DeletedResourceKind::Process)
+        {
+            self.deferred_history_cleanup_pending(resource_key)
+                .await
+                .ok_or((
+                    503,
+                    format!(
+                        "resource '{resource_key}' was deleted, but the deployment partition \
+                         could not report its history cleanup disposition; retry the deletion"
+                    ),
+                ))?
+        } else {
+            false
+        };
+        Ok(
+            crate::resource_deletion_disposition::ResourceDeletionOutcome {
+                kind,
+                history_cleanup_deferred,
+            },
+        )
     }
 
     /// Rolling-upgrade gate for resource deletion (ADR 0066, #2279): every
@@ -22928,6 +23263,18 @@ impl ServerImpl {
                     nanobpmn_engine_core::EngineError::ResourceDeletionDraining { resource_key };
                 return Err((error.problem_kind().status(), error.to_string()));
             }
+            // #2828 review: authorize the caller BEFORE opening the attempt,
+            // so a caller lacking `DELETE_PROCESS`/`DELETE_RESOURCE` cannot
+            // fence a process (blocking new instances) by a deletion it is
+            // then refused. The deciding `DeleteResource` is re-checked below.
+            owner
+                .preflight_deletion_authorization(
+                    resource_key,
+                    drain,
+                    delete_history,
+                    caller.as_ref(),
+                )
+                .await?;
             // Open the attempt on the deployment partition first (#2447): it
             // mints the attempt number every fence carries and fences
             // partition 0 itself. Every way out of the attempt from here on is
@@ -24496,7 +24843,8 @@ impl ServerImpl {
                         TransitionInstanceOutcome::Conflict(d)
                         | TransitionInstanceOutcome::NotFound(d)
                         | TransitionInstanceOutcome::Unavailable(d)
-                        | TransitionInstanceOutcome::Internal(d) => Err(d),
+                        | TransitionInstanceOutcome::Internal(d)
+                        | TransitionInstanceOutcome::Forbidden(d) => Err(d),
                     }
                 },
             );
@@ -24615,7 +24963,8 @@ impl ServerImpl {
                         TransitionInstanceOutcome::Conflict(d)
                         | TransitionInstanceOutcome::NotFound(d)
                         | TransitionInstanceOutcome::Unavailable(d)
-                        | TransitionInstanceOutcome::Internal(d) => Err(d),
+                        | TransitionInstanceOutcome::Internal(d)
+                        | TransitionInstanceOutcome::Forbidden(d) => Err(d),
                     }
                 },
             );
@@ -25635,11 +25984,19 @@ impl ServerImpl {
             match durable {
                 None => Ok(()),
                 Some(Err(e)) => Err((503, e.to_string())),
-                Some(Ok(commit)) => {
-                    if commit.wait_durable().await {
-                        Ok(())
-                    } else {
+                Some(Ok((commit, receipt))) => {
+                    if !commit.wait_durable().await {
                         Err((503, "the replicated deployment install did not become durable on this node; retry".to_string()))
+                    } else if receipt.identity_sync_incomplete {
+                        // #3053: durable, but the identity seed refused a
+                        // legacy entity this replica missed. Not delivered:
+                        // the sender must retry with a fresher capture.
+                        Err((
+                            IDENTITY_SYNC_INCOMPLETE_STATUS,
+                            "the identity sync merged incompletely on this node; resend a fresher capture".to_string(),
+                        ))
+                    } else {
+                        Ok(())
                     }
                 }
             }
@@ -25674,7 +26031,7 @@ impl ServerImpl {
         events: &Arc<Vec<Event>>,
         operation_reference: Option<i64>,
         skip_p0: bool,
-    ) -> Option<Result<Commit, EngineError>> {
+    ) -> Option<Result<(Commit, nanobpmn_engine_core::InstallReceipt), EngineError>> {
         let handles: Vec<DeepthiHandle> = self
             .engine
             .topology()
@@ -25690,14 +26047,14 @@ impl ServerImpl {
             let _lifecycle = first.lifecycle_shared().await;
             first
                 .with(move |journal| {
-                    journal.install_deployment_durable_ref(&events, operation_reference)
+                    journal.install_deployment_durable_receipt(&events, operation_reference)
                 })
                 .await
         };
         // A fenced owner (#2447) refused the durable copy before touching its
         // engine: install nothing on the siblings either, and report it.
-        let durable = match durable {
-            Ok(commit) => commit,
+        let (durable, mut receipt) = match durable {
+            Ok(installed) => installed,
             Err(e) => return Some(Err(e)),
         };
         let mut refused = None;
@@ -25706,16 +26063,19 @@ impl ServerImpl {
             // Each sibling install under its own shared guard.
             let _lifecycle = handle.lifecycle_shared().await;
             let installed = handle
-                .with(move |journal| journal.install_deployment(&events))
+                .with(move |journal| journal.install_deployment_receipt(&events))
                 .await;
             // A fenced sibling is out of service; the others still install,
             // but the install as a whole is reported refused.
-            if let Err(e) = installed {
-                refused.get_or_insert(e);
+            match installed {
+                Ok(r) => receipt.merge(r),
+                Err(e) => {
+                    refused.get_or_insert(e);
+                }
             }
         }
         match refused {
-            None => Some(Ok(durable)),
+            None => Some(Ok((durable, receipt))),
             Some(e) => {
                 // The durable copy is still owed its settlement (#1855).
                 durable.detach();
@@ -26096,6 +26456,21 @@ impl ServerImpl {
         let _ = self.required_cluster_features().await;
     }
 
+    /// Captures partition 0's current peer seed and whether it carries
+    /// identity revisions. Re-run when a peer reports an incomplete identity
+    /// merge (#3053), so the resend carries partition 0's latest state.
+    async fn capture_peer_seed(&self) -> (Vec<Event>, bool) {
+        self.engine
+            .deploy_partition()
+            .with(|journal| {
+                (
+                    peer_seed_events(journal.engine().state(), raft_enabled()),
+                    journal.engine().identity_revision_required(),
+                )
+            })
+            .await
+    }
+
     /// Spawns a background task — on the partition-0 owner of a clustered node —
     /// that broadcasts this node's current deployment definitions to every peer,
     /// retrying each until it acknowledges. Run at startup so peers receive the
@@ -26114,16 +26489,7 @@ impl ServerImpl {
         }
         let server = self.clone();
         tokio::spawn(async move {
-            let (events, revision_required): (Vec<Event>, bool) = server
-                .engine
-                .deploy_partition()
-                .with(|journal| {
-                    (
-                        peer_seed_events(journal.engine().state(), raft_enabled()),
-                        journal.engine().identity_revision_required(),
-                    )
-                })
-                .await;
+            let (events, revision_required) = server.capture_peer_seed().await;
             if events.is_empty() {
                 return;
             }
@@ -26132,7 +26498,7 @@ impl ServerImpl {
             // sticky requirements BEFORE any link is handed out, so a peer
             // lacking identity-revision-v1 is refused by the dial itself.
             server.restore_seed_requirements(revision_required).await;
-            let batches = chunk_seed_events(events, SEED_BATCH_MAX_BYTES);
+            let mut batches = chunk_seed_events(events, SEED_BATCH_MAX_BYTES);
             let topology = server.engine.topology().clone();
             for node in 0..topology.num_nodes() {
                 if node == topology.node_id {
@@ -26143,55 +26509,56 @@ impl ServerImpl {
                 // history never exceeds the peer's WebSocket frame limit. A
                 // failed batch is retried on its own; acknowledged batches are
                 // not resent (install is idempotent per key either way).
-                let mut batch_idx = 0;
-                while batch_idx < batches.len() {
-                    // The startup seed replays RECOVERED definitions, not one
-                    // caller's deploy: there is no originating request whose
-                    // `operationReference` could stamp them (#1600) — `None`.
-                    match server.peers.link(node).await {
-                        // #3166: a batch holding one record larger than the
-                        // frame cap (the identity whole-state sync) is sliced.
-                        Ok(link) => match link
-                            .install_deployment_sized(
-                                batches[batch_idx].clone(),
-                                None,
-                                server.cluster_ws_cap(),
-                                None,
-                            )
-                            .await
-                        {
-                            // Only a 200 acknowledges a batch: a 413 (a peer
-                            // that cannot reassemble), a 409 (its reassembly
-                            // evicted or lost this transfer) or any other
-                            // refusal is retried, never counted as delivered.
-                            Ok(reply) if seed_batch_reply_outcome(reply.status).is_err() => {
-                                tracing::warn!(
-                                    "seed broadcast to node {node} refused ({}): {:?}; retrying",
-                                    reply.status,
-                                    reply.body
-                                )
-                            }
-                            Ok(_) => {
-                                batch_idx += 1;
-                                if batch_idx == batches.len() {
-                                    tracing::info!(
-                                        "seed deployment broadcast to node {node} acknowledged"
-                                    );
+                let srv = &server;
+                deliver_seed_batches(
+                    &mut batches,
+                    |batch| async move {
+                        // The startup seed replays RECOVERED definitions, not
+                        // one caller's deploy: there is no originating request
+                        // whose `operationReference` could stamp them (#1600).
+                        match srv.peers.link(node).await {
+                            // #3166: a batch holding one record larger than the
+                            // frame cap (the identity whole-state sync) is sliced.
+                            Ok(link) => match link
+                                .install_deployment_sized(batch, None, srv.cluster_ws_cap(), None)
+                                .await
+                            {
+                                Ok(reply) => {
+                                    let outcome = seed_batch_reply_outcome(reply.status);
+                                    if let SeedBatchReply::Retry(e) = &outcome {
+                                        tracing::warn!(
+                                            "seed broadcast to node {node} refused: {e}: {:?}; \
+                                             retrying",
+                                            reply.body
+                                        );
+                                    }
+                                    outcome
                                 }
-                                continue;
-                            }
+                                Err(e) => SeedBatchReply::Retry(format!(
+                                    "seed broadcast to node {node} failed: {e}"
+                                )),
+                            },
                             Err(e) => {
-                                tracing::warn!(
-                                    "seed broadcast to node {node} failed: {e}; retrying"
-                                )
+                                tracing::debug!(
+                                    "seed broadcast: node {node} not yet reachable: {e}; retrying"
+                                );
+                                SeedBatchReply::Retry(e.to_string())
                             }
-                        },
-                        Err(e) => tracing::debug!(
-                            "seed broadcast: node {node} not yet reachable: {e}; retrying"
-                        ),
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-                }
+                        }
+                    },
+                    || async move {
+                        tracing::warn!(
+                            "seed broadcast to node {node}: identity sync merged incompletely; \
+                             refreshing the captured seed"
+                        );
+                        let (fresh, required) = srv.capture_peer_seed().await;
+                        srv.restore_seed_requirements(required).await;
+                        chunk_seed_events(fresh, SEED_BATCH_MAX_BYTES)
+                    },
+                    || tokio::time::sleep(std::time::Duration::from_millis(1000)),
+                )
+                .await;
+                tracing::info!("seed deployment broadcast to node {node} acknowledged");
             }
         });
     }
@@ -28945,7 +29312,9 @@ impl ServerImpl {
                 .await
             {
                 match durable {
-                    Ok(commit) => commit.wait().await,
+                    // A deploy fan-in carries no identity seed to refresh;
+                    // the reconcile repairs any incomplete merge (#3053).
+                    Ok((commit, _receipt)) => commit.wait().await,
                     Err(e) => {
                         tracing::error!(error = %e, "deployment not installed into owned partitions")
                     }
@@ -29057,11 +29426,11 @@ impl ServerImpl {
             FEATURE_ADHOC_SCRIPT_TOOLS as AST, FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
             FEATURE_CLUSTER_VARIABLES as CV, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
-            FEATURE_FANOUT_BOUNDS as FB, FEATURE_IDENTITY as ID, FEATURE_IDENTITY_REVISION as IR,
-            FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
-            FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2, FEATURE_RECEIVE_TASK as RT,
-            FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
-            FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY as RDDH,
+            FEATURE_FANOUT_BOUNDS as FB, FEATURE_GLOBAL_LISTENERS as GL, FEATURE_IDENTITY as ID,
+            FEATURE_IDENTITY_REVISION as IR, FEATURE_MESSAGE_BUFFERING as MB,
+            FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
+            FEATURE_RECEIVE_TASK as RT, FEATURE_REPLICATED_LENIENT_COMPLETION as LC,
+            FEATURE_RESOURCE_DELETION as RD, FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY as RDDH,
             FEATURE_RESOURCE_DELETION_DRAIN as RDD, FEATURE_RESOURCE_DELETION_FENCE as RDF,
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
             FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI, FEATURE_START_DISPATCH_ACK as SDA,
@@ -29073,9 +29442,9 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 21] = [
+        const FEATURES: [&str; 22] = [
             LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, IR, AST, RT,
-            RDD, RDDH,
+            RDD, RDDH, GL,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29166,6 +29535,10 @@ impl ServerImpl {
                         engine.resource_deletion_drain_ever_used(),
                         // #3407: likewise a deferred history cleanup.
                         engine.resource_deletion_deferred_history_ever_used(),
+                        // #3277: a (possibly retained) log or snapshot
+                        // holding the global listener registry is
+                        // undecodable by a pre-#3277 peer; sticky.
+                        engine.global_task_listeners_ever_used(),
                     ];
                     (flags, engine.model_capabilities_required())
                 }),
@@ -30442,13 +30815,23 @@ impl ServerImpl {
                     .install_deployment_sized(batch.clone(), None, self.cluster_ws_cap(), None)
                     .await
                 {
-                    Ok(reply) if reply.status == 200 => {}
-                    Ok(reply) => {
-                        return Err(format!(
-                            "node {node} refused the identity repair (status {})",
-                            reply.status
-                        ));
-                    }
+                    Ok(reply) => match seed_batch_reply_outcome(reply.status) {
+                        SeedBatchReply::Acknowledged => {}
+                        // #3053: the caller's retry re-reads partition 0,
+                        // so the next attempt sends a fresher capture.
+                        SeedBatchReply::Incomplete => {
+                            return Err(format!(
+                                "node {node} merged the identity repair incompletely; retrying \
+                                 with a fresher capture"
+                            ));
+                        }
+                        SeedBatchReply::Retry(_) => {
+                            return Err(format!(
+                                "node {node} refused the identity repair (status {})",
+                                reply.status
+                            ));
+                        }
+                    },
                     Err(e) => {
                         return Err(format!("identity repair to node {node} failed: {e}"));
                     }
@@ -30753,16 +31136,26 @@ impl ServerImpl {
         if !handle.is_alive() {
             return 0;
         }
-        let ready: Vec<Key> = tokio::time::timeout(
+        // #3480: each ready cleanup with the `operationReference` persisted
+        // with its deferral, so the batch and the completion carry it on
+        // whichever leader runs them, across a restart or leader change.
+        let ready: Vec<(Key, Option<i64>)> = tokio::time::timeout(
             ENGINE_HEALTH_PROBE_BOUND,
-            handle.try_with(|journal| journal.engine().state().deferred_history_cleanups_ready()),
+            handle.try_with(|journal| {
+                let state = journal.engine().state();
+                state
+                    .deferred_history_cleanups_ready()
+                    .into_iter()
+                    .map(|k| (k, state.deferred_history_cleanup_reference(k)))
+                    .collect()
+            }),
         )
         .await
         .ok()
         .flatten()
         .unwrap_or_default();
         let mut scheduled = 0;
-        for resource_key in ready {
+        for (resource_key, operation_reference) in ready {
             if !self
                 .deferred_history_cleanups_in_flight
                 .lock()
@@ -30793,7 +31186,9 @@ impl ServerImpl {
                 models::BatchOperationTypeEnum::DeleteProcessInstance,
                 items,
                 move |server, instance| async move {
-                    server.delete_history_batch_item(instance, None).await
+                    server
+                        .delete_history_batch_item(instance, operation_reference)
+                        .await
                 },
             );
             let server = self.clone();
@@ -30805,7 +31200,10 @@ impl ServerImpl {
                 let deleted_all = matches!(done.await, Ok(true));
                 let completed = deleted_all
                     && server
-                        .propose_deferred_history_cleanup_completion(resource_key)
+                        .propose_deferred_history_cleanup_completion(
+                            resource_key,
+                            operation_reference,
+                        )
                         .await;
                 server.record_deferred_history_cleanup_attempt(
                     resource_key,
@@ -30889,13 +31287,17 @@ impl ServerImpl {
     /// history batch deleted every item (#3407). Returns whether it committed;
     /// a failure leaves the deferral pending, so a later tick re-drives the
     /// (idempotent) batch and retries.
-    async fn propose_deferred_history_cleanup_completion(&self, resource_key: Key) -> bool {
+    async fn propose_deferred_history_cleanup_completion(
+        &self,
+        resource_key: Key,
+        operation_reference: Option<i64>,
+    ) -> bool {
         let proposal = tokio::time::timeout(
             self.resource_deletion_proposal_limit,
             self.apply_partition_command_durable_ref(
                 nanobpmn_engine_core::compose_key(0, 0),
                 Command::CompleteDeferredHistoryCleanup { resource_key },
-                None,
+                operation_reference,
             ),
         )
         .await
@@ -30925,6 +31327,82 @@ impl ServerImpl {
     /// `Ok(None)` on an unreachable engine, so the caller falls through to
     /// the logged begin, which refuses retryably; 503 when not durable, or
     /// (Raft) when a local hit cannot be confirmed by a quorum read.
+    /// Read-only authorization preflight of the deciding `DeleteResource`
+    /// on partition 0's engine (#2828 review), run before the deletion
+    /// attempt and its fences are committed. A refusal maps exactly as the
+    /// deciding command's would (403). An unreadable or timed-out partition
+    /// fails closed (503) BEFORE anything shared is committed, so a caller
+    /// whose preflight stalls never fences the process against new
+    /// instances ([`deletion_preflight_outcome`]).
+    async fn preflight_deletion_authorization(
+        &self,
+        resource_key: Key,
+        drain: bool,
+        delete_history: bool,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<(), (u16, String)> {
+        // #2703 review: a newly elected partition-0 leader may not yet have
+        // applied its predecessor's committed grant changes (a revocation),
+        // so the grants are read only after partition 0's read barrier proves
+        // every entry committed before this term is applied. Only a genuinely
+        // non-Raft deployment (whose actor applies synchronously) skips it.
+        let barrier =
+            async { !self.deploys_through_raft() || self.partition0_read_barrier().await };
+        self.preflight_deletion_authorization_with(
+            resource_key,
+            drain,
+            delete_history,
+            caller,
+            barrier,
+        )
+        .await
+    }
+
+    /// [`Self::preflight_deletion_authorization`] with partition 0's read
+    /// barrier injected. The barrier completes BEFORE the grants are read; a
+    /// failed or timed-out barrier fails closed (503), so the check never
+    /// decides on authorization state older than the current term.
+    async fn preflight_deletion_authorization_with(
+        &self,
+        resource_key: Key,
+        drain: bool,
+        delete_history: bool,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+        barrier: impl std::future::Future<Output = bool>,
+    ) -> Result<(), (u16, String)> {
+        let Some(caller) = caller.cloned() else {
+            return Ok(());
+        };
+        if !barrier.await {
+            return deletion_preflight_outcome(None);
+        }
+        let handle = if self.deploys_through_raft() {
+            match self.engine_handle_for(0) {
+                Some(h) => h,
+                None => return deletion_preflight_outcome(None),
+            }
+        } else {
+            self.engine.deploy_partition().clone()
+        };
+        let command = Command::DeleteResource {
+            resource_key,
+            distributed: None,
+            attempt: 0,
+            delete_history,
+            drain,
+        };
+        let verdict = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(move |journal| {
+                journal.preflight_authorization_audited(&command, Some(&caller))
+            }),
+        )
+        .await
+        .ok()
+        .flatten();
+        deletion_preflight_outcome(verdict)
+    }
+
     async fn draining_deletion_kind_on_deploy_partition(
         &self,
         resource_key: Key,
@@ -34527,6 +35005,7 @@ impl ServerImpl {
     /// common no-variable-filter path pays nothing for the extra scan). Dropping
     /// it here would silently *broaden* the batch — a migration filtered to
     /// `batch = "alpha"` would also migrate every other eligible instance.
+    #[cfg(test)]
     fn batch_matched_process_instances(
         &self,
         filter: &models::ProcessInstanceFilter,
@@ -34543,6 +35022,7 @@ impl ServerImpl {
     /// override. Cancellation uses [`ProcessInstanceStatePolicy::LiveOnly`]
     /// (ACTIVE and SUSPENDED roots, `spec/process-instances.yaml:443-445`);
     /// every other batch keeps the ACTIVE-only override.
+    #[cfg(test)]
     fn batch_matched_process_instances_in(
         &self,
         filter: &models::ProcessInstanceFilter,
@@ -34594,15 +35074,26 @@ impl ServerImpl {
         // only ACTIVE/SUSPENDED **root** instances (spec §443-445): the call-activity
         // hierarchy filters must not scope this batch to a parent's children, and
         // an unfiltered request must not enqueue active call-activity children.
-        let items = self
-            .batch_matched_process_instances_in(
+        let items = match self
+            .cluster_batch_selection_keys(
                 &body.filter,
                 ProcessInstanceStatePolicy::LiveOnly,
                 BatchHierarchyPolicy::RootOnly,
             )
-            .into_iter()
-            .map(BatchItem::process_instance)
-            .collect();
+            .await
+        {
+            Ok(keys) => keys,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        batch_selection_unavailable(detail),
+                    ),
+                );
+            }
+        }
+        .into_iter()
+        .map(BatchItem::process_instance)
+        .collect();
         // Execute (#1863) through the single-instance cancel core, stamping the
         // request's `operationReference` on every per-item record.
         let operation_reference = body.operation_reference;
@@ -34615,7 +35106,8 @@ impl ServerImpl {
                     CancelInstanceOutcome::Canceled => Ok(()),
                     CancelInstanceOutcome::NotFound(d)
                     | CancelInstanceOutcome::Unavailable(d)
-                    | CancelInstanceOutcome::Internal(d) => Err(d),
+                    | CancelInstanceOutcome::Internal(d)
+                    | CancelInstanceOutcome::Forbidden(d) => Err(d),
                 }
             });
         Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
@@ -34658,35 +35150,35 @@ impl ServerImpl {
         // (root variables, elements, jobs, incidents), so a filter reading
         // such a facet cannot be evaluated against them — a negated predicate
         // (`$exists:false`, `$neq`, …) would match the ABSENT data and select
-        // history the filter excludes. Such filters select live rows only.
-        let live_only = ProcessInstanceMatcher::reads_live_secondary_data(&body.filter);
-        let candidates = match if live_only {
-            Ok(self.store.process_instances())
-        } else {
-            self.store.try_process_instances_any()
-        } {
-            Ok(rows) => rows,
-            Err(e) => {
+        // history the filter excludes. Such filters select live rows only
+        // (`instance_collection::ServerImpl::local_instance_facts`). The selection (live store and, unless the filter reads live-only
+        // facets, the terminal archive) spans EVERY owner (#3282).
+        let selected = match self
+            .cluster_batch_selection(
+                &body.filter,
+                ProcessInstanceStatePolicy::EndedOnly,
+                BatchHierarchyPolicy::HonourFilters,
+                false,
+            )
+            .await
+        {
+            Ok(facts) => facts,
+            Err((_, detail)) => {
                 return Ok(
                     Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
                         "Internal error",
                         500,
-                        format!("Failed to enumerate process instances for deletion: {e}"),
+                        format!("Failed to enumerate process instances for deletion: {detail}"),
                     )),
                 );
             }
         };
-        let selected = self.batch_matched_process_instances_from(
-            candidates,
-            &body.filter,
-            ProcessInstanceStatePolicy::EndedOnly,
-            BatchHierarchyPolicy::HonourFilters,
-        );
         // Ancestry spans the live store AND the terminal archive — the same
         // hierarchy deletion walks — so a selected grandchild under a pruned
-        // (archive-only) child is still recognised as covered by its root. A
-        // failed lookup keeps the item (it then fails or succeeds on its own).
-        let items = dedupe_selected_descendants(selected, |key| {
+        // (archive-only) child is still recognised as covered by its root. The
+        // owners report each selected instance's parent; a failed lookup keeps
+        // the item (it then fails or succeeds on its own).
+        let items = instance_collection::dedupe_selected_facts(&selected, |key| {
             self.store
                 .try_parent_process_instance_key_any(key)
                 .ok()
@@ -34737,33 +35229,32 @@ impl ServerImpl {
                     )));
                 }
             };
-        let matcher = ProcessInstanceMatcher::new(&filter, &self.read_source());
-        let instances: std::collections::HashSet<u64> = self
-            .store
-            .process_instances()
-            .into_iter()
-            .filter(|inst| {
-                matcher.matches(
-                    inst,
-                    ProcessInstanceStatePolicy::RunningHonourFilter,
-                    BatchHierarchyPolicy::HonourFilters,
+        // Every owner's element instances (#3282), never the receiving
+        // gateway's shards only.
+        let facts = match serde_json::to_value(&filter)
+            .map_err(|e| (500, format!("process instance filter: {e}")))
+        {
+            Ok(filter) => {
+                self.cluster_instance_facts::<instance_collection::ElementFact>(
+                    instance_collection::InstanceFactQuery::DefinitionElements {
+                        process_definition_key: raw.clone(),
+                        filter,
+                    },
                 )
-            })
-            .map(|inst| inst.key)
-            .collect();
-        let rows: Vec<readstore::ElementInstanceRow> = self
-            .store
-            .element_instances()
-            .into_iter()
-            // A migrated instance keeps its ended source-definition element
-            // rows under the source key: count only this definition's rows.
-            .filter(|row| {
-                instances.contains(&row.instance_key) && row.process_definition_key == *raw
-            })
-            .collect();
-        Ok(Resp::Status200_TheProcessDefinitionStatisticsResult(
-            models::ProcessDefinitionElementStatisticsQueryResult::new(element_statistics(&rows)),
-        ))
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        Ok(match facts {
+            Ok(facts) => Resp::Status200_TheProcessDefinitionStatisticsResult(
+                models::ProcessDefinitionElementStatisticsQueryResult::new(
+                    instance_collection::element_statistics_from_facts(&facts),
+                ),
+            ),
+            Err((_, detail)) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                statistics_unavailable(detail),
+            ),
+        })
     }
 
     /// `GET /v2/process-instances/{key}/statistics/element-instances` (#3206):
@@ -34830,13 +35321,25 @@ impl ServerImpl {
         body: &Option<models::ProcessDefinitionInstanceStatisticsQuery>,
     ) -> Result<apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse, ()> {
         use apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse as Resp;
+        let instances = match self
+            .cluster_instance_facts::<instance_collection::InstanceFact>(
+                instance_collection::InstanceFactQuery::ActiveInstances,
+            )
+            .await
+        {
+            Ok(facts) => facts,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
         let definitions = self.store.process_definitions();
         let mut groups: std::collections::BTreeMap<String, (i64, i64)> =
             std::collections::BTreeMap::new();
-        for inst in self.store.process_instances() {
-            if inst.state != ProcessInstanceState::Active {
-                continue;
-            }
+        for inst in instances {
             let counts = groups
                 .entry(inst.process_definition_id.clone())
                 .or_default();
@@ -34920,8 +35423,23 @@ impl ServerImpl {
         let id = &body.filter.process_definition_id;
         let mut groups: std::collections::BTreeMap<String, (i32, i64, i64)> =
             std::collections::BTreeMap::new();
-        for inst in self.store.process_instances() {
-            if inst.state != ProcessInstanceState::Active || &inst.process_definition_id != id {
+        let instances = match self
+            .cluster_instance_facts::<instance_collection::InstanceFact>(
+                instance_collection::InstanceFactQuery::ActiveInstances,
+            )
+            .await
+        {
+            Ok(facts) => facts,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
+        for inst in instances {
+            if &inst.process_definition_id != id {
                 continue;
             }
             let counts = groups
@@ -34991,43 +35509,14 @@ impl ServerImpl {
         )
     }
 
-    /// The `(error message, process instance)` pairs of every active incident
-    /// of an active process instance: the rows both incident statistics
-    /// endpoints (#3206) aggregate.
-    fn active_incident_errors(&self) -> Vec<(String, std::rc::Rc<readstore::ProcessInstanceRow>)> {
-        // One batched read for the owning instances (#3286), never a
-        // per-incident point lookup: collect the distinct instance keys of
-        // the active incidents and fetch them in a single keyed pushdown.
-        let incidents: Vec<(String, u64)> = self
-            .store
-            .incidents()
-            .into_iter()
-            .filter(|inc| inc.state == IncidentState::Active)
-            .map(|inc| (inc.reason, inc.instance_key))
-            .collect();
-        if incidents.is_empty() {
-            return Vec::new();
-        }
-        let keys: Vec<u64> = incidents
-            .iter()
-            .map(|(_, k)| *k)
-            .collect::<std::collections::BTreeSet<u64>>()
-            .into_iter()
-            .collect();
-        // Chunk at the canonical pushdown limit: a larger key list would drop
-        // the `IN` predicate and scan every instance row on every shard.
-        let mut instances = Vec::new();
-        for chunk in pushdown_key_chunks(&keys) {
-            instances.extend(self.store.process_instances_matching(
-                &nanobpmn_read_model::RowPushdown {
-                    keys: Some(chunk.to_vec()),
-                    instance_keys: None,
-                    definition_keys: None,
-                    states: None,
-                },
-            ));
-        }
-        join_active_incident_errors(incidents, instances)
+    /// Every active incident of an active process instance on EVERY owner
+    /// (#3282): the facts both incident statistics endpoints (#3206)
+    /// aggregate. Fails closed, never a partial total.
+    async fn active_incident_errors(
+        &self,
+    ) -> Result<Vec<instance_collection::IncidentErrorFact>, (u16, String)> {
+        self.cluster_instance_facts(instance_collection::InstanceFactQuery::ActiveIncidentErrors)
+            .await
     }
 
     /// `POST /v2/incidents/statistics/process-instances-by-error` (#3206): the
@@ -35039,11 +35528,19 @@ impl ServerImpl {
         body: &Option<models::IncidentProcessInstanceStatisticsByErrorQuery>,
     ) -> Result<apis::incident::GetProcessInstanceStatisticsByErrorResponse, ()> {
         use apis::incident::GetProcessInstanceStatisticsByErrorResponse as Resp;
-        let errors = self
-            .active_incident_errors()
-            .into_iter()
-            .map(|(message, inst)| (message, inst.key))
-            .collect();
+        let errors = match self.active_incident_errors().await {
+            Ok(facts) => facts
+                .into_iter()
+                .map(|f| (f.message, f.instance.key))
+                .collect(),
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
         let mut items: Vec<models::IncidentProcessInstanceStatisticsByErrorResult> =
             group_incident_errors_by_hash(errors)
                 .into_iter()
@@ -35095,7 +35592,22 @@ impl ServerImpl {
             String,
             (String, i32, std::collections::BTreeSet<u64>),
         > = std::collections::BTreeMap::new();
-        for (message, inst) in self.active_incident_errors() {
+        let errors = match self.active_incident_errors().await {
+            Ok(facts) => facts,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
+        for instance_collection::IncidentErrorFact {
+            message,
+            instance: inst,
+            ..
+        } in errors
+        {
             if java_string_hash(&message) != wanted {
                 continue;
             }
@@ -35300,15 +35812,26 @@ impl ServerImpl {
             ));
         }
         let op_type = models::BatchOperationTypeEnum::SuspendProcessInstance;
-        let items = self
-            .batch_matched_process_instances_in(
+        let items = match self
+            .cluster_batch_selection_keys(
                 &body.filter,
                 ProcessInstanceStatePolicy::ActiveHonourFilter,
                 BatchHierarchyPolicy::HonourFilters,
             )
-            .into_iter()
-            .map(BatchItem::process_instance)
-            .collect();
+            .await
+        {
+            Ok(keys) => keys,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        batch_selection_unavailable(detail),
+                    ),
+                );
+            }
+        }
+        .into_iter()
+        .map(BatchItem::process_instance)
+        .collect();
         let operation_reference = body.operation_reference;
         let key =
             self.drive_process_instance_batch(op_type, items, move |server, instance| async move {
@@ -35341,15 +35864,26 @@ impl ServerImpl {
             ));
         }
         let op_type = models::BatchOperationTypeEnum::ResumeProcessInstance;
-        let items = self
-            .batch_matched_process_instances_in(
+        let items = match self
+            .cluster_batch_selection_keys(
                 &body.filter,
                 ProcessInstanceStatePolicy::SuspendedOnly,
                 BatchHierarchyPolicy::HonourFilters,
             )
-            .into_iter()
-            .map(BatchItem::process_instance)
-            .collect();
+            .await
+        {
+            Ok(keys) => keys,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        batch_selection_unavailable(detail),
+                    ),
+                );
+            }
+        }
+        .into_iter()
+        .map(BatchItem::process_instance)
+        .collect();
         let operation_reference = body.operation_reference;
         let key =
             self.drive_process_instance_batch(op_type, items, move |server, instance| async move {
@@ -35518,11 +36052,26 @@ impl ServerImpl {
         let op_type = models::BatchOperationTypeEnum::MigrateProcessInstance;
         // Migration honours the supplied filters; `state` is overridden to
         // ACTIVE by the matcher (only ACTIVE instances can be migrated).
-        let items = self
-            .batch_matched_process_instances(&body.filter, BatchHierarchyPolicy::HonourFilters)
-            .into_iter()
-            .map(BatchItem::process_instance)
-            .collect();
+        let items = match self
+            .cluster_batch_selection_keys(
+                &body.filter,
+                ProcessInstanceStatePolicy::ActiveOnly,
+                BatchHierarchyPolicy::HonourFilters,
+            )
+            .await
+        {
+            Ok(keys) => keys,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        batch_selection_unavailable(detail),
+                    ),
+                );
+            }
+        }
+        .into_iter()
+        .map(BatchItem::process_instance)
+        .collect();
         let key = self.drive_process_instance_batch(op_type, items, move |server, instance| {
             let mappings = mappings.clone();
             async move {
@@ -35535,7 +36084,8 @@ impl ServerImpl {
                     | MigrateInstanceOutcome::NotFound(d)
                     | MigrateInstanceOutcome::Conflict(d)
                     | MigrateInstanceOutcome::Unavailable(d)
-                    | MigrateInstanceOutcome::Internal(d) => Err(d),
+                    | MigrateInstanceOutcome::Internal(d)
+                    | MigrateInstanceOutcome::Forbidden(d) => Err(d),
                 }
             }
         });
@@ -35616,11 +36166,26 @@ impl ServerImpl {
         let op_type = models::BatchOperationTypeEnum::ModifyProcessInstance;
         // Modification honours the supplied filters; `state` is overridden to
         // ACTIVE by the matcher (only ACTIVE instances can be modified).
-        let items = self
-            .batch_matched_process_instances(&body.filter, BatchHierarchyPolicy::HonourFilters)
-            .into_iter()
-            .map(BatchItem::process_instance)
-            .collect();
+        let items = match self
+            .cluster_batch_selection_keys(
+                &body.filter,
+                ProcessInstanceStatePolicy::ActiveOnly,
+                BatchHierarchyPolicy::HonourFilters,
+            )
+            .await
+        {
+            Ok(keys) => keys,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        batch_selection_unavailable(detail),
+                    ),
+                );
+            }
+        }
+        .into_iter()
+        .map(BatchItem::process_instance)
+        .collect();
         let key = self.drive_process_instance_batch(op_type, items, move |server, instance| {
             let move_instructions = move_instructions.clone();
             async move {
@@ -35639,7 +36204,8 @@ impl ServerImpl {
                     | ModifyInstanceOutcome::NotFound(d)
                     | ModifyInstanceOutcome::Conflict(d)
                     | ModifyInstanceOutcome::Unavailable(d)
-                    | ModifyInstanceOutcome::Internal(d) => Err(d),
+                    | ModifyInstanceOutcome::Internal(d)
+                    | ModifyInstanceOutcome::Forbidden(d) => Err(d),
                 }
             }
         });
@@ -35659,24 +36225,39 @@ impl ServerImpl {
         let op_type = models::BatchOperationTypeEnum::ResolveIncident;
         // Incident resolution honours the call-activity hierarchy filters; `state`
         // is ignored/overridden to ACTIVE by the matcher (spec §416-418).
-        let instances: std::collections::BTreeSet<u64> = self
-            .batch_matched_process_instances(&req.filter, BatchHierarchyPolicy::HonourFilters)
-            .into_iter()
-            .collect();
+        // The matched instances' ACTIVE incidents come from every owner
+        // (#3282), alongside the selection itself.
+        let selected = match self
+            .cluster_batch_selection(
+                &req.filter,
+                ProcessInstanceStatePolicy::ActiveOnly,
+                BatchHierarchyPolicy::HonourFilters,
+                true,
+            )
+            .await
+        {
+            Ok(facts) => facts,
+            Err((_, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        batch_selection_unavailable(detail),
+                    ),
+                );
+            }
+        };
         // The items are the ACTIVE incidents of the matched instances (Zeebe:
         // one item per incident key), each resolved through the single-incident
         // `resolve_incident_core` with the request's `operationReference` (#1863).
-        let mut items: Vec<BatchItem> = self
-            .store
-            .incidents()
+        let mut items: Vec<BatchItem> = selected
             .into_iter()
-            .filter(|i| {
-                i.state == nanobpmn_engine_core::IncidentState::Active
-                    && instances.contains(&i.instance_key)
-            })
-            .map(|i| BatchItem {
-                item_key: i.key,
-                process_instance_key: Some(i.instance_key),
+            .flat_map(|f| {
+                let instance = f.key;
+                f.active_incident_keys
+                    .into_iter()
+                    .map(move |incident| BatchItem {
+                        item_key: incident,
+                        process_instance_key: Some(instance),
+                    })
             })
             .collect();
         items.sort_unstable_by_key(|item| item.item_key);
@@ -35691,7 +36272,8 @@ impl ServerImpl {
                     ResolveIncidentOutcome::NotFound(d)
                     | ResolveIncidentOutcome::NotResolvable(d)
                     | ResolveIncidentOutcome::Unavailable(d)
-                    | ResolveIncidentOutcome::Internal(d) => Err(d),
+                    | ResolveIncidentOutcome::Internal(d)
+                    | ResolveIncidentOutcome::Forbidden(d) => Err(d),
                 }
             });
         Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
@@ -37919,6 +38501,9 @@ pub(crate) enum ResolveIncidentOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -37936,6 +38521,9 @@ pub(crate) enum CancelInstanceOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -37957,6 +38545,9 @@ pub(crate) enum MigrateInstanceOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -37977,6 +38568,9 @@ pub(crate) enum ModifyInstanceOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -37990,6 +38584,7 @@ impl ModifyInstanceOutcome {
             404 => Self::NotFound(detail),
             409 => Self::Conflict(detail),
             503 => Self::Unavailable(detail),
+            403 => Self::Forbidden(detail),
             _ => Self::Internal(detail),
         }
     }
@@ -38141,6 +38736,9 @@ pub(crate) enum TransitionInstanceOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -38154,6 +38752,7 @@ impl From<Result<(), (u16, String)>> for TransitionInstanceOutcome {
             Err((409, detail)) => TransitionInstanceOutcome::Conflict(detail),
             Err((404, detail)) => TransitionInstanceOutcome::NotFound(detail),
             Err((503, detail)) => TransitionInstanceOutcome::Unavailable(detail),
+            Err((403, detail)) => TransitionInstanceOutcome::Forbidden(detail),
             Err((_, detail)) => TransitionInstanceOutcome::Internal(detail),
         }
     }
@@ -38170,6 +38769,9 @@ pub(crate) enum SetVariablesOutcome {
     /// transition) rejected the write (503).
     Unavailable(String),
     /// An unexpected engine/peer error occurred (500).
+    /// The caller is not authorized for the command (403, #2828): kept
+    /// distinct so no adapter collapses an authorization denial into a 500.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -39438,6 +40040,7 @@ fn snapshot_blocker_cancel_status(outcome: &CancelInstanceOutcome) -> StatusCode
         CancelInstanceOutcome::Canceled => StatusCode::OK,
         CancelInstanceOutcome::NotFound(_) => StatusCode::NOT_FOUND,
         CancelInstanceOutcome::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+        CancelInstanceOutcome::Forbidden(_) => StatusCode::FORBIDDEN,
         CancelInstanceOutcome::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -39479,7 +40082,8 @@ async fn snapshot_blocker_cancel_handler(
         CancelInstanceOutcome::Canceled => format!("cancelled instance {key}"),
         CancelInstanceOutcome::NotFound(d)
         | CancelInstanceOutcome::Unavailable(d)
-        | CancelInstanceOutcome::Internal(d) => d.clone(),
+        | CancelInstanceOutcome::Internal(d)
+        | CancelInstanceOutcome::Forbidden(d) => d.clone(),
     };
     let body = serde_json::json!({ "instanceKey": key.to_string(), "detail": detail }).to_string();
     Response::builder()
@@ -41334,16 +41938,30 @@ async fn main() {
                         // projected: bound compaction by the exporter watermark
                         // as well as the snapshot.
                         let watermark = covered.min(store.exported_position() as u64);
-                        let removed = seglog::compact(&shared, watermark);
+                        // Compaction archives (decodes + deflates) whole sealed
+                        // segments: blocking file I/O that can run for minutes
+                        // under a large backlog, so it runs on the blocking pool,
+                        // never on an async runtime worker (#3270).
+                        let compact_shared = Arc::clone(&shared);
+                        let (removed, pruned) = tokio::task::spawn_blocking(move || {
+                            let removed = seglog::compact(&compact_shared, watermark);
+                            // Prune the cold archive one generation back now that
+                            // a fresh in-format snapshot is durable. Bounded disk:
+                            // net cold size ≈ one generation.
+                            let pruned =
+                                seglog::prune_cold_archive(&compact_shared.dir, prev_covered);
+                            (removed, pruned)
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::error!("journal compaction task panicked: {e}");
+                            (0, 0)
+                        });
                         if removed > 0 {
                             tracing::debug!(
                                 "journal compaction removed {removed} sealed segment(s) (watermark {watermark})"
                             );
                         }
-                        // Prune the cold archive one generation back now that a
-                        // fresh in-format snapshot is durable, then advance the
-                        // window. Bounded disk: net cold size ≈ one generation.
-                        let pruned = seglog::prune_cold_archive(&shared.dir, prev_covered);
                         if pruned > 0 {
                             tracing::debug!(
                                 "cold journal archive pruned {pruned} file(s) below {prev_covered}"
@@ -41564,12 +42182,6 @@ async fn main() {
                             .zip(var_position.iter())
                             .map(|(e, v)| (*e).min(*v))
                             .collect();
-                        let removed = seglog::compact_multi(&shared, &covered, &gate);
-                        if removed > 0 {
-                            tracing::debug!(
-                                "multi-partition journal compaction removed {removed} sealed segment(s) (exported {exported:?})"
-                            );
-                        }
                         // Prune the shared cold journal archive one generation back
                         // now that a fresh in-format combined snapshot is durable,
                         // then advance the window. The floor is the previous tick's
@@ -41577,7 +42189,29 @@ async fn main() {
                         // segment is only compacted once every owned partition
                         // covers it), keeping the archive bounded even on a
                         // clustered node that owns a subset of partitions (#1076).
-                        let pruned = seglog::prune_cold_archive(&shared.dir, prev_floor);
+                        // Both are blocking file I/O (archiving deflates whole
+                        // segments), so they run on the blocking pool (#3270).
+                        let compact_shared = Arc::clone(&shared);
+                        let compact_covered = covered.clone();
+                        let (removed, pruned) = tokio::task::spawn_blocking(move || {
+                            let removed =
+                                seglog::compact_multi(&compact_shared, &compact_covered, &gate);
+                            let pruned =
+                                seglog::prune_cold_archive(&compact_shared.dir, prev_floor);
+                            (removed, pruned)
+                        })
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::error!(
+                                "multi-partition journal compaction task panicked: {e}"
+                            );
+                            (0, 0)
+                        });
+                        if removed > 0 {
+                            tracing::debug!(
+                                "multi-partition journal compaction removed {removed} sealed segment(s) (exported {exported:?})"
+                            );
+                        }
                         if pruned > 0 {
                             tracing::debug!(
                                 "cold journal archive pruned {pruned} file(s) below {prev_floor}"
@@ -42058,6 +42692,9 @@ async fn main() {
     // router or body limit answer before a handler runs (#1799). Outside the
     // contract guard so it also covers the guard's own pass-through errors.
     app = error_parity::layer(app);
+    // An engine authorization rejection (#2828) is answered 403 whatever
+    // response variants the endpoint's handler declares.
+    app = engine_forbidden::layer(app);
     // Retry-After on every 503 lacking one (#1869): the generated 503 variants
     // carry no headers, so the publication-gate 503s (#1604/#1866) and the
     // rest of the class would otherwise give clients no retry hint.
@@ -44564,6 +45201,89 @@ mod definite_rejection_tests {
     }
 }
 
+#[cfg(test)]
+mod keyed_continuation_scope_tests {
+    use super::*;
+
+    /// #2828 review: only the first accepting target runs as the caller;
+    /// every later target continues an accepted publication, so it runs
+    /// unattributed and is never re-authorized (a policy flip between the
+    /// two applies cannot refuse a half-delivered publication). A target
+    /// that is not here or rejects does not count as acceptance.
+    /// #2828 review: the split publish (hash-partition pre-flight, then a
+    /// fresh partition-0 apply, then peer sends) carries acceptance across
+    /// calls through this one helper: before acceptance it runs as the
+    /// caller, after it unattributed.
+    #[tokio::test]
+    async fn continuation_runs_as_caller_until_accepted() {
+        let caller = nanobpmn_engine_core::CallerClaims {
+            authorized_username: Some("alice".into()),
+            ..Default::default()
+        };
+        let who = || async {
+            nano_server_storage::caller_scope::current().and_then(|c| c.authorized_username)
+        };
+        let (before, after) = nano_server_storage::caller_scope::scope(Some(caller), async {
+            (
+                continue_if_accepted(false, who()).await,
+                continue_if_accepted(true, who()).await,
+            )
+        })
+        .await;
+        assert_eq!(before.as_deref(), Some("alice"));
+        assert_eq!(after, None);
+    }
+
+    #[tokio::test]
+    async fn later_targets_continue_unattributed_after_the_first_accepts() {
+        let caller = nanobpmn_engine_core::CallerClaims {
+            authorized_username: Some("alice".into()),
+            ..Default::default()
+        };
+        let seen = std::sync::Mutex::new(Vec::new());
+        let out = nano_server_storage::caller_scope::scope(
+            Some(caller),
+            apply_keyed_targets(vec![3, 1, 0, 2], Some(7), message_key_of, |target, _| {
+                let seen = &seen;
+                async move {
+                    let who = nano_server_storage::caller_scope::current()
+                        .and_then(|c| c.authorized_username);
+                    seen.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((target, who));
+                    if target == 3 {
+                        RoutedApply::NotHere
+                    } else {
+                        RoutedApply::Applied(Vec::new())
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(out.applied, vec![1, 0, 2]);
+        let alice = Some("alice".to_string());
+        assert_eq!(
+            seen.into_inner().unwrap_or_else(|e| e.into_inner()),
+            vec![(3, alice.clone()), (1, alice), (0, None), (2, None)],
+        );
+    }
+}
+
+/// Runs `fut` as the ambient caller until the request has been accepted
+/// somewhere, and unattributed (internal, never re-authorized) once it has
+/// (#2828 review). A fan-out that already committed on one partition or node
+/// continues an accepted request: a policy or grant change between two
+/// applies must not refuse the rest of a half-delivered request. `accepted`
+/// must rest on this request's own provable progress, never on a
+/// client-supplied value.
+async fn continue_if_accepted<F: std::future::Future>(accepted: bool, fut: F) -> F::Output {
+    if accepted {
+        nano_server_storage::caller_scope::internal(fut).await
+    } else {
+        fut.await
+    }
+}
+
 /// The outcome of [`apply_keyed_targets`] (#2609).
 #[derive(Debug, Default)]
 pub(crate) struct KeyedApply {
@@ -44603,7 +45323,15 @@ where
         if !publish_fanout_may_send(key, !out.failed.is_empty()) {
             break;
         }
-        match apply(target, key).await {
+        // #2828 review: the caller is authorized on the first target that
+        // accepts the request. Every later target continues an
+        // already-accepted publication or broadcast, so it runs unattributed
+        // (internal, never re-checked): a policy or grant change between two
+        // applies must not refuse delivery after part of it committed. This
+        // rests on this request's own progress, never on a (possibly
+        // client-supplied) key.
+        let outcome = continue_if_accepted(!out.applied.is_empty(), apply(target, key)).await;
+        match outcome {
             RoutedApply::Applied(events) => {
                 if key.is_none() {
                     key = key_of(&events);
@@ -45269,30 +45997,11 @@ struct WaitState {
 fn element_statistics(
     rows: &[readstore::ElementInstanceRow],
 ) -> Vec<models::ProcessElementStatisticsResult> {
-    let mut by_element: std::collections::BTreeMap<&str, [i64; 4]> =
-        std::collections::BTreeMap::new();
-    for row in rows {
-        let counts = by_element.entry(row.element_id.as_str()).or_default();
-        let slot = match row.state {
-            readstore::ElementInstanceState::Active if row.has_incident => 2,
-            readstore::ElementInstanceState::Active => 0,
-            readstore::ElementInstanceState::Terminated => 1,
-            readstore::ElementInstanceState::Completed => 3,
-        };
-        counts[slot] += 1;
-    }
-    by_element
-        .into_iter()
-        .map(|(id, [active, canceled, incidents, completed])| {
-            models::ProcessElementStatisticsResult {
-                element_id: id.to_string(),
-                active,
-                canceled,
-                incidents,
-                completed,
-            }
-        })
-        .collect()
+    let facts: Vec<instance_collection::ElementFact> = rows
+        .iter()
+        .map(instance_collection::ElementFact::of)
+        .collect();
+    instance_collection::element_statistics_from_facts(&facts)
 }
 
 /// The process-instance filter a process-definition statistics query selects
@@ -45391,10 +46100,10 @@ fn pushdown_key_chunks(keys: &[u64]) -> std::slice::Chunks<'_, u64> {
 /// `Active`. The caller fetches the instances in batches of at most
 /// `PUSHDOWN_MAX_IN` keys; this is the in-memory join, so no per-incident
 /// query is issued.
-fn join_active_incident_errors(
-    incidents: Vec<(String, u64)>,
+fn join_active_incident_errors<T>(
+    incidents: Vec<(T, u64)>,
     instances: Vec<readstore::ProcessInstanceRow>,
-) -> Vec<(String, std::rc::Rc<readstore::ProcessInstanceRow>)> {
+) -> Vec<(T, std::rc::Rc<readstore::ProcessInstanceRow>)> {
     let by_key: std::collections::HashMap<u64, std::rc::Rc<readstore::ProcessInstanceRow>> =
         instances
             .into_iter()
@@ -45503,6 +46212,18 @@ mod incident_error_hash_grouping_tests {
 
 /// Java's `String.hashCode` over UTF-16 code units — the `errorHashCode`
 /// Camunda reports for an incident error message (#3206).
+/// The 500 a statistics endpoint answers when the all-owners collection
+/// (#3282) fails closed.
+fn statistics_unavailable(detail: String) -> models::ProblemDetail {
+    problem("Statistics unavailable", 500, detail)
+}
+
+/// The 500 a process-instance batch answers when its all-owners selection
+/// (#3282) fails closed, before any batch exists.
+fn batch_selection_unavailable(detail: String) -> models::ProblemDetail {
+    problem("Batch selection unavailable", 500, detail)
+}
+
 fn java_string_hash(s: &str) -> i32 {
     s.encode_utf16()
         .fold(0i32, |h, c| h.wrapping_mul(31).wrapping_add(i32::from(c)))
@@ -45517,7 +46238,8 @@ fn transition_batch_outcome(outcome: TransitionInstanceOutcome) -> Result<(), St
         TransitionInstanceOutcome::Conflict(d)
         | TransitionInstanceOutcome::NotFound(d)
         | TransitionInstanceOutcome::Unavailable(d)
-        | TransitionInstanceOutcome::Internal(d) => Err(d),
+        | TransitionInstanceOutcome::Internal(d)
+        | TransitionInstanceOutcome::Forbidden(d) => Err(d),
     }
 }
 

@@ -5691,31 +5691,14 @@ pub fn request_is_loopback(peer: &nano_server_net::PeerAddr, headers: &HeaderMap
     request_is_loopback_with(peer, headers, trusted_proxies())
 }
 
-/// Env var: comma-separated IP addresses of reverse proxies whose forwarding
-/// headers the console trusts (issue #2299 review). Unset (the default) means
-/// **no** proxy is trusted, so a request carrying any forwarding header is
-/// never local. Unparseable entries are ignored (they trust nothing).
-pub const TRUSTED_PROXIES_ENV: &str = "NANOBPM_TRUSTED_PROXIES";
-
 /// Headers a reverse proxy uses to speak for the original client (the one
 /// shared definition, issue #2299).
 pub use nano_server_net::remote_auth::FORWARDING_HEADERS;
-
-/// Parses [`TRUSTED_PROXIES_ENV`] (canonicalized, so an IPv4-mapped entry
-/// matches the IPv4 peer).
-pub fn parse_trusted_proxies(raw: &str) -> Vec<std::net::IpAddr> {
-    raw.split(',')
-        .filter_map(|s| s.trim().parse::<std::net::IpAddr>().ok())
-        .map(|ip| ip.to_canonical())
-        .collect()
-}
-
-fn trusted_proxies() -> &'static [std::net::IpAddr] {
-    static TRUSTED: std::sync::OnceLock<Vec<std::net::IpAddr>> = std::sync::OnceLock::new();
-    TRUSTED.get_or_init(|| {
-        parse_trusted_proxies(&std::env::var(TRUSTED_PROXIES_ENV).unwrap_or_default())
-    })
-}
+/// Env var naming the reverse proxies whose forwarding headers are trusted
+/// (issue #2299). Defined once in `nano_server_net::remote_auth`.
+pub use nano_server_net::remote_auth::TRUSTED_PROXIES_ENV;
+pub use nano_server_net::remote_auth::parse_trusted_proxies;
+use nano_server_net::remote_auth::trusted_proxies;
 
 /// The client a trusted proxy reports: the right-most `X-Forwarded-For` hop
 /// (the one the trusted proxy itself appended; anything left of it is

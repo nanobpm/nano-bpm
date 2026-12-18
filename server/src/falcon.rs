@@ -1347,8 +1347,7 @@ async fn create_via_rest_path(
         .create_process_instance_impl_placed(&instruction, placement, "stream")
         .await
         .map_err(|()| (500, "process instance creation failed".to_string()))?;
-    let problem =
-        |status: u16, p: crate::models::ProblemDetail| -> (u16, String) { (status, p.detail) };
+    let problem = rest_create_problem;
     match resp {
         Resp::Status200_TheProcessInstanceWasCreated(r) => r
             .process_instance_key
@@ -1366,6 +1365,17 @@ async fn create_via_rest_path(
             Err(problem(504, p))
         }
     }
+}
+
+/// The stream outcome for a REST create problem answered under
+/// `variant_status`. A FORBIDDEN problem rides the 500 variant (the create
+/// response declares no 403), so its 403 is kept here as the HTTP layer
+/// does (#2828).
+fn rest_create_problem(variant_status: u16, p: crate::models::ProblemDetail) -> (u16, String) {
+    (
+        crate::engine_forbidden::problem_status(variant_status, p.status, &p.title),
+        p.detail,
+    )
 }
 
 /// Placement for a `CreateInstance` carrying REST-only fields (#2619): an
@@ -1545,6 +1555,7 @@ async fn handle_client_frame_body(
             "list_decision_requirements_evaluations"
         }
         ClientFrame::ListDecisionEvaluations { .. } => "list_decision_evaluations",
+        ClientFrame::CollectInstanceFacts { .. } => "collect_instance_facts",
         ClientFrame::DeleteResource { .. } => "delete_resource",
         ClientFrame::MigrateInstance { .. } => "migrate_instance",
         ClientFrame::ModifyInstance { .. } => "modify_instance",
@@ -2366,6 +2377,24 @@ async fn handle_client_frame_body(
             };
             conn.send(frame);
         }
+        ClientFrame::CollectInstanceFacts { corr, query } => {
+            // A gateway collecting statistics or a batch selection across
+            // every owner (#3282): this node's facts, behind its own Raft
+            // fence — or a non-200, never a partial list.
+            let frame = match server.local_instance_facts_json(query).await {
+                Ok(facts) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(facts),
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            conn.send(frame);
+        }
         ClientFrame::ListDefinitionInstances {
             corr,
             process_definition_keys,
@@ -2417,18 +2446,23 @@ async fn handle_client_frame_body(
             resource_key,
             operation_reference,
             delete_history,
+            history_disposition,
         } => {
             // A non-owner gateway forwarded this to the deploy-partition owner
             // (#1954). Apply it locally only: a node that no longer owns
-            // partition 0 answers 503 and never forwards again.
+            // partition 0 answers 503 and never forwards again. The owner's
+            // cleanup disposition rides the reply when asked (#3476).
             let frame = match server
-                .delete_resource_local(resource_key, operation_reference, delete_history)
+                .delete_resource_owned(resource_key, operation_reference, delete_history)
                 .await
             {
-                Ok(kind) => ServerFrame::CommandResult {
+                Ok(outcome) => ServerFrame::CommandResult {
                     corr,
                     status: 200,
-                    body: serde_json::to_value(kind).ok(),
+                    body: crate::resource_deletion_disposition::encode_forwarded_deletion(
+                        outcome,
+                        history_disposition,
+                    ),
                 },
                 Err((status, message)) => ServerFrame::CommandResult {
                     corr,
@@ -2947,14 +2981,24 @@ async fn handle_client_frame_body(
             partition,
             command,
         } => {
-            let reply = match server
-                .apply_cluster_variable_local(partition, command)
-                .await
-            {
+            // The frame carries both replicated configuration families:
+            // cluster variables (#1657) and global listeners (#3277).
+            let applied = if crate::global_task_listeners::is_global_listener_command(&command) {
+                server
+                    .apply_global_task_listener_local(partition, command)
+                    .await
+                    .map(|record| serde_json::to_value(record).unwrap_or(Value::Null))
+            } else {
+                server
+                    .apply_cluster_variable_local(partition, command)
+                    .await
+                    .map(|record| serde_json::to_value(record).unwrap_or(Value::Null))
+            };
+            let reply = match applied {
                 Ok(record) => ServerFrame::CommandResult {
                     corr,
                     status: 200,
-                    body: Some(serde_json::to_value(record).unwrap_or(Value::Null)),
+                    body: Some(record),
                 },
                 Err((status, message)) => ServerFrame::CommandResult {
                     corr,
@@ -7595,6 +7639,22 @@ mod reject_frame_tests {
     use nano_falcon_protocol::ReadKind;
 
     use super::*;
+
+    /// A denied REST-backed create keeps its 403 over Falcon (#2828); a
+    /// genuine internal error stays 500.
+    #[test]
+    fn rest_create_problem_keeps_forbidden() {
+        let p = |status: u16, title: &str| crate::models::ProblemDetail {
+            r_type: "about:blank".into(),
+            title: title.into(),
+            status,
+            detail: "d".into(),
+            instance: String::new(),
+        };
+        assert_eq!(rest_create_problem(500, p(403, "FORBIDDEN")).0, 403);
+        assert_eq!(rest_create_problem(500, p(500, "INTERNAL")).0, 500);
+        assert_eq!(rest_create_problem(400, p(400, "INVALID_ARGUMENT")).0, 400);
+    }
 
     /// A denied, correlated frame keeps its correlation id on the 403; only an
     /// uncorrelated frame gets `0`.

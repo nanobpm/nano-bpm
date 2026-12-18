@@ -323,6 +323,27 @@ pub enum Command {
         name: String,
         distributed: bool,
     },
+    /// Create a **global user-task listener** (#3277; Zeebe
+    /// `GlobalListenerIntent.CREATE`). Rejected with
+    /// [`crate::EngineError::GlobalTaskListenerAlreadyExists`] when one with
+    /// the id exists — unless `distributed`, which marks a fan-out copy of a
+    /// create/update already validated on the authoritative partition 0: it
+    /// then upserts the full record, idempotent under re-delivery.
+    CreateGlobalTaskListener {
+        listener: crate::global_listeners::GlobalTaskListener,
+        distributed: bool,
+    },
+    /// Replace an existing global task listener (its `source` is preserved).
+    /// Rejected with [`crate::EngineError::GlobalTaskListenerNotFound`] when
+    /// absent. Only processed on the authoritative partition; the fan-out
+    /// carries the result as a `distributed` create upsert.
+    UpdateGlobalTaskListener {
+        listener: crate::global_listeners::GlobalTaskListener,
+    },
+    /// Delete a global task listener. Rejected with
+    /// [`crate::EngineError::GlobalTaskListenerNotFound`] when absent — unless
+    /// `distributed` (a fan-out copy), which is then an idempotent no-op.
+    DeleteGlobalTaskListener { id: String, distributed: bool },
     /// Evaluate a deployed decision on demand — the standalone EvaluateDecision
     /// API (Zeebe `DecisionEvaluation:EVALUATE`). Resolves the decision, evaluates
     /// it against `variables`, and records the evaluation as an
@@ -1795,6 +1816,17 @@ impl Command {
                 | Command::AckResourceDeletionRelease { .. }
                 | Command::FinalizeResourceDeletion { .. }
                 | Command::CompleteDeferredHistoryCleanup { .. }
+                // #3277: a distributed delete copy that finds its record
+                // already gone applies eventlessly; it restates the original
+                // fan-out delete, which may still be awaiting fsync.
+                | Command::DeleteGlobalTaskListener {
+                    distributed: true,
+                    ..
+                }
+                | Command::DeleteClusterVariable {
+                    distributed: true,
+                    ..
+                }
         ) || self.routed_delivery_key().is_some()
     }
 
@@ -1814,6 +1846,10 @@ impl Command {
             Command::CorrelateMessageSubscription { .. }
                 | Command::DispatchStartInstance { .. }
                 | Command::CreateClusterVariable {
+                    distributed: true,
+                    ..
+                }
+                | Command::CreateGlobalTaskListener {
                     distributed: true,
                     ..
                 }
@@ -1988,6 +2024,9 @@ impl Command {
                 h.str(tenant_id.as_deref().unwrap_or(""));
                 h.str(name);
             }
+            Command::CreateGlobalTaskListener { listener, .. }
+            | Command::UpdateGlobalTaskListener { listener } => h.str(&listener.id),
+            Command::DeleteGlobalTaskListener { id, .. } => h.str(id),
             Command::EvaluateDecision { decision, .. } => match decision {
                 DecisionReference::Id(id) => h.str(id),
                 DecisionReference::Key(key) => h.key(*key),
@@ -2312,6 +2351,9 @@ impl Command {
             Command::CreateClusterVariable { .. } => "create_cluster_variable",
             Command::UpdateClusterVariable { .. } => "update_cluster_variable",
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",
+            Command::CreateGlobalTaskListener { .. } => "create_global_task_listener",
+            Command::UpdateGlobalTaskListener { .. } => "update_global_task_listener",
+            Command::DeleteGlobalTaskListener { .. } => "delete_global_task_listener",
             Command::EvaluateDecision { .. } => "evaluate_decision",
             Command::CreateInstance { .. } => "create_instance",
             Command::CompleteJob { .. } => Command::COMPLETE_JOB_KIND,
@@ -2455,6 +2497,9 @@ impl Command {
             | Command::FinalizeResourceDeletion { .. }
             | Command::CompleteDeferredHistoryCleanup { .. }
             | Command::DeleteClusterVariable { .. }
+            | Command::CreateGlobalTaskListener { .. }
+            | Command::UpdateGlobalTaskListener { .. }
+            | Command::DeleteGlobalTaskListener { .. }
             | Command::AssignUserTask { .. }
             | Command::UnassignUserTask { .. }
             | Command::UpdateUserTask { .. }
@@ -2645,6 +2690,13 @@ impl Command {
             Command::DeleteClusterVariable {
                 tenant_id, name, ..
             } => tenant_id.as_ref().map_or(0, |t| t.len() as u64) + name.len() as u64,
+            Command::CreateGlobalTaskListener { listener, .. }
+            | Command::UpdateGlobalTaskListener { listener } => {
+                listener.id.len() as u64
+                    + listener.job_type.len() as u64
+                    + listener.event_types.len() as u64
+            }
+            Command::DeleteGlobalTaskListener { id, .. } => id.len() as u64,
             // An initialization carries the whole initial config (#2701).
             Command::Identity {
                 command: crate::identity::IdentityCommand::Initialize(init),

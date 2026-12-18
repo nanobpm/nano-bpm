@@ -46,6 +46,28 @@ pub const FORWARDING_HEADERS: [&str; 7] = [
     "x-real-ip",
 ];
 
+/// Env var: comma-separated IP addresses of reverse proxies whose forwarding
+/// headers are trusted (issue #2299 review). Unset (the default) means **no**
+/// proxy is trusted. Unparseable entries are ignored (they trust nothing).
+pub const TRUSTED_PROXIES_ENV: &str = "NANOBPM_TRUSTED_PROXIES";
+
+/// Parses [`TRUSTED_PROXIES_ENV`] (canonicalized, so an IPv4-mapped entry
+/// matches the IPv4 peer).
+pub fn parse_trusted_proxies(raw: &str) -> Vec<std::net::IpAddr> {
+    raw.split(',')
+        .filter_map(|s| s.trim().parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .collect()
+}
+
+/// The process-wide trusted-proxy list, read once from [`TRUSTED_PROXIES_ENV`].
+pub fn trusted_proxies() -> &'static [std::net::IpAddr] {
+    static TRUSTED: std::sync::OnceLock<Vec<std::net::IpAddr>> = std::sync::OnceLock::new();
+    TRUSTED.get_or_init(|| {
+        parse_trusted_proxies(&std::env::var(TRUSTED_PROXIES_ENV).unwrap_or_default())
+    })
+}
+
 /// The one loopback predicate for IP addresses: any `127.0.0.0/8` address,
 /// `::1` in any spelling, and IPv4-mapped loopback (`::ffff:127.x.y.z`).
 /// Shared by the startup token decision, the peer check and the `Host` /

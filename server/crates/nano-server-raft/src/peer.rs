@@ -1114,7 +1114,9 @@ impl PeerLink {
     /// Forwards a resource deletion (#1954) to this peer (the deploy-partition
     /// owner), which applies it like a deployment and fans it out. A 200 reply
     /// carries the deleted resource's kind. `operation_reference` is stamped
-    /// on every record the deletion produces.
+    /// on every record the deletion produces. It always asks for the owner's
+    /// `deleteHistory` cleanup disposition (#3476): an upgraded owner then
+    /// answers `{"kind", "historyCleanupDeferred"}`, an older one the bare kind.
     pub async fn delete_resource(
         &self,
         resource_key: u64,
@@ -1126,6 +1128,7 @@ impl PeerLink {
             resource_key,
             operation_reference,
             delete_history,
+            history_disposition: true,
         })
         .await
     }
@@ -1175,6 +1178,17 @@ impl PeerLink {
         filter: serde_json::Value,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::ListDecisionEvaluations { corr, filter })
+            .await
+    }
+
+    /// Asks this peer for the instance facts its owned shards hold for
+    /// `query` (#3282), behind its Raft fence. A 200 reply carries the facts
+    /// as a JSON array.
+    pub async fn collect_instance_facts(
+        &self,
+        query: serde_json::Value,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::CollectInstanceFacts { corr, query })
             .await
     }
 

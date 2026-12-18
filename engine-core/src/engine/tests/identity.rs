@@ -2420,3 +2420,54 @@ fn identity_revisions_fence_the_snapshot_format() {
         );
     }
 }
+
+/// #3053: an install carrying a revision-0 seed that merged incompletely
+/// (it refused a legacy entity the replica missed) reports it in its
+/// receipt, so a peer never acknowledges it as delivered. Re-installing
+/// the same events (stale-record replay) never fails, and a fresher
+/// capture of partition 0 completes the delivery.
+#[test]
+fn an_incomplete_seed_merge_is_reported_in_the_install_receipt() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    install_on(
+        &mut p1,
+        unstamped(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    let _missed = unstamped(&mut p0, user("bob"));
+    // The startup seed is captured here, before the first stamped change.
+    let captured = sync_of(&p0);
+    install_on(&mut p1, ok(&mut p0, group("eng")));
+
+    let receipt = p1.install_deployment_receipt(&captured);
+    assert!(
+        receipt.identity_sync_incomplete,
+        "a seed that refused Bob must not read as delivered"
+    );
+    assert!(!p1.state().identity.users.contains_key("bob"));
+
+    // A stale stamped delta replayed again is skipped, not incomplete.
+    let stamped = ok(&mut p0, group("ops"));
+    assert!(
+        !p1.install_deployment_receipt(&stamped)
+            .identity_sync_incomplete
+    );
+    assert!(
+        !p1.install_deployment_receipt(&stamped)
+            .identity_sync_incomplete
+    );
+
+    // A refreshed capture (stamped with p0's current revision) completes it.
+    let refreshed = sync_of(&p0);
+    let receipt = p1.install_deployment_receipt(&refreshed);
+    assert!(!receipt.identity_sync_incomplete);
+    assert!(p1.state().identity.users.contains_key("bob"));
+}

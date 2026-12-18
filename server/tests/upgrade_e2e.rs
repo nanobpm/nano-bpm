@@ -784,6 +784,109 @@ fn first_tick_check_rejects_unfixed_and_unordered_builds() {
     assert!(ticked_before_first_registration(&late).is_err());
 }
 
+/// How an old binary started on post-latch data has (so far) responded.
+#[derive(Debug, PartialEq, Eq)]
+enum RollbackRefusal {
+    /// Neither refusal is visible yet: keep polling.
+    Pending,
+    /// The data was refused: the process failed closed on a record it cannot
+    /// replay, or (still running) refused every partition on the committed-
+    /// cluster-version check (#2404) and so applies nothing.
+    Refused,
+    /// The old binary did something unsafe or unclear.
+    Wrong(&'static str),
+}
+
+/// Pure classifier for the rollback-refusal phase (#2655). Either refusal is
+/// correct downgrade protection: a journal carrying a record the old binary
+/// cannot decode fails closed on replay (the process exits non-zero), while a
+/// journal it CAN still read is refused per partition by the committed-
+/// cluster-version check: the process stays up (it logs `forming best-effort`
+/// and keeps running) but hosts none of its partitions. Every rollback phase
+/// shares this one definition, so no scenario can again assume "refusal means
+/// exit" and time out on the still-running-but-refusing path.
+fn classify_rollback(exited_ok: Option<bool>, log: &str) -> RollbackRefusal {
+    let fail_closed = log.contains("cannot replay") && log.contains("fail-closed");
+    let version_refused = (0..PARTITIONS).all(|p| {
+        log.contains(&format!(
+            "failed to host partition {p}: replicated entry carries committed cluster version"
+        ))
+    }) && log.contains("downgrading is not supported");
+    match exited_ok {
+        Some(true) => RollbackRefusal::Wrong("exited successfully"),
+        Some(false) if fail_closed || version_refused => RollbackRefusal::Refused,
+        Some(false) => RollbackRefusal::Wrong("exited without a clear refusal error"),
+        None if version_refused => RollbackRefusal::Refused,
+        None => RollbackRefusal::Pending,
+    }
+}
+
+/// Wait (bounded) for the old binary on member `id` to refuse `what`, then
+/// make sure it is stopped.
+fn await_rollback_refusal(c: &mut Cluster, id: usize, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let exited_ok = c.exited(id).map(|s| s.success());
+        let log = c.log_of_boot(id, c.last_boot(id));
+        match classify_rollback(exited_ok, &log) {
+            RollbackRefusal::Refused => break,
+            RollbackRefusal::Wrong(why) => {
+                panic!("the old binary {why} on {what}\n{}", tail(&log))
+            }
+            RollbackRefusal::Pending => {}
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the old binary kept running on {what} without refusing it\n{}",
+            tail(&log)
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if c.exited(id).is_none() {
+        c.kill(id);
+    }
+}
+
+/// #2655 red/green: the exact refusal the previous release logged in CI run
+/// 50142708919 (still running, every partition refused by the committed-
+/// cluster-version check) must count as a refusal, not a timeout.
+#[test]
+fn rollback_classifier_accepts_a_running_binary_that_refused_every_partition() {
+    let refuse = |p: u64| {
+        format!(
+            "ERROR raft: failed to host partition {p}: replicated entry carries committed \
+             cluster version 12, but this binary supports at most 8: the cluster has been \
+             upgraded past this release and downgrading is not supported; start a binary at \
+             least as new as the one that committed the transition\n"
+        )
+    };
+    let all: String = (0..PARTITIONS).map(refuse).collect::<String>()
+        + "INFO raft settle: forming best-effort\nINFO post-recovery GC skipped\n";
+    assert_eq!(classify_rollback(None, &all), RollbackRefusal::Refused);
+    assert_eq!(
+        classify_rollback(Some(false), &all),
+        RollbackRefusal::Refused
+    );
+    // Only some partitions refused yet: keep waiting.
+    let some: String = (0..PARTITIONS - 1).map(refuse).collect();
+    assert_eq!(classify_rollback(None, &some), RollbackRefusal::Pending);
+    // Fail-closed replay exit.
+    let replay = "cannot replay journal record; fail-closed\n";
+    assert_eq!(
+        classify_rollback(Some(false), replay),
+        RollbackRefusal::Refused
+    );
+    assert_eq!(classify_rollback(None, replay), RollbackRefusal::Pending);
+    assert!(matches!(
+        classify_rollback(Some(true), replay),
+        RollbackRefusal::Wrong(_)
+    ));
+    assert!(matches!(
+        classify_rollback(Some(false), "boot\n"),
+        RollbackRefusal::Wrong(_)
+    ));
+}
+
 /// One member's `/debug/raft` view: per partition, `(leader, applied)` —
 /// the member's current leader (-1 if unknown) and its locally applied index
 /// (-1 if none). `None` while the member does not answer.
@@ -1393,57 +1496,7 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
     //   Waiting only for an exit made this cell fail intermittently.
     c.kill(2);
     c.start(2, Bin::Old);
-    let refused_every_partition = |log: &str| {
-        (0..PARTITIONS).all(|p| {
-            log.lines().any(|l| {
-                l.contains(&format!("failed to host partition {p}:"))
-                    && l.contains("committed cluster version")
-                    && l.contains("downgrading is not supported")
-            })
-        })
-    };
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let exit_status = loop {
-        if let Some(status) = c.exited(2) {
-            break Some(status);
-        }
-        let log = c.log_of_boot(2, c.last_boot(2));
-        if refused_every_partition(&log) {
-            break None;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the old binary kept running on post-latch data without refusing it\n{}",
-            tail(&log)
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    };
-    let old_log = c.log_of_boot(2, c.last_boot(2));
-    match exit_status {
-        Some(status) => {
-            assert!(
-                !status.success(),
-                "the old binary exited successfully on post-latch data\n{}",
-                tail(&old_log)
-            );
-            assert!(
-                (old_log.contains("cannot replay") && old_log.contains("fail-closed"))
-                    || (old_log.contains("committed cluster version")
-                        && old_log.contains("downgrading is not supported")),
-                "the old binary did not refuse post-latch data with a clear error\n{}",
-                tail(&old_log)
-            );
-        }
-        None => {
-            // Still up after refusing every partition: it must host none.
-            assert!(
-                !old_log.contains("hosting a member for partition"),
-                "the old binary refused the cluster version yet hosted a partition\n{}",
-                tail(&old_log)
-            );
-            c.kill(2);
-        }
-    }
+    await_rollback_refusal(&mut c, 2, "post-latch data");
 
     assert_latch_ordering(&c, &barrier);
 
@@ -2452,29 +2505,7 @@ fn adhoc_script_tools_survive_a_real_rolling_upgrade() {
     // ---- Phase 4: rollback refusal.
     c.kill(2);
     c.start(2, Bin::Old);
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let status = loop {
-        if let Some(status) = c.exited(2) {
-            break status;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the old binary kept running on post-upgrade script-tool data\n{}",
-            tail(&c.log_of_boot(2, c.last_boot(2)))
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    };
-    let old_log = c.log_of_boot(2, c.last_boot(2));
-    assert!(
-        !status.success(),
-        "the old binary exited successfully on post-upgrade script-tool data\n{}",
-        tail(&old_log)
-    );
-    assert!(
-        old_log.contains("cannot replay") && old_log.contains("fail-closed"),
-        "the old binary did not refuse post-upgrade script-tool data with a clear error\n{}",
-        tail(&old_log)
-    );
+    await_rollback_refusal(&mut c, 2, "post-upgrade script-tool data");
     assert_latch_ordering(&c, &barrier);
     std::fs::remove_dir_all(&c.members[2].data).unwrap();
     let before = c.latch_refusals();

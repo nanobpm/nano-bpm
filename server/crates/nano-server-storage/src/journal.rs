@@ -26,9 +26,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{
-    ActivatedJob, Command, Engine, EngineError, Event, Incident, IncidentState, InstanceSnapshot,
-    JobState, Key, MessageSubscriptionState, OrphanKind, ProcessInstance, ProcessInstanceState,
-    State, TimerState, UserTaskState, Value, encode_record_json,
+    ActivatedJob, Command, Engine, EngineError, Event, Incident, IncidentState, InstallReceipt,
+    InstanceSnapshot, JobState, Key, MessageSubscriptionState, OrphanKind, ProcessInstance,
+    ProcessInstanceState, State, TimerState, UserTaskState, Value, encode_record_json,
 };
 use tokio::sync::oneshot;
 
@@ -1409,6 +1409,42 @@ fn writer_loop(
     }
 }
 
+/// A snapshot capture that holds the engine actor at least this long is logged
+/// at WARN with its per-phase breakdown (#3270): no command is served while it
+/// runs, so a long capture looks like a stalled engine from the outside.
+const SLOW_CAPTURE_WARN: Duration = Duration::from_secs(5);
+
+/// Rows between progress lines while a capture validates off-heap rows.
+const VALIDATE_PROGRESS_EVERY: usize = 50_000;
+
+/// Logs the off-heap validation progress of a snapshot capture every
+/// [`VALIDATE_PROGRESS_EVERY`] rows (#3270), at WARN once the capture has held
+/// the engine actor past [`SLOW_CAPTURE_WARN`], so a capture that is still
+/// running names itself in the log instead of leaving it silent.
+fn log_validate_progress(tier: &str, done: usize, total: usize, started: Instant) {
+    if done == 0 || !done.is_multiple_of(VALIDATE_PROGRESS_EVERY) {
+        return;
+    }
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if started.elapsed() >= SLOW_CAPTURE_WARN {
+        tracing::warn!(
+            tier,
+            done,
+            total,
+            elapsed_ms,
+            "snapshot capture still validating off-heap rows on the engine actor"
+        );
+    } else {
+        tracing::debug!(
+            tier,
+            done,
+            total,
+            elapsed_ms,
+            "snapshot capture validating off-heap rows"
+        );
+    }
+}
+
 /// The **async-durability** writer loop. Like [`writer_loop`] it group-commits a
 /// batch with a single `write_all`, but it **acknowledges callers immediately
 /// after the write reaches the OS page cache** and defers `fsync` to an
@@ -2608,9 +2644,18 @@ impl Journal {
     ///
     /// Refused on a fenced journal (#2447): the partition is out of service.
     pub fn install_deployment(&mut self, events: &[Event]) -> Result<(), EngineError> {
+        self.install_deployment_receipt(events).map(|_| ())
+    }
+
+    /// [`install_deployment`](Self::install_deployment), returning the
+    /// engine's [`InstallReceipt`] (#3053) so a peer can report an identity
+    /// sync that merged incompletely instead of acknowledging it.
+    pub fn install_deployment_receipt(
+        &mut self,
+        events: &[Event],
+    ) -> Result<InstallReceipt, EngineError> {
         self.admit_write()?;
-        self.engine.install_deployment(events);
-        Ok(())
+        Ok(self.engine.install_deployment_receipt(events))
     }
 
     /// Installs a deployment seed onto a freshly rebuilt engine, keeping every
@@ -2665,14 +2710,28 @@ impl Journal {
         events: &[Event],
         operation_reference: Option<i64>,
     ) -> Result<Commit, EngineError> {
+        self.install_deployment_durable_receipt(events, operation_reference)
+            .map(|(commit, _)| commit)
+    }
+
+    /// [`install_deployment_durable_ref`](Self::install_deployment_durable_ref),
+    /// also returning the engine's [`InstallReceipt`] (#3053). The events are
+    /// journaled either way: replaying an incomplete merge is the same
+    /// idempotent merge, so recovery never fails on it.
+    pub fn install_deployment_durable_receipt(
+        &mut self,
+        events: &[Event],
+        operation_reference: Option<i64>,
+    ) -> Result<(Commit, InstallReceipt), EngineError> {
         self.admit_write()?;
-        self.engine.install_deployment(events);
+        let receipt = self.engine.install_deployment_receipt(events);
         let deployed: Vec<Event> = events
             .iter()
             .filter(|e| e.is_deployment())
             .cloned()
             .collect();
-        self.persist_with(&Arc::new(deployed), operation_reference)
+        let commit = self.persist_with(&Arc::new(deployed), operation_reference)?;
+        Ok((commit, receipt))
     }
 
     /// Wires the disk-backed variable spill. `budget` is the maximum number of
@@ -5393,6 +5452,27 @@ impl Journal {
         }
     }
 
+    /// Read-only authorization preflight of `command` for `caller` (#2703
+    /// review), audited exactly as the journaled apply audits a rejection:
+    /// a refused caller leaves the same `FAIL` entry its deciding command
+    /// would have, through the one [`audited_rejection`](Self::audited_rejection)
+    /// path. Nothing is applied or journaled.
+    pub fn preflight_authorization_audited(
+        &self,
+        command: &Command,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<(), EngineError> {
+        let verdict = self.engine.preflight_authorization(command, caller);
+        if verdict.is_err()
+            && let Some(rejection) = self.audited_rejection(command, caller)
+        {
+            // The host clock, as `apply_command` stamps a rejection: preflight
+            // never advances the engine clock (the last applied command's).
+            rejection.record(now_millis());
+        }
+        verdict
+    }
+
     /// Applies a durable command using the engine's current clock, journaling its
     /// events on success. Mirrors [`Engine::apply_command`].
     pub fn apply_command(
@@ -7522,13 +7602,53 @@ impl Journal {
         // incident BEFORE the seal), collecting the cold keys proven ABSENT so
         // they are excluded from the streaming write. No whole-set fold happens
         // here — each peeked row is dropped before the next is read.
+        // Every phase runs ON the engine actor, so its duration is time no
+        // command is served. Log each phase so a stalled drain names the phase
+        // it is stuck in (#3270), and warn when the whole capture is slow.
+        let started = std::time::Instant::now();
+        tracing::debug!("snapshot capture: validating off-heap rows");
         let absent_cold = self.validate_offheap_for_streaming()?;
+        let validated = started.elapsed();
+        tracing::debug!(
+            elapsed_ms = validated.as_millis() as u64,
+            "snapshot capture: collecting streaming parts"
+        );
         let (capture, cold_keys, stores) = self.streaming_snapshot_parts()?;
         let cold_keys: Vec<Key> = cold_keys
             .into_iter()
             .filter(|k| !absent_cold.contains(k))
             .collect();
+        let parts = started.elapsed();
+        tracing::debug!(
+            elapsed_ms = parts.as_millis() as u64,
+            "snapshot capture: sealing the active segment"
+        );
         let covered = self.rotate_sealing()?;
+        let total = started.elapsed();
+        let fields = (
+            validated.as_millis() as u64,
+            parts.saturating_sub(validated).as_millis() as u64,
+            total.saturating_sub(parts).as_millis() as u64,
+            cold_keys.len(),
+        );
+        if total >= SLOW_CAPTURE_WARN {
+            tracing::warn!(
+                validate_ms = fields.0,
+                parts_ms = fields.1,
+                seal_ms = fields.2,
+                cold_rows = fields.3,
+                "snapshot capture held the engine actor for {} ms (no commands served meanwhile)",
+                total.as_millis()
+            );
+        } else {
+            tracing::debug!(
+                validate_ms = fields.0,
+                parts_ms = fields.1,
+                seal_ms = fields.2,
+                cold_rows = fields.3,
+                "snapshot capture finished"
+            );
+        }
         Some((capture, cold_keys, stores, covered))
     }
 
@@ -7564,7 +7684,10 @@ impl Journal {
             .filter(|i| i.variables_spilled)
             .map(|i| i.key)
             .collect();
-        for key in spilled_keys {
+        let validate_started = std::time::Instant::now();
+        let spilled_total = spilled_keys.len();
+        for (i, key) in spilled_keys.into_iter().enumerate() {
+            log_validate_progress("spilled", i, spilled_total, validate_started);
             match self.peek_spilled_variables(key) {
                 Ok(Some(_)) => {}
                 Ok(None) if !strict => {
@@ -7607,7 +7730,9 @@ impl Journal {
             .as_ref()
             .map(|c| c.index.keys().collect())
             .unwrap_or_default();
-        for key in cold_keys {
+        let cold_total = cold_keys.len();
+        for (i, key) in cold_keys.into_iter().enumerate() {
+            log_validate_progress("cold", i, cold_total, validate_started);
             match self.peek_cold_instance(key) {
                 Ok(Some(())) => {}
                 Ok(None) if !strict => {
@@ -8187,6 +8312,51 @@ mod tests {
                     .is_err()
             );
         });
+        let fail = store
+            .audit_logs()
+            .into_iter()
+            .find(|r| r.result == "FAIL")
+            .unwrap();
+        assert!(fail.timestamp_ms >= before, "{fail:?}");
+    }
+
+    /// #3409 review: a preflight denial is stamped with the host clock, not
+    /// the engine clock (here still zero: the last applied command's time).
+    #[test]
+    fn a_preflight_denial_carries_wall_clock_time() {
+        use nanobpmn_engine_core::CallerClaims;
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(None).unwrap());
+        let mut journal = Journal::in_memory();
+        journal.set_audit_store(Arc::clone(&store));
+        journal
+            .apply_command_at(
+                Command::Identity {
+                    command: nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(
+                        nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                            authorizations_enabled: true,
+                            multi_tenancy_checks_enabled: false,
+                        },
+                    ),
+                    local_users_enabled: false,
+                    stamp_revisions: false,
+                },
+                1,
+            )
+            .map(|_| ())
+            .unwrap();
+        let def = nanobpmn_engine_core::ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        let before = now_millis();
+        let bob = CallerClaims::user("bob");
+        assert!(
+            journal
+                .preflight_authorization_audited(&Command::DeployProcess(def), Some(&bob))
+                .is_err()
+        );
         let fail = store
             .audit_logs()
             .into_iter()
@@ -12794,7 +12964,16 @@ mod tests {
         // cap. The window is also charged by resident-instance growth.
         use nanobpmn_engine_core::Value;
 
-        const CAP: usize = 8192;
+        // #3484: the loop samples the O(resident) reference scan after every
+        // create (and in a debug build each backstop scan re-derives the
+        // candidate index too), so the test is quadratic in CAP: 8192 timed
+        // out at nextest's 180 s debug limit. The smallest cap whose cap/8
+        // skip window is not below the SPILL_CHECK_INTERVAL floor keeps the
+        // property: an uncharged window of cap/8 two-candidate creates
+        // overshoots the cap/8 headroom by cap/8, far over the `+ 2` slack
+        // (verified: with the charge check disabled this fails at 2304).
+        const CAP: usize = 2048;
+        const _: () = assert!(CAP / 8 >= super::SPILL_CHECK_INTERVAL as usize);
         let child = ProcessBuilder::new("mc_child")
             .start_event("cs")
             .service_task("cwork", "child-work")

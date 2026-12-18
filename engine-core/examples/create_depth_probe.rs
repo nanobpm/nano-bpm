@@ -50,7 +50,7 @@ fn main() {
             let bytes = engine.resident_variable_bytes();
             let rvb_ms = c.elapsed().as_secs_f64() * 1e3;
             println!(
-                "{:>8} : {per:.1}us/create | clone {snap_ms:.0}ms decompose {dec_ms:.0}ms | resident_variable_bytes {rvb_ms:.1}ms ({bytes} B)",
+                "{:>8} : {per:.1}us/create | clone {snap_ms:.3}ms decompose {dec_ms:.0}ms | resident_variable_bytes {rvb_ms:.1}ms ({bytes} B)",
                 i + 1
             );
             t = Instant::now();

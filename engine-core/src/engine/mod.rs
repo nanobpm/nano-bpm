@@ -27,6 +27,7 @@ mod api;
 mod boundary;
 mod call_activity;
 mod command;
+pub(crate) mod command_authz;
 mod compensation_escalation;
 mod compensation_order;
 pub(crate) mod compensation_target;
@@ -34,6 +35,7 @@ pub(crate) mod completion_step;
 mod debug;
 pub(crate) mod definition_suspension;
 mod deploy;
+pub use deploy::InstallReceipt;
 pub(crate) mod drain_watch;
 pub(crate) mod equal_write;
 mod event_gateway_trigger;
@@ -50,6 +52,7 @@ pub(crate) mod join_bookkeeping;
 pub(crate) mod join_guard;
 mod lifecycle;
 mod limits;
+pub(crate) mod listener_order;
 mod listeners;
 mod memory;
 pub(crate) mod message_start_lock;
@@ -451,6 +454,13 @@ pub struct Engine {
     /// (unbounded) for an entry a pre-#2584 leader wrote. Host-set per
     /// command from the Raft entry, never persisted.
     fanout_byte_budget: u64,
+    /// Whether a byte-bounded broadcast chunk tears an interrupting
+    /// recipient's oversized call-activity descendants down through their own
+    /// chunked-cancel continuations before delivering it (#3049; see
+    /// [`fanout_budget::plan_recipient_teardown`]). Off by default: a host
+    /// enables it per command only once every replica applies it alike.
+    /// Host-set, never persisted.
+    fanout_teardown_continuations: bool,
     /// Whether the next command runs the #632 ad-hoc tool-boundary semantics
     /// (`CLUSTER_VERSION` 8): an interrupting boundary on a tool takes over
     /// the tool's execution path (releasing the tool and re-driving the
@@ -932,6 +942,14 @@ pub enum EngineError {
         kind: crate::identity::RejectionKind,
         message: String,
     },
+    /// A client command was refused by the engine authorization check
+    /// (ADR 0071 slice E, #2828) under the replicated enforcement policy:
+    /// Camunda's rejection type (`FORBIDDEN` 403, or `NOT_FOUND` 404 for a
+    /// tenant check that hides existence) and reason.
+    AuthorizationRejected {
+        kind: crate::identity::authz::AuthorizationRejectionType,
+        message: String,
+    },
     /// `CreateClusterVariable` named a `(tenant, name)` that already exists
     /// (#1657). `tenant_id` `None` is the global scope.
     ClusterVariableAlreadyExists {
@@ -944,6 +962,11 @@ pub enum EngineError {
         tenant_id: Option<String>,
         name: String,
     },
+    /// `CreateGlobalTaskListener` named an id that already exists (#3277).
+    GlobalTaskListenerAlreadyExists { id: String },
+    /// `UpdateGlobalTaskListener` / `DeleteGlobalTaskListener` named an id
+    /// that does not exist (#3277).
+    GlobalTaskListenerNotFound { id: String },
     /// `DeployProcess` was given a definition whose `start_event` is not among
     /// its elements.
     NoStartEvent { process_id: String },
@@ -1578,6 +1601,7 @@ impl std::fmt::Display for EngineError {
                 "{MESSAGE_RETRY_MISMATCH_MARKER}a message with id '{message_id}' named '{message_name}' and correlation key '{correlation_key}' is already published{MESSAGE_RETRY_MISMATCH_FIELD}{field}"
             ),
             EngineError::IdentityRejected { message, .. } => write!(f, "{message}"),
+            EngineError::AuthorizationRejected { message, .. } => write!(f, "{message}"),
             EngineError::ClusterVariableAlreadyExists { tenant_id, name } => match tenant_id {
                 None => write!(f, "a global cluster variable named '{name}' already exists"),
                 Some(t) => write!(
@@ -1589,6 +1613,12 @@ impl std::fmt::Display for EngineError {
                 None => write!(f, "no global cluster variable named '{name}'"),
                 Some(t) => write!(f, "no cluster variable named '{name}' for tenant '{t}'"),
             },
+            EngineError::GlobalTaskListenerAlreadyExists { id } => {
+                write!(f, "a global listener with id '{id}' already exists")
+            }
+            EngineError::GlobalTaskListenerNotFound { id } => {
+                write!(f, "no global listener with id '{id}'")
+            }
             EngineError::StartEventExpressionInvalid {
                 process_id,
                 element_id,
@@ -2044,6 +2074,8 @@ impl EngineError {
             EngineError::PartitionFenced { .. } => true,
             // A rejected identity command is decided from replicated state.
             EngineError::IdentityRejected { .. } => false,
+            // So is an authorization rejection (identity state + policy).
+            EngineError::AuthorizationRejected { .. } => false,
             // Everything else is a deterministic function of the command and the
             // replicated state: every replica that has applied the same log
             // prefix reaches the same verdict, so the rejection itself is
@@ -2062,6 +2094,8 @@ impl EngineError {
             | EngineError::MessageAlreadyExists { .. }
             | EngineError::MessageRetryMismatch { .. }
             | EngineError::ClusterVariableNotFound { .. }
+            | EngineError::GlobalTaskListenerAlreadyExists { .. }
+            | EngineError::GlobalTaskListenerNotFound { .. }
             | EngineError::NoStartEvent { .. }
             | EngineError::StartEventExpressionInvalid { .. }
             | EngineError::InvalidProcessModel { .. }

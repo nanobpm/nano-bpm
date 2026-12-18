@@ -1,5 +1,12 @@
 [
   {
+    "UserTaskCanceled": {
+      "canceled_at": 1700000000042,
+      "instance_key": 122,
+      "user_task_key": 125
+    }
+  },
+  {
     "EventSubProcessPayloadHeld": {
       "instance_key": 30,
       "scope_key": 31,
@@ -719,6 +726,42 @@
     }
   },
   {
+    "GlobalTaskListenerCreated": {
+      "listener": {
+        "afterNonGlobal": true,
+        "eventTypes": [
+          "creating",
+          "completing"
+        ],
+        "id": "audit",
+        "jobType": "audit-job",
+        "priority": 7,
+        "retries": 5,
+        "source": "CONFIGURATION"
+      }
+    }
+  },
+  {
+    "GlobalTaskListenerUpdated": {
+      "listener": {
+        "afterNonGlobal": true,
+        "eventTypes": [
+          "all"
+        ],
+        "id": "audit",
+        "jobType": "audit-job-2",
+        "priority": -3,
+        "retries": 1,
+        "source": "API"
+      }
+    }
+  },
+  {
+    "GlobalTaskListenerDeleted": {
+      "id": "audit"
+    }
+  },
+  {
     "ResourceDeletionReleaseQueued": {
       "partition": 1,
       "resource_key": 28,
@@ -756,6 +799,7 @@
   },
   {
     "HistoryCleanupDeferral": {
+      "operation_reference": 77,
       "partition": 0,
       "pending": true,
       "resource_key": 28

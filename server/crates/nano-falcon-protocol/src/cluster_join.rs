@@ -52,6 +52,12 @@ pub const FEATURE_REPLICATED_LENIENT_COMPLETION: &str = "replicated-lenient-comp
 /// when every voter and learner advertises this (ADR 0066 rolling-upgrade gate).
 pub const FEATURE_CLUSTER_VARIABLES: &str = "cluster-variables-v1";
 
+/// Replicated global user-task listener commands and events (#3277). Like
+/// cluster variables, those Raft entries (and a snapshot holding the
+/// registry) are not decodable by an older binary, so a gateway emits them
+/// only when every voter and learner advertises this.
+pub const FEATURE_GLOBAL_LISTENERS: &str = "global-listeners-v1";
+
 /// Replica divergence digests (ADR 0066 slice 5, #1664): this binary records a
 /// chain digest per applied Raft entry and compares the leader's claim. A
 /// leader stamps claims only while EVERY other member advertises this, so a
@@ -370,6 +376,15 @@ pub const FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING: &str =
 /// otherwise it fails closed rather than answering empty or partial.
 pub const FEATURE_REST_PARITY_READS: &str = "rest-parity-reads-v1";
 
+/// All-owners instance fact collection (#3282): this binary answers
+/// `CollectInstanceFacts` with the facts its owned shards hold for a
+/// statistics endpoint or a filter-based process-instance batch selection,
+/// behind the owned-partition Raft fence. An older binary cannot decode the
+/// frame, so a gateway serving such a request in a multi-owner cluster fails
+/// closed while any peer does not advertise this, rather than answering from
+/// its own shards only.
+pub const FEATURE_CLUSTER_INSTANCE_COLLECTION: &str = "cluster-instance-collection-v1";
+
 /// Failure variables on `FailJob` (#2614): this binary decodes and applies
 /// the `variables` of `Command::FailJob` and of a forwarded FALCON `FailJob`
 /// frame. An older binary ignores the field, so its replica would diverge and
@@ -394,7 +409,21 @@ pub const FEATURE_IDENTITY: &str = "identity-v1";
 /// advertises this, an entry or install carrying the policy never ships to a
 /// peer that does not, and such an entry carries a cluster version a
 /// previous release refuses on log reload (roll forward only).
-pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v1";
+///
+/// `-v2` (#2828): this binary also ENFORCES the policy per command. v0.21–
+/// v0.23 decode the policy but run no per-command check, so enabling
+/// enforcement while one of them is a peer would let it apply an
+/// unauthorized command its upgraded peers refuse, diverging their journals.
+/// Every gate keyed on this constant (the policy command's readiness, the
+/// outbound entry/install gate, peer admission once the policy is latched)
+/// therefore excludes them. The previous token is still advertised
+/// ([`FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE`]) so an older leader that
+/// requires it keeps admitting this binary during a rolling upgrade.
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v2";
+
+/// The pre-#2828 enforcement-policy token (decode only, no per-command
+/// checks): advertised for older peers' gates, never required by this build.
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE: &str = "authz-enforcement-policy-v1";
 
 /// Identity revisions (#2803): this binary decodes and folds partition 0's
 /// identity revision on `Event::IdentityChanged`, `Command::Identity`'s
@@ -433,6 +462,7 @@ pub const FEATURE_RECEIVE_TASK: &str =
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_REPLICATED_LENIENT_COMPLETION,
     FEATURE_CLUSTER_VARIABLES,
+    FEATURE_GLOBAL_LISTENERS,
     FEATURE_REPLICA_DIGEST,
     FEATURE_REPLICA_DIGEST_CUTOVER,
     FEATURE_TERMINAL_DEADLINES,
@@ -460,6 +490,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FENCED_DEFINITION_HISTORY_LISTING,
     FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING,
     FEATURE_REST_PARITY_READS,
+    FEATURE_CLUSTER_INSTANCE_COLLECTION,
     FEATURE_START_DISPATCH_ACK,
     FEATURE_STORED_VALUE_BOUNDS,
     FEATURE_STORED_VALUE_BOUNDS_V2,
@@ -468,6 +499,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_START_ADMISSION_SHED,
     FEATURE_IDENTITY,
     FEATURE_CALLER_ATTRIBUTION,
+    FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY,
     FEATURE_IDENTITY_REVISION,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
@@ -739,6 +771,25 @@ mod tests {
                 "{cap} is not advertised"
             );
         }
+    }
+
+    /// #2828 review: enforcing the policy is a distinct capability from
+    /// decoding it. Released binaries advertise only the `-v1` token and run
+    /// no per-command check, so the token every enforcement gate requires
+    /// must differ from it; this binary still advertises `-v1` so an older
+    /// leader that requires it admits this one during a rolling upgrade.
+    #[test]
+    fn enforcement_gate_excludes_decode_only_releases() {
+        assert_ne!(
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+            "a pre-#2828 peer would pass the enforcement gate"
+        );
+        assert_eq!(
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+            "authz-enforcement-policy-v1"
+        );
+        assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY));
+        assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE));
     }
 
     /// #2471: a withholding header is the local one minus exactly the named
