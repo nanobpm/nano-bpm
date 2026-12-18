@@ -105,6 +105,51 @@ public class LayoutTest {
   }
 
   @Test
+  public void keepsDiagramTextInsideCdataAndComments() throws IOException {
+    final String doc =
+        "<bpmn:documentation><![CDATA[<bpmndi:BPMNDiagram id=\"example\"/>]]></bpmn:documentation>";
+    final String comment = "<!-- <bpmndi:BPMNDiagram id=\"c\"></bpmndi:BPMNDiagram> -->";
+    final String xml =
+        model("").replace("<bpmn:serviceTask id=\"a\" />", "<bpmn:serviceTask id=\"a\">" + doc + "</bpmn:serviceTask>")
+            .replace("</bpmn:definitions>", comment + "\n</bpmn:definitions>");
+    final String laid = Layout.addDi(Layout.addDi(xml));
+    Scenarios.requireDi(laid, DIR);
+    assertTrue("CDATA content kept", laid.contains(doc));
+    assertTrue("comment content kept", laid.contains(comment));
+    assertEquals(1, count(laid, "id=\"nano_harvest_diagram\""));
+  }
+
+  @Test
+  public void emitsADiagramPerProcessWithoutACollaboration() throws IOException {
+    final String second =
+        """
+          <bpmn:process id="q" isExecutable="true">
+            <bpmn:startEvent id="qStart" />
+            <bpmn:endEvent id="qEnd" />
+            <bpmn:sequenceFlow id="qf" sourceRef="qStart" targetRef="qEnd" />
+          </bpmn:process>
+        """;
+    // Partial DI: only the first process has a diagram (the fuzz-2330261 shape).
+    final String partial =
+        """
+          <bpmndi:BPMNDiagram xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" id="old">
+            <bpmndi:BPMNPlane id="oldPlane" bpmnElement="p" />
+          </bpmndi:BPMNDiagram>
+        """;
+    final String laid = Layout.addDi(model(second + partial));
+    Scenarios.requireDi(laid, DIR);
+    assertEquals(2, count(laid, "<bpmndi:BPMNDiagram"));
+    final int qPlane = laid.indexOf("bpmnElement=\"q\">");
+    final int pPlane = laid.indexOf("bpmnElement=\"p\">");
+    assertTrue("a plane per process", pPlane >= 0 && qPlane > pPlane);
+    // Each process's shapes and flows sit in its own plane.
+    assertTrue(laid.indexOf("bpmnElement=\"start\"") < qPlane);
+    assertTrue(laid.indexOf("bpmnElement=\"f1\"") < qPlane);
+    assertTrue(laid.indexOf("bpmnElement=\"qStart\"") > qPlane);
+    assertTrue(laid.indexOf("bpmnElement=\"qf\"") > qPlane);
+  }
+
+  @Test
   public void refusesAModelWithoutAProcess() {
     assertThrows(
         IOException.class,

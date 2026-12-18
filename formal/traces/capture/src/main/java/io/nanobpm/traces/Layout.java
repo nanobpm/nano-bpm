@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.xml.parsers.DocumentBuilderFactory;
 import javax.xml.parsers.ParserConfigurationException;
@@ -40,6 +41,9 @@ final class Layout {
   private static final Pattern DIAGRAM =
       Pattern.compile(
           "<([\\w.-]+:)?BPMNDiagram\\b(?:[^>]*/>|[\\s\\S]*?</\\1?BPMNDiagram\\s*>)\\s*");
+  /** CDATA sections and comments: their text is content, never markup. */
+  private static final Pattern OPAQUE =
+      Pattern.compile("<!\\[CDATA\\[[\\s\\S]*?(?:]]>|$)|<!--[\\s\\S]*?(?:-->|$)");
   private static final Pattern DEFINITIONS_END =
       Pattern.compile("</([\\w.-]+:)?definitions\\s*>\\s*$");
 
@@ -95,61 +99,130 @@ final class Layout {
     }
   }
 
-  /** Returns {@code xml} with a complete BPMN diagram covering every flow node and flow. */
+  /**
+   * Returns {@code xml} with complete BPMN DI covering every flow node and flow: one diagram for
+   * a collaboration, otherwise one diagram per process (each process keeps its own plane).
+   */
   static String addDi(final String xml) throws IOException {
     final Document doc = parse(xml);
-    final StringBuilder di = new StringBuilder();
     final Map<String, Box> boxes = new HashMap<>();
-    final List<Element> flows = new ArrayList<>();
     int planeY = 0;
     final List<Element> processes = children(doc.getDocumentElement(), Set.of("process"));
     if (processes.isEmpty()) {
       throw new IOException("no bpmn:process to lay out");
     }
-    final StringBuilder shapes = new StringBuilder();
+    final List<StringBuilder> shapes = new ArrayList<>();
+    final List<List<Element>> flows = new ArrayList<>();
     for (final Element process : processes) {
-      final Box root = layoutContainer(process, boxes, flows);
+      final List<Element> own = new ArrayList<>();
+      final Box root = layoutContainer(process, boxes, own);
       root.offset(PAD, PAD + planeY);
       planeY += root.h + GAP_Y;
+      final StringBuilder sb = new StringBuilder();
       for (final Box c : root.children) {
-        emitShapes(c, shapes);
+        emitShapes(c, sb);
+      }
+      shapes.add(sb);
+      flows.add(own);
+    }
+    final List<StringBuilder> edges = new ArrayList<>();
+    for (final List<Element> own : flows) {
+      final StringBuilder sb = new StringBuilder();
+      for (final Element f : own) {
+        final Box s = boxes.get(f.getAttribute("sourceRef"));
+        final Box t = boxes.get(f.getAttribute("targetRef"));
+        if (s == null || t == null) {
+          throw new IOException(
+              "sequence flow " + f.getAttribute("id") + " joins an element that is not laid out");
+        }
+        sb.append(edge(f.getAttribute("id"), s, t));
+      }
+      edges.add(sb);
+    }
+    final StringBuilder di = new StringBuilder();
+    final List<Element> collaborations =
+        children(doc.getDocumentElement(), Set.of("collaboration"));
+    if (!collaborations.isEmpty()) {
+      final StringBuilder allShapes = new StringBuilder();
+      final StringBuilder allEdges = new StringBuilder();
+      for (int i = 0; i < shapes.size(); i++) {
+        allShapes.append(shapes.get(i));
+        allEdges.append(edges.get(i));
+      }
+      diagram(di, "", collaborations.get(0).getAttribute("id"), allShapes, allEdges);
+    } else {
+      for (int i = 0; i < processes.size(); i++) {
+        diagram(
+            di,
+            i == 0 ? "" : "_" + (i + 1),
+            processes.get(i).getAttribute("id"),
+            shapes.get(i),
+            edges.get(i));
       }
     }
-    final StringBuilder edges = new StringBuilder();
-    for (final Element f : flows) {
-      final Box s = boxes.get(f.getAttribute("sourceRef"));
-      final Box t = boxes.get(f.getAttribute("targetRef"));
-      if (s == null || t == null) {
-        throw new IOException(
-            "sequence flow " + f.getAttribute("id") + " joins an element that is not laid out");
-      }
-      edges.append(edge(f.getAttribute("id"), s, t));
-    }
-    final String planeOwner = planeOwner(doc, processes);
-    di.append("<bpmndi:BPMNDiagram xmlns:bpmndi=\"http://www.omg.org/spec/BPMN/20100524/DI\"")
-        .append(" xmlns:dc=\"http://www.omg.org/spec/DD/20100524/DC\"")
-        .append(" xmlns:di=\"http://www.omg.org/spec/DD/20100524/DI\" id=\"nano_harvest_diagram\">\n")
-        .append("    <bpmndi:BPMNPlane id=\"nano_harvest_plane\" bpmnElement=\"")
-        .append(planeOwner)
-        .append("\">\n")
-        .append(shapes)
-        .append(edges)
-        .append("    </bpmndi:BPMNPlane>\n  </bpmndi:BPMNDiagram>\n");
-    final String stripped = DIAGRAM.matcher(xml).replaceAll("");
+    final String stripped = stripDiagrams(xml);
     final var end = DEFINITIONS_END.matcher(stripped);
     if (!end.find()) {
       throw new IOException("no closing definitions tag");
     }
-    return stripped.substring(0, end.start()) + "  " + di + stripped.substring(end.start());
+    return stripped.substring(0, end.start()) + di + stripped.substring(end.start());
   }
 
-  private static String planeOwner(final Document doc, final List<Element> processes) {
-    final List<Element> collaborations =
-        children(doc.getDocumentElement(), Set.of("collaboration"));
-    if (!collaborations.isEmpty()) {
-      return collaborations.get(0).getAttribute("id");
+  private static void diagram(
+      final StringBuilder di,
+      final String suffix,
+      final String owner,
+      final CharSequence shapes,
+      final CharSequence edges) {
+    di.append("  <bpmndi:BPMNDiagram xmlns:bpmndi=\"http://www.omg.org/spec/BPMN/20100524/DI\"")
+        .append(" xmlns:dc=\"http://www.omg.org/spec/DD/20100524/DC\"")
+        .append(" xmlns:di=\"http://www.omg.org/spec/DD/20100524/DI\" id=\"nano_harvest_diagram")
+        .append(suffix)
+        .append("\">\n")
+        .append("    <bpmndi:BPMNPlane id=\"nano_harvest_plane")
+        .append(suffix)
+        .append("\" bpmnElement=\"")
+        .append(owner)
+        .append("\">\n")
+        .append(shapes)
+        .append(edges)
+        .append("    </bpmndi:BPMNPlane>\n  </bpmndi:BPMNDiagram>\n");
+  }
+
+  /**
+   * Removes the existing BPMN diagrams, but only real markup: diagram-looking text inside a CDATA
+   * section or a comment (documentation, a script) is model content and is kept verbatim.
+   */
+  static String stripDiagrams(final String xml) {
+    final List<int[]> opaque = new ArrayList<>();
+    final Matcher o = OPAQUE.matcher(xml);
+    while (o.find()) {
+      opaque.add(new int[] {o.start(), o.end()});
     }
-    return processes.get(0).getAttribute("id");
+    final StringBuilder out = new StringBuilder();
+    final Matcher m = DIAGRAM.matcher(xml);
+    int from = 0;
+    int search = 0;
+    while (search < xml.length() && m.find(search)) {
+      final int[] inside = enclosing(opaque, m.start());
+      if (inside != null) {
+        search = inside[1];
+        continue;
+      }
+      out.append(xml, from, m.start());
+      from = m.end();
+      search = m.end();
+    }
+    return out.append(xml, from, xml.length()).toString();
+  }
+
+  private static int[] enclosing(final List<int[]> ranges, final int pos) {
+    for (final int[] r : ranges) {
+      if (pos >= r[0] && pos < r[1]) {
+        return r;
+      }
+    }
+    return null;
   }
 
   private static Document parse(final String xml) throws IOException {

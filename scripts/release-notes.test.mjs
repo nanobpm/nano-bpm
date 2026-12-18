@@ -95,6 +95,13 @@ test("the publish workflow derives the release body from this script", () => {
   assert.match(wf, /scripts\/release-notes\.mjs body/);
 });
 
+test("the publish workflow publishes an existing draft with the derived notes", () => {
+  const wf = readFileSync(join(root, ".github/workflows/publish-release-notes.yml"), "utf8");
+  // `gh release view` succeeds for drafts too: only a published release may be skipped.
+  assert.match(wf, /--json isDraft/);
+  assert.match(wf, /gh release edit[\s\S]*--notes "\$notes" --draft=false/);
+});
+
 test("release-tags guards the gateway train with the draft check", () => {
   const src = readFileSync(join(root, "scripts/release-tags.mjs"), "utf8");
   assert.match(src, /checkRepoDraft/);
