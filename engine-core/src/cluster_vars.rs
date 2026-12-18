@@ -87,13 +87,150 @@ pub struct ClusterVariableState {
     /// The last id handed to a created variable.
     #[cfg_attr(feature = "serde", serde(default))]
     pub next_id: u64,
+    /// The highest distribution revision seen (#3606): handed out by the
+    /// authoritative partition 0, raised by every applied copy elsewhere.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+    pub revision: u64,
+    /// The last applied revision per variable, KEPT after a delete (the
+    /// tombstone) so a stale copy delivered late cannot resurrect or
+    /// overwrite it (#3606).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "ScopedRevisions::is_empty")
+    )]
+    pub revisions: ScopedRevisions,
+    /// Partition 0's pending distributions (#3606): each authoritative write
+    /// records its revision here in the same proposal; an acknowledgement
+    /// covering it, once every other partition holds the copy, clears it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "ScopedRevisions::is_empty")
+    )]
+    pub pending: ScopedRevisions,
+}
+
+#[cfg(feature = "serde")]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// A revision per `(tenant, name)` cluster-variable key (`None` tenant =
+/// global), in canonical order (#3606).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ScopedRevisions {
+    /// Global-scoped keys, by name.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub global: BTreeMap<String, u64>,
+    /// Tenant-scoped keys, by tenant id then name.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub tenants: BTreeMap<String, BTreeMap<String, u64>>,
+}
+
+impl ScopedRevisions {
+    /// `true` when no key holds a revision.
+    pub fn is_empty(&self) -> bool {
+        self.global.is_empty() && self.tenants.values().all(BTreeMap::is_empty)
+    }
+
+    /// The revision held for `(tenant, name)`, or `0` (the legacy revision)
+    /// when none is.
+    pub fn get(&self, tenant: Option<&str>, name: &str) -> u64 {
+        match tenant {
+            None => self.global.get(name),
+            Some(t) => self.tenants.get(t).and_then(|m| m.get(name)),
+        }
+        .copied()
+        .unwrap_or(0)
+    }
+
+    /// Sets the revision held for `(tenant, name)`.
+    pub fn set(&mut self, tenant: Option<&str>, name: &str, revision: u64) {
+        match tenant {
+            None => self.global.insert(name.to_string(), revision),
+            Some(t) => self
+                .tenants
+                .entry(t.to_string())
+                .or_default()
+                .insert(name.to_string(), revision),
+        };
+    }
+
+    /// Drops `(tenant, name)` (and an emptied tenant map).
+    pub fn remove(&mut self, tenant: Option<&str>, name: &str) {
+        match tenant {
+            None => {
+                self.global.remove(name);
+            }
+            Some(t) => {
+                if let Some(m) = self.tenants.get_mut(t) {
+                    m.remove(name);
+                    if m.is_empty() {
+                        self.tenants.remove(t);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every `(tenant, name, revision)`, globals first, in canonical order.
+    pub fn iter(&self) -> impl Iterator<Item = (Option<&str>, &str, u64)> {
+        self.global
+            .iter()
+            .map(|(n, r)| (None, n.as_str(), *r))
+            .chain(self.tenants.iter().flat_map(|(t, m)| {
+                m.iter()
+                    .map(move |(n, r)| (Some(t.as_str()), n.as_str(), *r))
+            }))
+    }
 }
 
 impl ClusterVariableState {
     /// `true` when no cluster variable is defined in any scope and no id was
     /// ever handed out — lets a snapshot omit the field entirely.
     pub fn is_unused(&self) -> bool {
-        self.is_empty() && self.next_id == 0
+        self.is_empty()
+            && self.next_id == 0
+            && self.revision == 0
+            && self.revisions.is_empty()
+            && self.pending.is_empty()
+    }
+
+    /// Folds the distribution bookkeeping of an applied lifecycle event
+    /// (#3606): raises the revision high-water mark, records the key's last
+    /// applied revision (a tombstone after a delete), and — for an
+    /// authoritative write (`!distributed`) — records its pending
+    /// distribution. A legacy (revision `0`) event touches none of it.
+    pub fn record_revision(
+        &mut self,
+        tenant: Option<&str>,
+        name: &str,
+        revision: u64,
+        distributed: bool,
+    ) {
+        if revision == 0 {
+            return;
+        }
+        self.revision = self.revision.max(revision);
+        self.revisions.set(tenant, name, revision);
+        if !distributed {
+            self.pending.set(tenant, name, revision);
+        }
+    }
+
+    /// Clears `(tenant, name)`'s pending distribution when `revision` covers
+    /// it (#3606).
+    pub fn acknowledge(&mut self, tenant: Option<&str>, name: &str, revision: u64) {
+        let pending = self.pending.get(tenant, name);
+        if pending != 0 && crate::engine::distribution_guard::ack_clears(pending, revision) {
+            self.pending.remove(tenant, name);
+        }
     }
 
     /// `true` when no cluster variable is defined in any scope — the common

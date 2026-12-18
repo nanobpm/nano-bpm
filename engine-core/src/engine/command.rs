@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use super::distribution_guard;
 use super::{
     adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, fanout,
     fanout_budget, gate_activated, install_stage, limit_error_message, message_start_lock,
@@ -698,19 +699,26 @@ impl Engine {
                 kind,
                 metadata,
                 distributed,
+                revision,
             } => {
                 // Zeebe `ClusterVariableCreateProcessor`: a duplicate is
                 // rejected on the authoritative partition; a distributed copy
-                // upserts the already-validated record.
-                if !distributed
-                    && self
-                        .state
-                        .cluster_variables
-                        .get(tenant_id.as_deref(), &name)
-                        .is_some()
-                {
-                    return Err(EngineError::ClusterVariableAlreadyExists { tenant_id, name });
-                }
+                // upserts the already-validated record — unless it is stale
+                // (#3606: not newer than the last revision applied here, a
+                // tombstone included), when it is a no-op.
+                let state = &self.state.cluster_variables;
+                let stored = state.revisions.get(tenant_id.as_deref(), &name);
+                let revision = if distributed {
+                    if !distribution_guard::accept_copy(revision, stored) {
+                        return Ok((log, queue));
+                    }
+                    revision
+                } else {
+                    if state.get(tenant_id.as_deref(), &name).is_some() {
+                        return Err(EngineError::ClusterVariableAlreadyExists { tenant_id, name });
+                    }
+                    authoritative_revision(state.revision)
+                };
                 self.emit(
                     &mut log,
                     Event::ClusterVariableCreated {
@@ -719,6 +727,8 @@ impl Engine {
                         value,
                         kind,
                         metadata,
+                        revision,
+                        distributed,
                     },
                 );
             }
@@ -735,14 +745,12 @@ impl Engine {
                 // response from the proposal's own events then never re-reads
                 // live state, where a concurrent delete/recreate could swap
                 // the kind under it (PR #1670 review).
-                let Some(existing) = self
-                    .state
-                    .cluster_variables
-                    .get(tenant_id.as_deref(), &name)
-                else {
+                let state = &self.state.cluster_variables;
+                let Some(existing) = state.get(tenant_id.as_deref(), &name) else {
                     return Err(EngineError::ClusterVariableNotFound { tenant_id, name });
                 };
                 let kind = existing.kind;
+                let revision = authoritative_revision(state.revision);
                 self.emit(
                     &mut log,
                     Event::ClusterVariableUpdated {
@@ -751,6 +759,8 @@ impl Engine {
                         value,
                         metadata,
                         kind,
+                        revision,
+                        distributed: false,
                     },
                 );
             }
@@ -759,50 +769,152 @@ impl Engine {
                 tenant_id,
                 name,
                 distributed,
+                revision,
             } => {
-                let exists = self
-                    .state
-                    .cluster_variables
-                    .get(tenant_id.as_deref(), &name)
-                    .is_some();
-                if exists {
-                    self.emit(&mut log, Event::ClusterVariableDeleted { tenant_id, name });
-                } else if !distributed {
-                    return Err(EngineError::ClusterVariableNotFound { tenant_id, name });
+                let state = &self.state.cluster_variables;
+                let exists = state.get(tenant_id.as_deref(), &name).is_some();
+                let stored = state.revisions.get(tenant_id.as_deref(), &name);
+                if !distributed {
+                    if !exists {
+                        return Err(EngineError::ClusterVariableNotFound { tenant_id, name });
+                    }
+                    let revision = authoritative_revision(state.revision);
+                    self.emit(
+                        &mut log,
+                        Event::ClusterVariableDeleted {
+                            tenant_id,
+                            name,
+                            revision,
+                            distributed,
+                        },
+                    );
+                } else if distribution_guard::accept_copy(revision, stored)
+                    && (exists || revision != distribution_guard::LEGACY_REVISION)
+                {
+                    // A revisioned copy records its tombstone even when the
+                    // variable is already absent here (#3606), so a stale
+                    // create/update delivered after it stays rejected. A
+                    // legacy copy of an absent variable stays a no-op.
+                    self.emit(
+                        &mut log,
+                        Event::ClusterVariableDeleted {
+                            tenant_id,
+                            name,
+                            revision,
+                            distributed,
+                        },
+                    );
                 }
-                // else: an idempotent fan-out copy, already absent here.
             }
 
             Command::CreateGlobalTaskListener {
                 listener,
                 distributed,
+                revision,
             } => {
                 // Zeebe `GlobalListenerCreateProcessor`: a duplicate id is
                 // rejected on the authoritative partition; a distributed copy
-                // upserts the already-validated record.
-                if !distributed && self.state.global_task_listeners.get(&listener.id).is_some() {
-                    return Err(EngineError::GlobalTaskListenerAlreadyExists { id: listener.id });
-                }
-                self.emit(&mut log, Event::GlobalTaskListenerCreated { listener });
+                // upserts the already-validated record unless it is stale
+                // (#3606).
+                let state = &self.state.global_task_listeners;
+                let revision = if distributed {
+                    if !distribution_guard::accept_copy(revision, state.revision_of(&listener.id)) {
+                        return Ok((log, queue));
+                    }
+                    revision
+                } else {
+                    if state.get(&listener.id).is_some() {
+                        return Err(EngineError::GlobalTaskListenerAlreadyExists {
+                            id: listener.id,
+                        });
+                    }
+                    authoritative_revision(state.revision)
+                };
+                self.emit(
+                    &mut log,
+                    Event::GlobalTaskListenerCreated {
+                        listener,
+                        revision,
+                        distributed,
+                    },
+                );
             }
 
             Command::UpdateGlobalTaskListener { mut listener } => {
                 // The source is fixed at creation; captured in the committing
                 // turn so the event carries the complete post-update record.
-                let Some(existing) = self.state.global_task_listeners.get(&listener.id) else {
+                let state = &self.state.global_task_listeners;
+                let Some(existing) = state.get(&listener.id) else {
                     return Err(EngineError::GlobalTaskListenerNotFound { id: listener.id });
                 };
                 listener.source = existing.source;
-                self.emit(&mut log, Event::GlobalTaskListenerUpdated { listener });
+                let revision = authoritative_revision(state.revision);
+                self.emit(
+                    &mut log,
+                    Event::GlobalTaskListenerUpdated {
+                        listener,
+                        revision,
+                        distributed: false,
+                    },
+                );
             }
 
-            Command::DeleteGlobalTaskListener { id, distributed } => {
-                if self.state.global_task_listeners.get(&id).is_some() {
-                    self.emit(&mut log, Event::GlobalTaskListenerDeleted { id });
-                } else if !distributed {
-                    return Err(EngineError::GlobalTaskListenerNotFound { id });
+            Command::DeleteGlobalTaskListener {
+                id,
+                distributed,
+                revision,
+            } => {
+                let state = &self.state.global_task_listeners;
+                let exists = state.get(&id).is_some();
+                if !distributed {
+                    if !exists {
+                        return Err(EngineError::GlobalTaskListenerNotFound { id });
+                    }
+                    let revision = authoritative_revision(state.revision);
+                    self.emit(
+                        &mut log,
+                        Event::GlobalTaskListenerDeleted {
+                            id,
+                            revision,
+                            distributed,
+                        },
+                    );
+                } else if distribution_guard::accept_copy(revision, state.revision_of(&id))
+                    && (exists || revision != distribution_guard::LEGACY_REVISION)
+                {
+                    // Tombstone even when already absent (#3606).
+                    self.emit(
+                        &mut log,
+                        Event::GlobalTaskListenerDeleted {
+                            id,
+                            revision,
+                            distributed,
+                        },
+                    );
                 }
-                // else: an idempotent fan-out copy, already absent here.
+            }
+
+            Command::AcknowledgeDistribution { target, revision } => {
+                let pending = match &target {
+                    crate::event::DistributionTarget::ClusterVariable { tenant_id, name } => self
+                        .state
+                        .cluster_variables
+                        .pending
+                        .get(tenant_id.as_deref(), name),
+                    crate::event::DistributionTarget::GlobalTaskListener { id } => self
+                        .state
+                        .global_task_listeners
+                        .pending
+                        .get(id)
+                        .copied()
+                        .unwrap_or(0),
+                };
+                if pending != 0 && distribution_guard::ack_clears(pending, revision) {
+                    self.emit(
+                        &mut log,
+                        Event::DistributionAcknowledged { target, revision },
+                    );
+                }
             }
 
             Command::EvaluateDecision {
@@ -8008,4 +8120,11 @@ pub(crate) fn attribute_caller(
         }
         _ => events,
     }
+}
+
+/// The revision an authoritative partition-0 write is stamped with (#3606):
+/// the next after `last`, saturating at `u64::MAX` (unreachable in practice;
+/// a saturated write then reuses the top revision rather than failing).
+fn authoritative_revision(last: u64) -> u64 {
+    distribution_guard::next_revision(last).unwrap_or(u64::MAX)
 }

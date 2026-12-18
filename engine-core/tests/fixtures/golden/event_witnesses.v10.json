@@ -691,6 +691,7 @@
   },
   {
     "ClusterVariableCreated": {
+      "distributed": true,
       "kind": "JSON",
       "metadata": {
         "k": {
@@ -698,6 +699,7 @@
         }
       },
       "name": "region",
+      "revision": 4,
       "tenant_id": null,
       "value": {
         "Str": "EMEA"
@@ -706,6 +708,7 @@
   },
   {
     "ClusterVariableUpdated": {
+      "distributed": true,
       "kind": "SECRET_REFERENCE",
       "metadata": {
         "k": {
@@ -713,6 +716,7 @@
         }
       },
       "name": "region",
+      "revision": 5,
       "tenant_id": "t1",
       "value": {
         "Str": "APAC"
@@ -721,12 +725,15 @@
   },
   {
     "ClusterVariableDeleted": {
+      "distributed": true,
       "name": "region",
+      "revision": 6,
       "tenant_id": "t1"
     }
   },
   {
     "GlobalTaskListenerCreated": {
+      "distributed": true,
       "listener": {
         "afterNonGlobal": true,
         "eventTypes": [
@@ -738,11 +745,13 @@
         "priority": 7,
         "retries": 5,
         "source": "CONFIGURATION"
-      }
+      },
+      "revision": 7
     }
   },
   {
     "GlobalTaskListenerUpdated": {
+      "distributed": true,
       "listener": {
         "afterNonGlobal": true,
         "eventTypes": [
@@ -753,12 +762,36 @@
         "priority": -3,
         "retries": 1,
         "source": "API"
-      }
+      },
+      "revision": 8
     }
   },
   {
     "GlobalTaskListenerDeleted": {
-      "id": "audit"
+      "distributed": true,
+      "id": "audit",
+      "revision": 9
+    }
+  },
+  {
+    "DistributionAcknowledged": {
+      "revision": 6,
+      "target": {
+        "ClusterVariable": {
+          "name": "region",
+          "tenant_id": "t1"
+        }
+      }
+    }
+  },
+  {
+    "DistributionAcknowledged": {
+      "revision": 9,
+      "target": {
+        "GlobalTaskListener": {
+          "id": "audit"
+        }
+      }
     }
   },
   {

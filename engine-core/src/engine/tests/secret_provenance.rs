@@ -51,6 +51,7 @@ fn put_cluster_var(
             kind,
             metadata: Default::default(),
             distributed: false,
+            revision: 0,
         })
         .unwrap();
 }
@@ -239,6 +240,7 @@ fn provenance_is_fixed_at_mapping_time() {
             tenant_id: None,
             name: "apiCfg".to_string(),
             distributed: false,
+            revision: 0,
         })
         .unwrap();
     let job = engine.state.jobs.values().next().unwrap();
@@ -442,6 +444,9 @@ fn a_retype_is_a_command_ordered_against_evaluation() {
             kind: ClusterVariableKind::SecretReference,
             metadata: Default::default(),
             distributed: true,
+            // #3606: a copy applies only when newer than the stored
+            // revision; any revision past the seeded writes is.
+            revision: 1_000,
         })
         .unwrap();
     let after = engine

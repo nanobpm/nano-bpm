@@ -295,6 +295,7 @@ fn distributed_cluster_variable_copies_keep_payloads_accepted_before_the_upgrade
         kind: Default::default(),
         metadata: BTreeMap::new(),
         distributed,
+        revision: 0,
     };
     assert!(create(true).is_routed_continuation());
     assert!(!create(true).payload_value_too_deep());

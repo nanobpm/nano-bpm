@@ -1691,6 +1691,7 @@ mod tests {
                 kind: crate::cluster_vars::ClusterVariableKind::Json,
                 metadata: Default::default(),
                 distributed: false,
+                revision: 0,
             })
             .unwrap();
     }

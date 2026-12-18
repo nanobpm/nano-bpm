@@ -11370,6 +11370,8 @@ mod tests {
             value: nanobpmn_engine_core::Value::Int(1),
             kind: Default::default(),
             metadata: Default::default(),
+            distributed: false,
+            revision: 0,
         })
         .unwrap()
     }

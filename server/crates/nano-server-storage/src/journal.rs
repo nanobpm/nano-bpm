@@ -17961,6 +17961,7 @@ mod tests {
             kind,
             metadata: Default::default(),
             distributed: false,
+            revision: 0,
         };
         let dir = temp_dir_1556("cluster-vars");
         let before = {

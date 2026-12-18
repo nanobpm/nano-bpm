@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{Engine, MAX_CALL_ACTIVITY_DEPTH};
 use crate::command::Command;
-use crate::event::Event;
+use crate::event::{DistributionTarget, Event};
 use crate::state::{self, Key, State};
 
 impl Engine {
@@ -717,6 +717,84 @@ impl Engine {
         !self.state.global_task_listeners.is_unused()
     }
 
+    /// Whether this partition has EVER applied a revisioned configuration
+    /// write or copy (#3606). One-way: the revision counters never decrease,
+    /// so this stays `true` across delete, acknowledgement and snapshot
+    /// recovery — the retained log/snapshot keeps requiring
+    /// `config-distribution-v1` from a peer.
+    pub fn config_distribution_ever_used(&self) -> bool {
+        self.state.cluster_variables.revision != 0 || self.state.global_task_listeners.revision != 0
+    }
+
+    /// Partition 0's pending distributions (#3606), each as the copy to fan
+    /// out to every other partition and the acknowledgement to commit back
+    /// on partition 0 once they all hold it. The copy is built from the
+    /// record's CURRENT state and revision (a tombstone becomes a delete
+    /// copy), so redelivering it is idempotent and a resumed distribution
+    /// never sends an older value than the one partition 0 holds. Empty on
+    /// every partition but 0 (only authoritative writes record pending
+    /// distributions).
+    pub fn pending_distributions(&self) -> Vec<PendingDistribution> {
+        let mut out = Vec::new();
+        let vars = &self.state.cluster_variables;
+        let scoped = vars.pending.global.keys().map(|name| (None, name)).chain(
+            vars.pending.tenants.iter().flat_map(|(tenant, names)| {
+                names.keys().map(move |name| (Some(tenant.as_str()), name))
+            }),
+        );
+        for (tenant, name) in scoped {
+            let revision = vars.revisions.get(tenant, name);
+            let tenant_id = tenant.map(str::to_string);
+            let copy = match vars.get(tenant, name) {
+                Some(v) => Command::CreateClusterVariable {
+                    tenant_id: tenant_id.clone(),
+                    name: name.clone(),
+                    value: v.value.clone(),
+                    kind: v.kind,
+                    metadata: v.metadata.clone(),
+                    distributed: true,
+                    revision,
+                },
+                None => Command::DeleteClusterVariable {
+                    tenant_id: tenant_id.clone(),
+                    name: name.clone(),
+                    distributed: true,
+                    revision,
+                },
+            };
+            out.push(PendingDistribution {
+                target: DistributionTarget::ClusterVariable {
+                    tenant_id,
+                    name: name.clone(),
+                },
+                revision,
+                copy,
+            });
+        }
+        let listeners = &self.state.global_task_listeners;
+        for id in listeners.pending.keys() {
+            let revision = listeners.revision_of(id);
+            let copy = match listeners.get(id) {
+                Some(l) => Command::CreateGlobalTaskListener {
+                    listener: l.clone(),
+                    distributed: true,
+                    revision,
+                },
+                None => Command::DeleteGlobalTaskListener {
+                    id: id.clone(),
+                    distributed: true,
+                    revision,
+                },
+            };
+            out.push(PendingDistribution {
+                target: DistributionTarget::GlobalTaskListener { id: id.clone() },
+                revision,
+                copy,
+            });
+        }
+        out
+    }
+
     /// Whether this partition holds a staged, not-yet-committed deployment
     /// install unit (#2387). Its snapshot then carries the staging buffer,
     /// which a pre-staging binary would silently drop (and so could never
@@ -1037,5 +1115,28 @@ impl Engine {
             }
         }
         current
+    }
+}
+
+/// One pending cross-partition distribution (#3606), from
+/// [`Engine::pending_distributions`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingDistribution {
+    /// The record being distributed.
+    pub target: DistributionTarget,
+    /// The revision the copy carries; acknowledge with it.
+    pub revision: u64,
+    /// The distributed copy to apply on every other partition.
+    pub copy: Command,
+}
+
+impl PendingDistribution {
+    /// The command that clears this distribution on partition 0 once every
+    /// other partition holds the copy.
+    pub fn acknowledgement(&self) -> Command {
+        Command::AcknowledgeDistribution {
+            target: self.target.clone(),
+            revision: self.revision,
+        }
     }
 }

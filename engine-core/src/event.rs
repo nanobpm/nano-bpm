@@ -37,6 +37,19 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+/// The record a cross-partition distribution (#3606) is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum DistributionTarget {
+    /// A cluster variable (`tenant_id` `None` = global scope).
+    ClusterVariable {
+        tenant_id: Option<String>,
+        name: String,
+    },
+    /// A global task listener.
+    GlobalTaskListener { id: String },
+}
+
 /// One activation instruction of a [`crate::command::Command::ModifyInstance`]: place a new
 /// token at `element_id`, first merging `variables` into the instance's root
 /// scope. Mirrors Zeebe's `ProcessInstanceModificationActivateInstruction`:
@@ -664,6 +677,14 @@ pub enum Event {
         kind: crate::cluster_vars::ClusterVariableKind,
         #[cfg_attr(feature = "serde", serde(default))]
         metadata: std::collections::BTreeMap<String, Value>,
+        /// The authoritative distribution revision (#3606); `0` for a
+        /// record written before revisions existed.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        revision: u64,
+        /// `true` on a fan-out copy; `false` on the authoritative write,
+        /// whose applier records a pending distribution (#3606).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        distributed: bool,
     },
 
     /// A cluster variable's value and metadata were replaced (#1657; Zeebe
@@ -685,25 +706,73 @@ pub enum Event {
         metadata: std::collections::BTreeMap<String, Value>,
         #[cfg_attr(feature = "serde", serde(default))]
         kind: crate::cluster_vars::ClusterVariableKind,
+        /// The authoritative distribution revision (#3606); `0` for a
+        /// record written before revisions existed.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        revision: u64,
+        /// `true` on a fan-out copy; `false` on the authoritative write,
+        /// whose applier records a pending distribution (#3606).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        distributed: bool,
     },
 
     /// A cluster variable was deleted (#1657; Zeebe `ClusterVariableIntent.DELETED`).
     ClusterVariableDeleted {
         tenant_id: Option<String>,
         name: String,
+        /// The authoritative distribution revision (#3606); `0` for a
+        /// record written before revisions existed.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        revision: u64,
+        /// `true` on a fan-out copy; `false` on the authoritative write,
+        /// whose applier records a pending distribution (#3606).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        distributed: bool,
     },
     /// A global user-task listener was created (#3277; Zeebe
     /// `GlobalListenerIntent.CREATED`), or a distributed copy upserted it.
     GlobalTaskListenerCreated {
         listener: crate::global_listeners::GlobalTaskListener,
+        /// The authoritative distribution revision (#3606); `0` for a
+        /// record written before revisions existed.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        revision: u64,
+        /// `true` on a fan-out copy; `false` on the authoritative write,
+        /// whose applier records a pending distribution (#3606).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        distributed: bool,
     },
     /// A global user-task listener was replaced (Zeebe `UPDATED`); carries
     /// the full post-update record.
     GlobalTaskListenerUpdated {
         listener: crate::global_listeners::GlobalTaskListener,
+        /// The authoritative distribution revision (#3606); `0` for a
+        /// record written before revisions existed.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        revision: u64,
+        /// `true` on a fan-out copy; `false` on the authoritative write,
+        /// whose applier records a pending distribution (#3606).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        distributed: bool,
     },
     /// A global user-task listener was deleted (Zeebe `DELETED`).
-    GlobalTaskListenerDeleted { id: String },
+    GlobalTaskListenerDeleted {
+        id: String,
+        /// The authoritative distribution revision (#3606); `0` for a
+        /// record written before revisions existed.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        revision: u64,
+        /// `true` on a fan-out copy; `false` on the authoritative write,
+        /// whose applier records a pending distribution (#3606).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        distributed: bool,
+    },
+    /// Partition 0's pending distribution of `target` up to `revision` was
+    /// acknowledged: every other partition holds the copy (#3606).
+    DistributionAcknowledged {
+        target: DistributionTarget,
+        revision: u64,
+    },
 
     /// A new process instance was created (carries a single token at its start
     /// event) with its initial variables. `created_at` is the logical instant
@@ -3462,6 +3531,7 @@ impl Event {
             | Event::GlobalTaskListenerCreated { .. }
             | Event::GlobalTaskListenerUpdated { .. }
             | Event::GlobalTaskListenerDeleted { .. }
+            | Event::DistributionAcknowledged { .. }
             | Event::IdentityChanged { .. }
             | Event::StartInstanceDispatched { .. }
             | Event::ProcessDefinitionSuspensionChanged { .. }

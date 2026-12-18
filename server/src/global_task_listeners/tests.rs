@@ -407,3 +407,62 @@ async fn cursor_paging_is_stable_across_mutations() {
     let (items, _, _) = search(fwd(Some(end)), true).await;
     assert_eq!(items, vec!["bb"], "no row repeated after an insert");
 }
+
+/// #3606: a listener write committed on partition 0 whose fan-out never ran
+/// stays pending there, and the resumer's distributor converges partition 1
+/// (and a stale copy delivered afterwards does not undo it).
+#[tokio::test]
+async fn an_interrupted_listener_distribution_is_resumed() {
+    let s = build_server_in_memory(
+        vec![
+            Journal::in_memory_partition(0),
+            Journal::in_memory_partition(1),
+        ],
+        cluster::Topology::single(2),
+    );
+    let listener = |job: &str| GlobalTaskListener {
+        id: "g".to_string(),
+        job_type: job.to_string(),
+        event_types: vec![GlobalTaskListenerEventType::All],
+        retries: 3,
+        after_non_global: false,
+        priority: 0,
+        source: GlobalListenerSource::Api,
+    };
+    s.commit_global_task_listener_local(
+        0,
+        Command::CreateGlobalTaskListener {
+            listener: listener("job"),
+            distributed: false,
+            revision: 0,
+        },
+    )
+    .await
+    .expect("commit on partition 0");
+    let on_p1 = |s: &ServerImpl| {
+        let h = s.engine_handle_for(1).expect("hosted");
+        async move {
+            h.with(|j| {
+                j.engine()
+                    .global_task_listeners()
+                    .get("g")
+                    .map(|l| l.job_type.clone())
+            })
+            .await
+        }
+    };
+    assert_eq!(on_p1(&s).await, None);
+    assert_eq!(s.distribute_pending().await, Ok(1));
+    assert_eq!(on_p1(&s).await.as_deref(), Some("job"));
+    s.apply_global_task_listener_on(
+        1,
+        Command::CreateGlobalTaskListener {
+            listener: listener("stale"),
+            distributed: true,
+            revision: 0,
+        },
+    )
+    .await
+    .expect("stale copy is a no-op");
+    assert_eq!(on_p1(&s).await.as_deref(), Some("job"));
+}
