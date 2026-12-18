@@ -435,6 +435,7 @@ impl TestEngine {
         self.guard_paused()?;
         let variables = parse_vars(variables_json)?;
         self.apply(Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: message_name.to_string(),
             correlation_key: correlation_key.to_string(),
             variables,

@@ -3688,6 +3688,7 @@ async fn stage_lost_buffered_delivery(server: &ServerImpl) -> (u64, u64) {
         .apply_routed_command(
             message_partition,
             Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "payment-received".into(),
                 correlation_key: order.clone(),
                 variables: Default::default(),
@@ -4386,6 +4387,7 @@ async fn drain_buffered_backlog_remotely(
             .apply_routed_command(
                 sub_partition,
                 Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: "drain".into(),
                     correlation_key: order.clone(),
                     variables,
@@ -4829,6 +4831,7 @@ fn broadcast_signal_proposal_observation_is_bounded() {
     assert!(!ServerImpl::routed_command_is_idempotent(&signal));
     assert!(ServerImpl::routed_observation_is_bounded(&signal));
     let publish = Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "m".into(),
         correlation_key: "k".into(),
         variables: Default::default(),
@@ -4847,6 +4850,7 @@ fn broadcast_signal_proposal_observation_is_bounded() {
 #[test]
 fn only_keyed_routed_commands_are_observation_bounded() {
     let publish = Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "m".into(),
         correlation_key: "k".into(),
         variables: Default::default(),
@@ -5624,6 +5628,7 @@ async fn unrouted_start_dispatch_is_redriven_from_durable_state() {
             .apply_routed_command(
                 0,
                 Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: "order-placed".into(),
                     correlation_key: format!("k{i}"),
                     variables: Default::default(),

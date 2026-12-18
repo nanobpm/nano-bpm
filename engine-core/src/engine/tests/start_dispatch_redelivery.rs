@@ -18,6 +18,7 @@ fn def() -> crate::model::ProcessDefinition {
 
 fn publish(key: &str) -> Command {
     Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "go".into(),
         correlation_key: key.into(),
         variables: BTreeMap::new(),

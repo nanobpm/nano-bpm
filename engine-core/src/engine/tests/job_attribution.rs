@@ -685,6 +685,7 @@ fn interrupting_message_boundary_stamps_soft_job_deadline_on_every_replica() {
         &mut leader,
         &mut follower,
         Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: "cancel_msg".into(),
             correlation_key: "ord-1".into(),
             variables: BTreeMap::new(),
@@ -1222,6 +1223,7 @@ fn resume_reoffer_cascade_stamps_soft_job_deadline_on_every_replica() {
         &mut leader,
         &mut follower,
         Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: "cancel_msg".into(),
             correlation_key: "o-1".into(),
             variables: BTreeMap::new(),

@@ -159,7 +159,8 @@ the resource it targets:
 | migrate, set variables, resolve incident, every job command | `PROCESS_DEFINITION` `UPDATE_PROCESS_INSTANCE` on the instance's BPMN process id |
 | suspend/resume process definition | `PROCESS_DEFINITION` `SUSPEND_PROCESS_DEFINITION` |
 | evaluate decision | `DECISION_DEFINITION` `CREATE_DECISION_INSTANCE` on the decision id |
-| publish / correlate message | `MESSAGE` `CREATE` (`*`) |
+| publish message | `MESSAGE` `CREATE` (`*`) |
+| correlate message (`POST /messages/correlation`) | per partition, on what the message matches there: `PROCESS_DEFINITION` `UPDATE_PROCESS_INSTANCE` on each matched subscription's process, else `CREATE_PROCESS_INSTANCE` on each message-start process (a subscription whose instance lives on another partition needs the grant on `*`); nothing matched needs no grant. `MESSAGE` `CREATE` does not authorize a correlation (#3454). While a peer predates this check, a correlation answers `503` whatever the policy (a policy read could race an enforcement change) |
 | cluster variable create / update / delete | `CLUSTER_VARIABLE` `CREATE` / `UPDATE` / `DELETE` on the name |
 | user task complete | `PROCESS_DEFINITION` `COMPLETE_USER_TASK` or `USER_TASK` `COMPLETE` (by key or property), or the update alternatives |
 | user task claim (assign to self) | `CLAIM_USER_TASK` / `USER_TASK` `CLAIM`, or the update alternatives |

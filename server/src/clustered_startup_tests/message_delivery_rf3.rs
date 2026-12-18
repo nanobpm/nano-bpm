@@ -64,6 +64,7 @@ fn correlation_key() -> String {
 
 fn buffering() -> MessageBuffering {
     MessageBuffering {
+        synchronous_correlation: false,
         time_to_live: Some(TTL_MS),
         message_id: Some(MESSAGE_ID.into()),
         deadline: None,
@@ -551,6 +552,7 @@ async fn rf3_delivery_record_survives_a_restart_from_the_durable_journal() {
         engine
     };
     let redeliver = || Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: MSG.into(),
         correlation_key: key.clone(),
         variables: std::collections::BTreeMap::new(),

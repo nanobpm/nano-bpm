@@ -1335,7 +1335,16 @@ impl PeerLink {
         time_to_live: Option<u64>,
         message_id: Option<String>,
         deadline: Option<u64>,
+        synchronous_correlation: bool,
     ) -> Result<PeerResult, PeerError> {
+        // #3454 rolling upgrade: a peer without correlation authorization
+        // would authorize the correlation as a publication. Refuse pre-send
+        // (definitely not applied; the partitions stay owed).
+        if synchronous_correlation
+            && !self.supports(nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ)
+        {
+            return Err(PeerError::NotSent);
+        }
         self.request(|corr| ClientFrame::PublishMessage {
             corr,
             name,
@@ -1348,6 +1357,7 @@ impl PeerLink {
             time_to_live,
             message_id,
             deadline,
+            synchronous_correlation,
         })
         .await
     }

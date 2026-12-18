@@ -1058,6 +1058,7 @@ async fn raft_start_requires_message_buffering_from_recovered_state() {
     journal
         .apply_command_at(
             Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "m".into(),
                 correlation_key: "k".into(),
                 variables: Default::default(),
@@ -4918,6 +4919,7 @@ async fn duplicate_message_id_with_remote_hash_partition_has_no_local_side_effec
         .await
         .expect("deploy message-start process on the partition-0 owner");
     let buffering = MessageBuffering {
+        synchronous_correlation: false,
         time_to_live: Some(60_000),
         message_id: Some("dup-1".into()),
         deadline: None,
@@ -5038,6 +5040,7 @@ async fn ttl_only_publication_with_unsupported_hash_writer_has_no_local_side_eff
             None,
             None,
             MessageBuffering {
+                synchronous_correlation: false,
                 time_to_live: Some(60_000),
                 message_id: None,
                 deadline: None,
@@ -5125,6 +5128,7 @@ async fn buffered_publication_with_unsupported_partition_zero_writer_applies_not
             None,
             None,
             MessageBuffering {
+                synchronous_correlation: false,
                 time_to_live: Some(60_000),
                 message_id: Some("m-1".into()),
                 deadline: None,
@@ -5186,6 +5190,7 @@ async fn buffered_publication_on_single_node_raft_checks_local_readiness() {
             None,
             None,
             MessageBuffering {
+                synchronous_correlation: false,
                 time_to_live: Some(60_000),
                 message_id: Some("m-1".into()),
                 deadline: None,
@@ -5266,6 +5271,7 @@ async fn buffered_preflight_on_non_replica_gateway_fails_over_to_another_replica
             None,
             None,
             MessageBuffering {
+                synchronous_correlation: false,
                 time_to_live: Some(60_000),
                 message_id: Some("m-1".into()),
                 deadline: None,
@@ -5361,6 +5367,7 @@ async fn buffered_publication_with_unready_remote_partition_zero_is_retryable() 
                 None,
                 None,
                 MessageBuffering {
+                    synchronous_correlation: false,
                     time_to_live: Some(60_000),
                     message_id: Some("m-1".into()),
                     deadline: None,
@@ -5404,6 +5411,7 @@ fn successful_preflight_deadline_reaches_the_partition_zero_delivery() {
     assert_eq!(buffered_deadline_of(&events), Some(1_500));
     assert_eq!(buffered_deadline_of(&[]), None);
     let buffering = MessageBuffering {
+        synchronous_correlation: false,
         time_to_live: Some(500),
         message_id: Some("m-1".into()),
         deadline: None,
@@ -5435,6 +5443,7 @@ fn applied_expired_keyed_delivery_keeps_the_supplied_key() {
 #[test]
 fn resumed_delivery_carries_the_original_absolute_deadline() {
     let buffering = MessageBuffering {
+        synchronous_correlation: false,
         time_to_live: Some(60_000),
         message_id: Some("m-1".into()),
         deadline: None,
@@ -5473,6 +5482,7 @@ fn resumed_delivery_carries_the_original_absolute_deadline() {
 #[test]
 fn already_exists_with_unknown_deadline_never_reads_as_expired() {
     let buffering = MessageBuffering {
+        synchronous_correlation: false,
         time_to_live: Some(60_000),
         message_id: Some("m-1".into()),
         deadline: None,
@@ -5506,6 +5516,7 @@ async fn buffered_publication_retry_through_another_gateway_completes_delivery_o
         .find(|n| nanobpmn_engine_core::subscription_partition("", *n) % 2 == 1)
         .expect("a partition count placing the empty key on node 1");
     let buffering = || MessageBuffering {
+        synchronous_correlation: false,
         time_to_live: Some(60_000),
         message_id: Some("m-1".into()),
         deadline: None,

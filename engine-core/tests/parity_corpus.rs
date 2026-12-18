@@ -136,6 +136,7 @@ impl Run {
 fn publication(step: &Json) -> Command {
     let s = |k: &str| step[k].as_str().unwrap().to_string();
     Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: s("name"),
         correlation_key: s("correlationKey"),
         variables: vars(step.get("variables")),

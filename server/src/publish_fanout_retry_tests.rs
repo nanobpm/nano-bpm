@@ -162,18 +162,24 @@ async fn keyed_targets_thread_the_first_minted_signal_key() {
         applied,
         failed,
         rejected,
-    } = apply_keyed_targets(vec![0, 1, 2, 3], None, signal_key_of, |target, key| {
-        handed.push((target, key));
-        let outcome = if target == 1 {
-            RoutedApply::NotHere
-        } else {
-            RoutedApply::Applied(vec![Event::SignalBroadcast {
-                signal_key: key.unwrap_or(100 + target),
-                signal_name: "go".into(),
-            }])
-        };
-        async move { outcome }
-    })
+    } = apply_keyed_targets(
+        vec![0, 1, 2, 3],
+        None,
+        signal_key_of,
+        false,
+        |target, key| {
+            handed.push((target, key));
+            let outcome = if target == 1 {
+                RoutedApply::NotHere
+            } else {
+                RoutedApply::Applied(vec![Event::SignalBroadcast {
+                    signal_key: key.unwrap_or(100 + target),
+                    signal_name: "go".into(),
+                }])
+            };
+            async move { outcome }
+        },
+    )
     .await;
     assert_eq!(
         handed,
@@ -197,7 +203,7 @@ async fn a_failed_unkeyed_local_apply_blocks_every_later_target() {
     use super::{RoutedApply, apply_publish_targets};
     let mut applied = Vec::new();
     let (events, applied_targets, failed, _) =
-        apply_publish_targets(vec![3, 0], None, |target, key| {
+        apply_publish_targets(vec![3, 0], None, false, |target, key| {
             applied.push((target, key));
             std::future::ready(if target == 3 {
                 RoutedApply::Failed(503, "not durable".into())
@@ -224,7 +230,7 @@ async fn a_keyed_publish_continues_past_a_failed_target() {
     use super::{RoutedApply, apply_publish_targets};
     let mut applied = Vec::new();
     let (_, applied_targets, failed, _) =
-        apply_publish_targets(vec![3, 0], Some(9), |target, key| {
+        apply_publish_targets(vec![3, 0], Some(9), false, |target, key| {
             applied.push((target, key));
             std::future::ready(if target == 3 {
                 RoutedApply::Failed(503, "x".into())
@@ -276,7 +282,7 @@ fn retries_only_on_definite_non_delivery() {
 async fn a_definite_rejection_is_not_an_indeterminate_failure() {
     use super::{RoutedApply, apply_keyed_targets, signal_key_of};
     let mut handed = Vec::new();
-    let out = apply_keyed_targets(vec![0, 1], None, signal_key_of, |target, key| {
+    let out = apply_keyed_targets(vec![0, 1], None, signal_key_of, false, |target, key| {
         handed.push((target, key));
         std::future::ready(RoutedApply::Failed(400, "too deep".into()))
     })
@@ -287,7 +293,7 @@ async fn a_definite_rejection_is_not_an_indeterminate_failure() {
     assert_eq!(handed, vec![(0, None)], "the loop stops at the rejection");
 
     // A 5xx stays indeterminate.
-    let out = apply_keyed_targets(vec![0], None, signal_key_of, |_, _| {
+    let out = apply_keyed_targets(vec![0], None, signal_key_of, false, |_, _| {
         std::future::ready(RoutedApply::Failed(500, "timed out".into()))
     })
     .await;
@@ -301,7 +307,7 @@ async fn a_definite_rejection_is_not_an_indeterminate_failure() {
 #[tokio::test]
 async fn publish_targets_surface_a_rejection_only_when_nothing_applied() {
     use super::{RoutedApply, apply_publish_targets};
-    let (_, applied, failed, rejected) = apply_publish_targets(vec![3, 0], None, |_, _| {
+    let (_, applied, failed, rejected) = apply_publish_targets(vec![3, 0], None, false, |_, _| {
         std::future::ready(RoutedApply::Failed(400, "bad".into()))
     })
     .await;
@@ -309,14 +315,15 @@ async fn publish_targets_surface_a_rejection_only_when_nothing_applied() {
     assert!(applied.is_empty());
     assert_eq!(rejected, Some((400, "bad".to_string())));
 
-    let (_, applied, failed, rejected) = apply_publish_targets(vec![3, 0], Some(9), |t, _| {
-        std::future::ready(if t == 3 {
-            RoutedApply::Applied(Vec::new())
-        } else {
-            RoutedApply::Failed(409, "dup".into())
+    let (_, applied, failed, rejected) =
+        apply_publish_targets(vec![3, 0], Some(9), false, |t, _| {
+            std::future::ready(if t == 3 {
+                RoutedApply::Applied(Vec::new())
+            } else {
+                RoutedApply::Failed(409, "dup".into())
+            })
         })
-    })
-    .await;
+        .await;
     assert!(failed, "partial delivery stays ambiguous");
     assert_eq!(applied, vec![3]);
     assert!(rejected.is_none());
@@ -324,14 +331,15 @@ async fn publish_targets_surface_a_rejection_only_when_nothing_applied() {
     // #3001 review: a 503 (may have committed under the supplied key) then a
     // 400 must stay ambiguous, never surface as a rejection.
     for status in [400u16, 409] {
-        let (_, applied, failed, rejected) = apply_publish_targets(vec![3, 0], Some(9), |t, _| {
-            std::future::ready(if t == 3 {
-                RoutedApply::Failed(503, "unavailable".into())
-            } else {
-                RoutedApply::Failed(status, "bad".into())
+        let (_, applied, failed, rejected) =
+            apply_publish_targets(vec![3, 0], Some(9), false, |t, _| {
+                std::future::ready(if t == 3 {
+                    RoutedApply::Failed(503, "unavailable".into())
+                } else {
+                    RoutedApply::Failed(status, "bad".into())
+                })
             })
-        })
-        .await;
+            .await;
         assert!(failed, "an ambiguous failure keeps the outcome unknown");
         assert!(applied.is_empty());
         assert!(

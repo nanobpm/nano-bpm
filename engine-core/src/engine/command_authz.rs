@@ -127,6 +127,78 @@ impl Engine {
             .map(|i| i.process_id.as_str())
     }
 
+    /// What a synchronous message correlation (#3454) requires on this
+    /// partition, resolved from the subscriptions it matches here (the same
+    /// match `apply_command` correlates; read from replicated state only, so
+    /// every replica of this partition resolves the same set):
+    ///
+    /// - each open subscription matching the name and correlation key needs
+    ///   `UPDATE_PROCESS_INSTANCE` on its instance's process. A subscription
+    ///   whose instance lives on another partition (the canonical
+    ///   message-partition copy) carries no process id, so it fails closed to
+    ///   a wildcard grant;
+    /// - with no matching subscription, each definition a message start
+    ///   event would start needs `CREATE_PROCESS_INSTANCE`.
+    ///
+    /// Nothing matched: no grant (the endpoint answers 404, as Camunda's
+    /// lookup precedes its check). Sorted and deduplicated.
+    fn correlation_requirements(
+        &self,
+        message_name: &str,
+        correlation_key: &str,
+        message_key: Option<Key>,
+    ) -> Vec<RequiredAuthorization> {
+        let mut process_ids: Vec<&str> = Vec::new();
+        let mut any_remote = false;
+        let mut matched = false;
+        for s in self.state.message_subscriptions.values() {
+            if s.state != state::MessageSubscriptionState::Open
+                || s.message_name != message_name
+                || s.correlation_key != correlation_key
+                || message_key.is_some_and(|k| {
+                    super::start_message_guard::is_starting_message(s.start_message_key, k)
+                })
+            {
+                continue;
+            }
+            matched = true;
+            match self.state.instances.get(&s.instance_key) {
+                Some(i) => process_ids.push(i.process_id.as_str()),
+                None => any_remote = true,
+            }
+        }
+        let permission = if matched {
+            P::UpdateProcessInstance
+        } else {
+            for s in self.state.message_start_subscriptions.values() {
+                if s.message_name == message_name
+                    && definition_suspension::creation_allowed(
+                        self.state
+                            .suspended_process_definitions
+                            .contains(&s.process_definition_key),
+                    )
+                {
+                    process_ids.push(s.process_id.as_str());
+                }
+            }
+            P::CreateProcessInstance
+        };
+        process_ids.sort_unstable();
+        process_ids.dedup();
+        let mut required: Vec<RequiredAuthorization> = Vec::new();
+        if any_remote {
+            required.push(RequiredAuthorization::any(R::ProcessDefinition, permission));
+        }
+        for id in process_ids {
+            required.push(RequiredAuthorization::new(
+                R::ProcessDefinition,
+                permission,
+                id,
+            ));
+        }
+        required
+    }
+
     /// The authorization `command` requires (the collector's mapping).
     /// `caller_id` is the caller's username, for the user-task claim and
     /// self-unassign alternatives.
@@ -263,8 +335,20 @@ impl Engine {
                     None => Req::None,
                 }
             }
-            Command::CorrelateMessage { .. } => {
-                Req::Single(RequiredAuthorization::any(R::Message, P::Create))
+            Command::CorrelateMessage {
+                synchronous_correlation: false,
+                ..
+            } => Req::Single(RequiredAuthorization::any(R::Message, P::Create)),
+            // A synchronous correlation (#3454, `spec/messages.yaml`) is
+            // authorized against what it matches on THIS partition.
+            Command::CorrelateMessage {
+                message_name,
+                correlation_key,
+                message_key,
+                synchronous_correlation: true,
+                ..
+            } => {
+                Req::All(self.correlation_requirements(message_name, correlation_key, *message_key))
             }
             Command::CreateClusterVariable {
                 name,

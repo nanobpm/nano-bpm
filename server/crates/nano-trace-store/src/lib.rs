@@ -2673,6 +2673,7 @@ mod tests {
         }
         fn correlate(&mut self, name: &str, vars: &[(&str, Value)]) {
             self.cmd(nanobpmn_engine_core::Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: name.into(),
                 correlation_key: "A".into(),
                 variables: vars

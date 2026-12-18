@@ -924,8 +924,9 @@ pub fn required_features_for_with(
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
         FEATURE_FANOUT_BYTE_BOUNDS, FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION,
         FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
-        FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
-        FEATURE_RECEIVE_TASK, FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
+        FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_MESSAGE_CORRELATION_AUTHZ,
+        FEATURE_PROCESS_INSTANCE_HISTORY_DELETION, FEATURE_RECEIVE_TASK,
+        FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
         FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY, FEATURE_RESOURCE_DELETION_DRAIN,
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
         FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
@@ -1112,6 +1113,20 @@ pub fn required_features_for_with(
                 if !required.contains(&cap) {
                     required.push(cap);
                 }
+            }
+            // #3454: a legacy peer would authorize a synchronous correlation
+            // as a publication and diverge. Accumulated independently of the
+            // single-feature match below, so a correlation that also buffers
+            // or carries a message id requires both capabilities.
+            if matches!(
+                item.command,
+                Command::CorrelateMessage {
+                    synchronous_correlation: true,
+                    ..
+                }
+            ) && !required.contains(&FEATURE_MESSAGE_CORRELATION_AUTHZ)
+            {
+                required.push(FEATURE_MESSAGE_CORRELATION_AUTHZ);
             }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,
@@ -1834,6 +1849,7 @@ mod codec_tests {
         // message id requires message-buffering-v1; a plain one requires
         // nothing (TTL 0 / None never buffers).
         let publish = |time_to_live, message_id: Option<&str>| Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: "m".into(),
             correlation_key: "k".into(),
             variables: Default::default(),
@@ -1855,6 +1871,47 @@ mod codec_tests {
         }
         for command in [publish(None, None), publish(Some(0), None)] {
             assert!(required_features_for(&req(vec![entry(command)])).is_empty());
+        }
+        // #3454: a synchronous correlation requires correlation authz on
+        // top of buffering, never instead of it (no arm shadows the other).
+        let sync = |time_to_live, message_id: Option<&str>| match publish(time_to_live, message_id)
+        {
+            Command::CorrelateMessage {
+                message_name,
+                correlation_key,
+                variables,
+                business_id,
+                message_key,
+                time_to_live,
+                message_id,
+                deadline,
+                ..
+            } => Command::CorrelateMessage {
+                synchronous_correlation: true,
+                message_name,
+                correlation_key,
+                variables,
+                business_id,
+                message_key,
+                time_to_live,
+                message_id,
+                deadline,
+            },
+            other => other,
+        };
+        assert_eq!(
+            required_features_for(&req(vec![entry(sync(None, None))])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ]
+        );
+        for command in [sync(Some(1_000), None), sync(None, Some("id"))] {
+            let required = required_features_for(&req(vec![entry(command)]));
+            assert!(
+                required.contains(&nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_BUFFERING)
+                    && required.contains(
+                        &nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ
+                    ),
+                "{required:?}"
+            );
         }
         // #1874: the ack and an ack-paced correlation require the ack
         // feature; an un-paced correlation requires nothing.
