@@ -1315,8 +1315,10 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
  * dependencies. An engine-core change broke a nano-server-storage unit test
  * (it depends on engine-core by `path`), and the watcher filed it as
  * intermittent because the test's own crate was untouched. `readFile(path)`
- * returns a file's text or null. Returns undefined when unknown (no crate
- * directory found, or a manifest is unreadable): no dependency tie is made.
+ * returns a file's text or null. Returns undefined when no crate directory
+ * matches (no dependency tie is made); THROWS when any manifest it must read
+ * is unreadable or not valid TOML (#2991): the closure is then unknown, which
+ * `failSafe` turns into a real red.
  */
 export function rustPathDepDirs(crate, repoFiles, readFile) {
   const manifests = new Set((repoFiles ?? []).filter((f) => f === "Cargo.toml" || f.endsWith("/Cargo.toml")));
@@ -1327,14 +1329,6 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
   // Prefer the manifest's declared `[package] name` (`nanobpmn-search` lives in
   // `nano-search`); fall back to the directory-name heuristic.
   const norm = (n) => n.replace(/_/g, "-");
-  const byName = [];
-  for (const d of dirs) {
-    const text = readFile(inDir(d, "Cargo.toml"));
-    const pkg = typeof text === "string" ? text.match(/^\[package\]\s*$(?:(?!^\s*\[)[\s\S])*?^\s*name\s*=\s*(?:"([^"]+)"|'([^']+)')/m) : null;
-    if (pkg && norm(pkg[1] ?? pkg[2]) === norm(crate)) byName.push(d);
-  }
-  const roots = byName.length > 0 ? byName : dirs.filter((d) => d !== "" && crateDirMatches(d, crate));
-  if (roots.length === 0) return undefined;
   // Parse each manifest once into its dependency tables, so a workspace
   // root's own `[dependencies]` never leak into a member's closure (review of
   // PR 2934): only `[dependencies]`-family tables of crates in the closure,
@@ -1344,10 +1338,26 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
   const parse = (d) => {
     if (parsed.has(d)) return parsed.get(d);
     const text = readFile(inDir(d, "Cargo.toml"));
-    const out = typeof text === "string" ? parseCargoDeps(text) : null;
+    // An unreadable or unparsable manifest makes the closure unknown: throw
+    // (to failSafe: a real red), never shrink the closure to what was read (#2991).
+    if (typeof text !== "string") throw new Error(`cannot read ${inDir(d, "Cargo.toml")}: the Cargo closure is uncertain`);
+    let out;
+    try {
+      out = parseCargoDeps(text);
+    } catch (e) {
+      if (e instanceof MissingScriptsDepsError) throw e;
+      throw new Error(`cannot parse ${inDir(d, "Cargo.toml")}: the Cargo closure is uncertain (${e.message})`, { cause: e });
+    }
     parsed.set(d, out);
     return out;
   };
+  const byName = [];
+  for (const d of dirs) {
+    const name = parse(d).packageName;
+    if (name !== undefined && norm(name) === norm(crate)) byName.push(d);
+  }
+  const roots = byName.length > 0 ? byName : dirs.filter((d) => d !== "" && crateDirMatches(d, crate));
+  if (roots.length === 0) return undefined;
   const ancestors = (d) => {
     const out = [];
     if (d === "") return out;
@@ -1365,7 +1375,6 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
   for (const r of roots) {
     for (const a of [r, ...ancestors(r)]) {
       const am = parse(a);
-      if (am === null) return undefined;
       for (const pt of am.patches) rootPatches.push({ dir: a, pt });
     }
   }
@@ -1392,7 +1401,6 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
         // A workspace-root package resolves through its own manifest first.
         for (const a of [d, ...anc]) {
           const am = parse(a);
-          if (am === null) return undefined;
           const wd = am.workspaceDeps.find((w) => w.key === dep.key);
           if (wd) {
             if (wd.path !== undefined) push(resolveRel(a, wd.path));
@@ -1410,71 +1418,91 @@ export function rustPathDepDirs(crate, repoFiles, readFile) {
   return seen;
 }
 
+let tomlModule;
+/** smol-toml (pinned in scripts/package.json); a missing install is an environment fault (#3248). */
+function toml() {
+  if (tomlModule === undefined) {
+    try {
+      tomlModule = createRequire(import.meta.url)("smol-toml");
+    } catch (e) {
+      if (e?.code === "MODULE_NOT_FOUND") throw new MissingScriptsDepsError(`${MISSING_SCRIPTS_DEPS} (cannot load smol-toml)`, { cause: e });
+      throw e;
+    }
+  }
+  return tomlModule;
+}
+
 /**
- * Section-aware extraction of a Cargo manifest's dependency entries (#2816).
- * Returns `{ deps, workspaceDeps, patches }`, each a list of
- * `{ key, pkg, path?, workspace, dev }` (`dev`: from a `[dev-dependencies]` table). `deps` covers `[dependencies]`,
- * `[dev-dependencies]`, `[build-dependencies]` and their `[target.*.…]`
- * forms; `[lib]`/`[[bin]]` `path` keys are never dependencies.
+ * A Cargo manifest's dependency entries (#2816), read with a real TOML parser
+ * (#2991) rather than a lexical scan, so every TOML spelling of a key, string
+ * or table (quoted keys, literal strings, dotted keys, inline and standard
+ * tables) means what Cargo reads. Returns `{ deps, workspaceDeps, patches }`,
+ * each a list of `{ key, pkg, path?, workspace, dev }` (`dev`: from a
+ * `[dev-dependencies]` table), plus the `[package] name` as `packageName`. `deps` covers `[dependencies]`,
+ * `[dev-dependencies]`, `[build-dependencies]` (and the legacy `dev_`/`build_`
+ * spellings) and their `[target.*.…]` forms; `[lib]`/`[[bin]]` `path` keys are
+ * never dependencies.
+ *
+ * Fail-closed: a manifest that is not valid TOML, or whose dependency entry
+ * has a shape Cargo would not accept (a non-string `path`/`package`, a
+ * non-table section), THROWS — the closure is then unknown, which the caller
+ * turns into a real red, never a default. (`cargo metadata` is not used: the
+ * watcher reads manifests at a commit through the API, with no checkout.)
  */
 export function parseCargoDeps(text) {
+  const doc = toml().parse(text);
   const deps = [];
   const workspaceDeps = [];
   const patches = [];
-  let table = null; // the list the current section's entries go to
-  let sub = null; // `[dependencies.foo]`: the entry being filled
-  let dev = false; // the current section is a `[dev-dependencies]` table
-  const entry = (list, key) => {
-    const e = { key, pkg: key, workspace: false, dev: list === deps && dev };
-    list.push(e);
-    return e;
+  const isTable = (v) => v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof Date);
+  const bad = (msg) => {
+    throw new Error(`Cargo manifest: ${msg}`);
   };
-  const fill = (e, body) => {
-    const p = body.match(/\bpath\s*=\s*(?:"([^"]+)"|'([^']+)')/);
-    if (p) e.path = p[1] ?? p[2];
-    const pk = body.match(/\bpackage\s*=\s*(?:"([^"]+)"|'([^']+)')/);
-    if (pk) e.pkg = pk[1] ?? pk[2];
-    if (/\bworkspace\s*=\s*true\b/.test(body)) e.workspace = true;
+  const table = (v, where) => {
+    if (v === undefined) return {};
+    if (!isTable(v)) bad(`${where} is not a table`);
+    return v;
   };
-  const DEP = "(?:dev-|build-)?dependencies";
-  // A TOML key: bare, basic-quoted or literal-quoted.
-  const KEY = `(?:[A-Za-z0-9_-]+|"[^"]+"|'[^']+')`;
-  const unq = (k) => (/^(["']).*\1$/.test(k) ? k.slice(1, -1) : k);
-  for (const raw of text.split("\n")) {
-    const line = raw.replace(/\s+#.*$/, "").trim();
-    if (line === "" || line.startsWith("#")) continue;
-    const h = line.match(/^\[\s*([^\]]+?)\s*\]$/);
-    if (h) {
-      const name = h[1];
-      table = null;
-      sub = null;
-      dev = new RegExp(`(?:^|\\.)dev-dependencies(?:\\.${KEY})?$`).test(name);
-      let m;
-      if (new RegExp(`^(?:target\\..+\\.)?${DEP}$`).test(name)) table = deps;
-      else if (name === "workspace.dependencies") table = workspaceDeps;
-      else if (/^patch\.[^.]+$/.test(name) || /^patch\.(?:"[^"]+"|'[^']+')$/.test(name)) table = patches;
-      else if ((m = name.match(new RegExp(`^(?:target\\..+\\.)?${DEP}\\.(${KEY})$`)))) sub = entry(deps, unq(m[1]));
-      else if ((m = name.match(new RegExp(`^workspace\\.dependencies\\.(${KEY})$`)))) sub = entry(workspaceDeps, unq(m[1]));
-      else if ((m = name.match(new RegExp(`^patch\\.(?:"[^"]+"|'[^']+'|[^.]+)\\.(${KEY})$`)))) sub = entry(patches, unq(m[1]));
-      continue;
+  const collect = (list, tbl, where, dev) => {
+    for (const [key, spec] of Object.entries(table(tbl, where))) {
+      const e = { key, pkg: key, workspace: false, dev };
+      if (typeof spec === "string") {
+        list.push(e);
+        continue;
+      }
+      if (!isTable(spec)) bad(`${where}.${key} is neither a version string nor a table`);
+      if (spec.path !== undefined) {
+        if (typeof spec.path !== "string") bad(`${where}.${key}.path is not a string`);
+        e.path = spec.path;
+      }
+      if (spec.package !== undefined) {
+        if (typeof spec.package !== "string") bad(`${where}.${key}.package is not a string`);
+        e.pkg = spec.package;
+      }
+      if (spec.workspace !== undefined) {
+        if (typeof spec.workspace !== "boolean") bad(`${where}.${key}.workspace is not a boolean`);
+        e.workspace = spec.workspace;
+      }
+      list.push(e);
     }
-    if (line.startsWith("[")) {
-      table = null;
-      sub = null;
-      continue;
-    }
-    if (sub) {
-      fill(sub, line);
-      continue;
-    }
-    if (!table) continue;
-    const kv = line.match(new RegExp(`^(${KEY})(\\.workspace)?\\s*=\\s*(.*)$`));
-    if (!kv) continue;
-    const e = entry(table, unq(kv[1]));
-    if (kv[2]) e.workspace = /^true\b/.test(kv[3]);
-    else fill(e, kv[3]);
+  };
+  const depTables = (scope, where) => {
+    collect(deps, scope.dependencies, `${where}dependencies`, false);
+    collect(deps, scope["build-dependencies"], `${where}build-dependencies`, false);
+    collect(deps, scope.build_dependencies, `${where}build_dependencies`, false);
+    collect(deps, scope["dev-dependencies"], `${where}dev-dependencies`, true);
+    collect(deps, scope.dev_dependencies, `${where}dev_dependencies`, true);
+  };
+  depTables(doc, "");
+  for (const [cfg, scope] of Object.entries(table(doc.target, "target"))) {
+    if (!isTable(scope)) bad(`target.${cfg} is not a table`);
+    depTables(scope, `target.${cfg}.`);
   }
-  return { deps, workspaceDeps, patches };
+  collect(workspaceDeps, table(doc.workspace, "workspace").dependencies, "workspace.dependencies", false);
+  for (const [src, tbl] of Object.entries(table(doc.patch, "patch"))) collect(patches, tbl, `patch.${src}`, false);
+  const pkgName = table(doc.package, "package").name;
+  if (pkgName !== undefined && typeof pkgName !== "string") bad("package.name is not a string");
+  return { deps, workspaceDeps, patches, packageName: pkgName };
 }
 
 function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source, subjectDirs, crateDirs }) {
