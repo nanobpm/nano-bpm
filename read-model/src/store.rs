@@ -4982,6 +4982,20 @@ pub struct ExportOutcome {
     pub inflight_delta: i64,
 }
 
+/// The file the dedicated agent-search connection may reopen (#3398), or
+/// `None` when searches must read through the shared connection: an
+/// in-memory database (SQLite reports an empty file name), or a `file:` URI
+/// path. A URI can carry open options (`vfs=`, `mode=`, `nolock=`, ...) that
+/// the resolved file name drops, so reopening it could bypass the writer's
+/// locking and lose the consistent-snapshot guarantee.
+fn search_file_for(path: Option<&Path>, resolved: Option<&str>) -> Option<String> {
+    let configured = path?;
+    if configured.to_string_lossy().starts_with("file:") {
+        return None;
+    }
+    resolved.filter(|file| !file.is_empty()).map(str::to_owned)
+}
+
 impl ReadStore {
     /// Opens the read store at `path`, or an in-memory database when `path` is
     /// `None`. A persistent database whose schema version lags is brought current
@@ -5014,10 +5028,7 @@ impl ReadStore {
     /// migrations and is never destructively wiped) and its path is retained.
     fn open_inner(path: Option<&Path>, with_archive: bool) -> rusqlite::Result<Self> {
         let conn = backend::open_connection(path)?;
-        let search_file = conn
-            .path()
-            .filter(|file| !file.is_empty())
-            .map(str::to_owned);
+        let search_file = search_file_for(path, conn.path());
         let archive_path = match (with_archive, path) {
             (true, Some(p)) => {
                 let ap = Self::terminal_archive_path(p);
@@ -35347,6 +35358,32 @@ mod agent_instance_search_tests {
                 "key {k} returned another row's prompt"
             );
         }
+    }
+
+    /// #3398: a `file:` URI path may carry locking options (`vfs=...`)
+    /// that the resolved file name drops, so searches on it read through
+    /// the shared connection instead of reopening the bare file.
+    #[test]
+    fn uri_paths_never_get_a_dedicated_search_connection() {
+        assert_eq!(
+            super::search_file_for(
+                Some(std::path::Path::new("file:/tmp/rm.sqlite?vfs=unix-dotfile")),
+                Some("/tmp/rm.sqlite"),
+            ),
+            None
+        );
+        assert_eq!(super::search_file_for(None, Some("")), None);
+        assert_eq!(
+            super::search_file_for(Some(std::path::Path::new(":memory:")), Some("")),
+            None
+        );
+        assert_eq!(
+            super::search_file_for(
+                Some(std::path::Path::new("/tmp/rm.sqlite")),
+                Some("/tmp/rm.sqlite")
+            ),
+            Some("/tmp/rm.sqlite".to_owned())
+        );
     }
 
     /// #3398: the read-only search connection closes before the writable
