@@ -2757,6 +2757,19 @@ impl Engine {
         // rather than activating the follow-up sibling(s), which would spawn fresh
         // tools into a container that is already completing. A retained
         // (path-pending) tool still counts.
+        // A parked non-interrupting boundary still runs in this inner
+        // instance: it resumes with the host's updated seed, not the original
+        // (#2980). Persisted BEFORE the completion
+        // condition: a deferred container still tears the host's scope down.
+        if path_pending {
+            events.extend(self.adhoc_persist_host_seed(
+                instance_key,
+                container_key,
+                inner_key,
+                (&container_element_id, &tool_element_id, child_eik),
+                has_outputs.then_some(&output_updates),
+            ));
+        }
         let others = if path_pending {
             active_now
         } else {
@@ -2808,18 +2821,6 @@ impl Engine {
             Some((&container_element_id, &tool_element_id, child_eik)),
             has_outputs.then_some(&output_updates),
         );
-        // A parked non-interrupting boundary still runs in this inner
-        // instance: it resumes with the host's updated seed, not the original
-        // (#2980).
-        if path_pending {
-            events.extend(self.adhoc_persist_host_seed(
-                instance_key,
-                container_key,
-                inner_key,
-                (&container_element_id, &tool_element_id, child_eik),
-                has_outputs.then_some(&output_updates),
-            ));
-        }
         // Take each outgoing inner flow and activate its target as a fresh tool
         // child of the container, continuing the execution path.
         let mut followups = Vec::new();
