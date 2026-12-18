@@ -625,6 +625,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
+      - name: Install scripts/ dependencies (release pre-flight parses workflows with `yaml`, #2559)
+        run: npm ci --prefix scripts --no-audit --no-fund --ignore-scripts
       - name: Release-tagging script (one tag per push, derived tags, workflow drift)
         # scripts/release-tags.mjs is the canonical way to cut release tags
         # (RELEASE.md, #1289). Its tests pin the one-tag-per-push rule (GitHub

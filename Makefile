@@ -533,6 +533,8 @@ clippy-matrix-guard: ## Coverage guard: fail if a production crate, cargo featur
 .PHONY: release-tags
 release-tags: ## Cut release tags for every train whose version is bumped but untagged (dry run; PUSH=1 to tag origin/main HEAD and push). One tag per push + confirms each release workflow started — see RELEASE.md.
 	@case "$(PUSH)" in ""|1) ;; *) echo "PUSH must be 1 (push) or unset (dry run), got '$(PUSH)'" >&2; exit 1;; esac
+	@# The release pre-flight parses workflows with the `yaml` package (#2559).
+	@test -d "$(PROJECT_ROOT)/scripts/node_modules/yaml" || npm ci --prefix "$(PROJECT_ROOT)/scripts" --no-audit --no-fund --ignore-scripts
 	node "$(PROJECT_ROOT)/scripts/release-tags.mjs" $(if $(filter 1,$(PUSH)),--push)
 
 .PHONY: processos-build
