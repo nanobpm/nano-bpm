@@ -7680,6 +7680,10 @@ const LEADER_DURABLE_PROMOTE_HOLDDOWN_TICKS: u32 = 2;
 /// default 1000ms) with margin for a starved runtime.
 const LEADER_DURABLE_PROMOTE_LEADERSHIP_WAIT_MS: u64 = 3000;
 
+/// Budget for `promote_partition` to snapshot the seeded engine and purge the
+/// fresh lineage's log up to it (#3689), before it adds learners.
+const LEADER_DURABLE_PROMOTE_SNAPSHOT_WAIT_MS: u64 = 5000;
+
 /// Upper bound on the engine-liveness probe a partition rebuild runs before
 /// reusing the predecessor's engine handle (#1473). A healthy actor answers a
 /// fence check in microseconds; the bound only trips when the actor is wedged
@@ -27807,6 +27811,24 @@ impl ServerImpl {
         tracing::info!(
             "leader-durable: node {me} promoted itself leader of partition {p} (epoch {epoch})"
         );
+        // The fresh lineage's log holds only post-promotion entries, while the
+        // engine it was seeded from carries everything before them, including
+        // any intermediate lineage (a failover) a member may have missed. A
+        // member rebuilt as a receiver keeps its own engine, so replaying only
+        // the new entries would leave it at our applied `LogId` with a stale
+        // state (#3689). Snapshot the seeded engine and purge the log up to it,
+        // so every member added to this lineage catches up by installing the
+        // snapshot, never by replaying the post-promotion tail alone.
+        if let Err(e) = part
+            .compact_to_applied(LEADER_DURABLE_PROMOTE_SNAPSHOT_WAIT_MS)
+            .await
+        {
+            tracing::error!(
+                "leader-durable: promote partition {p} could not snapshot the seeded engine \
+                 ({e}); a member that missed a prior lineage may diverge until the next \
+                 snapshot (#3689)"
+            );
+        }
 
         // Announce so peers rejoin as learners and any stale leader steps down,
         // then ship the fresh lineage to the surviving replicas — but through a
