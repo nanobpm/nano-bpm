@@ -40,9 +40,9 @@
 // `gh` must be authenticated (GH_TOKEN) with actions:read and issues:write.
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const LABEL = "intermittent-test";
@@ -1317,103 +1317,60 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
  * intermittent because the test's own crate was untouched. `readFile(path)`
  * returns a file's text or null. Returns undefined when no crate directory
  * matches (no dependency tie is made); THROWS when any manifest it must read
- * is unreadable or not valid TOML (#2991): the closure is then unknown, which
- * `failSafe` turns into a real red.
+ * is unreadable or not valid TOML (#2991), or when cargo cannot resolve the
+ * graph: the closure is then unknown, which `failSafe` turns into a real red.
+ * The graph is Cargo's own (`cargo metadata`, #3056), via the injectable
+ * `cargoMetadata(tree, locks, rootDir)`.
  */
-export function rustPathDepDirs(crate, repoFiles, readFile) {
-  const manifests = new Set((repoFiles ?? []).filter((f) => f === "Cargo.toml" || f.endsWith("/Cargo.toml")));
+export function rustPathDepDirs(crate, repoFiles, readFile, { cargoMetadata = runCargoMetadata } = {}) {
+  const manifests = (repoFiles ?? []).filter((f) => f === "Cargo.toml" || f.endsWith("/Cargo.toml"));
   // The repository root ("") is a valid package directory: keep it for the
   // `[package] name` lookup, but not for the directory-name fallback, which
   // would match every crate at the root (review of PR 2934).
-  const dirs = [...manifests].map(dirOf);
+  const dirs = manifests.map(dirOf);
   // Prefer the manifest's declared `[package] name` (`nanobpmn-search` lives in
   // `nano-search`); fall back to the directory-name heuristic.
-  const norm = (n) => n.replace(/_/g, "-");
-  // Parse each manifest once into its dependency tables, so a workspace
-  // root's own `[dependencies]` never leak into a member's closure (review of
-  // PR 2934): only `[dependencies]`-family tables of crates in the closure,
-  // `workspace = true` entries resolved through `[workspace.dependencies]`, and
-  // `[patch.*]` entries for packages a closure crate actually depends on count.
-  const parsed = new Map();
-  const parse = (d) => {
-    if (parsed.has(d)) return parsed.get(d);
+  const texts = new Map();
+  for (const d of dirs) {
     const text = readFile(inDir(d, "Cargo.toml"));
     // An unreadable or unparsable manifest makes the closure unknown: throw
     // (to failSafe: a real red), never shrink the closure to what was read (#2991).
     if (typeof text !== "string") throw new Error(`cannot read ${inDir(d, "Cargo.toml")}: the Cargo closure is uncertain`);
-    let out;
+    texts.set(d, text);
+  }
+  const packageNameOf = (d) => {
     try {
-      out = parseCargoDeps(text);
+      return parseCargoDeps(texts.get(d)).packageName;
     } catch (e) {
       if (e instanceof MissingScriptsDepsError) throw e;
       throw new Error(`cannot parse ${inDir(d, "Cargo.toml")}: the Cargo closure is uncertain (${e.message})`, { cause: e });
     }
-    parsed.set(d, out);
-    return out;
   };
-  const byName = [];
-  for (const d of dirs) {
-    const name = parse(d).packageName;
-    if (name !== undefined && norm(name) === norm(crate)) byName.push(d);
-  }
+  const byName = dirs.filter((d) => {
+    const name = packageNameOf(d);
+    return name !== undefined && normCrate(name) === normCrate(crate);
+  });
   const roots = byName.length > 0 ? byName : dirs.filter((d) => d !== "" && crateDirMatches(d, crate));
   if (roots.length === 0) return undefined;
-  const ancestors = (d) => {
-    const out = [];
-    if (d === "") return out;
-    for (let a = dirOf(d); ; a = dirOf(a)) {
-      if (manifests.has(inDir(a, "Cargo.toml"))) out.push(a);
-      if (a === "") break;
-    }
-    return out;
-  };
-  // Cargo applies `[patch]` only from the build's root manifest (the test
-  // crate's own, or its enclosing workspace root), never from a dependency's
-  // manifest: resolve that effective patch set once per test crate and apply
-  // it throughout traversal (review of PR 2934).
-  const rootPatches = [];
-  for (const r of roots) {
-    for (const a of [r, ...ancestors(r)]) {
-      const am = parse(a);
-      for (const pt of am.patches) rootPatches.push({ dir: a, pt });
-    }
+  // Cargo itself is the single source of truth for the dependency graph
+  // (#3056): `[patch]` precedence, dotted keys (`foo.workspace = true`,
+  // `[dependencies.foo]`), workspace inheritance and renames are all resolved
+  // by `cargo metadata`, never by a hand-written manifest parser. The
+  // manifests (and lockfiles) are materialised into a scratch tree; cargo
+  // failing THROWS (to failSafe: a real red), never a silently empty closure.
+  const lockfiles = (repoFiles ?? []).filter((f) => f === "Cargo.lock" || f.endsWith("/Cargo.lock"));
+  const tree = new Map(texts.entries());
+  const locks = new Map();
+  for (const l of lockfiles) {
+    const text = readFile(l);
+    if (typeof text === "string") locks.set(l, text);
   }
   const seen = new Set();
-  const queue = [...roots];
-  const push = (r) => {
-    if (r !== null && manifests.has(inDir(r, "Cargo.toml")) && !seen.has(r)) queue.push(r);
-  };
-  while (queue.length > 0) {
-    const d = queue.shift();
-    if (seen.has(d)) continue;
-    seen.add(d);
-    const m = parse(d);
-    if (m === null) return undefined;
-    const anc = ancestors(d);
-    const isRoot = roots.includes(d);
-    for (const dep of m.deps) {
-      // Cargo builds `[dev-dependencies]` only for the crate under test, never
-      // for its dependencies: follow them for root crates only.
-      if (dep.dev && !isRoot) continue;
-      if (dep.path !== undefined) push(resolveRel(d, dep.path));
-      if (dep.workspace) {
-        // The nearest enclosing `[workspace.dependencies]` defining it.
-        // A workspace-root package resolves through its own manifest first.
-        for (const a of [d, ...anc]) {
-          const am = parse(a);
-          const wd = am.workspaceDeps.find((w) => w.key === dep.key);
-          if (wd) {
-            if (wd.path !== undefined) push(resolveRel(a, wd.path));
-            dep.pkg = wd.pkg;
-            break;
-          }
-        }
-      }
-      // The test build's effective root patches redirect it.
-      for (const { dir, pt } of rootPatches) {
-        if (norm(pt.pkg) === norm(dep.pkg) && pt.path !== undefined) push(resolveRel(dir, pt.path));
-      }
-    }
+  for (const r of roots) {
+    const meta = cargoMetadata(tree, locks, r);
+    const closure = cargoClosure(meta, r);
+    if (closure === undefined) throw new Error(`cargo metadata does not list the package at ${r || "repository root"}: the Cargo closure of ${crate} is uncertain`);
+    for (const d of closure) seen.add(d);
   }
   return seen;
 }
@@ -1446,8 +1403,9 @@ function toml() {
  * Fail-closed: a manifest that is not valid TOML, or whose dependency entry
  * has a shape Cargo would not accept (a non-string `path`/`package`, a
  * non-table section), THROWS — the closure is then unknown, which the caller
- * turns into a real red, never a default. (`cargo metadata` is not used: the
- * watcher reads manifests at a commit through the API, with no checkout.)
+ * turns into a real red, never a default. The dependency graph itself comes
+ * from `cargo metadata` over a materialised copy of the manifests (#3056);
+ * this parser only reads each manifest's own fields (the package name).
  */
 export function parseCargoDeps(text) {
   const doc = toml().parse(text);
@@ -1503,6 +1461,87 @@ export function parseCargoDeps(text) {
   const pkgName = table(doc.package, "package").name;
   if (pkgName !== undefined && typeof pkgName !== "string") bad("package.name is not a string");
   return { deps, workspaceDeps, patches, packageName: pkgName };
+}
+
+function normCrate(n) {
+  return n.replace(/_/g, "-");
+}
+
+/**
+ * The repo-relative directories of every local package the package at
+ * `rootDir` builds against, from a full `cargo metadata` document (pure;
+ * #3056). Manifest paths in `meta` are relative to the materialised repo root
+ * (`/` separated, as `runCargoMetadata` returns them). Walks `resolve.nodes`,
+ * so `[patch]`, renames and workspace inheritance are exactly Cargo's.
+ * Dev-dependencies count for the root package only: Cargo builds them only for
+ * the crate under test. Returns undefined when the package is absent.
+ */
+export function cargoClosure(meta, rootDir) {
+  const pkgs = new Map((meta?.packages ?? []).map((p) => [p.id, p]));
+  const dirOfPkg = (p) => (p.manifest_path === "Cargo.toml" ? "" : p.manifest_path.replace(/\/Cargo\.toml$/, ""));
+  const root = [...pkgs.values()].find((p) => p.source == null && dirOfPkg(p) === rootDir);
+  if (!root) return undefined;
+  const nodes = new Map((meta?.resolve?.nodes ?? []).map((n) => [n.id, n]));
+  const out = new Set();
+  const seen = new Set();
+  const queue = [root.id];
+  while (queue.length > 0) {
+    const id = queue.shift();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const p = pkgs.get(id);
+    // Only packages inside the repository (local, materialised) are dirs.
+    if (p && p.source == null && !p.manifest_path.startsWith("../") && !p.manifest_path.startsWith("/")) out.add(dirOfPkg(p));
+    for (const dep of nodes.get(id)?.deps ?? []) {
+      const kinds = (dep.dep_kinds ?? []).map((k) => k.kind);
+      const devOnly = kinds.length > 0 && kinds.every((k) => k === "dev");
+      if (devOnly && id !== root.id) continue;
+      queue.push(dep.pkg);
+    }
+  }
+  return out;
+}
+
+/**
+ * Runs `cargo metadata` over a materialised copy of the repository's Cargo
+ * manifests (#3056): `tree` maps package dirs to their `Cargo.toml` text,
+ * `locks` lockfile paths to their text. Each package gets stub target files
+ * (no sources are fetched). Returns the metadata with manifest paths made
+ * repo-relative. THROWS when cargo fails: an unknown graph is uncertain.
+ */
+export function runCargoMetadata(tree, locks, rootDir, { offline = false } = {}) {
+  const base = mkdtempSync(join(tmpdir(), "intermittent-cargo-"));
+  try {
+    for (const [d, text] of tree) {
+      const dir = join(base, d);
+      mkdirSync(join(dir, "src"), { recursive: true });
+      writeFileSync(join(dir, "Cargo.toml"), text);
+      writeFileSync(join(dir, "src", "lib.rs"), "");
+      // Explicit target paths (`[[bin]] path = "…"`, `build = "…"`) must exist.
+      for (const m of text.matchAll(/^\s*(?:path|build)\s*=\s*(?:"([^"]+\.rs)"|'([^']+\.rs)')/gm)) {
+        const f = resolveRel(d, m[1] ?? m[2]);
+        if (f === null) continue;
+        mkdirSync(join(base, dirOf(f)), { recursive: true });
+        writeFileSync(join(base, f), "");
+      }
+    }
+    for (const [l, text] of locks) {
+      mkdirSync(join(base, dirOf(l)), { recursive: true });
+      writeFileSync(join(base, l), text);
+    }
+    const args = ["metadata", "--format-version", "1", "--manifest-path", join(base, rootDir, "Cargo.toml")];
+    if (offline) args.push("--offline");
+    const meta = JSON.parse(execFileSync("cargo", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }));
+    const real = realpathSync(base);
+    const rel = (p) => {
+      for (const b of [base, real]) if (p.startsWith(`${b}/`)) return p.slice(b.length + 1).split(sep).join("/");
+      return `/${p}`;
+    };
+    for (const p of meta.packages ?? []) p.manifest_path = rel(p.manifest_path);
+    return meta;
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
 }
 
 function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source, subjectDirs, crateDirs }) {

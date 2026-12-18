@@ -14,7 +14,9 @@ import {
   __setTypescriptModuleForTest,
   MISSING_SCRIPTS_DEPS,
   MissingScriptsDepsError,
+  cargoClosure,
   parseCargoDeps,
+  runCargoMetadata,
   harnessSource,
   changeSource,
   classify,
@@ -61,6 +63,10 @@ import {
   planGate,
   runGate,
 } from "./intermittent-tests.mjs";
+
+// Offline: fixtures resolve without a registry (#3056).
+const rustPathDepDirsOffline = (crate, files, read) =>
+  rustPathDepDirs(crate, files, read, { cargoMetadata: (tree, locks, r) => runCargoMetadata(tree, locks, r, { offline: true }) });
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const P = "Lint & Test (Node 22.x)\tUNKNOWN STEP\t2026-12-05T18:14:25.1227760Z ";
@@ -1334,7 +1340,7 @@ test("classify: a change to the app or a bundled file: package ties its Playwrig
       "website/Cargo.toml": `[package]\nname = "unrelated"\n`,
     };
     const files = [...repoFiles, ...Object.keys(cargo), "console/e2e-tls/console-login.spec.ts"];
-    const crateDirs = rustPathDepDirs(e2eSuiteCrate("console/e2e-tls/console-login.spec.ts", repoFiles, rm), files, (p) => cargo[p] ?? null);
+    const crateDirs = rustPathDepDirsOffline(e2eSuiteCrate("console/e2e-tls/console-login.spec.ts", repoFiles, rm), files, (p) => cargo[p] ?? null);
     const tls = { name: "console-login.spec.ts > login", framework: "junit", file: "console/e2e-tls/console-login.spec.ts" };
     const c = { repoFiles: files, subjectDirs: ["console"], crateDirs };
     assert.equal(classify(tls, ["server/src/security_gate.rs"], c).intermittent, false);
@@ -1802,13 +1808,13 @@ test("a change to a Rust path dependency of the test's crate is not intermittent
   const manifests = {
     "server/crates/nano-server-storage/Cargo.toml":
       '[package]\nname = "nano-server-storage"\n[lib]\npath = "src/lib.rs"\n[dependencies]\nnano-tls = { path = "../nano-tls" }\nnanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }\n',
-    "server/crates/nano-tls/Cargo.toml": '[dependencies]\nnanobpmn-read-model = { path = "../../../read-model" }\n',
-    "engine-core/Cargo.toml": "[dependencies]\n",
-    "read-model/Cargo.toml": "[dependencies]\n",
+    "server/crates/nano-tls/Cargo.toml": '[package]\nname = "nano-tls"\n[dependencies]\nnanobpmn-read-model = { path = "../../../read-model" }\n',
+    "engine-core/Cargo.toml": '[package]\nname = "nanobpmn-engine-core"\n[features]\nserde = []\n[dependencies]\n',
+    "read-model/Cargo.toml": '[package]\nname = "nanobpmn-read-model"\n[dependencies]\n',
     "processos/Cargo.toml": '[package]\nname = "processos"\n',
   };
   const read = (p) => manifests[p] ?? null;
-  const crateDirs = rustPathDepDirs("nano-server-storage", repoFiles, read);
+  const crateDirs = rustPathDepDirsOffline("nano-server-storage", repoFiles, read);
   assert.deepEqual([...crateDirs].sort(), ["engine-core", "read-model", "server/crates/nano-server-storage", "server/crates/nano-tls"]);
   const t = { framework: "nextest", binary: "nano-server-storage", test: "journal::tests::has_due_timers_covers_due_start_timers", name: "nano-server-storage journal::tests::has_due_timers_covers_due_start_timers" };
   const c = classify(t, ["engine-core/src/engine/fanout_budget.rs"], { repoFiles, crateDirs });
@@ -1817,7 +1823,7 @@ test("a change to a Rust path dependency of the test's crate is not intermittent
   // A crate outside the dependency closure still classifies as intermittent.
   assert.equal(classify(t, ["processos/src/main.rs"], { repoFiles, crateDirs }).intermittent, true);
   // An unreadable manifest makes the closure unknown: it throws (a real red), never shrinks (#2991).
-  assert.throws(() => rustPathDepDirs("nano-server-storage", repoFiles, () => null), /closure is uncertain/);
+  assert.throws(() => rustPathDepDirsOffline("nano-server-storage", repoFiles, () => null), /closure is uncertain/);
 });
 
 // Review of PR 2934: a crate whose package name differs from its directory, and
@@ -1835,13 +1841,13 @@ test("rustPathDepDirs resolves roots by [package] name and follows workspace pat
     "server/crates/nano-search/Cargo.toml": '[package]\nname = "nanobpmn-search"\n[dependencies]\nnanobpmn-engine-core = { path = "../../../engine-core" }\n',
     "server/crates/nano-server-raft/Cargo.toml": '[package]\nname = "nano-server-raft"\n[dependencies]\nopenraft = "0.9"\n',
     "engine-core/Cargo.toml": '[package]\nname = "nanobpmn-engine-core"\n',
-    "third_party/openraft-0.9.24/Cargo.toml": '[package]\nname = "openraft"\n',
+    "third_party/openraft-0.9.24/Cargo.toml": '[package]\nname = "openraft"\nversion = "0.9.24"\n',
   };
   const read = (p) => manifests[p] ?? null;
-  const search = rustPathDepDirs("nanobpmn_search", repoFiles, read);
+  const search = rustPathDepDirsOffline("nanobpmn_search", repoFiles, read);
   assert.ok(search?.has("server/crates/nano-search") && search.has("engine-core"));
   assert.ok(!search.has("server"), "the workspace dir itself is not a dependency");
-  const raft = rustPathDepDirs("nano-server-raft", repoFiles, read);
+  const raft = rustPathDepDirsOffline("nano-server-raft", repoFiles, read);
   assert.ok(raft?.has("third_party/openraft-0.9.24"));
 });
 
@@ -1859,21 +1865,21 @@ test("rustPathDepDirs ignores root-package deps and unreachable patches (#2816)"
   const manifests = {
     "server/Cargo.toml":
       '[package]\nname = "nano-server"\n[workspace]\nmembers = ["crates/*"]\n[workspace.dependencies]\nnanobpmn-engine-core = { path = "../engine-core" }\n[dependencies]\nnanobpmn-engine-core = { path = "../engine-core" }\n[lib]\npath = "src/lib.rs"\n[patch.crates-io]\nopenraft = { path = "../third_party/openraft-0.9.24" }\n',
-    "server/crates/advisor/Cargo.toml": '[package]\nauthors = ["x"]\nname = "nano-provisioning-advisor"\n[dependencies]\nserde = "1"\n',
-    "server/crates/nano-search/Cargo.toml": '[package]\nname = "nanobpmn-search"\n[dependencies]\nserde = "1"\n',
+    "server/crates/advisor/Cargo.toml": '[package]\nauthors = ["x"]\nname = "nano-provisioning-advisor"\n',
+    "server/crates/nano-search/Cargo.toml": '[package]\nname = "nanobpmn-search"\n',
     "server/crates/ws-user/Cargo.toml": '[package]\nname = "ws-user"\n[dependencies]\nnanobpmn-engine-core.workspace = true\n',
     "engine-core/Cargo.toml": '[package]\nname = "nanobpmn-engine-core"\n',
-    "third_party/openraft-0.9.24/Cargo.toml": '[package]\nname = "openraft"\n',
+    "third_party/openraft-0.9.24/Cargo.toml": '[package]\nname = "openraft"\nversion = "0.9.24"\n',
   };
   const read = (p) => manifests[p] ?? null;
-  const advisor = rustPathDepDirs("nano-provisioning-advisor", repoFiles, read);
+  const advisor = rustPathDepDirsOffline("nano-provisioning-advisor", repoFiles, read);
   assert.deepEqual([...advisor], ["server/crates/advisor"]);
-  const search = rustPathDepDirs("nanobpmn-search", repoFiles, read);
+  const search = rustPathDepDirsOffline("nanobpmn-search", repoFiles, read);
   assert.deepEqual([...search], ["server/crates/nano-search"]);
   const t = { framework: "nextest", binary: "nano-provisioning-advisor", test: "a::b", name: "nano-provisioning-advisor a::b" };
   assert.equal(classify(t, ["engine-core/src/lib.rs"], { repoFiles, crateDirs: advisor }).intermittent, true);
   // `workspace = true` resolves through `[workspace.dependencies]`.
-  assert.ok(rustPathDepDirs("ws-user", repoFiles, read)?.has("engine-core"));
+  assert.ok(rustPathDepDirsOffline("ws-user", repoFiles, read)?.has("engine-core"));
 });
 
 // Adversarial review of PR 2934: Cargo builds dev-dependencies only for the
@@ -1887,7 +1893,7 @@ test("rustPathDepDirs follows dev-dependencies of the root crate only (#2816)", 
     "y/Cargo.toml": '[package]\nname = "y"\n',
   };
   const repoFiles = Object.keys(manifests);
-  const crateDirs = rustPathDepDirs("a", repoFiles, (p) => manifests[p] ?? null);
+  const crateDirs = rustPathDepDirsOffline("a", repoFiles, (p) => manifests[p] ?? null);
   assert.deepEqual([...crateDirs].sort(), ["a", "b", "t"]);
   const t = { framework: "nextest", binary: "a", test: "m::t", name: "a m::t" };
   assert.equal(classify(t, ["x/src/lib.rs"], { repoFiles, crateDirs }).intermittent, true);
@@ -1901,62 +1907,70 @@ test("rustPathDepDirs keeps root packages and honours the crate's own patches (#
     "Cargo.toml": '[package]\nname = "rootpkg"\n[dependencies]\nhelper = { path = "crates/helper" }\n',
     "crates/helper/Cargo.toml": '[package]\nname = "helper"\n',
     "solo/Cargo.toml": '[package]\nname = "solo"\n[dependencies]\nopenraft = "0.9.24"\n[patch.crates-io]\nopenraft = { path = "../vendor/openraft" }\n',
-    "vendor/openraft/Cargo.toml": '[package]\nname = "openraft"\n',
+    "vendor/openraft/Cargo.toml": '[package]\nname = "openraft"\nversion = "0.9.24"\n',
   };
   const read = (p) => manifests[p] ?? null;
-  const root = rustPathDepDirs("rootpkg", repoFiles, read);
+  const root = rustPathDepDirsOffline("rootpkg", repoFiles, read);
   assert.ok(root?.has("") && root.has("crates/helper"));
   const t = { framework: "nextest", binary: "rootpkg", test: "a::b", name: "rootpkg a::b" };
   assert.equal(classify(t, ["crates/helper/src/lib.rs"], { repoFiles, crateDirs: root }).intermittent, false);
   // A nested package outside the root package's closure is unrelated.
   assert.equal(classify(t, ["solo/src/changed.rs"], { repoFiles, crateDirs: root }).intermittent, true);
   assert.equal(classify(t, ["src/main.rs"], { repoFiles, crateDirs: root }).intermittent, false);
-  assert.ok(rustPathDepDirs("solo", repoFiles, read)?.has("vendor/openraft"));
+  assert.ok(rustPathDepDirsOffline("solo", repoFiles, read)?.has("vendor/openraft"));
   // The root dir is not a directory-name fallback match for unknown crates.
-  assert.equal(rustPathDepDirs("unknown-crate", repoFiles, read), undefined);
+  assert.equal(rustPathDepDirsOffline("unknown-crate", repoFiles, read), undefined);
 });
 
-test("parseCargoDeps accepts TOML literal (single-quoted) strings (#2816)", () => {
-  const { deps, patches } = parseCargoDeps(
-    ["[dependencies]", "a = { path = '../a' }", "b = { path = '../b', package = 'bee' }", "[patch.'https://x']", "c = { path = '../c' }"].join("\n"),
-  );
-  assert.equal(deps.find((d) => d.key === "a").path, "../a");
-  assert.equal(deps.find((d) => d.key === "b").pkg, "bee");
-  assert.equal(patches.find((d) => d.key === "c").path, "../c");
+// #3056: the closure is Cargo's own resolve (`cargo metadata`), so dotted
+// dependency keys and `[patch]` precedence are exactly what Cargo builds.
+test("rustPathDepDirs follows dotted dependency syntax through cargo metadata (#3056)", () => {
+  const manifests = {
+    "ws/Cargo.toml": '[workspace]\nmembers = ["a"]\n[workspace.dependencies.w]\npath = "../w"\n[workspace.dependencies]\nq = { path = "../q" }\n',
+    "ws/a/Cargo.toml":
+      '[package]\nname = "a"\n[package.metadata]\nx = 1\n[dependencies]\nw.workspace = true\nq = { workspace = true }\nr.path = "../../r"\n[dependencies.s]\npath = "../../s"\n[dependencies.\'l\']\npath = \'../../l\'\n[target.\'cfg(unix)\'.dependencies.u]\npath = "../../u"\n[[bin]]\nname = "x"\npath = "src/bin/x.rs"\n',
+    "w/Cargo.toml": '[package]\nname = "w"\n',
+    "q/Cargo.toml": '[package]\nname = "q"\n',
+    "r/Cargo.toml": '[package]\nname = "r"\n',
+    "s/Cargo.toml": '[package]\nname = "s"\n',
+    "l/Cargo.toml": '[package]\nname = "l"\n',
+    "u/Cargo.toml": '[package]\nname = "u"\n',
+    "z/Cargo.toml": '[package]\nname = "z"\n',
+  };
+  const dirs = rustPathDepDirsOffline("a", Object.keys(manifests), (p) => manifests[p] ?? null);
+  assert.deepEqual([...dirs].sort(), ["l", "q", "r", "s", "u", "w", "ws/a"]);
 });
 
-test("parseCargoDeps accepts quoted dependency keys and sub-table names (#2816)", () => {
-  const { deps, workspaceDeps } = parseCargoDeps(
-    [
-      "[dependencies]",
-      "\"q\" = { path = '../q' }",
-      "'l' = { path = \"../l\" }",
-      "[dependencies.\"s\"]",
-      "path = '../s'",
-      "[workspace.dependencies.'w']",
-      "path = '../w'",
-    ].join("\n"),
-  );
-  assert.equal(deps.find((d) => d.key === "q")?.path, "../q");
-  assert.equal(deps.find((d) => d.key === "l")?.path, "../l");
-  assert.equal(deps.find((d) => d.key === "s")?.path, "../s");
-  assert.equal(workspaceDeps.find((d) => d.key === "w")?.path, "../w");
+test("rustPathDepDirs honours the root's [patch] precedence over the registry (#3056)", () => {
+  const manifests = {
+    "ws/Cargo.toml": '[workspace]\nmembers = ["a", "b"]\n[patch.crates-io.openraft]\npath = "../vendor/openraft"\n',
+    "ws/a/Cargo.toml": '[package]\nname = "a"\n[dependencies]\nopenraft.version = "0.9"\n',
+    "ws/b/Cargo.toml": '[package]\nname = "b"\n',
+    "vendor/openraft/Cargo.toml": '[package]\nname = "openraft"\nversion = "0.9.24"\n',
+  };
+  const read = (p) => manifests[p] ?? null;
+  assert.deepEqual([...rustPathDepDirsOffline("a", Object.keys(manifests), read)].sort(), ["vendor/openraft", "ws/a"]);
+  assert.deepEqual([...rustPathDepDirsOffline("b", Object.keys(manifests), read)], ["ws/b"]);
 });
 
-test("parseCargoDeps marks quoted dev-dependency sub-tables as dev (#2816)", () => {
-  const { deps } = parseCargoDeps(
-    [
-      "[dev-dependencies.\"x\"]",
-      "path = '../x'",
-      "[target.'cfg(unix)'.dev-dependencies.'y']",
-      "path = '../y'",
-      "[dependencies.\"z\"]",
-      "path = '../z'",
-    ].join("\n"),
-  );
-  assert.equal(deps.find((d) => d.key === "x")?.dev, true);
-  assert.equal(deps.find((d) => d.key === "y")?.dev, true);
-  assert.equal(deps.find((d) => d.key === "z")?.dev, false);
+test("rustPathDepDirs fails safe (throws) when cargo cannot resolve the graph (#3056)", () => {
+  const manifests = { "a/Cargo.toml": '[package]\nname = "a"\n[dependencies]\nmissing = { path = "../missing" }\n' };
+  assert.throws(() => rustPathDepDirsOffline("a", Object.keys(manifests), (p) => manifests[p] ?? null));
+});
+
+test("cargoClosure walks resolve.nodes, dev-dependencies for the root only (#3056)", () => {
+  const pkg = (id, manifest_path, source = null) => ({ id, manifest_path, source });
+  const meta = {
+    packages: [pkg("a", "a/Cargo.toml"), pkg("b", "b/Cargo.toml"), pkg("t", "t/Cargo.toml"), pkg("x", "x/Cargo.toml"), pkg("reg", "/home/.cargo/reg/Cargo.toml", "registry+x")],
+    resolve: {
+      nodes: [
+        { id: "a", deps: [{ pkg: "b", dep_kinds: [{ kind: null }] }, { pkg: "t", dep_kinds: [{ kind: "dev" }] }, { pkg: "reg", dep_kinds: [{ kind: null }] }] },
+        { id: "b", deps: [{ pkg: "x", dep_kinds: [{ kind: "dev" }] }] },
+      ],
+    },
+  };
+  assert.deepEqual([...cargoClosure(meta, "a")].sort(), ["a", "b", "t"]);
+  assert.equal(cargoClosure(meta, "nope"), undefined);
 });
 
 // Review of PR 2934: a workspace-root package resolves `workspace = true`
@@ -1966,13 +1980,12 @@ test("rustPathDepDirs: workspace-root inheritance and effective root patches (#2
   const manifests = {
     "app/Cargo.toml":
       '[package]\nname = "app"\n[workspace]\n[workspace.dependencies]\nh2 = { path = "../h2" }\n[dependencies]\nh2.workspace = true\nhelper = { path = "../helper" }\n[patch.crates-io]\nopenraft = { path = "../vendor/openraft" }\n',
-    "helper/Cargo.toml": '[package]\nname = "helper"\n[dependencies]\nopenraft = "0.9"\nserde = "1"\n[patch.crates-io]\nserde = { path = "../vendor/serde" }\n',
+    "helper/Cargo.toml": '[package]\nname = "helper"\n[dependencies]\nopenraft = "0.9"\n',
     "h2/Cargo.toml": '[package]\nname = "h2"\n',
-    "vendor/openraft/Cargo.toml": '[package]\nname = "openraft"\n',
-    "vendor/serde/Cargo.toml": '[package]\nname = "serde"\n',
+    "vendor/openraft/Cargo.toml": '[package]\nname = "openraft"\nversion = "0.9.24"\n',
   };
   const repoFiles = Object.keys(manifests);
-  const dirs = rustPathDepDirs("app", repoFiles, (p) => manifests[p] ?? null);
+  const dirs = rustPathDepDirsOffline("app", repoFiles, (p) => manifests[p] ?? null);
   assert.deepEqual([...dirs].sort(), ["app", "h2", "helper", "vendor/openraft"]);
 });
 
@@ -2147,7 +2160,7 @@ test("e2eSuiteCrate: an e2e package declares the Rust crate it drives in package
     "server/crates/nano-server-net/Cargo.toml": `[package]\nname = "nano-server-net"\n`,
   };
   const all = [...files, ...Object.keys(cargo)];
-  const crateDirs = rustPathDepDirs(e2eSuiteCrate("e2e/security-basic/basic.spec.ts", all, read), all, (p) => cargo[p] ?? null);
+  const crateDirs = rustPathDepDirsOffline(e2eSuiteCrate("e2e/security-basic/basic.spec.ts", all, read), all, (p) => cargo[p] ?? null);
   const t = { name: "basic.spec.ts > login", framework: "playwright", file: "e2e/security-basic/basic.spec.ts" };
   const ctx = { repoFiles: all, subjectDirs: ["e2e/security-basic"], crateDirs };
   assert.equal(classify(t, ["server/crates/nano-server-net/src/security/basic.rs"], ctx).intermittent, false);
