@@ -17,7 +17,8 @@
 //!    but not enforced (`NANOBPMN_CLUSTER_TLS_ENFORCE=false`); they link in
 //!    plaintext, and re-link after either node restarts (#3600). The old
 //!    node is then upgraded to HEAD (still not enforced, so the pair moves
-//!    to mutual TLS), and finally enforcement is switched on node by node; the cluster links and replicates at every step.
+//!    to mutual TLS), and finally enforcement is switched on node by node;
+//!    the cluster links and replicates at every step.
 //!
 //! The old node's signature is always set explicitly, never left to its
 //! release default (#2912, #2913): the previous release is a moving target.
