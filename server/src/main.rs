@@ -29581,7 +29581,8 @@ impl ServerImpl {
             FEATURE_ADHOC_SCRIPT_TOOLS as AST, FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
             FEATURE_CLUSTER_VARIABLES as CV, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
-            FEATURE_FANOUT_BOUNDS as FB, FEATURE_GLOBAL_LISTENERS as GL, FEATURE_IDENTITY as ID,
+            FEATURE_FANOUT_BOUNDS as FB, FEATURE_FANOUT_TEARDOWN_CONTINUATIONS as FTC,
+            FEATURE_GLOBAL_LISTENERS as GL, FEATURE_IDENTITY as ID,
             FEATURE_IDENTITY_REVISION as IR, FEATURE_MESSAGE_BUFFERING as MB,
             FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_RECEIVE_TASK as RT, FEATURE_REPLICATED_LENIENT_COMPLETION as LC,
@@ -29597,9 +29598,9 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 22] = [
+        const FEATURES: [&str; 23] = [
             LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, IR, AST, RT,
-            RDD, RDDH, GL,
+            RDD, RDDH, GL, FTC,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29694,6 +29695,13 @@ impl ServerImpl {
                         // holding the global listener registry is
                         // undecodable by a pre-#3277 peer; sticky.
                         engine.global_task_listeners_ever_used(),
+                        // #3558: a (possibly retained) snapshot holding a
+                        // forced teardown continuation is misread by a
+                        // pre-#3049 peer (it drops `forced` and runs the
+                        // descendants' cancellation listeners); sticky, so
+                        // it survives the continuation clearing, compaction
+                        // and restart.
+                        engine.fanout_teardown_continuations_required(),
                     ];
                     (flags, engine.model_capabilities_required())
                 }),

@@ -64,6 +64,9 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
         Event::FanoutContinuationRecorded {
             key, continuation, ..
         } => {
+            // #3558: one-way fence for a forced teardown continuation,
+            // whose `forced` flag a pre-#3049 reader would drop.
+            state.fanout_teardown_latched |= continuation.is_forced_teardown();
             state.pending_fanouts.insert(*key, continuation.clone());
             state.fanout_continuations_latched = true;
         }

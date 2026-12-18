@@ -434,6 +434,14 @@ impl Engine {
         self.state.adhoc_script_tools_latched
     }
 
+    /// Whether this partition's retained log/snapshot depends on
+    /// `fanout-teardown-continuations-v1` (#3558): a forced teardown
+    /// continuation was ever recorded here, so a snapshot carries a
+    /// `forced` flag a pre-#3049 peer would silently drop. One-way.
+    pub fn fanout_teardown_continuations_required(&self) -> bool {
+        self.state.fanout_teardown_latched
+    }
+
     /// Sets the replicated envelope's `event-gateway-runtime-v1` bit (#2004).
     /// A replicated host MUST set this from the replicated command envelope
     /// before every apply (decided once by the proposing leader: `true` only
