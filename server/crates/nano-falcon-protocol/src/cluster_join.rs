@@ -52,6 +52,12 @@ pub const FEATURE_REPLICATED_LENIENT_COMPLETION: &str = "replicated-lenient-comp
 /// when every voter and learner advertises this (ADR 0066 rolling-upgrade gate).
 pub const FEATURE_CLUSTER_VARIABLES: &str = "cluster-variables-v1";
 
+/// Replicated global user-task listener commands and events (#3277). Like
+/// cluster variables, those Raft entries (and a snapshot holding the
+/// registry) are not decodable by an older binary, so a gateway emits them
+/// only when every voter and learner advertises this.
+pub const FEATURE_GLOBAL_LISTENERS: &str = "global-listeners-v1";
+
 /// Replica divergence digests (ADR 0066 slice 5, #1664): this binary records a
 /// chain digest per applied Raft entry and compares the leader's claim. A
 /// leader stamps claims only while EVERY other member advertises this, so a
@@ -463,6 +469,7 @@ pub const FEATURE_RECEIVE_TASK: &str =
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_REPLICATED_LENIENT_COMPLETION,
     FEATURE_CLUSTER_VARIABLES,
+    FEATURE_GLOBAL_LISTENERS,
     FEATURE_REPLICA_DIGEST,
     FEATURE_REPLICA_DIGEST_CUTOVER,
     FEATURE_TERMINAL_DEADLINES,

@@ -854,3 +854,198 @@ fn documented_update_grants_complete_a_user_task() {
         as_user(&mut engine, "carol", complete).expect("an UPDATE grant completes");
     }
 }
+
+/// Global task-listener writes (#3277) need `GLOBAL_LISTENER` grants on the
+/// listener id; a refused write leaves the registry unchanged, and the
+/// distributed fan-out copies are never checked.
+#[test]
+fn global_task_listener_writes_are_checked() {
+    use crate::global_listeners::{
+        GlobalListenerSource, GlobalTaskListener, GlobalTaskListenerEventType,
+    };
+    let listener = |job_type: &str| GlobalTaskListener {
+        id: "audit".into(),
+        job_type: job_type.into(),
+        event_types: vec![GlobalTaskListenerEventType::All],
+        retries: 3,
+        after_non_global: false,
+        priority: 0,
+        source: GlobalListenerSource::Api,
+    };
+    let create = Command::CreateGlobalTaskListener {
+        listener: listener("a"),
+        distributed: false,
+    };
+    let update = Command::UpdateGlobalTaskListener {
+        listener: listener("b"),
+    };
+    let delete = Command::DeleteGlobalTaskListener {
+        id: "audit".into(),
+        distributed: false,
+    };
+    let (mut engine, _) = engine_with(ENABLED);
+
+    let msg = forbidden(as_user(&mut engine, "alice", create.clone()));
+    assert!(msg.contains("'CREATE_TASK_LISTENER'"), "{msg}");
+    assert!(msg.contains("'GLOBAL_LISTENER'"), "{msg}");
+    assert!(engine.state().global_task_listeners.get("audit").is_none());
+    grant(
+        &mut engine,
+        "alice",
+        R::GlobalListener,
+        ResourceMatcher::Id("audit".into()),
+        &[P::CreateTaskListener],
+    );
+    as_user(&mut engine, "alice", create).expect("create granted");
+
+    let msg = forbidden(as_user(&mut engine, "alice", update.clone()));
+    assert!(msg.contains("'UPDATE_TASK_LISTENER'"), "{msg}");
+    assert_eq!(
+        engine
+            .state()
+            .global_task_listeners
+            .get("audit")
+            .map(|l| l.job_type.as_str()),
+        Some("a")
+    );
+    let msg = forbidden(as_user(&mut engine, "alice", delete.clone()));
+    assert!(msg.contains("'DELETE_TASK_LISTENER'"), "{msg}");
+    assert!(engine.state().global_task_listeners.get("audit").is_some());
+
+    grant(
+        &mut engine,
+        "alice",
+        R::GlobalListener,
+        ResourceMatcher::Id("audit".into()),
+        &[P::UpdateTaskListener, P::DeleteTaskListener],
+    );
+    as_user(&mut engine, "alice", update).expect("update granted");
+    as_user(&mut engine, "alice", delete).expect("delete granted");
+    assert!(engine.state().global_task_listeners.get("audit").is_none());
+
+    // Distributed copies are cluster-generated: never checked.
+    as_user(
+        &mut engine,
+        "bob",
+        Command::CreateGlobalTaskListener {
+            listener: listener("c"),
+            distributed: true,
+        },
+    )
+    .expect("distributed create is unchecked");
+    as_user(
+        &mut engine,
+        "bob",
+        Command::DeleteGlobalTaskListener {
+            id: "audit".into(),
+            distributed: true,
+        },
+    )
+    .expect("distributed delete is unchecked");
+}
+
+/// #3518: Camunda resolves the target definition before it checks the
+/// grant, so under enforcement an unknown process or decision id is
+/// rejected by the command exactly as with the policy off (an unknown
+/// decision is 404 `NOT_FOUND`; an unknown process id in a create body is
+/// the documented 400, #1145 parity), never 403 from the check.
+#[test]
+fn unresolved_process_and_decision_ids_are_not_found_under_enforcement() {
+    let (mut enforced, _) = engine_with(ENABLED);
+    let (mut off, _) = engine_with(AuthorizationPolicy::default());
+    let create_with = |key: Option<Key>, version: Option<i32>, id: &str| Command::CreateInstance {
+        process_id: id.into(),
+        variables: BTreeMap::new(),
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: key,
+        version,
+    };
+    let commands = [
+        (create("no-such-process"), 400),
+        (create_with(None, Some(99), "order"), 400),
+        (create_with(Some(999_999), None, ""), 400),
+        (
+            Command::EvaluateDecision {
+                decision: crate::command::DecisionReference::Id("no-such-decision".into()),
+                variables: BTreeMap::new(),
+            },
+            404,
+        ),
+        (
+            Command::EvaluateDecision {
+                decision: crate::command::DecisionReference::Key(999_999),
+                variables: BTreeMap::new(),
+            },
+            404,
+        ),
+    ];
+    for (command, status) in commands {
+        let unchecked = as_user(&mut off, "alice", command.clone()).unwrap_err();
+        let err = as_user(&mut enforced, "alice", command.clone()).unwrap_err();
+        assert_eq!(err, unchecked, "{command:?}: same rejection as policy off");
+        assert_eq!(err.problem().status, status, "{command:?}: {err:?}");
+    }
+    // A known id is still checked.
+    let msg = forbidden(as_user(&mut enforced, "alice", create("order")));
+    assert!(msg.contains("'CREATE_PROCESS_INSTANCE'"), "{msg}");
+}
+
+/// #3518: a resource-deletion grant alone suffices for a `deleteHistory`
+/// deletion. The deciding `DeleteResource` needs only `DELETE_PROCESS`, and
+/// the history cleanup it triggers (`CompleteDeferredHistoryCleanup`, the
+/// per-instance `DeleteProcessInstanceHistory` / `DeleteDecisionInstance`
+/// items) is internal work the host submits without the caller's claims,
+/// so it is never checked against `DELETE_*_INSTANCE`.
+#[test]
+fn resource_deletion_grant_suffices_for_history_cleanup() {
+    let (mut engine, instance_key) = engine_with(ENABLED);
+    engine
+        .apply_command(Command::CancelInstance {
+            instance_key,
+            terminate_suspended: false,
+        })
+        .expect("cancel the live instance");
+    let process_key = engine
+        .state()
+        .processes
+        .values()
+        .next()
+        .expect("process")
+        .key;
+    grant(
+        &mut engine,
+        "alice",
+        R::Resource,
+        ResourceMatcher::Id("order".into()),
+        &[P::DeleteProcess],
+    );
+    as_user(
+        &mut engine,
+        "alice",
+        Command::DeleteResource {
+            resource_key: process_key,
+            distributed: None,
+            attempt: 0,
+            delete_history: true,
+            drain: false,
+        },
+    )
+    .expect("DELETE_PROCESS authorizes a deleteHistory deletion");
+    // Alice holds no DELETE_*_INSTANCE grant: her own history commands are
+    // refused, while the internal cleanup items run.
+    let del = Command::DeleteProcessInstanceHistory { instance_key };
+    forbidden(as_user(&mut engine, "alice", del.clone()));
+    engine
+        .apply_command_attributed(del, None)
+        .expect("internal history cleanup is not checked");
+    engine
+        .apply_command_attributed(
+            Command::DeleteDecisionInstance {
+                instance_key: 0,
+                decision_evaluation_key: 1,
+            },
+            None,
+        )
+        .expect("internal decision history cleanup is not checked");
+}

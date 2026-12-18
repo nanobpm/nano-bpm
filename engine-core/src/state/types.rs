@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::model::{ElementId, IncomingFlow, ProcessDefinition, Value};
+use crate::shared_map::{SharedMap, SharedSet};
 
 /// A globally-unique identifier for instances, element instances and jobs.
 ///
@@ -839,6 +840,16 @@ pub struct PendingUserTaskTransition {
     /// Corrections accumulated from listeners completed so far.
     #[cfg_attr(feature = "serde", serde(default))]
     pub corrections: crate::model::UserTaskCorrections,
+    /// The transition's listener chain, pinned when the chain starts (#3277):
+    /// the merged global + model-level listeners of `event_type`, so a
+    /// global-listener CRUD change mid-chain never shifts the indices of the
+    /// in-flight chain. Empty on records written before #3277 (and when the
+    /// chain is re-derived), in which case the chain is read live.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub chain: Vec<crate::model::TaskListener>,
 }
 
 /// The normalised update payload captured on a deferred `Updating` transition
@@ -3567,8 +3578,8 @@ pub struct State {
     /// `serde(default)`: older snapshots carry none.
     #[cfg_attr(feature = "serde", serde(default))]
     pub deleted_resource_archive: DeletedResourceArchive,
-    pub instances: BTreeMap<Key, ProcessInstance>,
-    pub jobs: BTreeMap<Key, Job>,
+    pub instances: SharedMap<Key, ProcessInstance>,
+    pub jobs: SharedMap<Key, Job>,
     /// The **settlement ledger** (#1181): for each *leased* job, every recorded
     /// settlement — the lease token (per-activation fence) and the outcome it
     /// produced. A replayed `CompleteJob`/`FailJob`/`ThrowJobError` bearing a
@@ -3621,6 +3632,18 @@ pub struct State {
         )
     )]
     pub cluster_variables: crate::cluster_vars::ClusterVariableState,
+    /// The **global user-task listeners** (#3277): replicated configuration
+    /// merged into every user task's listener chain. Derived only from the
+    /// `GlobalTaskListenerCreated` / `Updated` / `Deleted` events.
+    /// `serde(default)`: snapshots written before #3277 load with none.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "crate::global_listeners::GlobalTaskListenerState::is_unused"
+        )
+    )]
+    pub global_task_listeners: crate::global_listeners::GlobalTaskListenerState,
     /// **Identity** (ADR 0071, #2701): users, groups, roles, tenants,
     /// mapping rules, authorizations and memberships. Replicated engine
     /// state, folded only from [`crate::Event::IdentityChanged`].
@@ -3636,19 +3659,19 @@ pub struct State {
     /// User tasks created for `userTask` elements, keyed by user-task key. A
     /// completed task is retained (transitioned to [`UserTaskState::Completed`])
     /// as an audit trail.
-    pub user_tasks: BTreeMap<Key, UserTask>,
+    pub user_tasks: SharedMap<Key, UserTask>,
     /// All incidents ever raised, keyed by incident key, retained after
     /// resolution as an audit trail (each carries its [`IncidentState`]).
-    pub incidents: BTreeMap<Key, Incident>,
+    pub incidents: SharedMap<Key, Incident>,
     /// Armed and fired timers, keyed by timer key. A fired timer is retained
     /// (transitioned to [`TimerState::Triggered`]) so a clock tick never fires
     /// it twice.
-    pub timers: BTreeMap<Key, Timer>,
+    pub timers: SharedMap<Key, Timer>,
     /// Open and settled message subscriptions, keyed by subscription key. A
     /// correlated subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) so a later message never
     /// correlates it twice.
-    pub message_subscriptions: BTreeMap<Key, MessageSubscription>,
+    pub message_subscriptions: SharedMap<Key, MessageSubscription>,
     /// Messages **buffered** with a time-to-live (#1874), keyed by message key,
     /// awaiting a subscription to open before their deadline. Derived only from
     /// [`crate::Event::MessageBuffered`] / [`crate::Event::BufferedMessageCorrelated`]
@@ -3764,7 +3787,7 @@ pub struct State {
     /// Maintained by [`State::index_timer`] / [`State::deindex_timer`];
     /// in-memory only: rebuilt by [`State::rebuild_armed_timer_index`].
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub armed_timers_by_due: BTreeSet<(u64, Key)>,
+    pub armed_timers_by_due: SharedSet<(u64, Key)>,
     /// Element-instance index of every job, timer and message / signal /
     /// conditional subscription record (#3349): `(element_instance_key,
     /// record key)` pairs, so the per-completion boundary and event
@@ -3846,7 +3869,7 @@ pub struct State {
     /// Open and settled **signal** subscriptions, keyed by subscription key. A
     /// correlated subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) as an audit trail.
-    pub signal_subscriptions: BTreeMap<Key, SignalSubscription>,
+    pub signal_subscriptions: SharedMap<Key, SignalSubscription>,
     /// In-flight chunked fan-outs (#2578), keyed by the signal key of a
     /// broadcast or the instance key of a cancellation. Additive
     /// (`serde(default)`): older snapshots have none.
@@ -3924,7 +3947,7 @@ pub struct State {
     /// A fired interrupting subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) so it never fires twice; a
     /// non-interrupting boundary stays [`MessageSubscriptionState::Open`].
-    pub conditional_subscriptions: BTreeMap<Key, ConditionalSubscription>,
+    pub conditional_subscriptions: SharedMap<Key, ConditionalSubscription>,
     /// Process-level message start subscriptions, keyed by message name. A
     /// correlating message whose name matches creates a new instance.
     pub message_start_subscriptions: BTreeMap<String, MessageStartSubscription>,
@@ -3943,7 +3966,7 @@ pub struct State {
     /// system — critical when a large backlog of pending jobs accumulates under
     /// load. It is fully derived from `jobs` and kept in lockstep by
     /// [`resync_job_index`].
-    pub activatable_jobs: BTreeMap<String, BTreeSet<(i64, Key)>>,
+    pub activatable_jobs: BTreeMap<String, SharedSet<(i64, Key)>>,
     /// Jobs deferred by a Camunda 8 v2 `retryBackOff` (#933), ordered by their
     /// eligibility deadline (`retry_backoff_until`) then key. A job is a member
     /// iff it is `Created` with a pending (future) backoff. Keeping deferred
@@ -3953,19 +3976,19 @@ pub struct State {
     /// lockstep by [`resync_job_index`]. In-memory only — rebuilt from `jobs` on
     /// snapshot restore, so it needs no serde field.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub deferred_jobs: BTreeSet<(u64, Key)>,
+    pub deferred_jobs: SharedSet<(u64, Key)>,
     /// Reverse index of [`State::deferred_jobs`]: job key → the exact deadline
     /// slot it occupies there. Lets a transition remove or replace a job's
     /// deferred entry in O(log n) without scanning the whole deferred backlog,
     /// and guarantees a re-deferred job never leaves a stale `(old, key)` tuple
     /// behind. In-memory only, rebuilt with `deferred_jobs` on restore.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub deferred_job_deadlines: BTreeMap<Key, u64>,
+    pub deferred_job_deadlines: SharedMap<Key, u64>,
     /// The keys of all jobs currently in the `Activated` state (holding a lock).
     /// Bounded by the number of concurrently working workers, so it lets
     /// `ExpireJobs` find expired locks in `O(activated)` rather than scanning
     /// every job. Derived from `jobs`, kept in lockstep by [`resync_job_index`].
-    pub activated_jobs: std::collections::BTreeSet<Key>,
+    pub activated_jobs: SharedSet<Key>,
     /// Reverse index of instance key → the keys of every job that instance owns,
     /// regardless of job state. Jobs are only removed from `jobs` in bulk when
     /// their owning instance is evicted, so this index lets eviction drop an
@@ -3974,7 +3997,7 @@ pub struct State {
     /// eviction under sustained overload. Derived from `jobs`: a key is inserted
     /// when a job is created and the whole entry is removed when the instance is
     /// evicted.
-    pub jobs_by_instance: BTreeMap<Key, std::collections::BTreeSet<Key>>,
+    pub jobs_by_instance: SharedMap<Key, SharedSet<Key>>,
     /// Reverse index of process instance key → the keys of its resident
     /// call-activity child instances (#1827). Ending an instance cascades a
     /// cancel to its children; with this index that is `O(its children)`
@@ -3985,7 +4008,7 @@ pub struct State {
     /// writers of `instances` in this crate. In-memory only: rebuilt by
     /// [`State::rebuild_children_index`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub children_by_parent: BTreeMap<Key, std::collections::BTreeSet<Key>>,
+    pub children_by_parent: SharedMap<Key, SharedSet<Key>>,
     /// Reverse index of agent-instance key → the process instance whose
     /// [`ProcessInstance::agent_instances`] holds it (#3123). Lets
     /// `PATCH /v2/agent-instances/{key}` resolve its agent instance in
@@ -4882,7 +4905,7 @@ impl State {
 
     /// The armed-timer due index derived from [`State::timers`]: the single
     /// derivation shared by the rebuild and the drift assertion.
-    fn derive_armed_timer_index(&self) -> BTreeSet<(u64, Key)> {
+    fn derive_armed_timer_index(&self) -> SharedSet<(u64, Key)> {
         self.timers
             .values()
             .filter(|t| t.state == TimerState::Created)

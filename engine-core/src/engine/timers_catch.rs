@@ -1786,7 +1786,9 @@ pub(super) struct ConditionalIndex {
 }
 
 impl ConditionalIndex {
-    pub(super) fn build(subs: &BTreeMap<Key, state::ConditionalSubscription>) -> Self {
+    pub(super) fn build(
+        subs: &crate::shared_map::SharedMap<Key, state::ConditionalSubscription>,
+    ) -> Self {
         let mut by_instance: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
         for (key, sub) in subs {
             #[cfg(test)]
@@ -1804,7 +1806,10 @@ impl ConditionalIndex {
     /// Index every subscription keyed above the watermark, then move the
     /// watermark to the current maximum key. Keys are minted monotonically, so
     /// each subscription is absorbed exactly once.
-    pub(super) fn absorb_fresh(&mut self, subs: &BTreeMap<Key, state::ConditionalSubscription>) {
+    pub(super) fn absorb_fresh(
+        &mut self,
+        subs: &crate::shared_map::SharedMap<Key, state::ConditionalSubscription>,
+    ) {
         let fresh = match self.watermark {
             Some(w) => subs.range((std::ops::Bound::Excluded(w), std::ops::Bound::Unbounded)),
             None => subs.range(..),

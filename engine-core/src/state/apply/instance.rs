@@ -817,18 +817,21 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             // Re-point every element instance's attached runtime. Active jobs keep
             // their type (a worker already holds the lease) — only the element id
             // moves, mirroring Zeebe.
-            for job in state.jobs.values_mut() {
-                if job.instance_key == *instance_key {
+            state.jobs.update_where(
+                |_, job| job.instance_key == *instance_key,
+                |_, job| {
                     remap_id(&mut job.element_id);
-                }
-            }
-            for user_task in state.user_tasks.values_mut() {
-                if user_task.instance_key == *instance_key {
+                },
+            );
+            state.user_tasks.update_where(
+                |_, user_task| user_task.instance_key == *instance_key,
+                |_, user_task| {
                     remap_id(&mut user_task.element_id);
-                }
-            }
-            for timer in state.timers.values_mut() {
-                if timer.instance_key == *instance_key {
+                },
+            );
+            state.timers.update_where(
+                |_, timer| timer.instance_key == *instance_key,
+                |_, timer| {
                     remap_id(&mut timer.element_id);
                     match &mut timer.kind {
                         TimerKind::InterruptingBoundary {
@@ -842,28 +845,32 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                         }
                         TimerKind::IntermediateCatch => {}
                     }
-                }
-            }
-            for sub in state.message_subscriptions.values_mut() {
-                if sub.instance_key == *instance_key {
+                },
+            );
+            state.message_subscriptions.update_where(
+                |_, sub| sub.instance_key == *instance_key,
+                |_, sub| {
                     remap_id(&mut sub.element_id);
                     remap_subscription_kind(&mut sub.kind);
-                }
-            }
-            for sub in state.signal_subscriptions.values_mut() {
-                if sub.instance_key == *instance_key {
+                },
+            );
+            state.signal_subscriptions.update_where(
+                |_, sub| sub.instance_key == *instance_key,
+                |_, sub| {
                     remap_id(&mut sub.element_id);
                     remap_subscription_kind(&mut sub.kind);
-                }
-            }
-            for sub in state.conditional_subscriptions.values_mut() {
-                if sub.instance_key == *instance_key {
+                },
+            );
+            state.conditional_subscriptions.update_where(
+                |_, sub| sub.instance_key == *instance_key,
+                |_, sub| {
                     remap_id(&mut sub.element_id);
                     remap_subscription_kind(&mut sub.kind);
-                }
-            }
-            for incident in state.incidents.values_mut() {
-                if incident.instance_key == *instance_key {
+                },
+            );
+            state.incidents.update_where(
+                |_, incident| incident.instance_key == *instance_key,
+                |_, incident| {
                     remap_id(&mut incident.element_id);
                     // A pending ad-hoc tool retry names the tool inside its
                     // redrive descriptor (#1630 review): re-point it with the
@@ -901,8 +908,8 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                             TimerKind::IntermediateCatch => {}
                         }
                     }
-                }
-            }
+                },
+            );
             // The scope tree (`scopes` / `scope_parents` / `scope_variables`)
             // is keyed by element-instance keys, which migration preserves, so
             // it needs no remapping: a migrated sub-process keeps its scope

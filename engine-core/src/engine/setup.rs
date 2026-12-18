@@ -111,6 +111,7 @@ impl Engine {
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
+            fanout_teardown_continuations: false,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
@@ -342,6 +343,16 @@ impl Engine {
     /// to exercise byte-bounded chunking at small scale.
     pub fn set_fanout_byte_budget(&mut self, budget: u64) {
         self.fanout_byte_budget = budget;
+    }
+
+    /// Enables (#3049) splitting an interrupting signal recipient's
+    /// call-activity descendant teardown that alone exceeds the fan-out byte
+    /// budget into chunked-cancel continuations, so no single command has to
+    /// carry it. Off by default: it changes what a `BroadcastSignal` chunk
+    /// emits, so a replicated host may enable it only for entries every
+    /// replica applies the same way.
+    pub fn set_fanout_teardown_continuations(&mut self, enabled: bool) {
+        self.fanout_teardown_continuations = enabled;
     }
 
     /// Test-only: lowers every bounded fan-out cap this engine is later given
@@ -645,6 +656,18 @@ impl Engine {
         !self.state.cluster_variables.is_unused()
     }
 
+    /// The replicated global user-task listeners (#3277).
+    pub fn global_task_listeners(&self) -> &crate::global_listeners::GlobalTaskListenerState {
+        &self.state.global_task_listeners
+    }
+
+    /// Whether this partition has EVER applied a global task-listener create
+    /// (#3277). Sticky across delete and snapshot recovery, so the retained
+    /// log/snapshot keeps requiring `global-task-listeners-v1`.
+    pub fn global_task_listeners_ever_used(&self) -> bool {
+        !self.state.global_task_listeners.is_unused()
+    }
+
     /// Whether this partition holds a staged, not-yet-committed deployment
     /// install unit (#2387). Its snapshot then carries the staging buffer,
     /// which a pre-staging binary would silently drop (and so could never
@@ -880,6 +903,7 @@ impl Engine {
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
+            fanout_teardown_continuations: false,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
