@@ -4909,6 +4909,16 @@ fn prune_oldest_terminal(
 /// data. The mutex is independent of the engine lock, so reads never contend
 /// with engine writes.
 pub struct ReadStore {
+    /// Lazily opened read-only connection a file-backed shard's agent-instance
+    /// search reads through (#3398), so a large candidate scan never holds
+    /// `conn` and unrelated request handlers never queue behind it (WAL lets
+    /// it read concurrently with the exporter). `None` until first use; an
+    /// in-memory store has no path and reads through `conn`.
+    ///
+    /// Declared before `conn` on purpose: fields drop in declaration order,
+    /// so this reader closes first and `conn`, the last connection, can
+    /// checkpoint and remove the `-wal`/`-shm` files on a clean shutdown.
+    search_conn: Mutex<Option<Connection>>,
     conn: Mutex<Connection>,
     /// In-process write-coordination lock shared by the two independent SQLite
     /// writers on this shard's WAL file: the exporter (`export`, on `conn`) and
@@ -4945,12 +4955,6 @@ pub struct ReadStore {
     /// model. See [`ReadStore::archive_terminal_instances`] /
     /// [`ReadStore::replay_terminal_archive`].
     archive_path: Option<PathBuf>,
-    /// Lazily opened read-only connection a file-backed shard's agent-instance
-    /// search reads through (#3398), so a large candidate scan never holds
-    /// `conn` and unrelated request handlers never queue behind it (WAL lets
-    /// it read concurrently with the exporter). `None` until first use; an
-    /// in-memory store has no path and reads through `conn`.
-    search_conn: Mutex<Option<Connection>>,
     /// The database file SQLite resolved for `conn` at open (#3398), or
     /// `None` for an in-memory database (`:memory:`, `file::memory:` URIs, or
     /// no path), which SQLite reports with an empty file name. Captured once
@@ -35221,6 +35225,39 @@ mod agent_instance_search_tests {
         // Outside the snapshot the new commit is visible.
         assert_eq!(store.try_agent_instances_by_keys(&[1, 3]).unwrap().len(), 1);
         drop(store);
+        remove_scratch(&path);
+    }
+
+    /// #3398: the read-only search connection closes before the writable
+    /// one, so a clean shutdown checkpoints the WAL and removes the
+    /// `-wal`/`-shm` files instead of leaving them behind.
+    #[test]
+    fn dropping_a_store_after_a_search_removes_the_wal_files() {
+        let path = super::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .export(&[&Event::AgentInstanceCreated {
+                instance_key: 1_000,
+                agent_instance: agent(1, 16),
+            }])
+            .unwrap();
+        let found = store
+            .with_agent_search_snapshot(|snap| snap.summaries(&AgentInstancePushdown::default()))
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(
+            matches!(*store.search_conn.lock().unwrap(), Some(_)),
+            "the search must have opened its own connection"
+        );
+        drop(store);
+        for suffix in ["-wal", "-shm"] {
+            let mut side = path.clone().into_os_string();
+            side.push(suffix);
+            assert!(
+                !std::path::Path::new(&side).exists(),
+                "{suffix} file left behind after a clean shutdown"
+            );
+        }
         remove_scratch(&path);
     }
 

@@ -672,8 +672,11 @@ pub(crate) struct ServerReadSource<'a>(pub(crate) &'a ReadModel);
 nanobpmn_search::impl_read_source!(ServerReadSource<'_>, |s| s.0);
 
 /// How many agent-instance searches (#3398) may run on blocking workers at
-/// once; further searches queue asynchronously for a permit.
-const AGENT_SEARCH_CONCURRENCY: usize = 8;
+/// once; further searches queue asynchronously for a permit. Every search
+/// takes the first shard's search-connection mutex, so more than one permit
+/// gives no parallelism: extra holders would only block their blocking
+/// workers on that mutex instead of waiting asynchronously here.
+const AGENT_SEARCH_CONCURRENCY: usize = 1;
 
 impl ServerImpl {
     /// This node's read model as a shared-search row source.

@@ -174,6 +174,22 @@ mod tests {
     }
 
     #[test]
+    fn agent_status_with_initializing_leaves_the_sql_filter_unset() {
+        for status in [
+            serde_json::json!("INITIALIZING"),
+            serde_json::json!({"$eq": "INITIALIZING"}),
+            serde_json::json!({"$in": ["INITIALIZING"]}),
+            serde_json::json!({"$in": ["IDLE", "INITIALIZING"]}),
+        ] {
+            let p = agent_instance_pushdown(&de(serde_json::json!({"status": status.clone()})));
+            assert_eq!(
+                p.statuses, None,
+                "status filter {status} must not be pushed down"
+            );
+        }
+    }
+
+    #[test]
     fn element_instance_pushes_top_level_fields_only() {
         let p = element_instance_pushdown(&de(serde_json::json!({
             "processInstanceKey": "5",
