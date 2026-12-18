@@ -154,12 +154,16 @@ proptest! {
                 }
             }
             prop_assert_eq!(s.len(), b.len());
+            if let Err(e) = s.check_invariants() {
+                return Err(TestCaseError::fail(format!("invariant broken: {e}")));
+            }
         }
         assert_same(&s, &b);
         prop_assert!(s.values_mut().map(|v| *v).eq(b.values().copied()));
         prop_assert_eq!(s.clone().into_iter().collect::<Vec<_>>(), b.clone().into_iter().collect::<Vec<_>>());
         for (fs, fb) in &frozen {
             assert_same(fs, fb);
+            prop_assert_eq!(fs.check_invariants(), Ok(()));
         }
     }
 
@@ -174,12 +178,179 @@ proptest! {
                 prop_assert_eq!(s.remove(&k), b.remove(&k));
             }
             prop_assert_eq!(s.contains(&k), b.contains(&k));
+            prop_assert_eq!(s.check_invariants(), Ok(()));
         }
         prop_assert!(s.iter().eq(b.iter()));
         prop_assert!(s.range(100..300).eq(b.range(100..300)));
         prop_assert_eq!(s.first(), b.first());
         prop_assert_eq!(s.last(), b.last());
     }
+}
+
+/// Node capacity (`MAX` in `shared_map.rs`); boundary tests size maps around
+/// multiples of it so splits, merges and borrows happen at the edges (#3578).
+const CAP: u16 = 32;
+
+/// Sizes straddling the leaf, two-level and three-level split thresholds.
+fn boundary_size() -> impl Strategy<Value = u16> {
+    prop_oneof![
+        (0u16..=3).prop_map(|d| CAP - 2 + d),         // one leaf -> two
+        (0u16..=8).prop_map(|d| CAP / 4 * 2 - 4 + d), // two MIN-ish leaves
+        (0u16..=6).prop_map(|d| CAP * CAP - 3 + d),   // two -> three levels
+        (0u16..=6).prop_map(|d| CAP * 2 - 3 + d),
+        0u16..2200,
+    ]
+}
+
+#[derive(Clone, Debug)]
+enum BOp {
+    /// Remove a contiguous run of keys (drains leaves to force merges/borrows).
+    RemoveRun(u16, u16),
+    /// Insert a contiguous run of keys (fills leaves to force splits).
+    InsertRun(u16, u16),
+    /// Remove every `step`-th key, thinning all leaves at once.
+    Thin(u16, u16),
+    PopFirst(u16),
+    PopLast(u16),
+    Snapshot,
+}
+
+fn bop() -> impl Strategy<Value = BOp> {
+    prop_oneof![
+        3 => (0u16..2400, 1u16..80).prop_map(|(a, n)| BOp::RemoveRun(a, n)),
+        3 => (0u16..2400, 1u16..80).prop_map(|(a, n)| BOp::InsertRun(a, n)),
+        1 => (2u16..6, 0u16..6).prop_map(|(s, o)| BOp::Thin(s, o)),
+        1 => (1u16..40).prop_map(BOp::PopFirst),
+        1 => (1u16..40).prop_map(BOp::PopLast),
+        1 => Just(BOp::Snapshot),
+    ]
+}
+
+/// Every range whose ends fall on or next to a leaf edge of a dense map.
+fn check_edge_ranges(s: &SharedMap<u16, u32>, b: &BTreeMap<u16, u32>) {
+    let keys: Vec<u16> = b.keys().copied().collect();
+    let mut edges: Vec<u16> = Vec::new();
+    for i in (0..keys.len()).step_by(usize::from(CAP / 4)) {
+        let k = keys[i];
+        edges.extend([k.saturating_sub(1), k, k.saturating_add(1)]);
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    for (i, &lo) in edges.iter().enumerate() {
+        for &hi in edges.iter().skip(i).step_by(3) {
+            assert!(s.range(lo..hi).eq(b.range(lo..hi)), "{lo}..{hi}");
+            assert!(
+                s.range(lo..=hi).rev().eq(b.range(lo..=hi).rev()),
+                "{lo}..={hi}"
+            );
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    /// Maps sized around the branching factor, then edited by runs that
+    /// overflow and drain whole leaves: every step keeps the structural
+    /// invariants, agrees with `BTreeMap`, and leaves snapshots frozen.
+    #[test]
+    fn capacity_boundaries_keep_invariants(n in boundary_size(), ops in prop::collection::vec(bop(), 0..40)) {
+        let mut s: SharedMap<u16, u32> = SharedMap::new();
+        let mut b: BTreeMap<u16, u32> = BTreeMap::new();
+        // Build by insertion (splits), not bulk collect, half of the time.
+        if n % 2 == 0 {
+            for k in 0..n { s.insert(k, u32::from(k)); b.insert(k, u32::from(k)); }
+        } else {
+            b = (0..n).map(|k| (k, u32::from(k))).collect();
+            s = b.clone().into();
+        }
+        prop_assert_eq!(s.check_invariants(), Ok(()));
+        let mut frozen = Vec::new();
+        for o in ops {
+            match o {
+                BOp::RemoveRun(a, len) => for k in a..a.saturating_add(len) {
+                    prop_assert_eq!(s.remove(&k), b.remove(&k));
+                    prop_assert_eq!(s.check_invariants(), Ok(()));
+                },
+                BOp::InsertRun(a, len) => for k in a..a.saturating_add(len) {
+                    prop_assert_eq!(s.insert(k, 1), b.insert(k, 1));
+                    prop_assert_eq!(s.check_invariants(), Ok(()));
+                },
+                BOp::Thin(step, off) => {
+                    s.retain(|k, _| k % step != off % step);
+                    b.retain(|k, _| k % step != off % step);
+                }
+                BOp::PopFirst(c) => for _ in 0..c {
+                    prop_assert_eq!(s.pop_first(), b.pop_first());
+                    prop_assert_eq!(s.check_invariants(), Ok(()));
+                },
+                BOp::PopLast(c) => for _ in 0..c {
+                    prop_assert_eq!(s.pop_last(), b.pop_last());
+                    prop_assert_eq!(s.check_invariants(), Ok(()));
+                },
+                BOp::Snapshot => frozen.push((s.clone(), b.clone())),
+            }
+            prop_assert_eq!(s.check_invariants(), Ok(()));
+            prop_assert_eq!(s.len(), b.len());
+        }
+        assert_same(&s, &b);
+        check_edge_ranges(&s, &b);
+        for (fs, fb) in &frozen {
+            prop_assert_eq!(fs.check_invariants(), Ok(()));
+            assert_same(fs, fb);
+        }
+    }
+}
+
+/// Exhaustive: for every size up to just past two full levels' first split
+/// and every single-key removal position, the tree stays valid (merges and
+/// borrows at each leaf edge) and refines `BTreeMap`.
+#[test]
+fn exhaustive_single_removal_around_capacity() {
+    let sizes = (0..=CAP * 3).chain(CAP * CAP - 2..=CAP * CAP + 2);
+    for n in sizes {
+        let base: SharedMap<u16, u32> = (0..n).map(|k| (k, u32::from(k))).collect();
+        base.check_invariants().unwrap();
+        for k in 0..n {
+            let mut s = base.clone();
+            assert_eq!(s.remove(&k), Some(u32::from(k)));
+            s.check_invariants()
+                .unwrap_or_else(|e| panic!("n={n} remove {k}: {e}"));
+            assert_eq!(s.len(), usize::from(n) - 1);
+            assert!(s.keys().copied().eq((0..n).filter(|x| *x != k)));
+            assert_eq!(base.len(), usize::from(n), "clone stays frozen");
+        }
+    }
+}
+
+/// Exhaustive: draining a map key by key from the front, the back and the
+/// middle keeps the invariants at every step, shrinking through every depth.
+#[test]
+fn exhaustive_drain_through_every_depth() {
+    let n = CAP * CAP + CAP + 1;
+    let full: SharedMap<u16, u32> = (0..n).map(|k| (k, 0)).collect();
+    assert_eq!(full.depth(), 2, "{n} entries span three levels");
+    let orders: [Vec<u16>; 3] = [
+        (0..n).collect(),
+        (0..n).rev().collect(),
+        (0..n).map(|i| (i * 37) % n).collect(), // 37 is coprime to n
+    ];
+    for order in orders {
+        let mut s = full.clone();
+        let mut ins = SharedMap::new();
+        for &k in &order {
+            assert_eq!(s.remove(&k), Some(0));
+            s.check_invariants()
+                .unwrap_or_else(|e| panic!("remove {k}: {e}"));
+            ins.insert(k, 0);
+            ins.check_invariants()
+                .unwrap_or_else(|e| panic!("insert {k}: {e}"));
+        }
+        assert!(s.is_empty());
+        assert_eq!(s.depth(), 0);
+        assert_eq!(ins, full);
+    }
+    full.check_invariants().unwrap();
 }
 
 /// Snapshots must stay byte-identical whichever collection backs a field.
@@ -368,6 +539,7 @@ fn bulk_retain_rebuild_stays_consistent() {
             let snap = s.clone();
             s.retain(|k, _| k % m == 0 && *k % 3 != 1);
             b.retain(|k, _| k % m == 0 && *k % 3 != 1);
+            s.check_invariants().unwrap();
             assert_same(&s, &b);
             for k in (0..n).step_by(3) {
                 assert_eq!(s.remove(&k), b.remove(&k));
