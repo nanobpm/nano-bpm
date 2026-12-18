@@ -20310,11 +20310,19 @@ impl ServerImpl {
     /// issued the moment the evaluation returns finds the subscription open
     /// (the create-then-publish ordering, #1582). A decision evaluation
     /// produces no routable event, so routing is a no-op for it.
+    ///
+    /// `accounting` (a conditional start's create charge) is released as soon
+    /// as the apply returns, BEFORE the follow-up routing (#3680 review): the
+    /// charge guards the write, and a stalled routing target must not hold it
+    /// and shed unrelated creates on this node.
     async fn apply_instance_less_create(
         &self,
         command: Command,
+        accounting: Option<CreateAccounting>,
     ) -> Result<Arc<Vec<Event>>, (u16, String)> {
-        let events = self.apply_create_command(command).await?;
+        let applied = self.apply_create_command(command).await;
+        drop(accounting);
+        let events = applied?;
         self.drive_subscription_routing(Self::routable_events(&events), None)
             .await;
         self.signal_jobs_available();
@@ -20338,21 +20346,33 @@ impl ServerImpl {
     /// voter after a leadership rebalance) or its local propose hit a stale
     /// leadership view ([`create_should_forward`](Self::create_should_forward)),
     /// on a peer partition leader over `ForwardInstanceLessCreate` (#3680).
+    ///
+    /// `accounting` is released once the local apply returns (see
+    /// [`apply_instance_less_create`](Self::apply_instance_less_create)), or
+    /// before a forward: the applying leader charges its own.
     async fn apply_or_forward_instance_less_create(
         &self,
         command: Command,
+        accounting: Option<CreateAccounting>,
     ) -> Result<InstanceLessOutcome, (u16, String)> {
         let local = |events| InstanceLessOutcome {
             events,
             decision_meta: None,
         };
         if !self.raft_replicated() {
-            return self.apply_instance_less_create(command).await.map(local);
+            return self
+                .apply_instance_less_create(command, accounting)
+                .await
+                .map(local);
         }
         if self.led_partitions().is_empty() {
+            drop(accounting);
             return self.forward_instance_less_create(command).await;
         }
-        match self.apply_instance_less_create(command.clone()).await {
+        match self
+            .apply_instance_less_create(command.clone(), accounting)
+            .await
+        {
             Err(e) if Self::instance_less_should_forward(&e) => {
                 self.forward_instance_less_create(command).await
             }
@@ -20424,14 +20444,9 @@ impl ServerImpl {
             }
             _ => None,
         };
-        let events = self.apply_instance_less_create(command).await;
-        drop(accounting);
-        let events = events?;
+        let events = self.apply_instance_less_create(command, accounting).await?;
         let mut decision = None;
-        if let Some(event) = events
-            .iter()
-            .find(|e| matches!(e, Event::DecisionEvaluated { .. }))
-        {
+        if let Some(event) = events.iter().find(|e| is_standalone_decision_evaluation(e)) {
             decision = self.local_decision_meta(event).await;
         }
         Ok(ForwardedEvaluationReply {
@@ -20467,7 +20482,8 @@ impl ServerImpl {
                 ),
             ));
         }
-        match link.forward_instance_less_create(command).await {
+        let deadline = forwarded_evaluation_deadline(&command);
+        match link.forward_instance_less_create(command, deadline).await {
             Ok(r) if r.status == 200 => {
                 let body = r.body.unwrap_or(serde_json::Value::Null);
                 serde_json::from_value::<ForwardedEvaluationReply>(body)
@@ -25249,19 +25265,21 @@ impl ServerImpl {
                 detail,
             )),
         };
-        let (event, forwarded_meta) =
-            match self.apply_or_forward_instance_less_create(command).await {
-                Ok(outcome) => (
-                    outcome
-                        .events
-                        .iter()
-                        .find(|e| matches!(e, Event::DecisionEvaluated { .. }))
-                        .cloned()
-                        .expect("EvaluateDecision journals one DecisionEvaluated"),
-                    outcome.decision_meta,
-                ),
-                Err((status, detail)) => return Ok(failed(status, detail)),
-            };
+        let (event, forwarded_meta) = match self
+            .apply_or_forward_instance_less_create(command, None)
+            .await
+        {
+            Ok(outcome) => (
+                outcome
+                    .events
+                    .iter()
+                    .find(|e| is_standalone_decision_evaluation(e))
+                    .cloned()
+                    .expect("EvaluateDecision journals one DecisionEvaluated"),
+                outcome.decision_meta,
+            ),
+            Err((status, detail)) => return Ok(failed(status, detail)),
+        };
         let Event::DecisionEvaluated { decision_key, .. } = &event else {
             unreachable!()
         };
@@ -36845,8 +36863,9 @@ impl ServerImpl {
             // Applies locally (routing follow-ups before answering), or —
             // when this gateway leads no partition — forwards to a partition
             // leader, which routes them itself (#3680).
-            let outcome = server.apply_or_forward_instance_less_create(command).await;
-            drop(accounting);
+            let outcome = server
+                .apply_or_forward_instance_less_create(command, Some(accounting))
+                .await;
             let _ = tx.send(outcome);
         });
         let outcome = rx
@@ -36903,8 +36922,38 @@ pub(crate) struct ForwardedEvaluationReply {
     decision: Option<(String, i32)>,
 }
 
+/// Whether `event` is a STANDALONE decision evaluation (`instance_key: 0`),
+/// as journaled by `EvaluateDecision` — not one a business-rule task ran
+/// inside an instance the evaluation started (#3680 review).
+fn is_standalone_decision_evaluation(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::DecisionEvaluated {
+            instance_key: 0,
+            ..
+        }
+    )
+}
+
+/// The whole peer deadline of a forwarded evaluation (#3680 review). A
+/// decision evaluation answers on commit: one fast-forward deadline. A
+/// conditional start is answered only after its subscription follow-ups are
+/// routed, so it gets the commit deadline PLUS the routing re-drive's
+/// worst case — a route that recovers on a later attempt still answers
+/// success instead of an "outcome unknown" 500.
+fn forwarded_evaluation_deadline(command: &Command) -> std::time::Duration {
+    let commit = write_forward_timeout();
+    match command {
+        Command::EvaluateConditionalStartEvents { .. } => {
+            commit.saturating_add(publication_gate_deadline())
+        }
+        _ => commit,
+    }
+}
+
 /// The events a leader returns for a forwarded evaluation: only what the
-/// gateway's REST handlers read — the `DecisionEvaluated` record and each
+/// gateway's REST handlers read — the standalone `DecisionEvaluated` record
+/// (never an inline business-rule task's full audit) and each
 /// ROOT `ProcessInstanceCreated` with its variables dropped. The full
 /// journal repeats the input variables per started instance, so with several
 /// matched definitions it can outgrow the peer frame limit even though the
@@ -36914,7 +36963,7 @@ fn forwarded_evaluation_reply_events(events: &[Event]) -> Vec<Event> {
     events
         .iter()
         .filter_map(|e| match e {
-            Event::DecisionEvaluated { .. } => Some(e.clone()),
+            e if is_standalone_decision_evaluation(e) => Some(e.clone()),
             Event::ProcessInstanceCreated {
                 parent_process_instance_key: None,
                 ..
@@ -37026,6 +37075,8 @@ mod forwarded_evaluation_tests {
             created(1, None),
             created(2, Some(1)),
             Event::ProcessInstanceTerminating { instance_key: 1 },
+            // An inline business-rule task's evaluation inside instance 1.
+            decision_evaluated(1),
         ];
         let reply = forwarded_evaluation_reply_events(&events);
         assert_eq!(reply.len(), 1);
@@ -37044,6 +37095,48 @@ mod forwarded_evaluation_tests {
             conditional_start_instances(&reply).len(),
             conditional_start_instances(&events).len()
         );
+    }
+
+    fn decision_evaluated(instance_key: u64) -> Event {
+        Event::DecisionEvaluated {
+            instance_key,
+            element_instance_key: instance_key,
+            element_id: "rule".into(),
+            decision_key: 9,
+            decision_id: "d".into(),
+            decision_output: nanobpmn_engine_core::Value::Null,
+            evaluated_decisions: Vec::new(),
+            evaluated_at: 0,
+            decision_evaluation_key: 11,
+            failure: None,
+            decision_requirements_key: 0,
+            decision_requirements_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_forwarded_reply_keeps_the_standalone_decision_evaluation() {
+        let events = vec![decision_evaluated(0)];
+        let reply = forwarded_evaluation_reply_events(&events);
+        assert_eq!(reply.len(), 1);
+        assert!(is_standalone_decision_evaluation(&reply[0]));
+        assert!(!is_standalone_decision_evaluation(&decision_evaluated(3)));
+    }
+
+    #[test]
+    fn a_forwarded_conditional_start_outlasts_a_routing_retry() {
+        let conditional = Command::EvaluateConditionalStartEvents {
+            variables: Default::default(),
+            process_definition_key: None,
+        };
+        let deadline = forwarded_evaluation_deadline(&conditional);
+        // Commit, plus a first routing attempt that times out and a retry
+        // after its backoff — and the whole re-drive budget.
+        let one_retry = write_forward_timeout()
+            + ROUTE_ATTEMPT_OBSERVE.max(write_forward_timeout()) * 2
+            + ROUTE_REDRIVE.backoff(1);
+        assert!(deadline > one_retry, "{deadline:?} <= {one_retry:?}");
+        assert!(deadline >= write_forward_timeout() + publication_gate_deadline());
     }
 }
 

@@ -2353,26 +2353,36 @@ async fn handle_client_frame_body(
             // A gateway leading no partition (#3680) forwards a decision or
             // conditional evaluation here; apply it on a partition this node
             // leads (never forwarded on) and answer with its events.
-            let frame = match server.apply_forwarded_instance_less_create(command).await {
-                Ok(reply) => match serde_json::to_value(&reply) {
-                    Ok(body) => ServerFrame::CommandResult {
-                        corr,
-                        status: 200,
-                        body: Some(body),
+            //
+            // Spawned, like `ForwardCreate` (#3680 review): the apply drives a
+            // Raft commit and, for a conditional start, the subscription
+            // routing, so awaiting it inline would stall every other frame on
+            // this peer connection (job completions included). The reply is
+            // tagged with `corr`, so its relaxed ordering is safe.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let frame = match server.apply_forwarded_instance_less_create(command).await {
+                    Ok(reply) => match serde_json::to_value(&reply) {
+                        Ok(body) => ServerFrame::CommandResult {
+                            corr,
+                            status: 200,
+                            body: Some(body),
+                        },
+                        Err(e) => ServerFrame::CommandResult {
+                            corr,
+                            status: 500,
+                            body: Some(Value::String(format!("events not encodable: {e}"))),
+                        },
                     },
-                    Err(e) => ServerFrame::CommandResult {
+                    Err((status, message)) => ServerFrame::CommandResult {
                         corr,
-                        status: 500,
-                        body: Some(Value::String(format!("events not encodable: {e}"))),
+                        status,
+                        body: Some(Value::String(message)),
                     },
-                },
-                Err((status, message)) => ServerFrame::CommandResult {
-                    corr,
-                    status,
-                    body: Some(Value::String(message)),
-                },
-            };
-            conn.send(frame);
+                };
+                conn.send(frame);
+            });
         }
         ClientFrame::ListDecisionEvaluations { corr, filter, page } => {
             // A gateway collecting a filtered decision-deletion batch (#3206
