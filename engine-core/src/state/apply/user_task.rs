@@ -13,6 +13,7 @@ pub(super) fn apply_user_task(state: &mut State, event: &Event) {
             if let Some(task) = state.user_tasks.get_mut(user_task_key) {
                 task.pending = Some(pending.clone());
             }
+            state.resync_live_user_task(*user_task_key);
         }
 
         Event::UserTaskCorrectionsApplied {
@@ -31,6 +32,7 @@ pub(super) fn apply_user_task(state: &mut State, event: &Event) {
             if let Some(task) = state.user_tasks.get_mut(user_task_key) {
                 task.pending = None;
             }
+            state.resync_live_user_task(*user_task_key);
         }
 
         Event::UserTaskCreated {

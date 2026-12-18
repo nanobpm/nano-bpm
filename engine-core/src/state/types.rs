@@ -5230,6 +5230,11 @@ impl State {
             let keep = !victims.contains(&t.instance_key);
             if !keep {
                 ix.live.user_tasks.remove(&(t.instance_key, t.key));
+                ix.live.canceling_user_tasks.remove(&(
+                    t.instance_key,
+                    t.element_instance_key,
+                    t.key,
+                ));
             }
             keep
         });

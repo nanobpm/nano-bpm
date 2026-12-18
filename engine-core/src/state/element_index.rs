@@ -58,6 +58,42 @@ pub struct LiveResourceIndex {
     pub conditional_subscriptions: BTreeSet<(Key, Key)>,
     pub user_tasks: BTreeSet<(Key, Key)>,
     pub incidents: BTreeSet<(Key, Key)>,
+    /// `(instance_key, element_instance_key, user task key)` of every live
+    /// user task running a `canceling` listener chain
+    /// ([`defers_canceling`]): the chains a chunked cancel retains. Lets a
+    /// cancel chunk answer "does this element carry a retained chain?" and
+    /// "is any chain still running?" in `O(log n)` instead of scanning the
+    /// instance's live tasks once per incident (#2821 review).
+    pub canceling_user_tasks: BTreeSet<(Key, Key, Key)>,
+}
+
+/// Whether `t` is a live user task running a `canceling` listener chain:
+/// the single definition shared by [`LiveResourceIndex::canceling_user_tasks`]
+/// and the cancel collectors.
+pub fn defers_canceling(t: &UserTask) -> bool {
+    t.state == UserTaskState::Created
+        && matches!(
+            t.pending.as_ref().map(|p| p.event_type),
+            Some(crate::model::TaskListenerEventType::Canceling)
+        )
+}
+
+fn canceling_triple(t: &UserTask) -> (Key, Key, Key) {
+    (t.instance_key, t.element_instance_key, t.key)
+}
+
+fn resync_canceling(
+    tasks: &BTreeMap<Key, UserTask>,
+    index: &mut BTreeSet<(Key, Key, Key)>,
+    key: Key,
+) {
+    if let Some(t) = tasks.get(&key) {
+        if defers_canceling(t) {
+            index.insert(canceling_triple(t));
+        } else {
+            index.remove(&canceling_triple(t));
+        }
+    }
 }
 
 /// A runtime record that a process-instance cancel may cancel: the single
@@ -316,11 +352,22 @@ impl State {
     /// Inserts (or replaces) a user task, keeping the live index in lockstep.
     pub fn put_user_task(&mut self, task: UserTask) {
         let key = task.key;
+        if let Some(old) = self.user_tasks.get(&key) {
+            self.element_resources
+                .live
+                .canceling_user_tasks
+                .remove(&canceling_triple(old));
+        }
         put_live(
             &mut self.user_tasks,
             &mut self.element_resources.live.user_tasks,
             key,
             task,
+        );
+        resync_canceling(
+            &self.user_tasks,
+            &mut self.element_resources.live.canceling_user_tasks,
+            key,
         );
     }
     /// Inserts (or replaces) an incident, keeping the live index in lockstep.
@@ -366,12 +413,39 @@ impl State {
         );
     }
     /// Re-reads user task `key`'s liveness into the live index (#2821).
+    /// Also re-reads whether it runs a `canceling` chain: call it after any
+    /// change to the task's state or `pending` transition.
     pub fn resync_live_user_task(&mut self, key: Key) {
         resync_live(
             &self.user_tasks,
             &mut self.element_resources.live.user_tasks,
             key,
         );
+        resync_canceling(
+            &self.user_tasks,
+            &mut self.element_resources.live.canceling_user_tasks,
+            key,
+        );
+    }
+    /// Whether a user task of instance `ik` on element instance `eik` runs a
+    /// `canceling` listener chain, in `O(log n)` (#2821 review).
+    pub fn canceling_chain_on(&self, ik: Key, eik: Key) -> bool {
+        self.element_resources
+            .live
+            .canceling_user_tasks
+            .range((ik, eik, Key::MIN)..=(ik, eik, Key::MAX))
+            .next()
+            .is_some()
+    }
+    /// Whether any user task of instance `ik` runs a `canceling` listener
+    /// chain, in `O(log n)` (#2821 review).
+    pub fn any_canceling_chain(&self, ik: Key) -> bool {
+        self.element_resources
+            .live
+            .canceling_user_tasks
+            .range((ik, Key::MIN, Key::MIN)..=(ik, Key::MAX, Key::MAX))
+            .next()
+            .is_some()
     }
     /// Re-reads incident `key`'s liveness into the live index (#2821).
     pub fn resync_live_incident(&mut self, key: Key) {
@@ -469,6 +543,9 @@ impl State {
             removed.conditional_subscriptions,
         );
         forget_live(&mut ix.live.user_tasks, removed.user_tasks);
+        for t in removed.user_tasks {
+            ix.live.canceling_user_tasks.remove(&canceling_triple(t));
+        }
         forget_live(&mut ix.live.incidents, removed.incidents);
     }
 
@@ -489,6 +566,12 @@ impl State {
                 conditional_subscriptions: derive_live(&self.conditional_subscriptions),
                 user_tasks: derive_live(&self.user_tasks),
                 incidents: derive_live(&self.incidents),
+                canceling_user_tasks: self
+                    .user_tasks
+                    .values()
+                    .filter(|t| defers_canceling(t))
+                    .map(canceling_triple)
+                    .collect(),
             },
         }
     }

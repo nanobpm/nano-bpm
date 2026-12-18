@@ -808,16 +808,7 @@ impl Engine {
     /// Whether a user task of `instance_key` is running a `canceling`
     /// listener chain.
     pub(super) fn canceling_chain_running(&self, instance_key: Key) -> bool {
-        self.state
-            .live_user_tasks_of(instance_key)
-            .any(Self::defers_canceling)
-    }
-
-    fn defers_canceling(t: &state::UserTask) -> bool {
-        matches!(
-            t.pending.as_ref().map(|p| p.event_type),
-            Some(crate::model::TaskListenerEventType::Canceling)
-        )
+        self.state.any_canceling_chain(instance_key)
     }
 
     /// The live call-activity descendants of `instance_key`, deepest first
@@ -864,9 +855,10 @@ impl Engine {
     ) -> Vec<Event> {
         let events = self.cancel_phase_iter(instance_key, phase);
         let kept = |user_task_key: &Key| {
-            self.state.user_tasks.get(user_task_key).is_some_and(|t| {
-                t.state == state::UserTaskState::Created && Self::defers_canceling(t)
-            })
+            self.state
+                .user_tasks
+                .get(user_task_key)
+                .is_some_and(crate::state::element_index::defers_canceling)
         };
         events
             .into_iter()
@@ -890,9 +882,8 @@ impl Engine {
                 // the chain, so every one still open here is the chain's.
                 Event::IncidentResolved { incident_key, .. } => {
                     !self.state.incidents.get(incident_key).is_some_and(|i| {
-                        self.state.live_user_tasks_of(instance_key).any(|t| {
-                            t.element_instance_key == i.element_instance_key && kept(&t.key)
-                        })
+                        self.state
+                            .canceling_chain_on(instance_key, i.element_instance_key)
                     })
                 }
                 _ => true,

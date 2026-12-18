@@ -1090,6 +1090,25 @@ fn cancel_budgets_canceling_listener_starts_and_waits_for_every_chain() {
 /// pending with nothing left to redrive, blocking termination forever.
 #[test]
 fn later_cancel_chunks_keep_incidents_of_retained_canceling_chains() {
+    retained_canceling_chain_incidents_survive(7);
+}
+
+/// #2821 review r4971939650: with many retained `canceling` chains each
+/// holding an incident, a chunk must not rescan the instance's live tasks
+/// once per incident (quadratic per chunk). The incident filter answers
+/// from the per-instance `canceling_user_tasks` index, so a chunk's work
+/// stays linear in the backlog.
+#[test]
+fn retained_chain_incident_filter_is_not_quadratic_per_chunk() {
+    retained_canceling_chain_incidents_survive(80);
+}
+
+fn retained_canceling_chain_incidents_survive(n: i64) {
+    use crate::state::element_index::{live_visits, reset_live_visits};
+    let backlog = usize::try_from(n).unwrap();
+    // Linear in the backlog: the phase collectors may each walk the
+    // instance's remaining live records, never backlog² of them.
+    let per_command = 2 * 9 * (CAP + 1) + 8 * backlog;
     let def = ProcessBuilder::new("approvals")
         .start_event("start")
         .user_task("review")
@@ -1121,7 +1140,7 @@ fn later_cancel_chunks_keep_incidents_of_retained_canceling_chains() {
     let mut engine = Engine::new();
     engine.set_fanout_cap(CAP);
     engine.apply_command(Command::DeployProcess(def)).unwrap();
-    let items = Value::List((0..7).map(Value::Int).collect());
+    let items = Value::List((0..n).map(Value::Int).collect());
     let inst = engine
         .apply_command(Command::create_instance_with(
             "approvals",
@@ -1131,15 +1150,27 @@ fn later_cancel_chunks_keep_incidents_of_retained_canceling_chains() {
         .iter()
         .find_map(|e| e.instance_key())
         .unwrap();
+    reset_live_visits();
     let mut log = engine
         .apply_command(Command::cancel_instance(inst))
         .unwrap();
     assert_eq!(recorded(&log), 1, "chunked");
+    assert!(
+        live_visits() <= per_command,
+        "first chunk: {}",
+        live_visits()
+    );
     while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        reset_live_visits();
         log.extend(
             engine
                 .apply_command(Command::ContinueFanout { key })
                 .unwrap(),
+        );
+        assert!(
+            live_visits() <= per_command,
+            "a chunk visited {} live records for a backlog of {backlog}",
+            live_visits()
         );
     }
     let raised = count(&log, |e| matches!(e, Event::IncidentRaised { .. }));
