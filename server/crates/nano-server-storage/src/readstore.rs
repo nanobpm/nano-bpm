@@ -1214,6 +1214,29 @@ impl ReadModel {
             .collect()
     }
 
+    /// Phase 1 of a declarative search (ADR 0072) over every shard: each
+    /// shard yields at most one page of keys under the same row budget, and
+    /// the pages merge as if the shards were one table.
+    pub fn select_keys(
+        &self,
+        resource: &nanobpmn_read_model::query::ResourceDecl,
+        spec: &nanobpmn_read_model::query::QuerySpec,
+        opts: nanobpmn_read_model::query::ReadOptions,
+        residual: &mut nanobpmn_read_model::query::conn::ResidualFn<'_>,
+    ) -> Result<
+        (
+            nanobpmn_read_model::query::Page<i64>,
+            nanobpmn_read_model::query::QueryStats,
+        ),
+        nanobpmn_read_model::query::ReadModelError,
+    > {
+        let mut pages = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
+            pages.push(shard.select_keys(resource, spec, opts, residual)?);
+        }
+        Ok(nanobpmn_read_model::query::merge_key_pages(spec, pages))
+    }
+
     // --- counts: sum across shards ---
 
     /// Total process instances across every shard (`COUNT(*)` per shard).

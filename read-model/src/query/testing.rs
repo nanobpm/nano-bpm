@@ -1,0 +1,184 @@
+//! Test harnesses for the query layer, shared by every family migration.
+//!
+//! * [`differential_walk`] runs a search through the layer and through an
+//!   in-memory reference (the family's existing matcher plus a sort), walking
+//!   every page forwards (`searchAfter`) and backwards (`searchBefore`), and
+//!   reports the first difference in results, order or `has_more`.
+//! * [`explain_spec`], [`plan_uses_index`] and [`plan_scans`] read
+//!   `EXPLAIN QUERY PLAN` for a compiled search, so a family can assert each
+//!   declared filter is served by its index and never by a table scan.
+//!
+//! They return `Result<_, String>` (not panics) so they can live in the
+//! library for downstream crates' tests; callers `unwrap()` in tests.
+
+use rusqlite::Connection;
+
+use super::ReadModelError;
+use super::compiler::{Cursor, PageDirection, Predicate, QuerySpec, compile, eval_predicate};
+use super::field::{ResourceDecl, Value};
+use super::read::{ReadOptions, RowBudget, explain, select_page};
+
+/// `EXPLAIN QUERY PLAN` of the first phase-1 statement for `spec`.
+pub fn explain_spec(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+) -> Result<Vec<String>, ReadModelError> {
+    let q = compile(resource, spec, None, spec.limit.saturating_add(1))?;
+    explain(conn, &q.sql, &q.params)
+}
+
+/// Whether the plan reads through `index` (covering or not).
+pub fn plan_uses_index(plan: &[String], index: &str) -> bool {
+    plan.iter().any(|l| {
+        l.contains(&format!("USING INDEX {index} "))
+            || l.ends_with(&format!("USING INDEX {index}"))
+            || l.contains(&format!("USING COVERING INDEX {index}"))
+    })
+}
+
+/// Whether the plan full-scans `table` (a `SCAN` with no index).
+pub fn plan_scans(plan: &[String], table: &str) -> bool {
+    plan.iter().any(|l| {
+        let l = l.trim();
+        (l == format!("SCAN {table}") || l.starts_with(&format!("SCAN {table} ")))
+            && !l.contains("USING")
+    })
+}
+
+/// The reference semantics of a conjunction of predicates over one row,
+/// given how to read a field's value from it.
+pub fn spec_matches<R>(row: &R, preds: &[Predicate], value_of: impl Fn(&R, &str) -> Value) -> bool {
+    preds
+        .iter()
+        .all(|p| eval_predicate(&value_of(row, &p.field), p))
+}
+
+/// In-memory reference order: rows the `matcher` admits, sorted by
+/// `(sort_of, key_of)` in `spec`'s direction. Ignores the cursor.
+pub fn reference_order<R>(
+    rows: &[R],
+    spec: &QuerySpec,
+    key_of: impl Fn(&R) -> i64,
+    sort_of: impl Fn(&R) -> Value,
+    matcher: impl Fn(&R) -> bool,
+) -> Vec<(Value, i64)> {
+    let mut out: Vec<(Value, i64)> = rows
+        .iter()
+        .filter(|r| matcher(r))
+        .map(|r| {
+            let k = key_of(r);
+            let s = if spec.sort.is_some() {
+                sort_of(r)
+            } else {
+                Value::Int(k)
+            };
+            (s, k)
+        })
+        .collect();
+    out.sort();
+    if spec.sort.as_ref().is_some_and(|s| s.descending) {
+        out.reverse();
+    }
+    out
+}
+
+/// Walks every page of `spec` through the layer, forwards then backwards,
+/// and compares each page with the reference.
+#[allow(clippy::too_many_arguments, reason = "test harness entry point")]
+pub fn differential_walk<R>(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    rows: &[R],
+    key_of: impl Fn(&R) -> i64,
+    sort_of: impl Fn(&R) -> Value,
+    matcher: impl Fn(&R) -> bool,
+    mut residual: impl FnMut(&Connection, i64, &[Predicate]) -> Result<bool, ReadModelError>,
+) -> Result<(), String> {
+    if spec.limit == 0 {
+        return Err("differential_walk needs a page size > 0".into());
+    }
+    let reference = reference_order(rows, spec, key_of, sort_of, matcher);
+    let opts = ReadOptions {
+        budget: RowBudget(rows.len().saturating_add(spec.limit).saturating_add(2)),
+        explain: false,
+    };
+    let mut run = |s: &QuerySpec| {
+        select_page(conn, resource, s, opts, &mut residual, |_, keys| {
+            Ok(keys.to_vec())
+        })
+        .map_err(|e| format!("layer failed: {e}"))
+    };
+    let keys = |xs: &[(Value, i64)]| xs.iter().map(|(_, k)| *k).collect::<Vec<_>>();
+
+    // Forwards.
+    let mut cursor: Option<Cursor> = None;
+    let mut at = 0usize;
+    loop {
+        let s = QuerySpec {
+            cursor: cursor.clone(),
+            direction: PageDirection::After,
+            ..spec.clone()
+        };
+        let (page, _) = run(&s)?;
+        let end = (at + spec.limit).min(reference.len());
+        let want = keys(&reference[at..end]);
+        if page.items != want {
+            return Err(format!(
+                "forward page at {at}: layer {:?} != reference {want:?}",
+                page.items
+            ));
+        }
+        let more = end < reference.len();
+        if page.has_more != more {
+            return Err(format!(
+                "forward page at {at}: has_more {} != {more}",
+                page.has_more
+            ));
+        }
+        if !more {
+            break;
+        }
+        cursor = page.last;
+        at = end;
+    }
+
+    // Backwards from past the last row.
+    let Some((last_s, last_k)) = reference.last().cloned() else {
+        return Ok(());
+    };
+    let mut cursor = Cursor {
+        sort_value: last_s,
+        key: last_k,
+    };
+    let mut end = reference.len() - 1;
+    while end > 0 {
+        let s = QuerySpec {
+            cursor: Some(cursor.clone()),
+            direction: PageDirection::Before,
+            ..spec.clone()
+        };
+        let (page, _) = run(&s)?;
+        let start = end.saturating_sub(spec.limit);
+        let want = keys(&reference[start..end]);
+        if page.items != want {
+            return Err(format!(
+                "backward page ending {end}: layer {:?} != reference {want:?}",
+                page.items
+            ));
+        }
+        if page.has_more != (start > 0) {
+            return Err(format!(
+                "backward page ending {end}: has_more {}",
+                page.has_more
+            ));
+        }
+        match page.first {
+            Some(c) => cursor = c,
+            None => break,
+        }
+        end = start;
+    }
+    Ok(())
+}

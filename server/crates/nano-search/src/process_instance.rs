@@ -1428,6 +1428,21 @@ mod scan_guard_tests {
         ) -> Vec<nanobpmn_read_model::IncidentRow> {
             self.n(self.inner.incidents_matching(p))
         }
+        fn select_keys(
+            &self,
+            resource: &nanobpmn_read_model::query::ResourceDecl,
+            spec: &nanobpmn_read_model::query::QuerySpec,
+            opts: nanobpmn_read_model::query::ReadOptions,
+            residual: &mut nanobpmn_read_model::query::conn::ResidualFn<'_>,
+        ) -> Result<
+            (
+                nanobpmn_read_model::query::Page<i64>,
+                nanobpmn_read_model::query::QueryStats,
+            ),
+            nanobpmn_read_model::query::ReadModelError,
+        > {
+            self.inner.select_keys(resource, spec, opts, residual)
+        }
         fn form_by_key(&self, key: Key) -> Option<nanobpmn_read_model::FormRow> {
             self.inner.form_by_key(key)
         }

@@ -1,0 +1,514 @@
+//! Core tests: compiler + two-phase read against the in-memory reference,
+//! for every operator, sort, direction and page size.
+
+use std::collections::BTreeMap;
+
+use rusqlite::Connection;
+
+use super::testing::{differential_walk, explain_spec, plan_scans, plan_uses_index, spec_matches};
+use super::*;
+use crate::ReadStore;
+
+#[derive(Clone, Debug)]
+struct Row {
+    key: i64,
+    name: String,
+    n: i64,
+    tag: Option<String>,
+}
+
+const ALL: &[Op] = ALL_OPS;
+
+const FIELDS: &[FieldDecl] = &[
+    FieldDecl {
+        name: "name",
+        column: "name",
+        ty: ColumnType::Text,
+        ops: ALL,
+        sortable: true,
+    },
+    FieldDecl {
+        name: "n",
+        column: "n",
+        ty: ColumnType::Integer,
+        ops: &[
+            Op::Eq,
+            Op::Neq,
+            Op::Gt,
+            Op::Gte,
+            Op::Lt,
+            Op::Lte,
+            Op::In,
+            Op::NotIn,
+        ],
+        sortable: true,
+    },
+    FieldDecl {
+        name: "tag",
+        column: "tag",
+        ty: ColumnType::Text,
+        ops: ALL,
+        sortable: false,
+    },
+    // Same column, nothing pushed down: every predicate is residual.
+    FieldDecl {
+        name: "n_res",
+        column: "n",
+        ty: ColumnType::Integer,
+        ops: &[],
+        sortable: true,
+    },
+];
+
+const QT: ResourceDecl = ResourceDecl {
+    name: "qt",
+    table: "qt",
+    key_column: "key",
+    fields: FIELDS,
+};
+
+const QT_N: IndexDecl = IndexDecl {
+    name: "qx_qt_n",
+    table: "qt",
+    columns: &["n", "key"],
+    where_clause: None,
+};
+
+fn rows() -> Vec<Row> {
+    let names = ["a", "ab", "a*b", "a?c", "[x]", "B", "abc", "", "ä", "a\\b"];
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) as usize
+    };
+    (0..60)
+        .map(|i| Row {
+            key: i * 3 + 1,
+            name: names[next() % names.len()].to_owned(),
+            n: (next() % 9) as i64 - 4,
+            tag: match next() % 3 {
+                0 => None,
+                1 => Some("t1".into()),
+                _ => Some("t*".into()),
+            },
+        })
+        .collect()
+}
+
+fn value_of(r: &Row, field: &str) -> Value {
+    match field {
+        "name" => Value::Text(r.name.clone()),
+        "n" | "n_res" => Value::Int(r.n),
+        "tag" => r.tag.clone().map_or(Value::Null, Value::Text),
+        other => panic!("unknown field {other}"),
+    }
+}
+
+fn setup(store: &ReadStore, rows: &[Row]) {
+    store
+        .with_read_conn(|c| {
+            c.execute_batch(
+                "CREATE TEMP TABLE qt (key INTEGER PRIMARY KEY, name TEXT NOT NULL, \
+                 n INTEGER NOT NULL, tag TEXT)",
+            )?;
+            for r in rows {
+                c.execute(
+                    "INSERT INTO qt VALUES (?, ?, ?, ?)",
+                    rusqlite::params![r.key, r.name, r.n, r.tag],
+                )?;
+            }
+            c.execute_batch(&QT_N.ddl().replace("main.", "temp."))?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn sample_values(field: &str) -> Vec<Vec<Value>> {
+    let t = |s: &str| Value::Text(s.into());
+    match field {
+        "name" | "tag" => vec![
+            vec![t("a")],
+            vec![t("ab")],
+            vec![t("a*")],
+            vec![t("a\\*b")],
+            vec![t("?")],
+            vec![t("[x]")],
+            vec![t("t*")],
+            vec![t("t\\*")],
+        ],
+        _ => vec![
+            vec![Value::Int(-4)],
+            vec![Value::Int(0)],
+            vec![Value::Int(3)],
+        ],
+    }
+}
+
+fn values_for(op: Op, sample: &[Value], all: &[Vec<Value>]) -> Vec<Value> {
+    match op {
+        Op::IsNull | Op::IsNotNull => vec![],
+        Op::In | Op::NotIn => all.iter().take(2).flat_map(|v| v.iter().cloned()).collect(),
+        _ => sample.to_vec(),
+    }
+}
+
+fn check(store: &ReadStore, rows: &[Row], spec: &QuerySpec) {
+    let by_key: BTreeMap<i64, Row> = rows.iter().map(|r| (r.key, r.clone())).collect();
+    let sort_field = spec.sort.as_ref().map(|s| s.field.clone());
+    store
+        .with_read_conn(|c| {
+            differential_walk(
+                c,
+                &QT,
+                spec,
+                rows,
+                |r| r.key,
+                |r| value_of(r, sort_field.as_deref().unwrap_or("n")),
+                |r| spec_matches(r, &spec.predicates, value_of),
+                |_: &Connection, k, preds| {
+                    Ok(by_key
+                        .get(&k)
+                        .is_some_and(|r| spec_matches(r, preds, value_of)))
+                },
+            )
+            .unwrap_or_else(|e| panic!("{spec:?}: {e}"));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn every_operator_matches_the_reference_across_sorts_and_pages() {
+    let store = ReadStore::open(None).unwrap();
+    let rows = rows();
+    setup(&store, &rows);
+    let sorts = [
+        None,
+        Some(Sort {
+            field: "name".into(),
+            descending: false,
+        }),
+        Some(Sort {
+            field: "n".into(),
+            descending: true,
+        }),
+        Some(Sort {
+            field: "n_res".into(),
+            descending: false,
+        }),
+    ];
+    let mut cases = 0;
+    for field in ["name", "n", "tag", "n_res"] {
+        let samples = sample_values(field);
+        for &op in ALL_OPS {
+            let ty = QT.field(field).unwrap().ty;
+            if op == Op::Like && ty != ColumnType::Text {
+                continue;
+            }
+            for sample in &samples {
+                let values = values_for(op, sample, &samples);
+                for sort in &sorts {
+                    for limit in [1, 4, 25] {
+                        let spec = QuerySpec {
+                            predicates: vec![Predicate::new(field, op, values.clone())],
+                            sort: sort.clone(),
+                            limit,
+                            ..QuerySpec::default()
+                        };
+                        check(&store, &rows, &spec);
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(cases > 500, "only {cases} cases");
+}
+
+#[test]
+fn conjunctions_mixing_pushed_and_residual_predicates_match_the_reference() {
+    let store = ReadStore::open(None).unwrap();
+    let rows = rows();
+    setup(&store, &rows);
+    let spec = QuerySpec {
+        predicates: vec![
+            Predicate::new("name", Op::Like, vec![Value::Text("a*".into())]),
+            Predicate::new("n_res", Op::Gte, vec![Value::Int(0)]),
+            Predicate::new("tag", Op::IsNotNull, vec![]),
+        ],
+        sort: Some(Sort {
+            field: "name".into(),
+            descending: true,
+        }),
+        limit: 2,
+        ..QuerySpec::default()
+    };
+    check(&store, &rows, &spec);
+}
+
+#[test]
+fn empty_in_and_not_in_lists_are_constant() {
+    let store = ReadStore::open(None).unwrap();
+    let rows = rows();
+    setup(&store, &rows);
+    for op in [Op::In, Op::NotIn] {
+        let spec = QuerySpec {
+            predicates: vec![Predicate::new("n", op, vec![])],
+            limit: 7,
+            ..QuerySpec::default()
+        };
+        check(&store, &rows, &spec);
+    }
+}
+
+fn keys_page(
+    store: &ReadStore,
+    spec: &QuerySpec,
+    budget: usize,
+) -> Result<(Page<i64>, QueryStats), ReadModelError> {
+    store.with_read_conn(|c| {
+        select_page(
+            c,
+            &QT,
+            spec,
+            ReadOptions {
+                budget: RowBudget(budget),
+                explain: true,
+            },
+            |_, _, _| Ok(false),
+            |_, keys| Ok(keys.to_vec()),
+        )
+    })
+}
+
+#[test]
+fn residual_search_beyond_its_row_budget_fails_closed() {
+    let store = ReadStore::open(None).unwrap();
+    setup(&store, &rows());
+    // Residual predicate rejects everything: the layer must stop at the budget.
+    let spec = QuerySpec {
+        predicates: vec![Predicate::new("n_res", Op::Eq, vec![Value::Int(99)])],
+        limit: 5,
+        ..QuerySpec::default()
+    };
+    let err = keys_page(&store, &spec, 10).unwrap_err();
+    assert!(
+        matches!(err, ReadModelError::RowBudgetExceeded { budget: 10 }),
+        "{err}"
+    );
+}
+
+#[test]
+fn stats_count_scanned_and_returned_rows_and_carry_the_plan() {
+    let store = ReadStore::open(None).unwrap();
+    setup(&store, &rows());
+    let spec = QuerySpec {
+        predicates: vec![Predicate::new("n", Op::Eq, vec![Value::Int(0)])],
+        sort: Some(Sort {
+            field: "n".into(),
+            descending: false,
+        }),
+        limit: 2,
+        ..QuerySpec::default()
+    };
+    let (page, stats) = keys_page(&store, &spec, 1_000).unwrap();
+    assert_eq!(page.items.len(), 2);
+    assert!(page.has_more);
+    assert_eq!(stats.rows_returned, 2);
+    assert_eq!(stats.rows_scanned, 3, "pushed down: n + 1 rows only");
+    assert_eq!(stats.statements, 1);
+    assert!(plan_uses_index(&stats.plan, "qx_qt_n"), "{:?}", stats.plan);
+}
+
+#[test]
+fn explain_harness_tells_index_use_from_table_scans() {
+    let store = ReadStore::open(None).unwrap();
+    setup(&store, &rows());
+    store
+        .with_read_conn(|c| {
+            let indexed = QuerySpec {
+                predicates: vec![Predicate::new("n", Op::Eq, vec![Value::Int(1)])],
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let plan = explain_spec(c, &QT, &indexed)?;
+            assert!(plan_uses_index(&plan, "qx_qt_n"), "{plan:?}");
+            assert!(!plan_scans(&plan, "qt"), "{plan:?}");
+
+            let unindexed = QuerySpec {
+                predicates: vec![Predicate::new(
+                    "tag",
+                    Op::Eq,
+                    vec![Value::Text("t1".into())],
+                )],
+                sort: Some(Sort {
+                    field: "name".into(),
+                    descending: false,
+                }),
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let plan = explain_spec(c, &QT, &unindexed)?;
+            assert!(plan_scans(&plan, "qt"), "{plan:?}");
+            assert!(!plan_uses_index(&plan, "qx_qt_n"), "{plan:?}");
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn compiler_rejects_undeclared_unsortable_and_ill_typed_input() {
+    let spec = |p: Predicate, sort: Option<&str>| QuerySpec {
+        predicates: vec![p],
+        sort: sort.map(|f| Sort {
+            field: f.into(),
+            descending: false,
+        }),
+        limit: 1,
+        ..QuerySpec::default()
+    };
+    let ok = Predicate::new("n", Op::Eq, vec![Value::Int(1)]);
+    assert!(matches!(
+        compile(
+            &QT,
+            &spec(Predicate::new("nope", Op::Eq, vec![Value::Int(1)]), None),
+            None,
+            2
+        ),
+        Err(ReadModelError::UnknownField { .. })
+    ));
+    assert!(matches!(
+        compile(&QT, &spec(ok.clone(), Some("tag")), None, 2),
+        Err(ReadModelError::UnsortableField { .. })
+    ));
+    assert!(matches!(
+        compile(&QT, &spec(ok, Some("nope")), None, 2),
+        Err(ReadModelError::UnknownField { .. })
+    ));
+    for bad in [
+        Predicate::new("n", Op::Eq, vec![Value::Text("1".into())]),
+        Predicate::new("n", Op::Eq, vec![Value::Null]),
+        Predicate::new("n", Op::Eq, vec![]),
+        Predicate::new("n", Op::IsNull, vec![Value::Int(1)]),
+        Predicate::new("n", Op::Like, vec![Value::Int(1)]),
+    ] {
+        assert!(
+            matches!(
+                compile(&QT, &spec(bad.clone(), None), None, 2),
+                Err(ReadModelError::InvalidValue { .. })
+            ),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn compiled_keyset_sql_has_the_documented_shape() {
+    let spec = QuerySpec {
+        predicates: vec![Predicate::new("n", Op::Gt, vec![Value::Int(1)])],
+        sort: Some(Sort {
+            field: "name".into(),
+            descending: true,
+        }),
+        cursor: Some(Cursor {
+            sort_value: Value::Text("m".into()),
+            key: 7,
+        }),
+        limit: 10,
+        ..QuerySpec::default()
+    };
+    let q = compile(&QT, &spec, None, 11).unwrap();
+    assert_eq!(
+        q.sql,
+        "SELECT key, name FROM qt WHERE n > ? AND (name, key) < (?, ?) \
+         ORDER BY name DESC, key DESC LIMIT ?"
+    );
+    assert_eq!(
+        q.params,
+        vec![
+            Value::Int(1),
+            Value::Text("m".into()),
+            Value::Int(7),
+            Value::Int(11)
+        ]
+    );
+    assert!(q.residual.is_empty());
+}
+
+#[test]
+fn like_translation_and_reference_agree_on_escapes() {
+    assert_eq!(like_to_glob("a*b?"), "a*b?");
+    assert_eq!(like_to_glob("a\\*b"), "a[*]b");
+    assert_eq!(like_to_glob("[x]"), "[[]x]");
+    assert!(like_matches("a\\*b", "a*b"));
+    assert!(!like_matches("a\\*b", "axb"));
+    assert!(like_matches("a*", "a"));
+    assert!(like_matches("?", "ä"));
+    assert!(
+        !like_matches("A*", "abc"),
+        "case-sensitive like the matcher"
+    );
+}
+
+#[test]
+fn merged_shard_pages_equal_the_single_store_page() {
+    let rows = rows();
+    let whole = ReadStore::open(None).unwrap();
+    setup(&whole, &rows);
+    let (even, odd): (Vec<Row>, Vec<Row>) = rows.iter().cloned().partition(|r| r.key % 2 == 0);
+    let shards = [
+        ReadStore::open(None).unwrap(),
+        ReadStore::open(None).unwrap(),
+    ];
+    setup(&shards[0], &even);
+    setup(&shards[1], &odd);
+    let opts = ReadOptions {
+        budget: RowBudget(10_000),
+        explain: false,
+    };
+    let none = |_: &Connection, _: i64, _: &[Predicate]| Ok(true);
+    for sort in [
+        None,
+        Some(Sort {
+            field: "name".into(),
+            descending: true,
+        }),
+    ] {
+        for direction in [PageDirection::After, PageDirection::Before] {
+            let mut spec = QuerySpec {
+                predicates: vec![Predicate::new("n", Op::Gte, vec![Value::Int(-1)])],
+                sort: sort.clone(),
+                direction,
+                limit: 4,
+                ..QuerySpec::default()
+            };
+            if direction == PageDirection::Before {
+                spec.cursor = Some(Cursor {
+                    sort_value: if sort.is_some() {
+                        Value::Text(String::new())
+                    } else {
+                        Value::Int(i64::MAX)
+                    },
+                    key: if sort.is_some() { i64::MIN } else { i64::MAX },
+                });
+            }
+            for _ in 0..20 {
+                let (want, _) = whole.select_keys(&QT, &spec, opts, &mut { none }).unwrap();
+                let pages = shards
+                    .iter()
+                    .map(|s| s.select_keys(&QT, &spec, opts, &mut { none }).unwrap())
+                    .collect();
+                let (got, stats) = merge_key_pages(&spec, pages);
+                assert_eq!(got, want, "{spec:?}");
+                assert_eq!(stats.rows_returned, want.items.len() as u64);
+                if !want.has_more {
+                    break;
+                }
+                spec.cursor = match direction {
+                    PageDirection::After => want.last,
+                    PageDirection::Before => want.first,
+                };
+            }
+        }
+    }
+}

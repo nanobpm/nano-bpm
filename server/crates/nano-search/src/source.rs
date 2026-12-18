@@ -6,6 +6,7 @@
 //! every pipeline in this crate has ONE implementation over either store.
 
 use nanobpmn_engine_core::Key;
+use nanobpmn_read_model::query;
 use nanobpmn_read_model::{
     ElementInstanceRow, FormRow, IncidentRow, JobRow, ProcessInstanceRow, ReadStore,
     ResourceMetaRow, RowPushdown, UserTaskRow, VariablePushdown, VariableRow,
@@ -36,6 +37,16 @@ pub trait ReadSource {
     fn incidents_matching(&self, pushdown: &RowPushdown) -> Vec<IncidentRow>;
     fn form_by_key(&self, key: Key) -> Option<FormRow>;
     fn resource_by_key_meta(&self, key: Key) -> Option<ResourceMetaRow>;
+    /// Phase 1 of a declarative search (ADR 0072): the page's keys in sort
+    /// order under an explicit row budget, pushed down to SQL on every store
+    /// (sharded gateway read model and engine-wasm's in-memory store alike).
+    fn select_keys(
+        &self,
+        resource: &query::ResourceDecl,
+        spec: &query::QuerySpec,
+        opts: query::ReadOptions,
+        residual: &mut query::conn::ResidualFn<'_>,
+    ) -> Result<(query::Page<i64>, query::QueryStats), query::ReadModelError>;
 }
 
 /// Implements [`ReadSource`] for `$ty` by delegating each query to the
@@ -137,8 +148,70 @@ macro_rules! impl_read_source {
                 let $s = self;
                 $inner.resource_by_key_meta(key)
             }
+            fn select_keys(
+                &self,
+                resource: &$crate::readstore::query::ResourceDecl,
+                spec: &$crate::readstore::query::QuerySpec,
+                opts: $crate::readstore::query::ReadOptions,
+                residual: &mut $crate::readstore::query::conn::ResidualFn<'_>,
+            ) -> Result<
+                (
+                    $crate::readstore::query::Page<i64>,
+                    $crate::readstore::query::QueryStats,
+                ),
+                $crate::readstore::query::ReadModelError,
+            > {
+                let $s = self;
+                $inner.select_keys(resource, spec, opts, residual)
+            }
         }
     };
 }
 
 impl_read_source!(ReadStore, |s| s);
+
+#[cfg(test)]
+mod tests {
+    use nanobpmn_read_model::query::{
+        ColumnType, FieldDecl, Op, QuerySpec, ReadOptions, ResourceDecl, RowBudget,
+    };
+
+    use super::*;
+
+    const JOBS_BY_KEY: ResourceDecl = ResourceDecl {
+        name: "jobs",
+        table: "jobs",
+        key_column: "key",
+        fields: &[FieldDecl {
+            name: "jobKey",
+            column: "key",
+            ty: ColumnType::Integer,
+            ops: &[Op::Eq],
+            sortable: true,
+        }],
+    };
+
+    /// The ADR 0072 phase-1 read is reachable through the shared source
+    /// abstraction (the seam engine-wasm and the gateway both implement).
+    fn keys_via_source(src: &dyn ReadSource) -> Vec<i64> {
+        let spec = QuerySpec {
+            limit: 10,
+            ..QuerySpec::default()
+        };
+        let opts = ReadOptions {
+            budget: RowBudget(100),
+            explain: false,
+        };
+        let (page, stats) = src
+            .select_keys(&JOBS_BY_KEY, &spec, opts, &mut |_, _, _| Ok(true))
+            .unwrap();
+        assert_eq!(stats.statements, 1);
+        page.items
+    }
+
+    #[test]
+    fn select_keys_runs_through_the_read_source() {
+        let store = ReadStore::open(None).unwrap();
+        assert!(keys_via_source(&store).is_empty());
+    }
+}
