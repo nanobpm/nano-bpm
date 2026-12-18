@@ -2407,6 +2407,36 @@ mod tests {
         );
     }
 
+    /// #3468: a split eviction (chunks A then B) whose B keeps failing is
+    /// resent A, B on every retry; both chunks are reused, so the archive
+    /// does not grow per retry. A later write overlapping A's keys
+    /// invalidates A (a cold read now returns the newer copy), so A is
+    /// written again.
+    #[test]
+    fn split_eviction_retries_do_not_grow_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let a = vec![serde_json::json!({"instanceKey": 1}).to_string()];
+        let b = vec![serde_json::json!({"instanceKey": 2}).to_string()];
+        ad.append(3, &a, Some(NODE_MS), g(1, 1)).unwrap();
+        ad.append(3, &b, Some(NODE_MS), g(1, 2)).unwrap();
+        for seq in 1..20 {
+            ad.append(3, &a, Some(NODE_MS + seq), g(1, 2 * seq + 1))
+                .unwrap();
+            ad.append(3, &b, Some(NODE_MS + seq), g(1, 2 * seq + 2))
+                .unwrap();
+        }
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS, NODE_MS]);
+        let a2 = vec![serde_json::json!({"instanceKey": 1, "v": 2}).to_string()];
+        ad.append(3, &a2, Some(NODE_MS + 50), g(1, 50)).unwrap();
+        ad.append(3, &a, Some(NODE_MS + 51), g(1, 51)).unwrap();
+        ad.append(3, &b, Some(NODE_MS + 52), g(1, 52)).unwrap();
+        assert_eq!(
+            manifest_times(dir.path()),
+            vec![NODE_MS, NODE_MS, NODE_MS + 50, NODE_MS + 51]
+        );
+    }
+
     /// #2678 durability (crash-ordering): a crash at each point of the
     /// acknowledgement protocol, then recovery. Whatever the crash point, no
     /// acknowledged record is lost, the node's retry (at a fresh, newer
