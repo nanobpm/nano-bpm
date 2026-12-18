@@ -621,17 +621,27 @@ mod completion_date_tests {
         assert!(!super::match_user_task_fields(&open, &exists, &vars));
     }
 
-    /// #2960 review: an ascending `completionDate` search returns tasks in
-    /// completion order even when key order disagrees (the higher key
-    /// finished first), with the exact projected instants on the results.
+    /// #2960 review: `completionDate` searches (ASC and DESC) return tasks in
+    /// completion order even when key order matches neither direction, with
+    /// the exact projected instants on the results.
     #[test]
     fn search_sorts_by_completion_date_not_key() {
         let store = readstore::ReadStore::open(None).unwrap();
         store
-            .export(&[&created(1, 10), &created(2, 20), &created(3, 30)])
+            .export(&[
+                &created(1, 10),
+                &created(2, 20),
+                &created(3, 30),
+                &created(4, 40),
+            ])
             .unwrap();
         store
             .export(&[
+                &Event::UserTaskCompleted {
+                    user_task_key: 4,
+                    instance_key: 40,
+                    completed_at: 6_000,
+                },
                 &Event::UserTaskCompleted {
                     user_task_key: 1,
                     instance_key: 10,
@@ -651,7 +661,9 @@ mod completion_date_tests {
             .unwrap();
         // Built from the fixture's millisecond constants, not the result
         // mapper, so a unit-conversion bug that preserves order still fails.
-        let expected: Vec<_> = [5_000_i64, 7_000, 9_000]
+        // Key order (1, 2, 3, 4) gives 9000, 7000, 5000, 6000: neither the
+        // ascending nor the descending order, so ignoring the sort fails both.
+        let expected: Vec<_> = [5_000_i64, 6_000, 7_000, 9_000]
             .into_iter()
             .map(|ms| {
                 types::Nullable::Present(
@@ -659,7 +671,7 @@ mod completion_date_tests {
                 )
             })
             .collect();
-        for (k, at) in [(3, 5_000), (2, 7_000), (1, 9_000)] {
+        for (k, at) in [(3, 5_000), (4, 6_000), (2, 7_000), (1, 9_000)] {
             assert_eq!(store.user_task(k).unwrap().completion_date_ms, Some(at));
         }
         for order in ["ASC", "DESC"] {
@@ -669,11 +681,19 @@ mod completion_date_tests {
             .unwrap();
             let res = super::search_user_tasks(&store, Some(&body));
             let got: Vec<_> = res.items.iter().map(|t| t.completion_date).collect();
+            let keys: Vec<_> = res
+                .items
+                .iter()
+                .map(|t| t.user_task_key.0.clone())
+                .collect();
             let mut want = expected.clone();
+            let mut want_keys = vec!["3", "4", "2", "1"];
             if order == "DESC" {
                 want.reverse();
+                want_keys.reverse();
             }
             assert_eq!(got, want, "{order} completionDate order");
+            assert_eq!(keys, want_keys, "{order} completionDate key order");
         }
     }
 }
