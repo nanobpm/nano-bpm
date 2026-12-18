@@ -18,7 +18,9 @@ use crate::{
 /// `hydrate` yields the full rows for the selected page's keys, so the costly
 /// definition is decoded and projected for at most one page (#3617). A page
 /// key that `hydrate` no longer returns (removed between the two reads) is
-/// dropped from the page, the usual eventual-consistency window.
+/// dropped from the page and the cursors are re-derived from the surviving
+/// rows; only the definition payload is taken from `hydrate`, every other
+/// field stays the index row's.
 pub fn search_agent_instances<E>(
     body: Option<&models::AgentInstanceSearchQuery>,
     fetch_index: impl FnOnce() -> Result<Vec<readstore::AgentInstanceRow>, E>,
@@ -57,20 +59,44 @@ pub fn search_agent_instances<E>(
     } else {
         hydrate(&keys).map_err(SearchError::Store)?
     };
-    let by_key: std::collections::HashMap<Key, &readstore::AgentInstanceRow> = full
-        .iter()
+    let mut by_key: std::collections::HashMap<Key, readstore::AgentInstanceRow> = full
+        .into_iter()
         .map(|row| (row.agent_instance_key, row))
         .collect();
-    let items: Vec<models::AgentInstanceResult> = keys
+    // Only the definition payload comes from the hydrate read: every other
+    // field is the index row's, the snapshot the filter, sort and paging were
+    // decided on, so a concurrent update cannot make a page row contradict
+    // the filter or the requested order.
+    let survivors: Vec<readstore::AgentInstanceRow> = page
+        .items
         .iter()
-        .filter_map(|key| by_key.get(key).copied())
+        .filter_map(|indexed| {
+            by_key.remove(&indexed.agent_instance_key).map(|hydrated| {
+                let mut row = (*indexed).clone();
+                row.system_prompt = hydrated.system_prompt;
+                row.tools_json = hydrated.tools_json;
+                row
+            })
+        })
+        .collect();
+    let mut response = page.response;
+    if survivors.len() != keys.len() {
+        // A vanished boundary row must not stay the cursor: re-derive the
+        // cursors from the rows actually returned.
+        let fresh = query::page_response(
+            response.total_items,
+            survivors.first().map(|r| r.agent_instance_key),
+            survivors.last().map(|r| r.agent_instance_key),
+        );
+        response.start_cursor = fresh.start_cursor;
+        response.end_cursor = fresh.end_cursor;
+    }
+    let items: Vec<models::AgentInstanceResult> = survivors
+        .iter()
         .map(agent_instance_result)
         .collect::<Result<_, _>>()
         .map_err(SearchError::Projection)?;
-    Ok(models::AgentInstanceSearchQueryResult::new(
-        page.response,
-        items,
-    ))
+    Ok(models::AgentInstanceSearchQueryResult::new(response, items))
 }
 
 /// The commit statuses an agent's history search selects: the request's
@@ -671,5 +697,70 @@ mod tests {
         )
         .unwrap();
         assert!(result.items.is_empty());
+    }
+    /// A concurrent update between the reads must not leak into the page:
+    /// status and timestamps stay the index row's, only the definition is
+    /// taken from the hydrate read.
+    #[test]
+    fn hydration_keeps_the_index_rows_metadata() {
+        let index: Vec<_> = (1..=3)
+            .map(|k| {
+                let mut r = row(k, "e", false);
+                r.status = agent_model::AgentInstanceStatus::Thinking;
+                r
+            })
+            .collect();
+        let body: models::AgentInstanceSearchQuery = serde_json::from_str(
+            r#"{"filter":{"status":"THINKING"},"sort":[{"field":"lastUpdatedDate","order":"ASC"}]}"#,
+        )
+        .unwrap();
+        let result = search_agent_instances::<()>(
+            Some(&body),
+            || Ok(index.clone()),
+            |page| {
+                Ok(page
+                    .iter()
+                    .map(|k| {
+                        let mut r = row(*k, "e", true);
+                        r.status = agent_model::AgentInstanceStatus::Completed;
+                        r.last_updated_date_ms = 100 - k;
+                        r
+                    })
+                    .collect())
+            },
+        )
+        .unwrap();
+        let value = serde_json::to_value(&result).unwrap();
+        let items = value["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        for (i, item) in items.iter().enumerate() {
+            assert_eq!(item["agentInstanceKey"], (i + 1).to_string());
+            assert_eq!(item["status"], "THINKING");
+            assert_eq!(item["tools"][0]["name"], "t");
+        }
+    }
+
+    /// A boundary row removed between the reads must not remain the cursor.
+    #[test]
+    fn a_vanished_boundary_row_is_not_the_cursor() {
+        let index: Vec<_> = (1..=4).map(|k| row(k, "e", false)).collect();
+        let body: models::AgentInstanceSearchQuery =
+            serde_json::from_str(r#"{"page":{"limit":2}}"#).unwrap();
+        let result = search_agent_instances::<()>(
+            Some(&body),
+            || Ok(index.clone()),
+            |page| {
+                Ok(page
+                    .iter()
+                    .filter(|k| **k != 2)
+                    .map(|k| row(*k, "e", true))
+                    .collect())
+            },
+        )
+        .unwrap();
+        assert_eq!(result.items.len(), 1);
+        let one = types::Nullable::Present(query::encode_cursor(1));
+        assert_eq!(result.page.start_cursor, one);
+        assert_eq!(result.page.end_cursor, one);
     }
 }
