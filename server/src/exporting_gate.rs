@@ -19,6 +19,13 @@
 //! The hold is recorded on intake, before batches queued ahead of the pause are
 //! exported, so it can only be lower (more conservative) than the pause point.
 //!
+//! Held batches are kept in memory and grow with the pause's duration (timer
+//! work keeps committing while paused). Hard pause is an explicit operator
+//! action; the held bytes are published as `nanobpm_exporting_paused_held_bytes`
+//! and logged each time they double past [`HELD_LOG_FLOOR`]. Keeping the held
+//! suffix journal-backed instead is tracked in #3624; see
+//! `docs/exporting-pause.md`.
+//!
 //! The boot tail (events above the watermark at startup) passes through the same
 //! rules: [`ExportingGate::boot`] splits it at phase events, returns the part
 //! that may be redelivered now and keeps the rest held for release on resume.
@@ -37,6 +44,9 @@ pub(crate) fn phase_change(events: &[Event]) -> Option<ExportingPhase> {
     })
 }
 
+/// Held bytes at which the gate first warns; it warns again at each doubling.
+pub(crate) const HELD_LOG_FLOOR: u64 = 16 * 1024 * 1024;
+
 /// What the gate hands the exporter loop next.
 pub(crate) enum GateItem {
     /// A held boot-tail segment released by a resume: redeliver it exactly
@@ -52,6 +62,10 @@ pub(crate) struct ExportingGate {
     held_boot: Vec<Event>,
     /// Live batches held by a hard pause, in channel order.
     held: VecDeque<ExportBatch>,
+    /// Encoded bytes of `held` (published to the held-bytes gauge).
+    held_bytes: u64,
+    /// The held-bytes level at which the next warning is logged.
+    next_held_log: u64,
     /// Items released for export, in order.
     ready: VecDeque<GateItem>,
 }
@@ -63,6 +77,8 @@ impl ExportingGate {
             paused: sink.exporting_state().0 == ExportingPhase::Paused,
             held_boot: Vec::new(),
             held: VecDeque::new(),
+            held_bytes: 0,
+            next_held_log: HELD_LOG_FLOOR,
             ready: VecDeque::new(),
         }
     }
@@ -128,7 +144,7 @@ impl ExportingGate {
     pub(crate) fn intake(&mut self, batch: ExportBatch, sink: &dyn ProjectionSink) {
         let change = phase_change(&batch.events);
         if self.paused {
-            self.held.push_back(batch);
+            self.hold(batch);
         } else {
             self.ready.push_back(GateItem::Batch(batch));
         }
@@ -143,8 +159,43 @@ impl ExportingGate {
                     .push_back(GateItem::Boot(std::mem::take(&mut self.held_boot)));
             }
             self.ready.extend(self.held.drain(..).map(GateItem::Batch));
+            self.release_held_bytes();
         }
         self.paused = paused;
+    }
+
+    fn hold(&mut self, batch: ExportBatch) {
+        let batch_bytes = batch.bytes;
+        let bytes = u64::from(batch_bytes);
+        self.held.push_back(batch);
+        self.held_bytes = self.held_bytes.saturating_add(bytes);
+        crate::metrics::add_exporting_paused_held_bytes(i64::from(batch_bytes));
+        if self.held_bytes >= self.next_held_log {
+            tracing::warn!(
+                held_bytes = self.held_bytes,
+                held_batches = self.held.len(),
+                held_boot_events = self.held_boot.len(),
+                "exporting is hard-paused: held export batches keep growing in memory until resume"
+            );
+            while self.next_held_log <= self.held_bytes {
+                self.next_held_log = self.next_held_log.saturating_mul(2);
+                if self.next_held_log == u64::MAX {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn release_held_bytes(&mut self) {
+        let bytes = std::mem::take(&mut self.held_bytes);
+        self.next_held_log = HELD_LOG_FLOOR;
+        crate::metrics::add_exporting_paused_held_bytes(-i64::try_from(bytes).unwrap_or(i64::MAX));
+    }
+
+    /// Encoded bytes currently held by a hard pause.
+    #[cfg(test)]
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.held_bytes
     }
 
     /// The next released item, if one is ready.
@@ -194,6 +245,12 @@ impl ExportingGate {
             let batch = rx.try_recv().ok()?;
             self.intake(batch, sink);
         }
+    }
+}
+
+impl Drop for ExportingGate {
+    fn drop(&mut self) {
+        self.release_held_bytes();
     }
 }
 
@@ -273,6 +330,25 @@ mod tests {
             *sink.phases.lock().unwrap_or_else(|e| e.into_inner()),
             [ExportingPhase::Paused, ExportingPhase::Exporting]
         );
+    }
+
+    #[test]
+    fn hard_pause_tracks_held_bytes_and_resume_releases_them() {
+        let sink = Recorder::default();
+        let mut gate = ExportingGate::new(&sink);
+        gate.intake(ExportBatch::events(Arc::new(vec![marker(1)]), 100), &sink);
+        assert_eq!(gate.held_bytes(), 0);
+        gate.intake(phase(ExportingPhase::Paused), &sink);
+        gate.intake(ExportBatch::events(Arc::new(vec![marker(2)]), 40), &sink);
+        gate.intake(
+            ExportBatch::events(Arc::new(vec![marker(3)]), u32::MAX),
+            &sink,
+        );
+        assert_eq!(gate.held_bytes(), 40 + u64::from(u32::MAX));
+        assert!(gate.next_held_log > gate.held_bytes());
+        gate.intake(phase(ExportingPhase::Exporting), &sink);
+        assert_eq!(gate.held_bytes(), 0);
+        assert_eq!(gate.next_held_log, HELD_LOG_FLOOR);
     }
 
     #[test]
