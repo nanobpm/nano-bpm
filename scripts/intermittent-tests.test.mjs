@@ -1805,7 +1805,7 @@ test("a change to a Rust path dependency of the test's crate is not intermittent
     "server/crates/nano-tls/Cargo.toml": '[dependencies]\nnanobpmn-read-model = { path = "../../../read-model" }\n',
     "engine-core/Cargo.toml": "[dependencies]\n",
     "read-model/Cargo.toml": "[dependencies]\n",
-    "processos/Cargo.toml": '[package]\nname = "processos"\n',
+    "load-testing/rust-worker/Cargo.toml": '[package]\nname = "rust-worker"\n',
   };
   const read = (p) => manifests[p] ?? null;
   const crateDirs = rustPathDepDirs("nano-server-storage", repoFiles, read);
