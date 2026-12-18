@@ -931,11 +931,108 @@ fn read_line_step(
 /// shape (other fields are skipped without being materialised), so a line
 /// costs at most its own bytes plus the `file` string, never a full
 /// `serde_json::Value` tree (#3526).
-#[derive(serde::Deserialize)]
+///
+/// Deserialized by a hand-written map visitor, not the derive: the derive also
+/// binds a JSON array positionally (`["a.gz",5]`) and rejects duplicate keys,
+/// while the earlier `Value::get` reading accepted objects only and kept the
+/// last value of a repeated key. This visitor matches that reading exactly.
 struct ManifestEntryFields {
     file: String,
-    #[serde(default)]
     instances: Option<LenientCount>,
+}
+
+impl<'de> serde::Deserialize<'de> for ManifestEntryFields {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ManifestEntryFields;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a manifest entry object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<ManifestEntryFields, A::Error> {
+                // Last occurrence of a key wins, as in `serde_json::Map`.
+                // A non-string `file` is remembered as such so a later valid
+                // one still wins and a later invalid one still rejects.
+                let mut file: Option<LenientStr> = None;
+                let mut instances = None;
+                while let Some(key) = a.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "file" => file = Some(a.next_value::<LenientStr>()?),
+                        "instances" => instances = Some(a.next_value::<LenientCount>()?),
+                        _ => {
+                            a.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                match file {
+                    Some(LenientStr::Str(file)) => Ok(ManifestEntryFields { file, instances }),
+                    _ => Err(serde::de::Error::custom("missing or non-string `file`")),
+                }
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// `file` as discovery reads it: a string, or anything else (drained as it
+/// streams), so a later duplicate key can still override it.
+enum LenientStr {
+    Str(String),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for LenientStr {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E>(self, s: &str) -> Result<LenientStr, E> {
+                Ok(LenientStr::Str(s.to_owned()))
+            }
+            fn visit_string<E>(self, s: String) -> Result<LenientStr, E> {
+                Ok(LenientStr::Str(s))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_unit<E>(self) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LenientStr, A::Error> {
+                while a.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientStr::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LenientStr, A::Error> {
+                while a
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientStr::Other)
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 /// `instances` as discovery reads it: a `u64`, or anything else (ignored,
@@ -3473,6 +3570,14 @@ mod tests {
             r#"{"file":3,"instances":1}"#,
             r#"{"instances":1}"#,
             r#"[1,2]"#,
+            r#"["a.gz",3]"#,
+            r#"["a.gz"]"#,
+            r#"["a.gz",[1]]"#,
+            r#"{"file":"a.gz","file":"b.gz"}"#,
+            r#"{"file":"a.gz","file":3}"#,
+            r#"{"file":3,"file":"b.gz"}"#,
+            r#"{"file":"a.gz","instances":3,"instances":"x"}"#,
+            r#"{"file":"a.gz","instances":"x","instances":4}"#,
             r#"not json"#,
             "",
         ];
