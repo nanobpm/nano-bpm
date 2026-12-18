@@ -29342,6 +29342,7 @@ mod read_surface_tests {
                 },
             );
         }
+        super::test_clock::set(Some(8_500));
         let reseeded = ReadStore::open(None).expect("in-memory read store opens");
         super::test_clock::set(Some(9_000));
         reseeded.seed_from_engine_state(&state).expect("reseed");
