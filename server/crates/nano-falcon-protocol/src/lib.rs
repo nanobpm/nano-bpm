@@ -18,6 +18,7 @@
 #[cfg(test)]
 mod boundary_ledger;
 pub mod cluster_join;
+pub mod collection_page;
 pub mod install_transfer;
 
 use nanobpmn_engine_core::{Event, InstallStage};
@@ -253,13 +254,20 @@ mod lease_contract_tests {
             resource_key,
             operation_reference,
             delete_history,
+            history_disposition,
         } = &frame
         else {
             panic!("decodes as a resource-deletion forward");
         };
         assert_eq!(
-            (*corr, *resource_key, *operation_reference, *delete_history),
-            (5, 42, None, false)
+            (
+                *corr,
+                *resource_key,
+                *operation_reference,
+                *delete_history,
+                *history_disposition
+            ),
+            (5, 42, None, false, false)
         );
         assert!(!frame.is_public());
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
@@ -286,6 +294,20 @@ mod lease_contract_tests {
             panic!("decodes as a resource-deletion forward");
         };
         assert!(*delete_history);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        // #3476: the disposition request rides additively too.
+        let wire = serde_json::json!({
+            "type": "deleteResource", "corr": 5, "resourceKey": 42, "historyDisposition": true
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        let ClientFrame::DeleteResource {
+            history_disposition,
+            ..
+        } = &frame
+        else {
+            panic!("decodes as a resource-deletion forward");
+        };
+        assert!(*history_disposition);
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
@@ -426,11 +448,13 @@ mod lease_contract_tests {
             suspended,
             terminating,
             ended,
+            page,
         } = &frame
         else {
             panic!("decodes as a definition-instance listing");
         };
         assert!(!*ended, "absent `ended` decodes as false");
+        assert!(page.is_none(), "absent `page` decodes as None");
         assert_eq!(
             (*corr, process_definition_keys.as_slice(), *suspended),
             (5, &[7u64, 9][..], true)
@@ -468,6 +492,45 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame_e).unwrap(), wire_e);
     }
 
+    /// #3374: the additive `page` cursor round-trips on every collection
+    /// frame, and a frame without it keeps its pre-#3374 shape.
+    #[test]
+    fn collection_frames_carry_an_additive_page_cursor() {
+        for wire in [
+            serde_json::json!({
+                "type": "listDefinitionInstances", "corr": 1,
+                "processDefinitionKeys": [7], "suspended": false, "page": {"after": 42}
+            }),
+            serde_json::json!({
+                "type": "listDecisionRequirementsEvaluations", "corr": 2,
+                "decisionRequirementsKey": 11, "page": {"after": 42}
+            }),
+            serde_json::json!({
+                "type": "listDecisionEvaluations", "corr": 3,
+                "filter": {}, "page": {"after": 42}
+            }),
+        ] {
+            let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+            let page = match &frame {
+                ClientFrame::ListDefinitionInstances { page, .. }
+                | ClientFrame::ListDecisionRequirementsEvaluations { page, .. }
+                | ClientFrame::ListDecisionEvaluations { page, .. } => *page,
+                other => panic!("unexpected frame {other:?}"),
+            };
+            assert_eq!(page.and_then(|p| p.after), Some(42));
+            assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        }
+        let first = serde_json::json!({
+            "type": "listDecisionEvaluations", "corr": 3, "filter": {}, "page": {}
+        });
+        let frame: ClientFrame = serde_json::from_value(first.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ListDecisionEvaluations { page: Some(p), .. } if p.after.is_none()
+        ));
+        assert_eq!(serde_json::to_value(&frame).unwrap(), first);
+    }
+
     /// #2478 review: the cluster-wide DRD evaluation listing round-trips its
     /// exact wire shape and stays intra-cluster.
     #[test]
@@ -481,10 +544,30 @@ mod lease_contract_tests {
             frame,
             ClientFrame::ListDecisionRequirementsEvaluations {
                 corr: 4,
-                decision_requirements_key: 11
+                decision_requirements_key: 11,
+                page: None
             }
         ));
         assert_eq!(frame.corr(), 4);
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
+    /// #3282: the all-owners instance fact collection round-trips its exact
+    /// wire shape and stays intra-cluster.
+    #[test]
+    fn collect_instance_facts_wire_shape() {
+        let wire = serde_json::json!({
+            "type": "collectInstanceFacts", "corr": 6,
+            "query": {"kind": "activeInstances"}
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            &frame,
+            ClientFrame::CollectInstanceFacts { corr: 6, query }
+                if query["kind"] == "activeInstances"
+        ));
+        assert_eq!(frame.corr(), 6);
         assert!(!frame.is_public());
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
@@ -501,7 +584,7 @@ mod lease_contract_tests {
         let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
         assert!(matches!(
             &frame,
-            ClientFrame::ListDecisionEvaluations { corr: 5, filter }
+            ClientFrame::ListDecisionEvaluations { corr: 5, filter, page: None }
                 if filter["decisionDefinitionId"] == "d"
         ));
         assert_eq!(frame.corr(), 5);
@@ -1403,6 +1486,12 @@ pub enum ClientFrame {
         /// `FEATURE_DEFINITION_HISTORY_LISTING`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ended: bool,
+        /// Additive (#3374): ask for one byte-bounded page after this cursor
+        /// instead of the whole key set; answered with a
+        /// [`collection_page::CollectionPage`]. Only sent to a peer
+        /// advertising `FEATURE_PAGED_COLLECTION`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<collection_page::CollectionPageRequest>,
     },
     /// **Intra-cluster only.** A gateway collecting the `DELETE_DECISION_INSTANCE`
     /// batch of a `deleteHistory` deletion of a decision requirements
@@ -1418,6 +1507,12 @@ pub enum ClientFrame {
     ListDecisionRequirementsEvaluations {
         corr: u64,
         decision_requirements_key: u64,
+        /// Additive (#3374): ask for one byte-bounded page after this cursor
+        /// instead of the whole key set; answered with a
+        /// [`collection_page::CollectionPage`]. Only sent to a peer
+        /// advertising `FEATURE_PAGED_COLLECTION`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<collection_page::CollectionPageRequest>,
     },
     /// **Intra-cluster only.** A gateway collecting a filtered
     /// `DELETE_DECISION_INSTANCE` batch (#3206 review) asks each peer for the
@@ -1433,6 +1528,28 @@ pub enum ClientFrame {
         corr: u64,
         #[schemars(with = "serde_json::Map<String, Value>")]
         filter: Value,
+        /// Additive (#3374): ask for one byte-bounded page after this cursor
+        /// instead of the whole key set; answered with a
+        /// [`collection_page::CollectionPage`]. Only sent to a peer
+        /// advertising `FEATURE_PAGED_COLLECTION`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<collection_page::CollectionPageRequest>,
+    },
+    /// **Intra-cluster only.** A gateway answering a process-instance
+    /// statistics endpoint or minting a filter-based process-instance batch
+    /// (#3282) asks each peer for the facts its owned shards hold for `query`
+    /// (a server-defined, tagged JSON query: a batch selection under a
+    /// process-instance filter, a definition's element facts, the active
+    /// instances, or the active incident errors), behind the peer's
+    /// owned-partition Raft fence and projection barrier, answering a non-200
+    /// rather than a partial list. Answered by a `CommandResult`: 200 with a
+    /// JSON array of facts. Only sent to a peer advertising
+    /// `FEATURE_CLUSTER_INSTANCE_COLLECTION` (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    CollectInstanceFacts {
+        corr: u64,
+        #[schemars(with = "serde_json::Map<String, Value>")]
+        query: Value,
     },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a resource deletion (#1954) to its owner, which
@@ -1455,6 +1572,14 @@ pub enum ClientFrame {
         /// serde-defaulted: an older peer's frame decodes as `false`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         delete_history: bool,
+        /// The gateway asks for the owner's `deleteHistory` cleanup
+        /// disposition (#3476): the 200 body is then
+        /// `{"kind": .., "historyCleanupDeferred": bool}` instead of the bare
+        /// kind. Additive and serde-defaulted: an older gateway's frame
+        /// decodes as `false` (bare kind reply), and an older owner ignores
+        /// the flag and answers the bare kind, which the gateway accepts.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        history_disposition: bool,
     },
     /// **Intra-cluster only.** A gateway forwards a by-key process-instance
     /// resumption to the peer that owns the instance's partition. Answered by a
@@ -1941,8 +2066,11 @@ pub enum ClientFrame {
         joint_suspected: bool,
         reason: String,
     },
-    /// **Intra-cluster only.** Applies a cluster-variable command (#1657 —
-    /// `Create`/`Update`/`DeleteClusterVariable`) on global partition
+    /// **Intra-cluster only.** Applies a replicated configuration command —
+    /// a cluster-variable command (#1657 —
+    /// `Create`/`Update`/`DeleteClusterVariable`) or a global-listener command
+    /// (#3277 — `Create`/`Update`/`DeleteGlobalTaskListener`, sent only once
+    /// every peer advertises [`cluster_join::FEATURE_GLOBAL_LISTENERS`]) — on global partition
     /// `partition`, which the receiving node leads, through its replicated
     /// funnel. Sent only once every peer advertises
     /// [`cluster_join::FEATURE_CLUSTER_VARIABLES`] (ADR 0066 rolling-upgrade gate). Answered
@@ -2059,6 +2187,7 @@ impl ClientFrame {
             Self::ListDefinitionInstances { corr, .. } => *corr,
             Self::ListDecisionRequirementsEvaluations { corr, .. } => *corr,
             Self::ListDecisionEvaluations { corr, .. } => *corr,
+            Self::CollectInstanceFacts { corr, .. } => *corr,
             Self::DeleteResource { corr, .. } => *corr,
             Self::ResumeInstance { corr, .. } => *corr,
             Self::MigrateInstance { corr, .. } => *corr,

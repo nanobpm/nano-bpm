@@ -1,6 +1,7 @@
 //! `impl Engine` methods: boundary concern (extracted from the monolithic engine module).
 
 use super::*;
+use crate::state::element_index::LiveOwned;
 
 /// A per-teardown element-instance → runtime-resource index (#1767).
 ///
@@ -27,8 +28,8 @@ pub(crate) struct TeardownIndex<'a> {
     /// process instance (lowest key wins), from the `children_by_parent` index.
     pub(crate) callee_of: BTreeMap<Key, Key>,
     /// Live resources of every callee in [`Self::callee_of`], keyed by callee
-    /// instance key — gathered in the same per-map pass, so tearing down N
-    /// call-activity children never rescans the global maps per callee (#1767).
+    /// instance key — read from the per-instance indexes (#3010), so tearing
+    /// down N call-activity children never scans the global maps (#1767).
     pub(crate) callee_resources: BTreeMap<Key, InstanceResources<'a>>,
 }
 
@@ -45,54 +46,55 @@ pub(crate) struct InstanceResources<'a> {
 }
 
 impl<'a> InstanceResources<'a> {
-    /// One pass over each resource map, bucketing the live resources of every
-    /// instance in `wanted` by instance key.
-    fn collect(st: &'a state::State, wanted: &BTreeSet<Key>) -> BTreeMap<Key, Self> {
-        let mut out: BTreeMap<Key, Self> = wanted.iter().map(|k| (*k, Self::default())).collect();
-        for j in st.jobs.values().filter(|j| job_in_play(j)) {
-            if let Some(r) = out.get_mut(&j.instance_key) {
-                r.jobs.push(j);
-            }
+    /// The live resources of every instance in `wanted`, read from the
+    /// per-instance indexes (#3010): `O(log n + the instance's own records)`
+    /// per instance, never a scan of a whole resource map. Returns the
+    /// gathered resources and the number of index entries examined.
+    fn collect(st: &'a state::State, wanted: &BTreeSet<Key>) -> (BTreeMap<Key, Self>, usize) {
+        let mut examined = 0usize;
+        let mut out = BTreeMap::new();
+        for &ik in wanted {
+            let r = Self {
+                jobs: live(st.jobs_of(ik), job_in_play, &mut examined),
+                timers: live(st.timers_of(ik), timer_live, &mut examined),
+                message_subscriptions: live(
+                    st.message_subscriptions_of(ik),
+                    message_sub_open,
+                    &mut examined,
+                ),
+                signal_subscriptions: live(
+                    st.signal_subscriptions_of(ik),
+                    signal_sub_open,
+                    &mut examined,
+                ),
+                conditional_subscriptions: live(
+                    st.conditional_subscriptions_of(ik),
+                    conditional_sub_open,
+                    &mut examined,
+                ),
+                user_tasks: live(st.user_tasks_of(ik), user_task_live, &mut examined),
+            };
+            out.insert(ik, r);
         }
-        for t in st.timers.values().filter(|t| timer_live(t)) {
-            if let Some(r) = out.get_mut(&t.instance_key) {
-                r.timers.push(t);
-            }
-        }
-        for s in st
-            .message_subscriptions
-            .values()
-            .filter(|s| message_sub_open(s))
-        {
-            if let Some(r) = out.get_mut(&s.instance_key) {
-                r.message_subscriptions.push(s);
-            }
-        }
-        for s in st
-            .signal_subscriptions
-            .values()
-            .filter(|s| signal_sub_open(s))
-        {
-            if let Some(r) = out.get_mut(&s.instance_key) {
-                r.signal_subscriptions.push(s);
-            }
-        }
-        for s in st
-            .conditional_subscriptions
-            .values()
-            .filter(|s| conditional_sub_open(s))
-        {
-            if let Some(r) = out.get_mut(&s.instance_key) {
-                r.conditional_subscriptions.push(s);
-            }
-        }
-        for t in st.user_tasks.values().filter(|t| user_task_live(t)) {
-            if let Some(r) = out.get_mut(&t.instance_key) {
-                r.user_tasks.push(t);
-            }
-        }
-        out
+        (out, examined)
     }
+}
+
+/// The records of `items` passing `keep`, adding every record read to
+/// `examined` (the #3010 entries-examined probe).
+fn live<'a, T: 'a>(
+    items: impl Iterator<Item = &'a T>,
+    keep: fn(&T) -> bool,
+    examined: &mut usize,
+) -> Vec<&'a T> {
+    let mut v = Vec::new();
+    for item in items {
+        *examined = examined.saturating_add(1);
+        if keep(item) {
+            v.push(item);
+        }
+    }
+    v
 }
 
 impl TeardownIndex<'_> {
@@ -125,28 +127,22 @@ fn index_by<'a, T: 'a>(
 /// Live (cancellable) predicates — the single definition shared by the
 /// per-call scans and the [`TeardownIndex`] build.
 pub(super) fn job_in_play(j: &state::Job) -> bool {
-    !matches!(
-        j.state,
-        state::JobState::Completed | state::JobState::Errored | state::JobState::Canceled
-    )
+    LiveOwned::is_live(j)
 }
 pub(super) fn message_sub_open(s: &state::MessageSubscription) -> bool {
-    matches!(
-        s.state,
-        state::MessageSubscriptionState::Open | state::MessageSubscriptionState::Opening
-    )
+    LiveOwned::is_live(s)
 }
 pub(super) fn timer_live(t: &state::Timer) -> bool {
-    t.state == state::TimerState::Created
+    LiveOwned::is_live(t)
 }
 pub(super) fn signal_sub_open(s: &state::SignalSubscription) -> bool {
-    s.state == state::MessageSubscriptionState::Open
+    LiveOwned::is_live(s)
 }
 pub(super) fn conditional_sub_open(s: &state::ConditionalSubscription) -> bool {
-    s.state == state::MessageSubscriptionState::Open
+    LiveOwned::is_live(s)
 }
 pub(super) fn user_task_live(t: &state::UserTask) -> bool {
-    t.state == state::UserTaskState::Created
+    LiveOwned::is_live(t)
 }
 
 /// The teardown cancel record of each live resource — the single definition
@@ -1307,6 +1303,7 @@ impl Engine {
                 #[cfg(test)]
                 self.user_task_scan_count
                     .set(self.user_task_scan_count.get() + 1);
+                self.count_entries_examined(self.state.user_tasks.len());
                 let mut scanned: Vec<&state::UserTask> = self
                     .state
                     .user_tasks
@@ -1362,7 +1359,7 @@ impl Engine {
         let incidents: Vec<&state::Incident> = match index {
             Some(index) => bucket(&index.incidents, element_instance_key),
             None => {
-                self.count_resource_scan();
+                self.count_resource_scan(self.state.incidents.len());
                 let mut v: Vec<&state::Incident> = self
                     .state
                     .incidents
@@ -1508,13 +1505,14 @@ impl Engine {
         }
     }
 
-    /// The live resources of `instance_key`, gathered by one scan of each
-    /// resource map (counted by the #1767 probe).
+    /// The live resources of `instance_key`, read from the per-instance
+    /// resource indexes (#3010; counted by the #1767 / #3010 probes).
     pub(crate) fn instance_resources(&self, instance_key: Key) -> InstanceResources<'_> {
-        self.count_resource_scan();
-        InstanceResources::collect(&self.state, &BTreeSet::from([instance_key]))
-            .remove(&instance_key)
-            .unwrap_or_default()
+        let (mut out, examined) =
+            InstanceResources::collect(&self.state, &BTreeSet::from([instance_key]));
+        self.count_resource_scan(examined);
+        self.injected_backlog_scan();
+        out.remove(&instance_key).unwrap_or_default()
     }
 
     /// [`Self::call_activity_child_of`] answered from a per-teardown index
@@ -1530,83 +1528,91 @@ impl Engine {
         }
     }
 
-    /// Builds the [`TeardownIndex`] for `instance_key`: one pass over each
-    /// resource map, keeping only the instance's live resources (#1767).
+    /// Builds the [`TeardownIndex`] for `instance_key` from the per-instance
+    /// resource indexes (#3010), keeping only the instance's live resources
+    /// (#1767): its cost is the instance's own records, not the backlog.
     pub(crate) fn teardown_index(&self, instance_key: Key) -> TeardownIndex<'_> {
         #[cfg(test)]
         self.user_task_scan_count
             .set(self.user_task_scan_count.get() + 1);
-        self.count_resource_scan();
         let st = &self.state;
-        let mine = |ik: Key, eik: Key| (ik == instance_key).then_some(eik);
         let callee_of = self.live_callees_of_instance(instance_key);
-        let callees: BTreeSet<Key> = callee_of.values().copied().collect();
+        let mut wanted: BTreeSet<Key> = callee_of.values().copied().collect();
+        wanted.insert(instance_key);
+        let (mut all, mut examined) = InstanceResources::collect(st, &wanted);
+        let own = all.remove(&instance_key).unwrap_or_default();
+        let mut incident_list: Vec<&state::Incident> = Vec::new();
+        if let Some(instance) = st.instances.get(&instance_key) {
+            for key in &instance.incidents {
+                examined = examined.saturating_add(1);
+                if let Some(i) = st.incidents.get(key) {
+                    if i.instance_key == instance_key && i.state == state::IncidentState::Active {
+                        incident_list.push(i);
+                    }
+                }
+            }
+        }
+        incident_list.sort_by_key(|i| i.key);
+        incident_list.dedup_by_key(|i| i.key);
+        self.count_resource_scan(examined);
         TeardownIndex {
-            user_tasks: index_by(st.user_tasks.values(), |t| {
-                if t.state == state::UserTaskState::Created {
-                    mine(t.instance_key, t.element_instance_key)
-                } else {
-                    None
-                }
+            user_tasks: index_by(own.user_tasks.into_iter(), |t| Some(t.element_instance_key)),
+            jobs: index_by(own.jobs.into_iter(), |j| Some(j.element_instance_key)),
+            timers: index_by(own.timers.into_iter(), |t| Some(t.element_instance_key)),
+            message_subscriptions: index_by(own.message_subscriptions.into_iter(), |s| {
+                Some(s.element_instance_key)
             }),
-            jobs: index_by(st.jobs.values(), |j| {
-                if job_in_play(j) {
-                    mine(j.instance_key, j.element_instance_key)
-                } else {
-                    None
-                }
+            signal_subscriptions: index_by(own.signal_subscriptions.into_iter(), |s| {
+                Some(s.element_instance_key)
             }),
-            timers: index_by(st.timers.values(), |t| {
-                if t.state == state::TimerState::Created {
-                    mine(t.instance_key, t.element_instance_key)
-                } else {
-                    None
-                }
+            conditional_subscriptions: index_by(own.conditional_subscriptions.into_iter(), |s| {
+                Some(s.element_instance_key)
             }),
-            message_subscriptions: index_by(st.message_subscriptions.values(), |s| {
-                if message_sub_open(s) {
-                    mine(s.instance_key, s.element_instance_key)
-                } else {
-                    None
-                }
-            }),
-            signal_subscriptions: index_by(st.signal_subscriptions.values(), |s| {
-                if s.state == state::MessageSubscriptionState::Open {
-                    mine(s.instance_key, s.element_instance_key)
-                } else {
-                    None
-                }
-            }),
-            conditional_subscriptions: index_by(st.conditional_subscriptions.values(), |s| {
-                if s.state == state::MessageSubscriptionState::Open {
-                    mine(s.instance_key, s.element_instance_key)
-                } else {
-                    None
-                }
-            }),
-            incidents: index_by(st.incidents.values(), |i| {
-                if i.state == state::IncidentState::Active {
-                    mine(i.instance_key, i.element_instance_key)
-                } else {
-                    None
-                }
-            }),
-            callee_resources: if callees.is_empty() {
-                BTreeMap::new()
-            } else {
-                InstanceResources::collect(st, &callees)
-            },
+            incidents: index_by(incident_list.into_iter(), |i| Some(i.element_instance_key)),
+            callee_resources: all,
             callee_of,
         }
     }
 
-    /// Test-only probe hook (#1767): counts every full scan of a non-user-task
-    /// resource map a teardown performs (per-call fallbacks and index builds).
+    /// Test-only probe hook (#1767, #3010): counts one teardown resource
+    /// read (a per-call fallback or an index build) and the `examined`
+    /// entries it visited. A whole-map scan passes the map's length, so a
+    /// fixed number of `O(backlog)` scans still shows up as growth in
+    /// [`Engine::entries_examined`](super::Engine) (#3010).
     #[inline]
-    pub(crate) fn count_resource_scan(&self) {
+    pub(crate) fn count_resource_scan(&self, examined: usize) {
         #[cfg(test)]
-        self.resource_scan_count
-            .set(self.resource_scan_count.get() + 1);
+        {
+            self.resource_scan_count
+                .set(self.resource_scan_count.get() + 1);
+            self.count_entries_examined(examined);
+        }
+        #[cfg(not(test))]
+        let _ = examined;
+    }
+
+    /// Test-only fault injection (#3010): when
+    /// [`Engine::inject_backlog_scan`](super::Engine) is set, scans the whole
+    /// job map through the probe, standing in for an accidental
+    /// `O(backlog)` read on the command path.
+    #[inline]
+    pub(crate) fn injected_backlog_scan(&self) {
+        #[cfg(test)]
+        if self.inject_backlog_scan.get() {
+            self.count_resource_scan(self.state.jobs.values().count());
+        }
+    }
+
+    /// Test-only probe hook (#3010): adds `n` entries examined by a read on
+    /// the command path. Every scan probe feeds it, so the per-completion
+    /// cost ratchet sees the size of each scan, not just the number of scans.
+    #[inline]
+    pub(crate) fn count_entries_examined(&self, n: usize) {
+        #[cfg(test)]
+        self.entries_examined
+            .set(self.entries_examined.get().saturating_add(n));
+        #[cfg(not(test))]
+        let _ = n;
     }
 
     /// The boundary events of `def` attached to `activity_id` that arm a

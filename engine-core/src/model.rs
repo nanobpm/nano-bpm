@@ -2057,10 +2057,13 @@ impl ProcessDefinition {
     /// derivation behind [`crate::Command::carries_receive_task`], the
     /// `receive_task_latched` state latch and the host's
     /// `receive-task-v1` rolling-upgrade gate.
+    ///
+    /// Derived from the model-capability registry
+    /// ([`crate::model_capability::element_kind_capability`], #3014), so the
+    /// cluster-version stamp, the latch and admission cannot drift from it.
     pub fn carries_receive_task(&self) -> bool {
-        self.elements
-            .values()
-            .any(|element| matches!(element.kind, ElementKind::ReceiveTask { .. }))
+        self.required_model_capabilities()
+            .contains(&crate::model_capability::RECEIVE_TASK_CAPABILITY)
     }
 
     /// Validates every [`ElementKind::EventSubProcess`] structurally (no

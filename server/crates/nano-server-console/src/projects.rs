@@ -15501,7 +15501,9 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
     #[cfg(unix)]
     #[tokio::test]
     async fn pipe_data_gateway_times_out_hung_child_and_frees_slot() {
-        let limiter = DataGatewayLimiter::with_timeout(1, 0, std::time::Duration::from_millis(200));
+        // The timeout must leave the child time to fork and record the
+        // descendant pid even on a loaded CI runner.
+        let limiter = DataGatewayLimiter::with_timeout(1, 0, std::time::Duration::from_secs(1));
         let req = serde_json::json!({ "op": "schema" });
         // The hung "wrapper" forks a descendant (like `urban data` → Node) and
         // records its pid; the timeout must reap the descendant too.
@@ -15515,8 +15517,11 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
         ));
         let mut hung = Command::new("sh");
         hung.arg("-c").arg(format!(
-            "cat >/dev/null; sleep 30 & echo $! > '{}'; wait",
-            pidfile.display()
+            // Record the pid atomically (write a temp file, then rename) and
+            // before blocking on stdin: a `> file` redirect truncates first,
+            // so a kill mid-write would leave an empty pidfile.
+            "sleep 30 & echo $! > '{p}.tmp' && mv '{p}.tmp' '{p}'; cat >/dev/null; wait",
+            p = pidfile.display()
         ));
         let r = pipe_data_gateway_limited(&limiter, hung, &req, || Some(())).await;
         assert!(

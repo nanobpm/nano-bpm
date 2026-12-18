@@ -186,6 +186,9 @@ fn event_never_affects_spillability(event: &Event) -> bool {
             | Event::ClusterVariableCreated { .. }
             | Event::ClusterVariableUpdated { .. }
             | Event::ClusterVariableDeleted { .. }
+            | Event::GlobalTaskListenerCreated { .. }
+            | Event::GlobalTaskListenerUpdated { .. }
+            | Event::GlobalTaskListenerDeleted { .. }
             | Event::IdentityChanged { .. }
             | Event::DeploymentInstallStaged { .. }
             | Event::DeploymentInstallStagingCleared {}

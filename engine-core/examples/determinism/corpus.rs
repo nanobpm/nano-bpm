@@ -1698,6 +1698,19 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         "delivery_key": nanobpmn_engine_core::compose_key(1, 2404)
     }}));
 
+    // #3277: global user-task listener CRUD (replicated configuration).
+    g.scenario("global-task-listeners");
+    g.push_json(json!({"CreateGlobalTaskListener": {
+        "listener": {"id": "audit", "jobType": "audit-job", "eventTypes": ["all"],
+            "retries": 3, "afterNonGlobal": false, "priority": 5, "source": "API"},
+        "distributed": false
+    }}));
+    g.push_json(json!({"UpdateGlobalTaskListener": {
+        "listener": {"id": "audit", "jobType": "audit-job-2", "eventTypes": ["completing"],
+            "retries": 1, "afterNonGlobal": true, "priority": 0, "source": "API"}
+    }}));
+    g.push_json(json!({"DeleteGlobalTaskListener": {"id": "audit", "distributed": false}}));
+
     let outcomes = std::mem::take(&mut g.outcomes);
     let labels = std::mem::take(&mut g.labels);
     (g.into_entries(), outcomes, labels)

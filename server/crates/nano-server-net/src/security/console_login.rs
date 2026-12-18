@@ -335,9 +335,17 @@ fn binding_digest(v: &str) -> [u8; 32] {
     Sha256::digest(v.as_bytes()).into()
 }
 
-/// The redirect URI of a login reached through `Host`: `http` for a loopback
-/// host, else `https` (the session cookie is `Secure`).
-fn default_redirect_uri(headers: &HeaderMap) -> Option<String> {
+/// The redirect URI of a login reached through `Host`. The scheme is the
+/// first `X-Forwarded-Proto` value when the socket peer is a trusted proxy
+/// (`NANOBPM_TRUSTED_PROXIES`) and it names `http`/`https` (#3325: a
+/// TLS-terminating proxy serving `https://localhost:<port>`); otherwise `http`
+/// for a loopback host, else `https` (the session cookie is `Secure`). From
+/// any other peer the header is ignored.
+fn default_redirect_uri(
+    headers: &HeaderMap,
+    peer: Option<std::net::IpAddr>,
+    trusted: &[std::net::IpAddr],
+) -> Option<String> {
     let host = headers.get(header::HOST)?.to_str().ok()?.trim();
     let authority: axum::http::uri::Authority = host.parse().ok()?;
     if authority.as_str().contains('@') {
@@ -351,8 +359,31 @@ fn default_redirect_uri(headers: &HeaderMap) -> Option<String> {
         || bare
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
-    let scheme = if loopback { "http" } else { "https" };
+    let scheme =
+        forwarded_proto(headers, peer, trusted).unwrap_or(if loopback { "http" } else { "https" });
     Some(format!("{scheme}://{authority}{CALLBACK_PATH}"))
+}
+
+/// The scheme a trusted proxy reports in `X-Forwarded-Proto` (first value),
+/// `None` when the peer is not trusted or the value is not `http`/`https`.
+fn forwarded_proto(
+    headers: &HeaderMap,
+    peer: Option<std::net::IpAddr>,
+    trusted: &[std::net::IpAddr],
+) -> Option<&'static str> {
+    let peer = peer?.to_canonical();
+    if !trusted.contains(&peer) {
+        return None;
+    }
+    let raw = headers.get("x-forwarded-proto")?.to_str().ok()?;
+    let first = raw.split(',').next()?.trim();
+    if first.eq_ignore_ascii_case("https") {
+        Some("https")
+    } else if first.eq_ignore_ascii_case("http") {
+        Some("http")
+    } else {
+        None
+    }
 }
 
 const PAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; \
@@ -798,6 +829,7 @@ fn login_error(login: &ConsoleLogin, status: StatusCode, msg: &str) -> Response 
 
 async fn oidc_start(
     State(login): State<Arc<ConsoleLogin>>,
+    extensions: axum::http::Extensions,
     headers: HeaderMap,
     Query(q): Query<ReturnQuery>,
 ) -> Response {
@@ -822,7 +854,13 @@ async fn oidc_start(
     };
     let redirect_uri = match oidc.section.redirect_uri.clone() {
         Some(u) => Some(u),
-        None => default_redirect_uri(&headers),
+        None => default_redirect_uri(
+            &headers,
+            extensions
+                .get::<axum::extract::ConnectInfo<crate::PeerAddr>>()
+                .map(|axum::extract::ConnectInfo(p)| p.0.ip()),
+            crate::remote_auth::trusted_proxies(),
+        ),
     };
     let (Some(redirect_uri), Some(state), Some(verifier), Some(nonce), Some(binding)) = (
         redirect_uri,

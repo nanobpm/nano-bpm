@@ -1,7 +1,10 @@
 //! Kani harness for the fan-out kernel (#2578). Run with
 //! `formal/kani/check.sh fanout_chunk_is_bounded_and_progresses`.
 
-use super::{admit_recipient, plan_chunk, truncate};
+use super::{
+    admit_listener_start, admit_recipient, admit_record, admit_registration, plan_chunk,
+    plan_recipient_teardown, truncate, RecipientTeardown,
+};
 
 /// For any ascending key set of up to 4 keys and any cursor, watermark and
 /// cap, `plan_chunk` is total, stays in bounds, takes at most `cap` (at least
@@ -130,4 +133,58 @@ fn fanout_byte_cap_fits_the_budget() {
         assert!(admitted == (spent < budget));
     }
     kani::cover!(delivered > 0 && !admitted);
+}
+
+/// #3049: `plan_recipient_teardown` is total, delivers exactly when the
+/// teardown fits what the chunk has left, defers only a later recipient whose
+/// teardown fits a fresh chunk, and otherwise chunks it, so a chunk never
+/// takes a teardown past its budget and a deferred recipient always fits the
+/// next chunk.
+#[kani::proof]
+fn recipient_teardown_never_exceeds_the_budget() {
+    let teardown: u64 = kani::any();
+    let spent: u64 = kani::any();
+    let budget: u64 = kani::any();
+    let delivered: usize = kani::any();
+    let plan = plan_recipient_teardown(teardown, spent, budget, delivered);
+    let left = budget.saturating_sub(spent);
+    match plan {
+        RecipientTeardown::Deliver => assert!(teardown == 0 || teardown <= left),
+        RecipientTeardown::Defer => assert!(delivered > 0 && teardown > left && teardown <= budget),
+        RecipientTeardown::ChunkTeardown => assert!(teardown > left && teardown > 0),
+    }
+    kani::cover!(plan == RecipientTeardown::ChunkTeardown && delivered == 0);
+    kani::cover!(plan == RecipientTeardown::Defer);
+}
+
+/// #3589: the byte-bounded teardown admission kernels are total, never let a
+/// later registration, record or listener start past the budget (or a
+/// registration past the cap), and always admit a chunk's first unit, so a
+/// chain of chunks progresses.
+#[kani::proof]
+fn teardown_admission_is_bounded_and_progresses() {
+    let spent: u64 = kani::any();
+    let cost: u64 = kani::any();
+    let budget: u64 = kani::any();
+    let count: usize = kani::any();
+    let delivered: usize = kani::any();
+    let cap: usize = kani::any();
+    let registers = admit_registration(spent, cost, budget, count, delivered, cap);
+    if registers && !(count == 0 && delivered == 0) {
+        assert!(spent.saturating_add(cost) <= budget);
+    }
+    if registers {
+        assert!(count.saturating_add(delivered) < cap.max(1));
+    }
+    if count == 0 && delivered == 0 {
+        assert!(registers);
+    }
+    let records = admit_record(spent, cost, budget, count);
+    assert!(count == 0 || !records || spent.saturating_add(cost) <= budget);
+    assert!(count != 0 || records);
+    let starts = admit_listener_start(spent, Some(budget), count);
+    assert!(count == 0 || !starts || spent < budget);
+    assert!(admit_listener_start(spent, None, count));
+    kani::cover!(count > 0 && !records);
+    kani::cover!(count > 0 && registers);
 }

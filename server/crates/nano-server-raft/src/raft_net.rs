@@ -169,9 +169,14 @@ pub fn max_rpc_payload_bytes() -> usize {
 /// to 2x) plus the JSON frame envelope. Both the `/cluster` acceptor and the
 /// peer dialer apply it so neither side buffers an unbounded frame (#2302).
 pub fn max_cluster_ws_message_bytes() -> usize {
-    max_rpc_payload_bytes()
-        .saturating_mul(2)
-        .saturating_add(64 * 1024)
+    ws_message_bytes_for_rpc_cap(max_rpc_payload_bytes())
+}
+
+/// [`max_cluster_ws_message_bytes`] for an explicit RPC cap, so a test can
+/// derive the limit a node started with a small `NANOBPMN_RAFT_MAX_RPC_BYTES`
+/// enforces without mutating the process-wide cap (#3374).
+pub fn ws_message_bytes_for_rpc_cap(rpc_cap: usize) -> usize {
+    rpc_cap.saturating_mul(2).saturating_add(64 * 1024)
 }
 
 /// Headroom reserved in a decoded InstallSnapshot RPC for everything other
@@ -922,8 +927,8 @@ pub fn required_features_for_with(
         FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
-        FEATURE_FANOUT_BYTE_BOUNDS, FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION,
-        FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
+        FEATURE_FANOUT_BYTE_BOUNDS, FEATURE_GLOBAL_LISTENERS, FEATURE_IDENTITY,
+        FEATURE_IDENTITY_REVISION, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_RECEIVE_TASK, FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
         FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY, FEATURE_RESOURCE_DELETION_DRAIN,
@@ -1118,6 +1123,9 @@ pub fn required_features_for_with(
                 Command::CreateClusterVariable { .. }
                 | Command::UpdateClusterVariable { .. }
                 | Command::DeleteClusterVariable { .. } => FEATURE_CLUSTER_VARIABLES,
+                Command::CreateGlobalTaskListener { .. }
+                | Command::UpdateGlobalTaskListener { .. }
+                | Command::DeleteGlobalTaskListener { .. } => FEATURE_GLOBAL_LISTENERS,
                 // #1874: a positive TTL buffers and a message id changes the
                 // command seed; a legacy peer would ignore both and diverge.
                 Command::CorrelateMessage {

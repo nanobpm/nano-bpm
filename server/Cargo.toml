@@ -1,6 +1,6 @@
 [package]
 name = "nanobpm-gateway-rest-server"
-version = "0.24.0"
+version = "0.24.1"
 edition = "2024"
 publish = false
 description = "NanoBPM gateway: stub server for the generated Camunda 8 Orchestration Cluster v2 REST layer, wired to the embedded nanobpmn engine."
@@ -211,7 +211,9 @@ debug = "line-tables-only"
 # by the panic strategy. (The unwinding tables cost a little binary size; node
 # availability during a single-partition fault is worth it.)
 [profile.release]
-strip = true
+# Keep the symbol table (function names) but drop DWARF debuginfo, so stack
+# dumps of a stuck production binary name their frames (#3270).
+strip = "debuginfo"
 lto = true
 codegen-units = 1
 panic = "unwind"

@@ -379,6 +379,31 @@ impl PeerLink {
         num_partitions: Option<u64>,
         required_features: &[&'static str],
     ) -> Result<Self, PeerError> {
+        let transport = nano_server_net::cluster_tls::ClusterTls::effective();
+        // The internal listener is TLS exactly when cluster TLS is enabled.
+        let tls = transport.is_enabled();
+        let linked = Self::connect_over(base_url, tls, num_partitions, required_features).await;
+        match linked {
+            // Enabled but not enforced (#3045): TLS first, then plaintext for
+            // a peer that has not enabled cluster TLS yet (rolling rollout).
+            Err(e) if tls && transport.accepts_plaintext_peers() => {
+                tracing::warn!(
+                    peer = %nano_server_runtime::secret_env::redact_value(base_url),
+                    "cluster TLS not enforced: TLS link failed ({e}); falling back to a PLAINTEXT peer link"
+                );
+                Self::connect_over(base_url, false, num_partitions, required_features).await
+            }
+            other => other,
+        }
+    }
+
+    /// One link attempt over TLS (`tls`) or plaintext.
+    async fn connect_over(
+        base_url: &str,
+        tls: bool,
+        num_partitions: Option<u64>,
+        required_features: &[&'static str],
+    ) -> Result<Self, PeerError> {
         let app_connected = Arc::new(AtomicBool::new(true));
         let raft_connected = Arc::new(AtomicBool::new(true));
         let pending_app: Pending = Arc::new(Mutex::new(HashMap::new()));
@@ -386,8 +411,6 @@ impl PeerLink {
         // Present the shared cluster secret (ADR 0039) on the intra-cluster
         // handshake so the peer's authenticated `/cluster` channel admits us.
         let secret = nano_falcon_protocol::cluster_secret_from_env();
-        // The internal listener is TLS exactly when cluster TLS is enabled.
-        let tls = nano_server_net::cluster_tls::ClusterTls::effective().is_enabled();
         // App-forwarding traffic and Raft RPCs ride separate sockets so a backlog
         // of forwarded creates/jobs can never delay an AppendEntries/Vote past its
         // election deadline (head-of-line isolation for the replication transport).
@@ -1114,7 +1137,9 @@ impl PeerLink {
     /// Forwards a resource deletion (#1954) to this peer (the deploy-partition
     /// owner), which applies it like a deployment and fans it out. A 200 reply
     /// carries the deleted resource's kind. `operation_reference` is stamped
-    /// on every record the deletion produces.
+    /// on every record the deletion produces. It always asks for the owner's
+    /// `deleteHistory` cleanup disposition (#3476): an upgraded owner then
+    /// answers `{"kind", "historyCleanupDeferred"}`, an older one the bare kind.
     pub async fn delete_resource(
         &self,
         resource_key: u64,
@@ -1126,6 +1151,7 @@ impl PeerLink {
             resource_key,
             operation_reference,
             delete_history,
+            history_disposition: true,
         })
         .await
     }
@@ -1140,6 +1166,7 @@ impl PeerLink {
         suspended: bool,
         terminating: bool,
         ended: bool,
+        page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::ListDefinitionInstances {
             corr,
@@ -1147,6 +1174,7 @@ impl PeerLink {
             suspended,
             terminating,
             ended,
+            page,
         })
         .await
     }
@@ -1158,10 +1186,12 @@ impl PeerLink {
     pub async fn list_decision_requirements_evaluations(
         &self,
         decision_requirements_key: u64,
+        page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::ListDecisionRequirementsEvaluations {
             corr,
             decision_requirements_key,
+            page,
         })
         .await
     }
@@ -1173,8 +1203,20 @@ impl PeerLink {
     pub async fn list_decision_evaluations(
         &self,
         filter: serde_json::Value,
+        page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
     ) -> Result<PeerResult, PeerError> {
-        self.request(|corr| ClientFrame::ListDecisionEvaluations { corr, filter })
+        self.request(|corr| ClientFrame::ListDecisionEvaluations { corr, filter, page })
+            .await
+    }
+
+    /// Asks this peer for the instance facts its owned shards hold for
+    /// `query` (#3282), behind its Raft fence. A 200 reply carries the facts
+    /// as a JSON array.
+    pub async fn collect_instance_facts(
+        &self,
+        query: serde_json::Value,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::CollectInstanceFacts { corr, query })
             .await
     }
 
@@ -2361,6 +2403,13 @@ fn cluster_tls_client()
 /// TLS is configured, so a misconfigured `http://` peer URL can never send the
 /// cluster secret in the clear.
 fn cluster_tls_connector(ws_url: &str) -> Result<tokio_tungstenite::Connector, PeerError> {
+    // Enabled but not enforced (#3045): the plaintext fallback of
+    // `PeerLink::connect_requiring` dials `ws://` on purpose.
+    if !ws_url.starts_with("wss://")
+        && nano_server_net::cluster_tls::ClusterTls::effective().accepts_plaintext_peers()
+    {
+        return select_connector(ws_url, None);
+    }
     let tls = cluster_tls_client().map_err(PeerError::Connect)?;
     select_connector(ws_url, tls)
 }

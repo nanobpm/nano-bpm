@@ -35,7 +35,9 @@
 #     reachable from main (assert-release-ref) before anything is published,
 #   * may only s3:PutObject on arn:aws:s3:::sitapati-storage/processos/*.
 # Tag pushes upload an immutable per-version copy to
-# s3://sitapati-storage/processos/<tag>/ AND refresh the rolling
+# s3://sitapati-storage/processos/<tag>/ (create-only: put-object
+# --if-none-match '*'; a re-run accepts an existing object only if its sha256
+# matches, #2460) AND refresh the rolling
 # s3://sitapati-storage/processos/latest/ pointer; manual runs publish nothing
 # (#1830). The S3 steps are skipped (not failed) when the variable is unset.
 # The latest/ objects are uploaded and cached separately, so they can be out of
@@ -298,49 +300,62 @@ jobs:
       # ACL-disabled (Bucket owner enforced); public read comes from the bucket
       # policy, so no per-object ACL is set here. The step is skipped (not
       # failed) when the OIDC role is not configured so credential-less runs pass.
-      - name: Mirror binaries to S3
-        if: ${{ env.AWS_ROLE_ARN != '' }}
-        run: |
-          set -euo pipefail
-          upload_to() {
-            # $1 = s3 key prefix (e.g. processos/v0.0.2 or processos/latest)
-            # Only the verified, published copy is mirrored (#2288).
-            for f in "$RUNNER_TEMP"/published/*; do
-              name="$(basename "$f")"
-              echo "↑ s3://${S3_BUCKET}/$1/${name}"
-              aws s3 cp "$f" "s3://${S3_BUCKET}/$1/${name}" \
-                --no-progress \
-                --content-type application/octet-stream \
-                --cache-control "public, max-age=300"
-            done
-          }
-          upload_to "processos/${GITHUB_REF_NAME}"
-          upload_to "processos/latest"
-
-      # Publish a small version.json next to the binaries so clients (the
+      #
+      # Versioned objects are create-only (#2460): `put-object --if-none-match '*'`
+      # never replaces an existing `processos/<tag>/` object; a re-run accepts
+      # one only when its bytes match (sha256), else the step fails. Only
+      # `latest/` is overwritten.
+      #
+      # A small version.json goes next to the binaries so clients (the
       # c8ctl-plugin-nano update notifier) can learn the latest published
       # version without a GitHub token: the per-tag copy AND
-      # processos/latest/version.json.
-      - name: Publish version.json to S3
+      # processos/latest/version.json. Its fields derive from the tag and commit
+      # only (the commit time, not the run time), so a re-run writes identical
+      # bytes and the per-tag copy stays create-only.
+      - name: Mirror binaries and version.json to S3
         if: ${{ env.AWS_ROLE_ARN != '' }}
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          assets="$(cd "$RUNNER_TEMP/published" && ls | sed 's/.*/"&"/' | paste -sd, -)"
+          assets="$(find "$RUNNER_TEMP/published" -mindepth 1 -maxdepth 1 -type f -exec basename {} \; | LC_ALL=C sort | sed 's/.*/"&"/' | paste -sd, -)"
+          updated="$(TZ=UTC0 git show -s --format=%cd --date=format-local:%Y-%m-%dT%H:%M:%SZ "$GITHUB_SHA")"
           cat > version.json <<JSON
           {
             "version": "${version}",
             "tag": "${GITHUB_REF_NAME}",
             "commit": "${GITHUB_SHA}",
-            "updated": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "updated": "${updated}",
             "assets": [${assets}]
           }
           JSON
           echo "version.json:"; cat version.json
-          for prefix in "processos/${GITHUB_REF_NAME}" "processos/latest"; do
-            echo "↑ s3://${S3_BUCKET}/${prefix}/version.json"
-            aws s3 cp version.json "s3://${S3_BUCKET}/${prefix}/version.json" \
+          # Only the verified, published copy (plus version.json) is mirrored (#2288).
+          for f in "$RUNNER_TEMP"/published/* version.json; do
+            name="$(basename "$f")"
+            type=application/octet-stream
+            [ "$name" = version.json ] && type=application/json
+            # Per-version copy: create-only; an existing object is accepted
+            # only if its bytes equal the local file.
+            key="processos/${GITHUB_REF_NAME}/${name}"
+            echo "↑ s3://${S3_BUCKET}/${key} (create-only)"
+            if ! aws s3api put-object --if-none-match '*' --bucket "$S3_BUCKET" --key "processos/${GITHUB_REF_NAME}/${name}" --body "$f" \
+                --content-type "$type" --cache-control "public, max-age=300" > /dev/null 2> "$RUNNER_TEMP/put.err"; then
+              if ! grep -q 'PreconditionFailed' "$RUNNER_TEMP/put.err"; then
+                cat "$RUNNER_TEMP/put.err" >&2
+                exit 1
+              fi
+              want="$(sha256sum < "$f" | cut -d' ' -f1)"
+              have="$(aws s3 cp "s3://${S3_BUCKET}/${key}" - --no-progress | sha256sum | cut -d' ' -f1)"
+              if [ "$want" != "$have" ]; then
+                echo "::error::s3://${S3_BUCKET}/${key} already exists with different bytes (sha256 $have, expected $want); versioned objects are never replaced" >&2
+                exit 1
+              fi
+              echo "  already present with identical bytes"
+            fi
+            # Rolling pointer: the only overwritten prefix.
+            echo "↑ s3://${S3_BUCKET}/processos/latest/${name}"
+            aws s3 cp "$f" "s3://${S3_BUCKET}/processos/latest/${name}" \
               --no-progress \
-              --content-type application/json \
+              --content-type "$type" \
               --cache-control "public, max-age=300"
           done

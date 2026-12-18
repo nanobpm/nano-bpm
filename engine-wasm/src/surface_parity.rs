@@ -180,6 +180,11 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
         | Command::DeleteClusterVariable { .. } => Surface::NotSurfaced {
             reason: "operator-managed cluster variables (REST cluster-variables surface); not exposed by the in-browser test engine",
         },
+        Command::CreateGlobalTaskListener { .. }
+        | Command::UpdateGlobalTaskListener { .. }
+        | Command::DeleteGlobalTaskListener { .. } => Surface::NotSurfaced {
+            reason: "operator-managed global user-task listeners (REST global-task-listeners surface); not exposed by the in-browser test engine",
+        },
         Command::EvaluateDecision { .. } => Surface::Surfaced {
             js_method: "evaluateDecision",
         },

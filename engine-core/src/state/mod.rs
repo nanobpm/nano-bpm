@@ -12,7 +12,7 @@ mod kani_proofs;
 pub(crate) mod start_dispatch_dedup;
 pub(crate) mod types;
 
-pub use apply::apply;
+pub use apply::{apply, apply_reporting};
 #[cfg(test)]
 pub(crate) use types::activation_order;
 pub use types::*;

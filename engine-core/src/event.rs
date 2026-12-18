@@ -612,6 +612,17 @@ pub enum Event {
         partition: u64,
         resource_key: Key,
         pending: bool,
+        /// #3480: the `operationReference` of the deletion request that
+        /// deferred the cleanup, persisted with the deferral (`pending:
+        /// true`) so the deferred history batch and its completion carry it
+        /// across a restart or leader change (spec/keys.yaml). `None` on
+        /// completion records and on requests without a reference. Additive:
+        /// absent (and omitted when `None`) in older records.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        operation_reference: Option<i64>,
     },
 
     /// An identity state change (ADR 0071, #2701), written on partition 0
@@ -671,6 +682,18 @@ pub enum Event {
         tenant_id: Option<String>,
         name: String,
     },
+    /// A global user-task listener was created (#3277; Zeebe
+    /// `GlobalListenerIntent.CREATED`), or a distributed copy upserted it.
+    GlobalTaskListenerCreated {
+        listener: crate::global_listeners::GlobalTaskListener,
+    },
+    /// A global user-task listener was replaced (Zeebe `UPDATED`); carries
+    /// the full post-update record.
+    GlobalTaskListenerUpdated {
+        listener: crate::global_listeners::GlobalTaskListener,
+    },
+    /// A global user-task listener was deleted (Zeebe `DELETED`).
+    GlobalTaskListenerDeleted { id: String },
 
     /// A new process instance was created (carries a single token at its start
     /// event) with its initial variables. `created_at` is the logical instant
@@ -3419,6 +3442,9 @@ impl Event {
             | Event::ClusterVariableCreated { .. }
             | Event::ClusterVariableUpdated { .. }
             | Event::ClusterVariableDeleted { .. }
+            | Event::GlobalTaskListenerCreated { .. }
+            | Event::GlobalTaskListenerUpdated { .. }
+            | Event::GlobalTaskListenerDeleted { .. }
             | Event::IdentityChanged { .. }
             | Event::StartInstanceDispatched { .. }
             | Event::ProcessDefinitionSuspensionChanged { .. }
@@ -3446,7 +3472,8 @@ impl Event {
         }
     }
 
-    /// `true` for the cluster-variable lifecycle events (#1657): keyless and
+    /// `true` for the replicated-configuration lifecycle events — cluster
+    /// variables (#1657) and global task listeners (#3277): keyless and
     /// partition-agnostic, replicated to EVERY partition by the fan-out. Any
     /// recovery path reading an untagged (legacy) journal must broadcast them
     /// to every partition rather than route them by [`Event::owning_partition`]
@@ -3458,6 +3485,9 @@ impl Event {
             Event::ClusterVariableCreated { .. }
                 | Event::ClusterVariableUpdated { .. }
                 | Event::ClusterVariableDeleted { .. }
+                | Event::GlobalTaskListenerCreated { .. }
+                | Event::GlobalTaskListenerUpdated { .. }
+                | Event::GlobalTaskListenerDeleted { .. }
         )
     }
 

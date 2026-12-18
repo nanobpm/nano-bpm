@@ -352,6 +352,7 @@ fn mark_cancel_pending(engine: &mut Engine, inst: Key) {
         crate::state::FanoutContinuation::CancelInstance {
             instance_key: inst,
             operation_reference: None,
+            forced: false,
         },
     );
 }
@@ -1090,6 +1091,25 @@ fn cancel_budgets_canceling_listener_starts_and_waits_for_every_chain() {
 /// pending with nothing left to redrive, blocking termination forever.
 #[test]
 fn later_cancel_chunks_keep_incidents_of_retained_canceling_chains() {
+    retained_canceling_chain_incidents_survive(7);
+}
+
+/// #2821 review r4971939650: with many retained `canceling` chains each
+/// holding an incident, a chunk must not rescan the instance's live tasks
+/// once per incident (quadratic per chunk). The incident filter answers
+/// from the per-instance `canceling_user_tasks` index, so a chunk's work
+/// stays linear in the backlog.
+#[test]
+fn retained_chain_incident_filter_is_not_quadratic_per_chunk() {
+    retained_canceling_chain_incidents_survive(80);
+}
+
+fn retained_canceling_chain_incidents_survive(n: i64) {
+    use crate::state::element_index::{live_visits, reset_live_visits};
+    let backlog = usize::try_from(n).unwrap();
+    // Linear in the backlog: the phase collectors may each walk the
+    // instance's remaining live records, never backlog² of them.
+    let per_command = 2 * 9 * (CAP + 1) + 8 * backlog;
     let def = ProcessBuilder::new("approvals")
         .start_event("start")
         .user_task("review")
@@ -1121,7 +1141,7 @@ fn later_cancel_chunks_keep_incidents_of_retained_canceling_chains() {
     let mut engine = Engine::new();
     engine.set_fanout_cap(CAP);
     engine.apply_command(Command::DeployProcess(def)).unwrap();
-    let items = Value::List((0..7).map(Value::Int).collect());
+    let items = Value::List((0..n).map(Value::Int).collect());
     let inst = engine
         .apply_command(Command::create_instance_with(
             "approvals",
@@ -1131,15 +1151,27 @@ fn later_cancel_chunks_keep_incidents_of_retained_canceling_chains() {
         .iter()
         .find_map(|e| e.instance_key())
         .unwrap();
+    reset_live_visits();
     let mut log = engine
         .apply_command(Command::cancel_instance(inst))
         .unwrap();
     assert_eq!(recorded(&log), 1, "chunked");
+    assert!(
+        live_visits() <= per_command,
+        "first chunk: {}",
+        live_visits()
+    );
     while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        reset_live_visits();
         log.extend(
             engine
                 .apply_command(Command::ContinueFanout { key })
                 .unwrap(),
+        );
+        assert!(
+            live_visits() <= per_command,
+            "a chunk visited {} live records for a backlog of {backlog}",
+            live_visits()
         );
     }
     let raised = count(&log, |e| matches!(e, Event::IncidentRaised { .. }));
@@ -1788,9 +1820,32 @@ fn descendant_teardown_iter_matches_discard_events() {
 /// OLDEST deadlines first (deadlines here run opposite to publish order).
 #[test]
 fn mixed_timer_backlog_shares_one_budget_per_tick() {
-    const MIXED_CAP: usize = 6;
+    drain_four_source_backlog(6);
+}
+
+/// #2817: under a backlog on all four sources larger than the shared budget,
+/// the deferred-start source never fires more than its kernel grant, takes
+/// its oldest deadlines first, and every source progresses each tick, for
+/// every cap, including caps 1-3 (clamped up to the four sources).
+#[test]
+fn deferred_start_truncation_respects_its_grant_for_every_cap() {
+    for cap in 1..=8 {
+        drain_four_source_backlog(cap);
+    }
+}
+
+/// Drains a backlog on all four `TriggerTimers` sources (8 in-instance
+/// timers, 4 start timers, 16 buffered-message expiries, 8 deferred-start
+/// expiries) under fan-out `cap`, asserting the shared-budget properties
+/// tick by tick.
+fn drain_four_source_backlog(cap: usize) {
+    let budget = fanout_budget::tick_budget(cap);
+    assert!(
+        budget >= fanout_budget::TICK_SOURCES,
+        "caps below 4 clamp up"
+    );
     let mut engine = Engine::new();
-    engine.set_fanout_cap(MIXED_CAP);
+    engine.set_fanout_cap(cap);
     engine
         .apply_command(Command::DeployProcess(process_with_timer_boundary()))
         .unwrap();
@@ -1856,8 +1911,33 @@ fn mixed_timer_backlog_shares_one_budget_per_tick() {
     let now = engine.now + 120_000;
     let (mut timers, mut starts, mut expired) = (0, 0, 0);
     let mut removed_ticks: Vec<Vec<Key>> = Vec::new();
-    let mut first = true;
+    // Backlog left per source: timers, start timers, message expiry,
+    // deferred-start expiry.
+    let mut left = [8usize, 4, 16, 8];
     loop {
+        // The rotation the engine will use this tick: the source holding the
+        // oldest due item, read from state before the command applies.
+        let rotate = fanout_budget::oldest_source([
+            engine
+                .state
+                .timers
+                .values()
+                .filter(|t| t.state == state::TimerState::Created && t.due_at <= now)
+                .map(|t| t.due_at)
+                .min(),
+            engine
+                .state
+                .start_timers
+                .values()
+                .filter_map(|t| t.due_at.filter(|d| *d <= now))
+                .min(),
+            engine
+                .state
+                .expired_buffered_messages_by_deadline(now, budget)
+                .first()
+                .map(|&(at, _)| at),
+            engine.state.oldest_expired_deferred_start_deadline(now),
+        ]);
         let events = engine
             .apply_command(Command::TriggerTimers { now })
             .unwrap();
@@ -1878,16 +1958,33 @@ fn mixed_timer_backlog_shares_one_budget_per_tick() {
             break;
         }
         assert!(
-            t + s + m + d <= MIXED_CAP,
-            "one budget per tick: {t}+{s}+{m}+{d}"
+            t + s + m + d <= budget,
+            "cap {cap}: one budget per tick: {t}+{s}+{m}+{d}"
         );
-        if first {
+        // The collectors read the expiry sources at most `budget` deep; the
+        // timer sources are read whole. The deferred-start source fires no
+        // more than its kernel grant for THIS tick's rotation.
+        let demand = [left[0], left[1], left[2].min(budget), left[3].min(budget)];
+        let grant = fanout_budget::share_tick_budget(demand, cap, rotate)[3];
+        assert!(
+            d <= grant,
+            "cap {cap}: deferred starts {d} exceed grant {grant} (rotation {rotate})"
+        );
+        // Every source with backlog left progresses in every tick.
+        for (i, got) in [t, s, m, d].into_iter().enumerate() {
             assert!(
-                t > 0 && s > 0 && m > 0 && d > 0,
-                "no source starves another: {t}+{s}+{m}+{d}"
+                left[i] == 0 || got > 0,
+                "cap {cap}: source {i} starved: {t}+{s}+{m}+{d} with {left:?} left"
             );
-            assert!(d < 8, "deferred starts are only partially granted");
-            first = false;
+        }
+        if left[3] > budget.div_ceil(fanout_budget::TICK_SOURCES) && left.iter().all(|&l| l > 0) {
+            assert!(
+                d < left[3],
+                "cap {cap}: deferred starts are only partially granted"
+            );
+        }
+        for (l, got) in left.iter_mut().zip([t, s, m, d]) {
+            *l = l.saturating_sub(got);
         }
         timers += t;
         starts += s;
@@ -1896,7 +1993,11 @@ fn mixed_timer_backlog_shares_one_budget_per_tick() {
     }
     // The 8 deferred start messages are also buffered with their TTL, so
     // they expire as messages too (8 + 8).
-    assert_eq!((timers, starts, expired), (8, 4, 16), "everything drains");
+    assert_eq!(
+        (timers, starts, expired),
+        (8, 4, 16),
+        "cap {cap}: everything drains"
+    );
     // Oldest deadline first: later publishes (higher keys) carry earlier
     // deadlines, so every tick removes keys above all later ticks' keys.
     let flat: Vec<Key> = removed_ticks.concat();
@@ -1968,4 +2069,68 @@ fn cap_one_ticks_serve_every_backlogged_source_each_tick() {
         messages_left -= m;
     }
     assert_eq!((timers_left, messages_left), (0, 0), "everything drains");
+}
+
+/// #2821: a chunked cancel's TRAVERSAL is bounded, not just what it emits.
+/// The collectors read the instance's slice of the per-instance live index,
+/// so a chunk visits at most its budget (plus the one-past-the-cap probe)
+/// per phase: never another instance's records (a large bystander backlog
+/// on the partition), and never the prefix an earlier chunk already
+/// cancelled (cancelled jobs stay in `jobs` / `jobs_by_instance`). Before
+/// the index every chunk re-walked the instance's cancelled jobs and every
+/// timer / subscription / user task / incident on the partition.
+#[test]
+fn chunked_cancel_traversal_is_bounded_per_chunk() {
+    use crate::state::element_index::{live_visits, reset_live_visits};
+    // Per command: the up-front budget check and the chunk each read at
+    // most `CAP + 1` live records per phase source.
+    let per_command = 2 * 9 * (CAP + 1);
+    for bystanders in [0usize, 64] {
+        let mut engine = Engine::new();
+        engine.set_fanout_cap(CAP);
+        engine
+            .apply_command(Command::DeployProcess(process_with_timer_boundary()))
+            .unwrap();
+        for _ in 0..bystanders {
+            engine
+                .apply_command(Command::create_instance("ship"))
+                .unwrap();
+        }
+        let n = 40;
+        let (inst, _) = mi_instance(&mut engine, n);
+        reset_live_visits();
+        let first = engine
+            .apply_command(Command::cancel_instance(inst))
+            .unwrap();
+        assert_eq!(recorded(&first), 1, "chunked");
+        assert!(live_visits() > 0, "the collectors walk the live index");
+        assert!(
+            live_visits() <= per_command,
+            "first chunk visited {} records with {bystanders} bystanders",
+            live_visits()
+        );
+        let mut chunks = 1;
+        while let Some(key) = engine.pending_fanout_keys().first().copied() {
+            reset_live_visits();
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap();
+            assert!(
+                live_visits() <= per_command,
+                "chunk {chunks} visited {} records with {bystanders} bystanders: \
+                 the traversal re-walks cancelled or foreign records",
+                live_visits()
+            );
+            chunks += 1;
+        }
+        assert!(chunks >= n / CAP, "the cancel ran chunked");
+        assert_eq!(
+            engine.state().instances[&inst].state,
+            ProcessInstanceState::Terminated
+        );
+        assert_eq!(engine.state().live_jobs_of(inst).count(), 0);
+        // The bystanders keep their live records, untouched.
+        let live_timers = engine.state().element_resources.live.timers.len();
+        assert_eq!(live_timers, bystanders);
+    }
 }

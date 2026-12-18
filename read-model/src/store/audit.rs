@@ -660,7 +660,7 @@ impl ReadStore {
             None => stmt.query_map([], map_audit),
         }
         .or_corrupt("query audit_logs");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 }
 

@@ -1,0 +1,226 @@
+//! HTTP `403` for engine authorization rejections (#2828).
+//!
+//! The engine refuses a client command the caller is not authorized for
+//! with [`nanobpmn_engine_core::EngineError::AuthorizationRejected`], whose
+//! shared ProblemDetail is `403 FORBIDDEN` (`ProblemKind::Forbidden`). The
+//! generated REST handlers map an engine rejection onto their typed
+//! response variants by status, and their catch-all for a status they do
+//! not declare is `500`, keeping the problem body (`status: 403`,
+//! `title: "FORBIDDEN"`).
+//!
+//! Rather than add a `403` arm to every handler (a drift surface: the next
+//! new endpoint would forget it), this layer secures the whole class: a
+//! `500` whose problem body is the engine's `FORBIDDEN` problem is answered
+//! with the status the body states, `403`.
+
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use axum::middleware::Next;
+use axum::response::Response;
+use nanobpmn_engine_core::ProblemKind;
+
+use crate::error_parity::Prefix;
+
+/// Problem bodies are small; a larger body is never an engine rejection
+/// (authorization problems carry a short, bounded message), so it is passed
+/// through untouched.
+const MAX_PROBLEM_BYTES: usize = 64 * 1024;
+
+/// Wraps `router` with [`guard`]: the single wiring point used by `main` and
+/// by the tests.
+pub(crate) fn layer<S: Clone + Send + Sync + 'static>(router: axum::Router<S>) -> axum::Router<S> {
+    router.layer(axum::middleware::from_fn(guard))
+}
+
+fn is_problem_json(res: &Response) -> bool {
+    res.headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let ct = ct.to_ascii_lowercase();
+            ct.starts_with("application/json") || ct.starts_with("application/problem+json")
+        })
+}
+
+/// Whether `body` is the engine's `FORBIDDEN` problem.
+pub(crate) fn is_forbidden_problem(body: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let forbidden = ProblemKind::Forbidden;
+    v.get("status").and_then(serde_json::Value::as_u64) == Some(u64::from(forbidden.status()))
+        && v.get("title").and_then(serde_json::Value::as_str) == Some(forbidden.title())
+}
+
+/// The status a typed adapter must answer for a problem it received under
+/// `variant_status`: a `500` carrying the engine's `FORBIDDEN` problem is
+/// `403` (the same rule as [`guard`], for transports that bypass the HTTP
+/// layer, e.g. Falcon's REST-backed create path). Anything else keeps
+/// `variant_status`.
+pub(crate) fn problem_status(variant_status: u16, problem_status: u16, title: &str) -> u16 {
+    let forbidden = ProblemKind::Forbidden;
+    if variant_status == 500 && problem_status == forbidden.status() && title == forbidden.title() {
+        forbidden.status()
+    } else {
+        variant_status
+    }
+}
+
+/// Axum middleware answering the engine's `FORBIDDEN` problem with `403`.
+pub(crate) async fn guard(req: Request, next: Next) -> Response {
+    let res = next.run(req).await;
+    if res.status() != StatusCode::INTERNAL_SERVER_ERROR || !is_problem_json(&res) {
+        return res;
+    }
+    let (mut parts, body) = res.into_parts();
+    // Lossless bounded inspection: a body over the cap is passed through
+    // byte-identical (the read prefix chained with the unread rest), so an
+    // unrelated large error keeps its body and its `Content-Length`.
+    let bytes = match crate::error_parity::read_prefix(body, MAX_PROBLEM_BYTES).await {
+        Ok(Prefix::Complete(b)) => b,
+        Ok(Prefix::Partial(body)) => return Response::from_parts(parts, body),
+        // A failed read leaves nothing to forward: answer the original
+        // status with an empty body and no stale length.
+        Err(_) => {
+            parts.headers.remove(CONTENT_LENGTH);
+            return Response::from_parts(parts, Body::empty());
+        }
+    };
+    if is_forbidden_problem(&bytes) {
+        parts.status = StatusCode::FORBIDDEN;
+    }
+    Response::from_parts(parts, Body::from(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::http::Request;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use nanobpmn_engine_core::EngineError;
+    use nanobpmn_engine_core::identity::authz::AuthorizationRejectionType;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    fn problem_500(kind_status: u16, title: &str) -> Response {
+        let body = serde_json::json!({
+            "type": "about:blank",
+            "title": title,
+            "status": kind_status,
+            "detail": "d",
+            "instance": ""
+        });
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [(CONTENT_TYPE, "application/problem+json")],
+            body.to_string(),
+        )
+            .into_response()
+    }
+
+    fn app() -> Router {
+        Router::new()
+            .route(
+                "/forbidden",
+                get(|| async { problem_500(403, "FORBIDDEN") }),
+            )
+            .route("/internal", get(|| async { problem_500(500, "INTERNAL") }))
+    }
+
+    async fn call(path: &str) -> Response {
+        layer(app())
+            .oneshot(
+                Request::get(path)
+                    .body(Body::empty())
+                    .expect("request builds"),
+            )
+            .await
+            .expect("infallible")
+    }
+
+    #[tokio::test]
+    async fn an_engine_forbidden_problem_is_a_403() {
+        assert_eq!(call("/forbidden").await.status(), StatusCode::FORBIDDEN);
+    }
+
+    /// An oversized JSON 500 is forwarded byte-identical, with its length.
+    #[tokio::test]
+    async fn an_oversized_error_body_is_passed_through_losslessly() {
+        let big = format!("{{\"pad\":\"{}\"}}", "x".repeat(MAX_PROBLEM_BYTES * 2));
+        let len = big.len();
+        let app = Router::new().route(
+            "/big",
+            get(move || {
+                let big = big.clone();
+                async move {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [(CONTENT_TYPE, "application/json")],
+                        big,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let res = layer(app)
+            .oneshot(
+                Request::get("/big")
+                    .body(Body::empty())
+                    .expect("request builds"),
+            )
+            .await
+            .expect("infallible");
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(body.len(), len, "the body is not dropped");
+    }
+
+    #[tokio::test]
+    async fn a_genuine_500_is_untouched() {
+        assert_eq!(
+            call("/internal").await.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[test]
+    fn problem_status_lifts_only_a_forbidden_500() {
+        assert_eq!(problem_status(500, 403, "FORBIDDEN"), 403);
+        assert_eq!(problem_status(500, 500, "INTERNAL"), 500);
+        assert_eq!(problem_status(500, 403, "OTHER"), 500);
+        assert_eq!(problem_status(400, 403, "FORBIDDEN"), 400);
+    }
+
+    /// The layer recognises exactly the body the shared engine mapping
+    /// produces for an authorization rejection.
+    #[test]
+    fn matches_the_engine_problem() {
+        let p = EngineError::AuthorizationRejected {
+            kind: AuthorizationRejectionType::Forbidden,
+            message: "Insufficient permissions".into(),
+        }
+        .problem();
+        let body = serde_json::json!({"title": p.title, "status": p.status, "detail": p.detail});
+        assert!(is_forbidden_problem(body.to_string().as_bytes()));
+    }
+
+    /// The shared status→outcome mappings keep an authorization denial
+    /// (`403`) distinct instead of collapsing it into `Internal` (500).
+    #[test]
+    fn outcome_mappings_preserve_forbidden() {
+        assert!(matches!(
+            crate::TransitionInstanceOutcome::from(Err((403, "no".to_string()))),
+            crate::TransitionInstanceOutcome::Forbidden(_)
+        ));
+        assert!(matches!(
+            crate::ModifyInstanceOutcome::from_status(403, "no".into()),
+            crate::ModifyInstanceOutcome::Forbidden(_)
+        ));
+    }
+}

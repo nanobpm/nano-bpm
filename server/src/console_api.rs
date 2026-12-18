@@ -599,6 +599,7 @@ impl apis::instances::Instances for ServerImpl {
             // A transient Raft condition (handoff pause / leader election) is
             // retryable — surface it as 503, not a 500 internal fault.
             Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
             Out::Internal(d) => Resp::Status500_InternalError(d),
         })
     }
@@ -630,6 +631,7 @@ impl apis::instances::Instances for ServerImpl {
             Out::Canceled => Resp::Status204_TheInstanceWasCancelled,
             Out::NotFound(d) => Resp::Status404_NotFound(d),
             Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
             Out::Internal(d) => Resp::Status500_InternalError(d),
         })
     }
@@ -662,6 +664,7 @@ impl apis::instances::Instances for ServerImpl {
             Out::Conflict(d) => Resp::Status400_InvalidRequest(d),
             Out::NotFound(d) => Resp::Status404_NotFound(d),
             Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
             Out::Internal(d) => Resp::Status500_InternalError(d),
         })
     }
@@ -694,6 +697,7 @@ impl apis::instances::Instances for ServerImpl {
             Out::Conflict(d) => Resp::Status400_InvalidRequest(d),
             Out::NotFound(d) => Resp::Status404_NotFound(d),
             Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
             Out::Internal(d) => Resp::Status500_InternalError(d),
         })
     }
@@ -737,6 +741,7 @@ impl apis::instances::Instances for ServerImpl {
                 Out::Updated => Resp::Status204_TheVariablesWereMerged,
                 Out::ScopeNotFound(d) => Resp::Status404_NotFound(d),
                 Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+                Out::Forbidden(d) => Resp::Status403_Forbidden(d),
                 Out::Internal(d) => Resp::Status500_InternalError(d),
             },
         )
@@ -2680,12 +2685,6 @@ mod tests {
         let new: u64 = (pid << 52) | 78;
         let mut archive = DirArchive::open(&dir, pid, 1 << 20).unwrap();
         archive.append(&[record(old)], 1_700_000_100_000).unwrap();
-        let after_upgrade = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 1_000;
-        archive.append(&[record(new)], after_upgrade).unwrap();
         srv.history_cold = ColdSource::Dir(dir.clone());
 
         let host = Host::from(http::uri::Authority::from_static("localhost"));
@@ -2717,6 +2716,14 @@ mod tests {
             ),
             "an unverifiable archived record is unavailable, not served or 404: {old_res:?}"
         );
+        // That first cold lookup observed the manifest (one entry) and recorded
+        // the append-order boundary; `new` is archived after it (#3046).
+        let after_upgrade = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 1_000;
+        archive.append(&[record(new)], after_upgrade).unwrap();
         assert!(matches!(
             get(new).await,
             apis::instances::GetInstanceResponse::Status200_InstanceDetail(_)

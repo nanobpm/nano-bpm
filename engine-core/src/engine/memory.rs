@@ -1,6 +1,7 @@
 //! `impl Engine` methods: memory concern (extracted from the monolithic engine module).
 
 use super::*;
+use crate::shared_map::SharedMap;
 
 /// [`Engine::retire_below`] examines at most `max_remove * RETIRE_BELOW_SCAN_FACTOR`
 /// resident instances per call (never fewer than [`RETIRE_BELOW_MIN_SCAN`]), so a
@@ -140,6 +141,10 @@ impl Engine {
             #[cfg(test)]
             resource_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
+            entries_examined: std::cell::Cell::new(0),
+            #[cfg(test)]
+            inject_backlog_scan: std::cell::Cell::new(false),
+            #[cfg(test)]
             cascade_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
             buffer_scan_count: std::cell::Cell::new(0),
@@ -173,6 +178,7 @@ impl Engine {
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
+            fanout_teardown_continuations: false,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
@@ -253,11 +259,10 @@ impl Engine {
     #[cfg(feature = "serde")]
     pub fn snapshot_control_only(&self) -> EngineSnapshot {
         let mut state = self.state.clone();
-        for instance in state.instances.values_mut() {
-            if !instance.variables.is_empty() {
-                instance.variables = Arc::new(BTreeMap::new());
-            }
-        }
+        state.instances.update_where(
+            |_, instance| !instance.variables.is_empty(),
+            |_, instance| instance.variables = Arc::new(BTreeMap::new()),
+        );
         EngineSnapshot {
             state,
             partition_id: self.partition_id,
@@ -1357,6 +1362,8 @@ impl Engine {
                 message_subscriptions: &message_subscriptions,
                 signal_subscriptions: &signal_subscriptions,
                 conditional_subscriptions: &conditional_subscriptions,
+                user_tasks: &user_tasks,
+                incidents: &incidents,
             });
 
         if self.state.instances.contains_key(&key) {
@@ -1449,11 +1456,12 @@ impl Engine {
         // operation instead of a B-tree deletion per lifted record, and rebuild
         // it below from only what stays in the control half.
         state.element_resources = Default::default();
-        let keys: Vec<Key> = instances.keys().copied().collect();
         // Group every owned-entity map by owning instance in ONE pass each, so
         // decomposition is linear in (instances + entities) — a per-instance
         // `drain_owned` rescan would be quadratic with a backlog (#1476).
-        let owners: BTreeSet<Key> = keys.iter().copied().collect();
+        // The owner set is built straight from the map's keys: no intermediate
+        // key buffer is materialized alongside it (#3424).
+        let owners: BTreeSet<Key> = instances.keys().copied().collect();
         let mut timers_by = group_owned(&mut state.timers, &owners);
         for timer in timers_by.values().flatten() {
             state.armed_timers_by_due.remove(&(timer.due_at, timer.key));
@@ -1463,7 +1471,7 @@ impl Engine {
         let mut cond_by = group_owned(&mut state.conditional_subscriptions, &owners);
         let mut ut_by = group_owned(&mut state.user_tasks, &owners);
         let mut inc_by = group_owned(&mut state.incidents, &owners);
-        let mut out = Vec::with_capacity(keys.len());
+        let mut out = Vec::with_capacity(instances.len());
         for (key, instance) in instances {
             // Every job this instance owns, gathered without disturbing the
             // control half's `jobs` map membership for other instances. Each job
@@ -1787,8 +1795,8 @@ impl OwnedByInstance for state::Incident {
 /// Removes from `map` every entity owned by `instance_key`, returning them. Used
 /// to lift an instance's timers/subscriptions/user-tasks/incidents out of hot
 /// state when snapshotting it for cold spill.
-pub(super) fn drain_owned<V: OwnedByInstance>(
-    map: &mut BTreeMap<Key, V>,
+pub(super) fn drain_owned<V: OwnedByInstance + Clone>(
+    map: &mut SharedMap<Key, V>,
     instance_key: Key,
 ) -> Vec<V> {
     let owned: Vec<Key> = map
@@ -1804,8 +1812,8 @@ pub(super) fn drain_owned<V: OwnedByInstance>(
 /// `owners` stay in `map`. The linear-time counterpart of calling
 /// [`drain_owned`] once per instance (which is quadratic over a backlog).
 #[cfg(feature = "serde")]
-pub(super) fn group_owned<V: OwnedByInstance>(
-    map: &mut BTreeMap<Key, V>,
+pub(super) fn group_owned<V: OwnedByInstance + Clone>(
+    map: &mut SharedMap<Key, V>,
     owners: &BTreeSet<Key>,
 ) -> BTreeMap<Key, Vec<V>> {
     let mut grouped: BTreeMap<Key, Vec<V>> = BTreeMap::new();
@@ -1830,12 +1838,13 @@ pub(super) fn group_owned<V: OwnedByInstance>(
 #[cfg(all(test, feature = "serde"))]
 mod group_owned_scaling {
     use std::cell::Cell;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
-    use super::{group_owned, Key, OwnedByInstance};
+    use super::{group_owned, Key, OwnedByInstance, SharedMap};
 
     thread_local! { static READS: Cell<usize> = const { Cell::new(0) }; }
 
+    #[derive(Clone)]
     struct Probe(Key);
     impl OwnedByInstance for Probe {
         fn instance_key(&self) -> Key {
@@ -1845,7 +1854,7 @@ mod group_owned_scaling {
     }
 
     fn reads_for(n: u64) -> usize {
-        let mut map: BTreeMap<Key, Probe> = (0..n).map(|i| (1_000_000 + i, Probe(i))).collect();
+        let mut map: SharedMap<Key, Probe> = (0..n).map(|i| (1_000_000 + i, Probe(i))).collect();
         let owners: BTreeSet<Key> = (0..n).collect();
         READS.with(|r| r.set(0));
         let grouped = group_owned(&mut map, &owners);

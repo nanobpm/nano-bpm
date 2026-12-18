@@ -186,20 +186,12 @@ async fn list_secrets_returns_camunda_references() {
 
 /// #3206 review: an operation Nano cannot back with Zeebe's semantics stays
 /// an unimplemented 501 rather than reporting success. Exporting pause/resume
-/// (no cluster-wide exporter control), global task-listener CRUD (not wired
-/// into the engine's listener chain) and usage metrics (no persisted usage
-/// ledger) each have a follow-up issue.
+/// (no cluster-wide exporter control) and usage metrics (no persisted usage
+/// ledger) each have a follow-up issue. Global task-listener CRUD is served
+/// since #3277 (replicated registry wired into the listener chain).
 #[test]
 fn operations_without_real_semantics_stay_unimplemented() {
-    for op in [
-        "pauseExporting",
-        "resumeExporting",
-        "createGlobalTaskListener",
-        "updateGlobalTaskListener",
-        "getGlobalTaskListener",
-        "deleteGlobalTaskListener",
-        "getUsageMetrics",
-    ] {
+    for op in ["pauseExporting", "resumeExporting", "getUsageMetrics"] {
         assert!(
             !response_contract::is_implemented(op),
             "{op} must stay a 501 stub"

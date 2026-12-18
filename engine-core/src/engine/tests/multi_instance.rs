@@ -3016,6 +3016,85 @@ fn cancel_mi_child_events_fallback_user_task_lookup_is_counted() {
     );
 }
 
+/// #3010 (review): the `None`-fallback user-task lookup in
+/// `cancel_mi_child_events` stops at the first matching record, so it must
+/// add only the entries the `find` actually consumed to `entries_examined` —
+/// not the size of the whole user-task map. With higher-key bystander tasks
+/// retained, a lookup whose first record matches examines exactly one
+/// user-task entry, however many bystanders exist.
+#[test]
+fn cancel_mi_child_events_fallback_counts_only_consumed_user_tasks() {
+    // Entries the lookup adds to `entries_examined`, with one bystander
+    // instance parking `bystanders` higher-key user tasks. The instance count
+    // is fixed, so only the user-task map grows between the two runs.
+    fn examined_with(bystanders: i64) -> (usize, usize) {
+        let def = ProcessBuilder::new("mi-fallback-examined")
+            .start_event("start")
+            .user_task("each")
+            .with_multi_instance(
+                "each",
+                crate::model::MultiInstance {
+                    input_collection: "=items".to_string(),
+                    input_element: Some("item".to_string()),
+                    output_collection: None,
+                    output_element: None,
+                    completion_condition: Some("=true".to_string()),
+                    cancel_remaining_instances: true,
+                    sequential: false,
+                },
+            )
+            .end_event("done")
+            .connect("start", "each")
+            .connect("each", "done")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let items = |n: i64| vars(&[("items", Value::List((0..n).map(Value::Int).collect()))]);
+        let created = engine
+            .apply_command(Command::create_instance_with(
+                "mi-fallback-examined",
+                items(2),
+            ))
+            .unwrap();
+        let instance_key = created.iter().find_map(|e| e.instance_key()).unwrap();
+        engine
+            .apply_command(Command::create_instance_with(
+                "mi-fallback-examined",
+                items(bystanders),
+            ))
+            .unwrap();
+        // The lowest-key user task belongs to the target instance, so the
+        // lookup's very first record matches.
+        let first = engine.state().user_tasks.values().next().unwrap();
+        assert_eq!(first.instance_key, instance_key);
+        let child = first.element_instance_key;
+        let retained = engine.state().user_tasks.len();
+        engine.entries_examined.set(0);
+        engine.resource_scan_count.set(0);
+        engine.user_task_scan_count.set(0);
+        let events = engine.cancel_mi_child_events(instance_key, child, Vec::new(), None);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::UserTaskCanceled { .. })),
+            "the child's parked user task is cancelled"
+        );
+        assert_eq!(engine.user_task_scan_count.get(), 1);
+        (engine.entries_examined.get(), retained)
+    }
+    let (alone, alone_tasks) = examined_with(1);
+    let (crowded, crowded_tasks) = examined_with(20);
+    assert_eq!(crowded_tasks, alone_tasks + 19, "bystanders retained");
+    // The other teardown reads do not depend on the user-task map; the
+    // user-task lookup contributes exactly the one record it consumed. Counting
+    // the whole map would add `crowded_tasks - alone_tasks` here.
+    assert_eq!(
+        crowded, alone,
+        "higher-key bystander tasks must not be counted when the first record matches"
+    );
+}
+
 /// #1767 (adversarial review): call-activity MI children terminate a distinct
 /// callee PROCESS INSTANCE each. That discard must read the callees' resources
 /// from the shared `TeardownIndex` (one pass per map for all callees) and the

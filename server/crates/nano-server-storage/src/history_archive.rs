@@ -59,8 +59,9 @@ pub struct DirArchive {
     /// [`DirArchive::open`] with every earlier segment left unsealed (a
     /// previous writer's open segment at shutdown or crash). It runs off the
     /// append path, so sealing never delays or fails an acknowledgement.
-    /// Declared before `_lock` so it is drained (joined) while the writer
-    /// lock is still held.
+    /// Declared before `_lock` so it is stopped and joined (finishing only
+    /// the seal in progress, abandoning the backlog — see [`Sealer`]) while
+    /// the writer lock is still held: fields drop in declaration order.
     sealer: Sealer,
     /// Records this writer acknowledged per segment, for the seal check.
     acked: std::collections::BTreeMap<PathBuf, u64>,
@@ -99,10 +100,11 @@ impl DirArchive {
         let lock = acquire_writer_lock(dir, partition)?;
         let manifest = dir.join(format!("manifest-p{partition}.ndjson"));
         repair_manifest_tail(&manifest)?;
-        let sealer = Sealer::spawn();
-        for (seg, expected) in unsealed_segments(dir, &manifest) {
-            sealer.queue(seg, expected);
-        }
+        // Discovery of segments left unsealed by an earlier run streams off
+        // the startup path, on the sealer thread (#3120): `open` never reads
+        // the whole manifest, and discovery holds one manifest line plus one
+        // segment group at a time, independent of the archive's size.
+        let sealer = Sealer::spawn(Some(SealDiscovery::new(dir, &manifest)));
         Ok(Self {
             dir: dir.to_path_buf(),
             partition,
@@ -286,8 +288,9 @@ impl DirArchive {
     }
 
     /// Blocks until every segment queued for sealing so far has been sealed
-    /// (or its seal failed). For tests and orderly shutdown; appends never
-    /// wait for it.
+    /// (or its seal failed). For tests; appends never wait for it, and
+    /// shutdown does not either (dropping the writer abandons the backlog,
+    /// resealed on the next open).
     pub fn flush_seals(&self) {
         self.sealer.flush();
     }
@@ -334,6 +337,8 @@ struct SealQueue {
     stop: bool,
     /// The sealer thread is gone: nothing will drain the queue.
     dead: bool,
+    /// Startup discovery (`SealDiscovery`) still has segments to offer.
+    discovering: bool,
 }
 
 struct SealShared {
@@ -364,6 +369,7 @@ impl Drop for SealerExit {
         let mut q = self.0.lock();
         q.dead = true;
         q.busy = false;
+        q.discovering = false;
         q.pending.clear();
         q.bytes = 0;
         drop(q);
@@ -377,7 +383,7 @@ impl Drop for SealerExit {
 /// capped at `cap` bytes; excess requests are dropped, never blocking the
 /// writer, and resealed on the next open). Dropping it
 /// finishes the seal in progress, abandons the rest of the queue and joins:
-/// an abandoned segment stays unsealed and `unsealed_segments` queues it again
+/// an abandoned segment stays unsealed and `SealDiscovery` offers it again
 /// on the next open, so shutdown (with the writer lock held) never waits on a
 /// backlog.
 struct Sealer {
@@ -387,25 +393,42 @@ struct Sealer {
 }
 
 impl Sealer {
-    fn spawn() -> Self {
-        Self::spawn_with(
+    fn spawn(discovery: Option<SealDiscovery>) -> Self {
+        Self::spawn_with_discovery(
             |seg, expected| {
                 if let Err(e) = crate::history_seal::seal_segment(seg, expected) {
                     tracing::warn!(segment = %seg.display(), error = %e, "history segment not sealed");
                 }
             },
             SEAL_BACKLOG_MAX_BYTES,
+            discovery,
         )
     }
 
+    #[cfg(test)]
     fn spawn_with<F>(seal: F, cap: usize) -> Self
     where
         F: Fn(&Path, Option<u64>) + Send + 'static,
     {
+        Self::spawn_with_discovery(seal, cap, None)
+    }
+
+    /// Spawns the sealer thread. Explicit requests (`queue`) take priority;
+    /// whenever the queue is empty the thread pulls the next segment from
+    /// `discovery`, so discovered work never occupies the capped queue and
+    /// discovery never runs on the caller's thread.
+    fn spawn_with_discovery<F>(seal: F, cap: usize, discovery: Option<SealDiscovery>) -> Self
+    where
+        F: Fn(&Path, Option<u64>) + Send + 'static,
+    {
         let shared = std::sync::Arc::new(SealShared {
-            queue: std::sync::Mutex::new(SealQueue::default()),
+            queue: std::sync::Mutex::new(SealQueue {
+                discovering: discovery.is_some(),
+                ..SealQueue::default()
+            }),
             changed: std::sync::Condvar::new(),
         });
+        let mut discovery = discovery;
         let worker = std::sync::Arc::clone(&shared);
         let handle = std::thread::Builder::new()
             .name("history-sealer".into())
@@ -414,13 +437,39 @@ impl Sealer {
                 let shared = &exit.0;
                 loop {
                     let mut q = shared.lock();
-                    while !q.stop && q.pending.is_empty() {
+                    while !q.stop && q.pending.is_empty() && !q.discovering {
                         q = shared.wait(q);
                     }
                     if q.stop {
                         return;
                     }
                     let Some((seg, expected)) = q.pending.pop_front() else {
+                        // Queue empty, discovery pending: take its next
+                        // segment outside the lock (it reads the manifest).
+                        q.busy = true;
+                        drop(q);
+                        // A bounded step: `Yield` returns here so the loop
+                        // rechecks `stop` and queued rotations mid-scan.
+                        let stopping = || shared.lock().stop;
+                        let step = discovery
+                            .as_mut()
+                            .map_or(DiscoveryStep::Done, |d| d.step_until(&stopping));
+                        match step {
+                            DiscoveryStep::Seal(seg, expected) => {
+                                // Shutdown may have begun during the step:
+                                // never start a new seal after `stop`.
+                                if !stopping() {
+                                    seal(&seg, expected);
+                                }
+                            }
+                            DiscoveryStep::Yield => {}
+                            DiscoveryStep::Done => {
+                                discovery = None;
+                                shared.lock().discovering = false;
+                            }
+                        }
+                        shared.lock().busy = false;
+                        shared.changed.notify_all();
                         continue;
                     };
                     q.bytes = q.bytes.saturating_sub(seal_request_cost(&seg));
@@ -476,9 +525,30 @@ impl Sealer {
     /// Blocks until the backlog is drained and no seal is running.
     fn flush(&self) {
         let mut q = self.shared.lock();
-        while !q.dead && !q.stop && (q.busy || !q.pending.is_empty()) {
+        while !q.dead && !q.stop && (q.busy || q.discovering || !q.pending.is_empty()) {
             q = self.shared.wait(q);
         }
+    }
+
+    /// Signals shutdown and waits at most `timeout` for the thread to exit.
+    /// Joins it when it exits in time; otherwise detaches it (a seal wedged
+    /// forever) so the caller never hangs. Returns whether it exited.
+    #[cfg(test)]
+    fn shutdown_within(&mut self, timeout: std::time::Duration) -> bool {
+        self.shared.lock().stop = true;
+        self.shared.changed.notify_all();
+        let Some(h) = self.handle.take() else {
+            return true;
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        while !h.is_finished() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let _ = h.join();
+        true
     }
 
     #[cfg(test)]
@@ -498,49 +568,554 @@ impl Drop for Sealer {
     }
 }
 
-/// Every segment `manifest` lists that still exists, with its
+/// Streams the segments `manifest` lists that still exist, each with its
 /// acknowledged record count (summed over its manifest lines; `None` if any
-/// line lacks a count). Segments with no sidecar file come first, so the
-/// capped seal queue admits the ones that actually need sealing before
-/// already-sealed ones (which would otherwise fill it in filename order and
-/// starve newer unsealed segments on every reopen). Called on open, when no segment is being appended to,
-/// so all of them are closed. Best effort: an unreadable manifest queues
-/// nothing (the gzip segments stay readable).
-fn unsealed_segments(dir: &Path, manifest: &Path) -> Vec<(PathBuf, Option<u64>)> {
-    let mut counts: std::collections::BTreeMap<PathBuf, Option<u64>> =
-        std::collections::BTreeMap::new();
-    let Ok(f) = File::open(manifest) else {
-        return Vec::new();
-    };
-    for line in std::io::BufRead::lines(std::io::BufReader::new(f)) {
-        let Ok(line) = line else { break };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        let Some(file) = v.get("file").and_then(|f| f.as_str()) else {
-            continue;
-        };
-        if file.contains(['/', '\\']) || file.is_empty() {
-            continue;
+/// line lacks a count), for the sealer to seal after an open (#3120).
+///
+/// Bounded and incremental: it holds one manifest line and one segment group,
+/// never the whole manifest, so a long-lived archive costs no startup time
+/// (it runs on the sealer thread) and no memory beyond the seal queue's
+/// bound. Grouping relies on the writer's layout: every manifest line for a
+/// segment is contiguous (a segment is only appended to while it is current,
+/// and a closed segment is never reopened, see `segment_for`). Should a
+/// segment's lines ever not be contiguous, each run is offered with its
+/// partial count; the seal then refuses the count mismatch, which is safe
+/// (the gzip segment stays authoritative).
+///
+/// Two passes: the first offers segments with no sidecar file, the second
+/// those whose sidecar predates discovery (re-verified, normally
+/// `AlreadySealed`), so segments that actually need sealing are not starved
+/// behind already-sealed ones, and a sidecar the first pass just built is not
+/// re-validated by the second. Which sidecars pass 0 built is explicit
+/// provenance, not a timestamp: pass 0 records (sparsely, capped) the
+/// ordinals of the groups it offered, and pass 1 skips exactly those (the manifest
+/// prefix is fixed, so both passes see the same groups in the same order).
+/// Every sidecar that already existed is re-validated, whatever its mtime
+/// (a clock rollback or a sidecar written just before startup). Each
+/// [`SealDiscovery::step`] examines at most `DISCOVERY_STEP_GROUPS` segment
+/// groups before yielding, so a long run of skipped segments never holds the
+/// sealer away from `stop` or queued rotations. Only
+/// cheap existence checks here; `seal_segment` does the validation. Best
+/// effort: an unreadable manifest offers nothing (the gzip segments stay
+/// readable).
+struct SealDiscovery {
+    dir: PathBuf,
+    manifest: PathBuf,
+    /// 0: unsealed segments; 1: segments with a sidecar; 2: done.
+    pass: u8,
+    reader: Option<std::io::BufReader<std::io::Take<File>>>,
+    /// The manifest's length when discovery was created (in `open`, before
+    /// any append). Every pass reads only this prefix: lines appended later
+    /// belong to this run's open segment, which discovery must never seal
+    /// while it is still being appended to.
+    limit: u64,
+    /// The segment group being accumulated.
+    group: Option<(PathBuf, Option<u64>)>,
+    /// The current pass has read the manifest to its end.
+    eof: bool,
+    /// The partial line being read (a step can stop mid-line).
+    buf: Vec<u8>,
+    /// The partial line exceeded `MANIFEST_LINE_MAX` and is being skipped.
+    too_long: bool,
+    /// Ordinal of the next segment group in the current pass.
+    group_idx: usize,
+    /// Ordinals (ascending) of the segment groups pass 0 offered (they had
+    /// no sidecar). Pass 1 skips these, since that seal already validated or
+    /// built the sidecar; every other sidecar is re-validated. Sparse and
+    /// capped at `DISCOVERY_OFFERED_MAX` entries, so its memory is bounded
+    /// whatever the manifest's group count: past the cap, ordinals are not
+    /// recorded and pass 1 merely re-validates those sidecars (fail safe).
+    offered: Vec<u64>,
+}
+
+/// Most pass-0 offered ordinals [`SealDiscovery`] records (8 bytes each,
+/// 256 KiB total), keeping discovery inside [`DISCOVERY_MEMORY_BUDGET`].
+const DISCOVERY_OFFERED_MAX: usize = 32 << 10;
+
+/// Single accounted memory budget for startup seal discovery (#3526).
+const DISCOVERY_MEMORY_BUDGET: usize = 1 << 20;
+
+/// Worst-case bytes [`SealDiscovery`] holds at once, summed from its
+/// constants: the partial-line buffer (`buf`, at most `MANIFEST_LINE_MAX`,
+/// parsed in place as `&str` with invalid UTF-8 rejected, so there is no
+/// decoded or lossily expanded copy); the typed entry parsed from the line,
+/// whose only owned field (`file`) is a substring of it; the path joined from
+/// that `file` and the retained current-group path, each bounded by the line
+/// plus the archive directory (`DISCOVERY_DIR_ALLOWANCE`); the manifest
+/// `BufReader`'s internal buffer; and the offered-ordinal list.
+const DISCOVERY_WORST_CASE_BYTES: usize = MANIFEST_LINE_MAX // buf
+    + MANIFEST_LINE_MAX // parsed `file` (bounded by the line)
+    + 2 * (MANIFEST_LINE_MAX + DISCOVERY_DIR_ALLOWANCE) // joined + group path
+    + DISCOVERY_READER_BUF
+    + DISCOVERY_OFFERED_MAX * std::mem::size_of::<u64>();
+
+/// Allowance for the archive directory prefix of a joined segment path
+/// (Linux `PATH_MAX`).
+const DISCOVERY_DIR_ALLOWANCE: usize = 4 << 10;
+
+/// Capacity of the manifest reader's buffer (`BufReader`'s default).
+const DISCOVERY_READER_BUF: usize = 8 << 10;
+
+const _: () = assert!(
+    DISCOVERY_WORST_CASE_BYTES <= DISCOVERY_MEMORY_BUDGET,
+    "startup seal discovery exceeds its memory budget"
+);
+
+/// Segment groups one [`SealDiscovery::step`] may examine before yielding.
+const DISCOVERY_STEP_GROUPS: usize = 64;
+
+/// Manifest bytes one [`SealDiscovery::step`] may read before yielding, so a
+/// long single-segment run, a junk-only manifest or an oversized line is
+/// also scanned in bounded, resumable steps.
+const DISCOVERY_STEP_BYTES: usize = 256 << 10;
+
+/// What [`SealDiscovery::next_group`] produced within its byte budget.
+enum GroupRead {
+    Group(PathBuf, Option<u64>),
+    /// The byte budget ran out; call again to resume.
+    Pending,
+    /// The pass is finished.
+    Eof,
+}
+
+/// What [`read_line_step`] produced within its byte budget.
+#[derive(Debug, PartialEq, Eq)]
+enum LineRead {
+    /// A whole line was consumed (it sits in the buffer, or was skipped as too long).
+    Line,
+    /// The byte budget ran out mid-line; the partial line is kept.
+    Pending,
+    /// End of file (any partial final line is reported as `Line` first).
+    Eof,
+}
+
+/// One bounded unit of discovery work.
+#[derive(Debug, PartialEq, Eq)]
+enum DiscoveryStep {
+    /// Seal this segment (with its expected record count).
+    Seal(PathBuf, Option<u64>),
+    /// The step's budget ran out with nothing to offer yet; call again.
+    Yield,
+    /// Discovery is finished.
+    Done,
+}
+
+impl SealDiscovery {
+    fn new(dir: &Path, manifest: &Path) -> Self {
+        Self {
+            dir: dir.to_path_buf(),
+            manifest: manifest.to_path_buf(),
+            limit: std::fs::metadata(manifest).map_or(0, |m| m.len()),
+            pass: 0,
+            reader: None,
+            group: None,
+            eof: false,
+            buf: Vec::new(),
+            too_long: false,
+            group_idx: 0,
+            offered: Vec::new(),
         }
-        let n = v.get("instances").and_then(serde_json::Value::as_u64);
-        let slot = counts.entry(dir.join(file)).or_insert(Some(0));
-        *slot = match (*slot, n) {
-            (Some(a), Some(b)) => Some(a.saturating_add(b)),
-            _ => None,
-        };
     }
-    // Only a cheap existence check here: this runs synchronously on startup,
-    // so validating each sidecar (count + integrity check) would make a
-    // restart cost a full scan of the archive. The background sealer's
-    // `seal_segment` skips an already-valid sidecar (`AlreadySealed`).
-    // A sidecar's existence is equally cheap, and orders the queue.
-    counts.retain(|seg, _| seg.exists());
-    let (mut out, sealed): (Vec<_>, Vec<_>) = counts
-        .into_iter()
-        .partition(|(seg, _)| !crate::history_seal::sidecar_path(seg).exists());
-    out.extend(sealed);
-    out
+
+    /// One bounded step: examines at most `DISCOVERY_STEP_GROUPS` groups.
+    #[cfg(test)]
+    fn step(&mut self) -> DiscoveryStep {
+        self.step_until(&|| false)
+    }
+
+    /// [`Self::step`], but finishes (`Done`) without offering anything once
+    /// `stopping()` reports shutdown has begun, so no new seal starts after
+    /// the sealer is told to stop.
+    fn step_until(&mut self, stopping: &dyn Fn() -> bool) -> DiscoveryStep {
+        let mut budget = DISCOVERY_STEP_GROUPS;
+        let mut bytes = DISCOVERY_STEP_BYTES;
+        while self.pass < 2 {
+            loop {
+                if stopping() {
+                    self.pass = 2;
+                    return DiscoveryStep::Done;
+                }
+                match self.next_group(&mut bytes) {
+                    GroupRead::Group(seg, n) => {
+                        let idx = self.group_idx;
+                        self.group_idx = idx.saturating_add(1);
+                        if self.wanted(&seg, idx) && !stopping() {
+                            if self.pass == 0 {
+                                self.mark_offered(idx);
+                            }
+                            return DiscoveryStep::Seal(seg, n);
+                        }
+                        budget = budget.saturating_sub(1);
+                        if budget == 0 {
+                            return DiscoveryStep::Yield;
+                        }
+                    }
+                    GroupRead::Pending => return DiscoveryStep::Yield,
+                    GroupRead::Eof => break,
+                }
+            }
+            self.pass = self.pass.saturating_add(1);
+            self.group_idx = 0;
+            self.reader = None;
+            self.eof = false;
+        }
+        DiscoveryStep::Done
+    }
+
+    /// The next segment to seal, stepping over yields; `None` when done.
+    #[cfg(test)]
+    fn next_segment(&mut self) -> Option<(PathBuf, Option<u64>)> {
+        loop {
+            match self.step() {
+                DiscoveryStep::Seal(seg, n) => return Some((seg, n)),
+                DiscoveryStep::Yield => {}
+                DiscoveryStep::Done => return None,
+            }
+        }
+    }
+
+    fn wanted(&self, seg: &Path, idx: usize) -> bool {
+        if !seg.exists() {
+            return false;
+        }
+        let has_sidecar = crate::history_seal::sidecar_path(seg).exists();
+        match self.pass {
+            0 => !has_sidecar,
+            // Skip only a segment pass 0 offered (its seal validated or built
+            // the sidecar); every pre-existing sidecar is re-validated.
+            1 => has_sidecar && !self.was_offered(idx),
+            _ => false,
+        }
+    }
+
+    /// Pass 0 visits groups in ascending order, so pushing keeps `offered`
+    /// sorted. Past the cap the ordinal is dropped (pass 1 re-validates).
+    fn mark_offered(&mut self, idx: usize) {
+        if self.offered.len() < DISCOVERY_OFFERED_MAX {
+            self.offered.push(idx as u64);
+        }
+    }
+
+    fn was_offered(&self, idx: usize) -> bool {
+        self.offered.binary_search(&(idx as u64)).is_ok()
+    }
+
+    /// The next contiguous run of manifest lines for one segment, in the
+    /// current pass, reading at most `bytes` more manifest bytes.
+    fn next_group(&mut self, bytes: &mut usize) -> GroupRead {
+        if self.eof {
+            return self.take_group();
+        }
+        if self.reader.is_none() {
+            match File::open(&self.manifest) {
+                Ok(f) => {
+                    use std::io::Read as _;
+                    self.reader = Some(std::io::BufReader::with_capacity(
+                        DISCOVERY_READER_BUF,
+                        f.take(self.limit),
+                    ));
+                    self.buf.clear();
+                    self.too_long = false;
+                }
+                Err(_) => {
+                    self.eof = true;
+                    return self.take_group();
+                }
+            }
+        }
+        loop {
+            let read = match self.reader.as_mut() {
+                Some(r) => read_line_step(r, &mut self.buf, &mut self.too_long, bytes),
+                None => Ok(LineRead::Eof),
+            };
+            match read {
+                Ok(LineRead::Line) => {}
+                Ok(LineRead::Pending) => return GroupRead::Pending,
+                Ok(LineRead::Eof) | Err(_) => {
+                    self.reader = None;
+                    self.eof = true;
+                    return self.take_group();
+                }
+            }
+            // Parse in place: no decoded copy, and invalid UTF-8 is skipped
+            // rather than lossily expanded (up to 3x) past the budget.
+            let entry = std::str::from_utf8(&self.buf)
+                .ok()
+                .and_then(|line| manifest_entry(&self.dir, line));
+            self.buf.clear();
+            let Some((seg, count)) = entry else {
+                continue;
+            };
+            match self.group.as_mut() {
+                Some((cur, total)) if *cur == seg => {
+                    *total = match (*total, count) {
+                        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                        _ => None,
+                    };
+                }
+                _ => {
+                    if let Some((seg, n)) = self.group.replace((seg, count)) {
+                        return GroupRead::Group(seg, n);
+                    }
+                }
+            }
+        }
+    }
+
+    fn take_group(&mut self) -> GroupRead {
+        match self.group.take() {
+            Some((seg, n)) => GroupRead::Group(seg, n),
+            None => GroupRead::Eof,
+        }
+    }
+}
+
+/// Longest manifest line discovery reads (a real entry is a few hundred
+/// bytes). A longer line is skipped without being buffered, so one corrupt
+/// line cannot grow discovery's memory.
+const MANIFEST_LINE_MAX: usize = 64 << 10;
+
+/// Resumably reads one line into `buf`, consuming at most `budget` bytes
+/// (decremented). `buf` and `too_long` carry a partial line across calls; a
+/// line over `MANIFEST_LINE_MAX` is consumed but left empty. A final line
+/// without a newline is returned as `Line` before `Eof`.
+fn read_line_step(
+    r: &mut impl std::io::BufRead,
+    buf: &mut Vec<u8>,
+    too_long: &mut bool,
+    budget: &mut usize,
+) -> io::Result<LineRead> {
+    let mut started = !buf.is_empty() || *too_long;
+    loop {
+        if *budget == 0 {
+            return Ok(LineRead::Pending);
+        }
+        let chunk = r.fill_buf()?;
+        if chunk.is_empty() {
+            if started {
+                *too_long = false;
+                return Ok(LineRead::Line);
+            }
+            return Ok(LineRead::Eof);
+        }
+        started = true;
+        let avail = chunk.len().min(*budget);
+        let (take, done) = match chunk
+            .get(..avail)
+            .and_then(|c| c.iter().position(|b| *b == b'\n'))
+        {
+            Some(i) => (i.saturating_add(1), true),
+            None => (avail, false),
+        };
+        if !*too_long {
+            if buf.len().saturating_add(take) > MANIFEST_LINE_MAX {
+                *too_long = true;
+                *buf = Vec::new();
+            } else {
+                buf.extend_from_slice(chunk.get(..take).unwrap_or_default());
+            }
+        }
+        r.consume(take);
+        *budget = budget.saturating_sub(take);
+        if done {
+            if *too_long {
+                buf.clear();
+            }
+            *too_long = false;
+            return Ok(LineRead::Line);
+        }
+    }
+}
+
+/// The only manifest fields discovery reads. Parsed straight into this typed
+/// shape (other fields are skipped without being materialised), so a line
+/// costs at most its own bytes plus the `file` string, never a full
+/// `serde_json::Value` tree (#3526).
+///
+/// Deserialized by a hand-written map visitor, not the derive: the derive also
+/// binds a JSON array positionally (`["a.gz",5]`) and rejects duplicate keys,
+/// while the earlier `Value::get` reading accepted objects only and kept the
+/// last value of a repeated key. This visitor matches that reading exactly.
+struct ManifestEntryFields {
+    file: String,
+    instances: Option<LenientCount>,
+}
+
+impl<'de> serde::Deserialize<'de> for ManifestEntryFields {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ManifestEntryFields;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a manifest entry object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<ManifestEntryFields, A::Error> {
+                // Last occurrence of a key wins, as in `serde_json::Map`.
+                // A non-string `file` is remembered as such so a later valid
+                // one still wins and a later invalid one still rejects.
+                let mut file: Option<LenientStr> = None;
+                let mut instances = None;
+                while let Some(key) = a.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "file" => file = Some(a.next_value::<LenientStr>()?),
+                        "instances" => instances = Some(a.next_value::<LenientCount>()?),
+                        _ => {
+                            a.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                match file {
+                    Some(LenientStr::Str(file)) => Ok(ManifestEntryFields { file, instances }),
+                    _ => Err(serde::de::Error::custom("missing or non-string `file`")),
+                }
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// `file` as discovery reads it: a string, or anything else (drained as it
+/// streams), so a later duplicate key can still override it.
+enum LenientStr {
+    Str(String),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for LenientStr {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E>(self, s: &str) -> Result<LenientStr, E> {
+                Ok(LenientStr::Str(s.to_owned()))
+            }
+            fn visit_string<E>(self, s: String) -> Result<LenientStr, E> {
+                Ok(LenientStr::Str(s))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_unit<E>(self) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LenientStr, A::Error> {
+                while a.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientStr::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LenientStr, A::Error> {
+                while a
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientStr::Other)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// `instances` as discovery reads it: a `u64`, or anything else (ignored,
+/// so the count is unknown), matching the earlier `Value::as_u64` reading.
+///
+/// Deserialized by a streaming visitor, never `#[serde(untagged)]`: the
+/// untagged derive buffers the whole value (a large array or object) before
+/// trying a variant, which would break the discovery memory budget (#3526).
+/// Non-`u64` shapes are drained with [`serde::de::IgnoredAny`] as they stream.
+enum LenientCount {
+    Count(u64),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for LenientCount {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientCount;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_u64<E>(self, n: u64) -> Result<LenientCount, E> {
+                Ok(LenientCount::Count(n))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_unit<E>(self) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_none<E>(self) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                d: D2,
+            ) -> Result<LenientCount, D2::Error> {
+                d.deserialize_any(V)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LenientCount, A::Error> {
+                while a.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientCount::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LenientCount, A::Error> {
+                while a
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientCount::Other)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// One manifest line's segment path and record count, or `None` for a line
+/// that does not parse or names no plain file in `dir`.
+fn manifest_entry(dir: &Path, line: &str) -> Option<(PathBuf, Option<u64>)> {
+    let e = serde_json::from_str::<ManifestEntryFields>(line.trim_end()).ok()?;
+    if e.file.contains(['/', '\\']) || e.file.is_empty() {
+        return None;
+    }
+    let n = match e.instances {
+        Some(LenientCount::Count(n)) => Some(n),
+        Some(LenientCount::Other) | None => None,
+    };
+    Some((dir.join(e.file), n))
 }
 
 /// Request header naming the shard on `POST /archive` (same as `/ingest`).
@@ -648,6 +1223,28 @@ impl GenerationSource {
         })
     }
 
+    /// The newest generation issued (`seq` 0 when none in this epoch yet):
+    /// the floor an exporter-reserved epoch must be newer than (#3507).
+    pub fn current(&self) -> ArchiveGeneration {
+        ArchiveGeneration {
+            epoch: self.epoch,
+            seq: self.seq,
+        }
+    }
+
+    /// Durably switches to an epoch the exporter reserved for this writer
+    /// (#3507). It must be newer than the current one (the reservation was
+    /// asked with [`Self::current`] as its floor); anything else fails closed.
+    pub fn adopt(&mut self, reserved: u64) -> io::Result<()> {
+        if reserved <= self.epoch {
+            return Err(io::Error::other(format!(
+                "nano-exporter reserved archive epoch {reserved}, not newer than {}",
+                self.epoch
+            )));
+        }
+        self.set_epoch(reserved)
+    }
+
     /// Durably moves the epoch past `seen` (when it is not already), so every
     /// later [`Self::issue`] is newer than `seen`.
     pub fn advance_past(&mut self, seen: ArchiveGeneration) -> io::Result<()> {
@@ -713,9 +1310,37 @@ pub struct ExporterArchive {
     timeout: std::time::Duration,
     max_body: usize,
     generations: GenerationSource,
+    fence: Fence,
+    owner_check: Option<OwnerCheck>,
     client: reqwest::Client,
     rt: tokio::runtime::Runtime,
 }
+
+/// Re-confirms that this node still owns (leads) the archive's partition
+/// (#3507). Consulted before every epoch reservation (the first one and
+/// every retry) and again once the reservation returns, before any batch.
+pub type OwnerCheck = Box<dyn FnMut() -> bool + Send>;
+
+/// Whether an [`ExporterArchive`] holds an exporter-reserved writer epoch
+/// (#3507).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fence {
+    /// Reserve one before the next request.
+    Unreserved,
+    /// Generations are issued in the epoch the exporter reserved.
+    Reserved,
+    /// The exporter does not reserve epochs (an older one, or one without a
+    /// readable archive): generations use the local epoch only.
+    Unsupported,
+    /// A 409 fenced this writer: a newer owner may hold the partition. No
+    /// epoch is reserved and nothing is sent until the owner check
+    /// re-confirms ownership (never a blind re-reservation, which would let a
+    /// deposed owner out-fence the new one).
+    Fenced,
+}
+
+/// Request path, under the archive endpoint, that reserves a writer epoch.
+const EPOCH_PATH: &str = "epoch";
 
 /// Most records one node eviction pass archives (the pruner's batch). Each
 /// archive request carries at least one record, so one eviction never sends
@@ -773,6 +1398,8 @@ impl ExporterArchive {
             timeout,
             max_body: DEFAULT_EXPORTER_ARCHIVE_MAX_BODY,
             generations,
+            fence: Fence::Unreserved,
+            owner_check: None,
             client,
             rt,
         })
@@ -783,6 +1410,15 @@ impl ExporterArchive {
     #[must_use]
     pub fn with_max_body(mut self, max_body: usize) -> Self {
         self.max_body = max_body.max(1);
+        self
+    }
+
+    /// Sets the check that confirms partition ownership before and after
+    /// every epoch reservation. Without one a fenced writer stays fenced
+    /// (fail closed).
+    #[must_use]
+    pub fn with_owner_check(mut self, check: OwnerCheck) -> Self {
+        self.owner_check = Some(check);
         self
     }
 
@@ -801,7 +1437,105 @@ impl ExporterArchive {
         Ok(())
     }
 
+    /// Reserves a writer epoch at the exporter (#3507) when this writer holds
+    /// none: `POST {endpoint}/epoch` with this partition and, as the floor,
+    /// the newest local generation. The exporter answers the epoch (newer
+    /// than every epoch it reserved or accepted, and than the floor) and
+    /// from then on rejects every batch of an older epoch, so a request
+    /// still in flight from an earlier owner of the partition can no longer
+    /// land. A 404/405/501 is an exporter that does not reserve epochs: the
+    /// local epoch is used, as before. Any other failure fails the attempt
+    /// (nothing is sent unfenced).
+    fn reserve(&mut self) -> io::Result<()> {
+        match self.fence {
+            Fence::Reserved | Fence::Unsupported => return Ok(()),
+            Fence::Unreserved | Fence::Fenced => {}
+        }
+        // Every reservation (the first one, and every retry after a 409 or a
+        // failed attempt) is gated on ownership: a restarted or first-use
+        // follower must not out-fence the current leader. Without a check a
+        // fenced writer stays fenced (fail closed); an unreserved one
+        // reserves as before.
+        if !self.still_owned() {
+            return Err(io::Error::other(ArchiveFenced));
+        }
+        let mut url = reqwest::Url::parse(&self.endpoint)
+            .map_err(|_| io::Error::other("invalid archive endpoint URL"))?;
+        url.path_segments_mut()
+            .map_err(|()| io::Error::other("archive endpoint URL cannot take a path"))?
+            .pop_if_empty()
+            .push(EPOCH_PATH);
+        let mut req = self
+            .client
+            .post(url)
+            .timeout(self.timeout)
+            .header(PARTITION_HEADER, self.partition)
+            .header(
+                ARCHIVE_GENERATION_HEADER,
+                self.generations.current().to_string(),
+            );
+        if let Some(secret) = &self.secret {
+            req = req.header(crate::remote_sink::EXPORTER_SECRET_HEADER, secret.as_str());
+        }
+        let (status, text) = self
+            .rt
+            .block_on(async move {
+                let resp = req.send().await?;
+                let status = resp.status();
+                let text = resp.text().await?;
+                Ok::<_, reqwest::Error>((status, text))
+            })
+            .map_err(|e| io::Error::other(e.without_url()))?;
+        if status.is_success() {
+            let epoch = text.trim().parse::<u64>().map_err(|_| {
+                io::Error::other("nano-exporter answered a malformed archive epoch")
+            })?;
+            self.generations.adopt(epoch)?;
+            self.fence = Fence::Reserved;
+            self.confirm_after_reservation()
+        } else if matches!(
+            status,
+            reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::NOT_IMPLEMENTED
+        ) {
+            self.fence = Fence::Unsupported;
+            self.confirm_after_reservation()
+        } else {
+            Err(io::Error::other(format!(
+                "nano-exporter archive epoch reservation returned {status}; batch not sent"
+            )))
+        }
+    }
+
+    /// Whether this writer may reserve an epoch: the owner check when one is
+    /// set; otherwise only an unreserved writer (a fenced one stays fenced).
+    fn still_owned(&mut self) -> bool {
+        match self.owner_check.as_mut() {
+            Some(check) => check(),
+            None => self.fence == Fence::Unreserved,
+        }
+    }
+
+    /// Re-confirms ownership once a reservation (or the compatibility
+    /// fallback) returned: leadership may have moved while the request was
+    /// in flight, and the epoch it got may be newer than the successor's.
+    /// If ownership was lost the writer is fenced and sends nothing.
+    fn confirm_after_reservation(&mut self) -> io::Result<()> {
+        let owned = match self.owner_check.as_mut() {
+            Some(check) => check(),
+            None => true,
+        };
+        if owned {
+            Ok(())
+        } else {
+            self.fence = Fence::Fenced;
+            Err(io::Error::other(ArchiveFenced))
+        }
+    }
+
     fn post(&mut self, body: String, now_ms: u64) -> io::Result<()> {
+        self.reserve()?;
         // A fresh generation per attempt, durable before it is sent.
         let generation = self.generations.issue()?;
         let mut req = self
@@ -832,6 +1566,10 @@ impl ExporterArchive {
                 .get(ARCHIVE_GENERATION_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<ArchiveGeneration>().ok());
+            // Fenced or superseded: stop until ownership is re-confirmed;
+            // only then reserve a new epoch. Fence first, so a failure to
+            // persist the observed epoch below still leaves the writer fenced.
+            self.fence = Fence::Fenced;
             if let Some(seen) = seen {
                 self.generations.advance_past(seen)?;
             }
@@ -870,6 +1608,21 @@ impl std::fmt::Display for ArchiveGenerationSuperseded {
 }
 
 impl std::error::Error for ArchiveGenerationSuperseded {}
+
+/// A 409 fenced the [`ExporterArchive`] and this node has not re-confirmed
+/// that it owns the partition: no epoch is reserved and nothing is sent.
+#[derive(Debug)]
+pub struct ArchiveFenced;
+
+impl std::fmt::Display for ArchiveFenced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "history archive fenced by a newer partition owner; paused until this node re-confirms ownership",
+        )
+    }
+}
+
+impl std::error::Error for ArchiveFenced {}
 
 /// Runs a blocking archive append on its own thread with a timeout and
 /// backpressure (#2304).
@@ -2149,12 +2902,39 @@ mod tests {
     fn one_shot_http(
         status_line: &'static str,
     ) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
-        use std::io::Read;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
+            // An exporter that does not reserve epochs (#3507): only the
+            // batch request is reported.
+            let (all_tx, all_rx) = std::sync::mpsc::channel();
+            scripted(
+                &listener,
+                &[("HTTP/1.1 404 Not Found", ""), (status_line, "")],
+                &all_tx,
+            );
+            drop(all_tx);
+            for req in all_rx.iter().skip(1) {
+                let _ = tx.send(req);
+            }
+        });
+        (addr, rx)
+    }
+
+    /// Serves one connection per `(status_line, body)`, in order; an epoch
+    /// reservation that is not scripted first (`404` scripted for it) is
+    /// skipped. Sends each raw request on `tx`.
+    fn scripted(
+        listener: &std::net::TcpListener,
+        script: &[(&str, &str)],
+        tx: &std::sync::mpsc::Sender<String>,
+    ) {
+        use std::io::Read;
+        for (status_line, body) in script {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
             sock.set_read_timeout(Some(std::time::Duration::from_millis(300)))
                 .unwrap();
             let mut req = Vec::new();
@@ -2166,12 +2946,419 @@ mod tests {
                 req.extend_from_slice(&buf[..n]);
             }
             let _ = sock.write_all(
-                format!("{status_line}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                    .as_bytes(),
+                format!(
+                    "{status_line}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
             );
-            tx.send(String::from_utf8_lossy(&req).into_owned()).unwrap();
+            let _ = tx.send(String::from_utf8_lossy(&req).into_owned());
+        }
+    }
+
+    /// #3507: the writer reserves an epoch at the exporter (floor: its newest
+    /// local generation) before its first request, issues its generations in
+    /// it, and reserves again after a 409 (it may have been fenced).
+    #[test]
+    fn exporter_archive_issues_generations_in_an_exporter_reserved_epoch() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            scripted(
+                &listener,
+                &[
+                    ("HTTP/1.1 200 OK", "7"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    (
+                        "HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: 9.0",
+                        "",
+                    ),
+                    ("HTTP/1.1 200 OK", "11"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    ("HTTP/1.1 200 OK", "3"),
+                ],
+                &tx,
+            );
         });
-        (addr, rx)
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            4,
+            std::time::Duration::from_secs(5),
+            gens("reserve"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(|| true));
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        a.append(&line, 0).unwrap();
+        let reserve = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(reserve.starts_with("post /archive/epoch"), "{reserve}");
+        assert!(reserve.contains("x-nano-partition: 4"), "{reserve}");
+        assert!(
+            reserve.contains("x-nano-archive-generation: 1.0"),
+            "{reserve}"
+        );
+        let post = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(post.contains("x-nano-archive-generation: 7.1"), "{post}");
+        assert!(a.append(&line, 0).is_err());
+        assert!(
+            rx.recv()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("generation: 7.2")
+        );
+        a.append(&line, 0).unwrap();
+        let again = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(again.starts_with("post /archive/epoch"), "{again}");
+        // The 409 moved the local epoch past 9.0, the floor of the reservation.
+        assert!(again.contains("x-nano-archive-generation: 10.0"), "{again}");
+        assert!(
+            rx.recv()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("generation: 11.1")
+        );
+        // A reservation not newer than the local epoch fails closed.
+        a.fence = Fence::Unreserved;
+        assert!(a.append(&line, 0).is_err());
+        assert_eq!(a.generations.current().epoch, 11);
+    }
+
+    /// #3507: an old owner fenced by a 409 that has since lost leadership
+    /// reserves no new epoch and writes nothing; once ownership is
+    /// re-confirmed it reserves again.
+    #[test]
+    fn a_fenced_writer_that_lost_ownership_reserves_no_epoch_and_writes_nothing() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            scripted(
+                &listener,
+                &[
+                    ("HTTP/1.1 200 OK", "7"),
+                    (
+                        "HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: 9.0",
+                        "",
+                    ),
+                    ("HTTP/1.1 200 OK", "11"),
+                    ("HTTP/1.1 204 No Content", ""),
+                ],
+                &tx,
+            );
+        });
+        let leader = std::sync::Arc::new(AtomicBool::new(true));
+        let checks = std::sync::Arc::new(AtomicUsize::new(0));
+        let (l, c) = (leader.clone(), checks.clone());
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            2,
+            std::time::Duration::from_secs(5),
+            gens("fenced-owner"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            l.load(Ordering::SeqCst)
+        }));
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        // The new owner reserved and wrote: the old owner's batch gets 409.
+        let err = a.append(&line, 0).unwrap_err();
+        assert!(
+            err.get_ref()
+                .is_some_and(|e| e.is::<ArchiveGenerationSuperseded>()),
+            "{err}"
+        );
+        assert!(
+            rx.recv()
+                .unwrap()
+                .to_ascii_lowercase()
+                .starts_with("post /archive/epoch")
+        );
+        assert!(
+            rx.recv()
+                .unwrap()
+                .to_ascii_lowercase()
+                .starts_with("post /archive ")
+        );
+        assert_eq!(a.fence, Fence::Fenced);
+        // The first reservation checked ownership before and after.
+        assert_eq!(checks.swap(0, Ordering::SeqCst), 2);
+        // It loses leadership: every retry is refused locally.
+        leader.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            let err = a.append(&line, 0).unwrap_err();
+            assert!(
+                err.get_ref().is_some_and(|e| e.is::<ArchiveFenced>()),
+                "{err}"
+            );
+        }
+        assert_eq!(checks.load(Ordering::SeqCst), 3);
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500))
+                .is_err(),
+            "a deposed owner must neither reserve an epoch nor write"
+        );
+        assert_eq!(a.fence, Fence::Fenced);
+        // Ownership re-confirmed: it reserves a newer epoch, then writes.
+        leader.store(true, Ordering::SeqCst);
+        a.append(&line, 0).unwrap();
+        let again = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(again.starts_with("post /archive/epoch"), "{again}");
+        assert!(rx.recv().unwrap().contains("generation: 11.1"));
+    }
+
+    /// #3507: a fenced writer whose re-reservation fails (after ownership
+    /// was confirmed) stays fenced, so a later retry after losing
+    /// leadership re-runs the owner check and reserves nothing. Covers every
+    /// failure path out of the reservation: a non-success status and a
+    /// malformed epoch body.
+    #[test]
+    fn a_fenced_writer_whose_reservation_fails_stays_fenced() {
+        for failure in [
+            ("HTTP/1.1 503 Service Unavailable", ""),
+            ("HTTP/1.1 200 OK", "not-an-epoch"),
+        ] {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                scripted(
+                    &listener,
+                    &[
+                        ("HTTP/1.1 200 OK", "7"),
+                        (
+                            "HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: 9.0",
+                            "",
+                        ),
+                        failure,
+                    ],
+                    &tx,
+                );
+            });
+            let leader = std::sync::Arc::new(AtomicBool::new(true));
+            let l = leader.clone();
+            let mut a = ExporterArchive::new(
+                format!("http://{addr}/archive"),
+                None,
+                2,
+                std::time::Duration::from_secs(5),
+                gens("fenced-reserve-fail"),
+            )
+            .unwrap()
+            .with_owner_check(Box::new(move || l.load(Ordering::SeqCst)));
+            let line = [r#"{"instanceKey":1}"#.to_string()];
+            assert!(a.append(&line, 0).is_err());
+            assert_eq!(a.fence, Fence::Fenced);
+            // Ownership confirmed, but the reservation itself fails.
+            assert!(a.append(&line, 0).is_err());
+            assert_eq!(a.fence, Fence::Fenced, "{failure:?}");
+            for _ in 0..3 {
+                assert!(rx.recv().is_ok());
+            }
+            // Leadership lost: the retry is refused locally, nothing sent.
+            leader.store(false, Ordering::SeqCst);
+            let err = a.append(&line, 0).unwrap_err();
+            assert!(
+                err.get_ref().is_some_and(|e| e.is::<ArchiveFenced>()),
+                "{err}"
+            );
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "a deposed owner must not reserve after a failed reservation"
+            );
+        }
+    }
+
+    /// #3507: a 409 whose observed epoch cannot be persisted (here: the
+    /// epoch is exhausted) still fences the writer, so a retry after losing
+    /// leadership is refused locally and sends nothing.
+    #[test]
+    fn a_conflict_whose_epoch_persist_fails_still_fences() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let conflict = format!(
+            "HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: {}.0",
+            u64::MAX
+        );
+        std::thread::spawn(move || {
+            scripted(
+                &listener,
+                &[("HTTP/1.1 200 OK", "7"), (conflict.as_str(), "")],
+                &tx,
+            );
+        });
+        let leader = std::sync::Arc::new(AtomicBool::new(true));
+        let l = leader.clone();
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            0,
+            std::time::Duration::from_secs(5),
+            gens("conflict-persist-fail"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(move || l.load(Ordering::SeqCst)));
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        let err = a.append(&line, 0).unwrap_err();
+        assert!(err.to_string().contains("exhausted"), "{err}");
+        assert_eq!(a.fence, Fence::Fenced);
+        for _ in 0..2 {
+            assert!(rx.recv().is_ok());
+        }
+        leader.store(false, Ordering::SeqCst);
+        let err = a.append(&line, 0).unwrap_err();
+        assert!(
+            err.get_ref().is_some_and(|e| e.is::<ArchiveFenced>()),
+            "{err}"
+        );
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "a deposed owner must not write after a failed epoch persist"
+        );
+    }
+
+    /// #3507: without an owner check a fenced writer stays fenced.
+    #[test]
+    fn a_fenced_writer_without_an_owner_check_stays_fenced() {
+        let (addr, _rx) = one_shot_http("HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: 9.0");
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            0,
+            std::time::Duration::from_secs(5),
+            gens("fenced-no-check"),
+        )
+        .unwrap();
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        assert!(a.append(&line, 0).is_err());
+        let err = a.append(&line, 0).unwrap_err();
+        assert!(
+            err.get_ref().is_some_and(|e| e.is::<ArchiveFenced>()),
+            "{err}"
+        );
+    }
+
+    /// #3507: an unexpected reservation failure sends nothing.
+    #[test]
+    fn a_failed_epoch_reservation_sends_no_batch() {
+        let (addr, rx) = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                scripted(&listener, &[("HTTP/1.1 503 Service Unavailable", "")], &tx);
+            });
+            (addr, rx)
+        };
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            0,
+            std::time::Duration::from_secs(5),
+            gens("reserve-fail"),
+        )
+        .unwrap();
+        assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()], 0).is_err());
+        assert!(
+            rx.recv()
+                .unwrap()
+                .to_ascii_lowercase()
+                .starts_with("post /archive/epoch")
+        );
+        assert_eq!(a.fence, Fence::Unreserved);
+    }
+
+    /// #3507: an unreserved writer that is not the owner (a restarted or
+    /// first-use follower) reserves no epoch and sends nothing.
+    #[test]
+    fn an_unreserved_writer_that_is_not_the_owner_reserves_nothing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            scripted(&listener, &[("HTTP/1.1 200 OK", "7")], &tx);
+        });
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            1,
+            std::time::Duration::from_secs(5),
+            gens("unreserved-follower"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(|| false));
+        let err = a
+            .append(&[r#"{"instanceKey":1}"#.to_string()], 0)
+            .unwrap_err();
+        assert!(
+            err.get_ref().is_some_and(|e| e.is::<ArchiveFenced>()),
+            "{err}"
+        );
+        assert_eq!(a.fence, Fence::Unreserved);
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "a non-owner must not reserve an epoch"
+        );
+    }
+
+    /// #3507: leadership lost while the reservation is in flight: the writer
+    /// is fenced and sends no batch, for a reserved epoch and for the
+    /// compatibility fallback alike.
+    #[test]
+    fn ownership_lost_during_reservation_sends_no_batch() {
+        for (answer, tag) in [
+            (("HTTP/1.1 200 OK", "7"), "lost-mid-reserve"),
+            (("HTTP/1.1 404 Not Found", ""), "lost-mid-fallback"),
+        ] {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                scripted(&listener, &[answer, ("HTTP/1.1 204 No Content", "")], &tx);
+            });
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let c = calls.clone();
+            let mut a = ExporterArchive::new(
+                format!("http://{addr}/archive"),
+                None,
+                1,
+                std::time::Duration::from_secs(5),
+                gens(tag),
+            )
+            .unwrap()
+            // Owner before the reservation, deposed once it returns.
+            .with_owner_check(Box::new(move || c.fetch_add(1, Ordering::SeqCst) == 0));
+            let err = a
+                .append(&[r#"{"instanceKey":1}"#.to_string()], 0)
+                .unwrap_err();
+            assert!(
+                err.get_ref().is_some_and(|e| e.is::<ArchiveFenced>()),
+                "{tag}: {err}"
+            );
+            assert_eq!(a.fence, Fence::Fenced, "{tag}");
+            assert!(
+                rx.recv()
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .starts_with("post /archive/epoch")
+            );
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "{tag}: no batch after ownership was lost"
+            );
+        }
     }
 
     fn gens(tag: &str) -> GenerationSource {
@@ -2419,16 +3606,6 @@ mod tests {
         }
     }
 
-    /// Opens the gate when the test unwinds, so a failed assertion cannot
-    /// leave the sealer thread blocked and hang `Sealer::drop`'s join.
-    struct ReleaseOnDrop(SealGate);
-
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            self.0.release();
-        }
-    }
-
     /// Drops `sealer` on a helper thread and fails loudly if teardown does
     /// not finish within [`SEAL_TEST_TIMEOUT`].
     fn drop_within(sealer: Sealer, what: &str) {
@@ -2445,10 +3622,11 @@ mod tests {
     fn dropping_sealer_abandons_queued_backlog() {
         let gate = SealGate::new();
         let (seal, entered) = gate.seal_fn();
-        let sealer = Sealer::spawn_with(seal, SEAL_BACKLOG_MAX_BYTES);
-        // Declared after `sealer` so it drops first on unwind: the gate opens
-        // before `Sealer::drop` joins the worker.
-        let _release = ReleaseOnDrop(gate.clone());
+        let release = gate.clone();
+        let mut sealer = SealerGuard::new(
+            Sealer::spawn_with(seal, SEAL_BACKLOG_MAX_BYTES),
+            move || release.release(),
+        );
         let shared = std::sync::Arc::clone(&sealer.shared);
         assert!(sealer.queue(PathBuf::from("seg-head"), None));
         // Barrier: the worker is inside the first seal.
@@ -2458,9 +3636,11 @@ mod tests {
         for i in 0..200 {
             assert!(sealer.queue(PathBuf::from(format!("seg-{i}")), None));
         }
+        // Exercise the production `Sealer::drop`, bounded by a timeout below.
+        let raw = sealer.take();
         let (tx, done) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            drop(sealer);
+            drop(raw);
             let _ = tx.send(());
         });
         // Barrier: drop has requested the stop (it notifies after setting it).
@@ -2484,6 +3664,97 @@ mod tests {
         assert_eq!(gate.sealed(), vec![(PathBuf::from("seg-head"), None)]);
     }
 
+    /// Owns a test [`Sealer`] whose seal may stall, so teardown cannot hang
+    /// after a failed assertion (#3259): on drop — including an unwinding
+    /// panic — it runs `release` to unblock the stalled seal, signals shutdown
+    /// and joins with a bounded timeout (detaching a thread that never exits).
+    /// [`SealerGuard::take`] hands the sealer to a test that exercises the
+    /// production drop/flush itself (bounded by its own timeout); the guard
+    /// still runs `release` when it drops.
+    struct SealerGuard {
+        sealer: Option<Sealer>,
+        release: Box<dyn Fn() + Send>,
+    }
+
+    const SEALER_TEARDOWN: std::time::Duration = std::time::Duration::from_secs(2);
+
+    impl SealerGuard {
+        fn new(sealer: Sealer, release: impl Fn() + Send + 'static) -> Self {
+            Self {
+                sealer: Some(sealer),
+                release: Box::new(release),
+            }
+        }
+
+        fn take(&mut self) -> Sealer {
+            self.sealer.take().expect("sealer already taken")
+        }
+    }
+
+    impl std::ops::Deref for SealerGuard {
+        type Target = Sealer;
+        fn deref(&self) -> &Sealer {
+            self.sealer.as_ref().expect("sealer already taken")
+        }
+    }
+
+    impl Drop for SealerGuard {
+        fn drop(&mut self) {
+            (self.release)();
+            let Some(sealer) = self.sealer.as_mut() else {
+                return;
+            };
+            let exited = sealer.shutdown_within(SEALER_TEARDOWN);
+            if !exited && !std::thread::panicking() {
+                panic!("sealer thread did not exit within {SEALER_TEARDOWN:?}");
+            }
+        }
+    }
+
+    static NEVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// A seal that never returns (nothing ever releases it).
+    fn wedged_seal(_: &Path, _: Option<u64>) {
+        while !NEVER.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// A failed assertion while the seal is wedged fails the test promptly:
+    /// the guard's bounded teardown neither hangs on the join nor masks the
+    /// original panic (#3259).
+    #[test]
+    fn failed_assertion_with_wedged_sealer_fails_fast() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = std::panic::catch_unwind(|| {
+                let sealer = SealerGuard::new(
+                    Sealer::spawn_with(wedged_seal, SEAL_BACKLOG_MAX_BYTES),
+                    || {},
+                );
+                assert!(sealer.queue(PathBuf::from("seg-wedged"), None));
+                while sealer.backlog().0 != 0 {
+                    std::thread::yield_now();
+                }
+                panic!("deliberate assertion failure");
+            });
+            let msg = res.err().and_then(|p| {
+                p.downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+            });
+            let _ = tx.send(msg);
+        });
+        let msg = rx
+            .recv_timeout(SEALER_TEARDOWN * 5)
+            .expect("teardown hung after a failed assertion");
+        assert_eq!(
+            msg.as_deref(),
+            Some("deliberate assertion failure"),
+            "the original deliberate assertion failure must propagate"
+        );
+    }
+
     /// Sealing stalls while rotations continue: queueing never blocks the
     /// rotating writer, the backlog stays within its byte cap (excess requests
     /// are dropped, left for the next open), repeated rotations of one segment
@@ -2494,9 +3765,8 @@ mod tests {
         let (seal, entered) = gate.seal_fn();
         let cost = seal_request_cost(Path::new("seg-0000"));
         let cap = cost * 4;
-        let sealer = Sealer::spawn_with(seal, cap);
-        // Declared after `sealer` so it drops first on unwind (see above).
-        let _release = ReleaseOnDrop(gate.clone());
+        let release = gate.clone();
+        let mut sealer = SealerGuard::new(Sealer::spawn_with(seal, cap), move || release.release());
         assert!(sealer.queue(PathBuf::from("seg-head"), None));
         // Barrier: the worker took seg-head and is stalled in the seal.
         assert_eq!(
@@ -2527,6 +3797,7 @@ mod tests {
         let (tx, flushed) = std::sync::mpsc::channel();
         // Exercise the production `Sealer::flush` on a helper thread, bounded
         // by a timeout, and hand the sealer back.
+        let sealer = sealer.take();
         std::thread::spawn(move || {
             sealer.flush();
             let _ = tx.send(sealer);
@@ -2568,7 +3839,7 @@ mod tests {
     }
 
     #[test]
-    fn unsealed_segments_queue_before_already_sealed_ones() {
+    fn discovery_offers_unsealed_segments_before_already_sealed_ones() {
         let tmp = tmp("seal-order");
         let dir = tmp.as_path();
         let manifest = dir.join("manifest-p0.ndjson");
@@ -2578,13 +3849,22 @@ mod tests {
             std::fs::write(&seg, b"x").unwrap();
             // The three oldest are already sealed.
             if i < 3 {
-                std::fs::write(crate::history_seal::sidecar_path(&seg), b"x").unwrap();
+                let side = crate::history_seal::sidecar_path(&seg);
+                std::fs::write(&side, b"x").unwrap();
+                File::options()
+                    .write(true)
+                    .open(&side)
+                    .unwrap()
+                    .set_modified(
+                        std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+                    )
+                    .unwrap();
             }
             lines.push_str(&format!("{{\"file\":\"seg-{i:04}\",\"instances\":1}}\n"));
         }
         std::fs::write(&manifest, lines).unwrap();
-        let order: Vec<String> = unsealed_segments(dir, &manifest)
-            .into_iter()
+        let mut d = SealDiscovery::new(dir, &manifest);
+        let order: Vec<String> = std::iter::from_fn(|| d.next_segment())
             .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(
@@ -2593,6 +3873,440 @@ mod tests {
                 "seg-0003", "seg-0004", "seg-0005", "seg-0000", "seg-0001", "seg-0002"
             ]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A sidecar written before a wall-clock rollback carries an mtime after
+    /// discovery started; it must still be re-validated (and so repaired).
+    #[test]
+    fn discovery_revalidates_sidecars_dated_after_a_clock_rollback() {
+        let tmp = tmp("seal-rollback");
+        let dir = tmp.as_path();
+        let manifest = write_manifest(dir, &[("seg-a", Some(1)), ("seg-b", Some(1))]);
+        let now = std::time::SystemTime::now();
+        // seg-a: sealed under a clock that was a day ahead (since rolled back).
+        // seg-b: sealed long ago.
+        for (n, t) in [
+            ("seg-a", now + std::time::Duration::from_secs(86_400)),
+            ("seg-b", now - std::time::Duration::from_secs(86_400)),
+        ] {
+            let side = crate::history_seal::sidecar_path(&dir.join(n));
+            std::fs::write(&side, b"x").unwrap();
+            File::options()
+                .write(true)
+                .open(&side)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        }
+        let mut d = SealDiscovery::new(dir, &manifest);
+        let (_, offers) = drain_discovery(&mut d);
+        let names: Vec<_> = offers
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["seg-a", "seg-b"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A sidecar that already existed when discovery began is re-validated
+    /// whatever its mtime: one written just now (inside any timestamp
+    /// window) or dated "now" after a clock rollback while pass 0 runs.
+    /// Only a sidecar for a segment pass 0 itself offered is skipped.
+    #[test]
+    fn discovery_revalidates_pre_existing_sidecars_dated_now() {
+        let tmp = tmp("seal-recent");
+        let dir = tmp.as_path();
+        let manifest = write_manifest(dir, &[("seg-a", Some(1)), ("seg-b", Some(1))]);
+        // seg-a: sealed a moment ago (mtime is "now").
+        std::fs::write(crate::history_seal::sidecar_path(&dir.join("seg-a")), b"x").unwrap();
+        let mut d = SealDiscovery::new(dir, &manifest);
+        let mut offers = Vec::new();
+        loop {
+            match d.step() {
+                DiscoveryStep::Yield => {}
+                DiscoveryStep::Done => break,
+                DiscoveryStep::Seal(seg, _) => {
+                    // Seal what pass 0 offers, stamping the sidecar "now".
+                    let side = crate::history_seal::sidecar_path(&seg);
+                    if !side.exists() {
+                        std::fs::write(&side, b"x").unwrap();
+                    }
+                    offers.push(seg.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        assert_eq!(offers, ["seg-b", "seg-a"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Pass-0 provenance memory is bounded by `DISCOVERY_OFFERED_MAX`, not by
+    /// the manifest's group count: a sparse offer at a huge ordinal costs one
+    /// entry, and past the cap ordinals are dropped (fail safe: pass 1 then
+    /// re-validates them) rather than growing the set.
+    #[test]
+    fn discovery_offered_provenance_is_sparse_and_capped() {
+        let tmp = tmp("seal-offered-cap");
+        let dir = tmp.as_path();
+        let manifest = write_manifest(dir, &[("seg-a", Some(1))]);
+        let mut d = SealDiscovery::new(dir, &manifest);
+        d.mark_offered(8_388_608);
+        assert_eq!(d.offered.len(), 1);
+        assert!(d.offered.capacity() * 8 < 1 << 10);
+        assert!(d.was_offered(8_388_608));
+        assert!(!d.was_offered(8_388_607));
+        for i in 8_388_609..8_388_609 + 2 * DISCOVERY_OFFERED_MAX {
+            d.mark_offered(i);
+        }
+        assert_eq!(d.offered.len(), DISCOVERY_OFFERED_MAX);
+        assert!(d.offered.capacity() * 8 <= 1 << 20);
+        assert!(d.was_offered(8_388_608 + DISCOVERY_OFFERED_MAX - 1));
+        assert!(!d.was_offered(8_388_608 + DISCOVERY_OFFERED_MAX));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Once shutdown begins, discovery offers no further segment, even one
+    /// it reached in the same step.
+    #[test]
+    fn discovery_offers_nothing_once_shutdown_begins() {
+        let tmp = tmp("seal-stop");
+        let dir = tmp.as_path();
+        let manifest = write_manifest(dir, &[("seg-a", Some(1)), ("seg-b", Some(1))]);
+        let mut d = SealDiscovery::new(dir, &manifest);
+        assert_eq!(d.step_until(&|| true), DiscoveryStep::Done);
+        assert_eq!(d.step(), DiscoveryStep::Done);
+        // Stop flips mid-step, after the group was read: still no offer.
+        let mut d = SealDiscovery::new(dir, &manifest);
+        let calls = std::cell::Cell::new(0);
+        let stopping = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 1
+        };
+        assert_eq!(d.step_until(&stopping), DiscoveryStep::Done);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Writes a manifest whose lines are `(file, instances)`, creating each
+    /// named segment file.
+    fn write_manifest(dir: &Path, entries: &[(&str, Option<u64>)]) -> PathBuf {
+        let manifest = dir.join("manifest-p0.ndjson");
+        let mut lines = String::new();
+        for (file, n) in entries {
+            std::fs::write(dir.join(file), b"x").unwrap();
+            match n {
+                Some(n) => lines.push_str(&format!("{{\"file\":\"{file}\",\"instances\":{n}}}\n")),
+                None => lines.push_str(&format!("{{\"file\":\"{file}\"}}\n")),
+            }
+        }
+        std::fs::write(&manifest, lines).unwrap();
+        manifest
+    }
+
+    /// A manifest line that is not valid UTF-8 is skipped, never lossily
+    /// decoded: lossy decoding can triple a capped line past the discovery
+    /// memory budget, and would offer a segment named by the U+FFFD rewrite.
+    #[test]
+    fn discovery_skips_invalid_utf8_lines() {
+        let tmp = tmp("seal-utf8");
+        let dir = tmp.as_path();
+        let manifest = write_manifest(dir, &[("seg-a", Some(1)), ("seg-b", Some(1))]);
+        std::fs::write(dir.join("seg-\u{FFFD}"), b"x").unwrap();
+        let mut bytes = std::fs::read(&manifest).unwrap();
+        let split = bytes.iter().position(|b| *b == b'\n').unwrap() + 1;
+        let bad: &[u8] = b"{\"file\":\"seg-\xff\",\"instances\":1}\n";
+        bytes.splice(split..split, bad.iter().copied());
+        std::fs::write(&manifest, bytes).unwrap();
+        let mut d = SealDiscovery::new(dir, &manifest);
+        let (_, offers) = drain_discovery(&mut d);
+        let names: Vec<_> = offers
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["seg-a", "seg-b"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Discovery sums a segment's contiguous manifest lines, propagates a
+    /// missing count as `None`, and skips junk, an over-long line and
+    /// segments that no longer exist.
+    #[test]
+    fn discovery_groups_contiguous_lines_and_skips_junk() {
+        let tmp = tmp("discovery-groups");
+        let dir = tmp.as_path();
+        let manifest = write_manifest(
+            dir,
+            &[
+                ("a", Some(2)),
+                ("a", Some(3)),
+                ("b", Some(1)),
+                ("b", None),
+                ("c", Some(4)),
+            ],
+        );
+        std::fs::remove_file(dir.join("c")).unwrap();
+        let mut extra = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&manifest)
+            .unwrap();
+        extra.write_all(b"not json\n").unwrap();
+        extra.write_all(&vec![b'{'; MANIFEST_LINE_MAX * 2]).unwrap();
+        extra
+            .write_all(b"\n{\"file\":\"../evil\",\"instances\":1}\n")
+            .unwrap();
+        extra
+            .write_all(b"{\"file\":\"a2\",\"instances\":7}")
+            .unwrap(); // no trailing newline
+        std::fs::write(dir.join("a2"), b"x").unwrap();
+        drop(extra);
+        let mut d = SealDiscovery::new(dir, &manifest);
+        let got: Vec<_> = std::iter::from_fn(|| d.next_segment()).collect();
+        assert_eq!(
+            got,
+            [
+                (dir.join("a"), Some(5)),
+                (dir.join("b"), None),
+                (dir.join("a2"), Some(7)),
+            ]
+        );
+        assert_eq!(d.next_segment(), None, "discovery stays done");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Discovery reads only the manifest as it was when created: lines
+    /// appended afterwards (this run's open segment) are never offered, in
+    /// either pass, so a still-growing segment is never sealed.
+    #[test]
+    fn discovery_ignores_lines_appended_after_creation() {
+        let tmp = tmp("discovery-bounded");
+        let dir = tmp.as_path();
+        let manifest = write_manifest(dir, &[("old", Some(1))]);
+        let mut d = SealDiscovery::new(dir, &manifest);
+        std::fs::write(dir.join("cur"), b"x").unwrap();
+        let mut extra = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&manifest)
+            .unwrap();
+        extra
+            .write_all(b"{\"file\":\"cur\",\"instances\":1}\n")
+            .unwrap();
+        drop(extra);
+        let got: Vec<_> = std::iter::from_fn(|| d.next_segment()).collect();
+        assert_eq!(got, [(dir.join("old"), Some(1))]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A long run of already-sealed segments is scanned in bounded steps
+    /// that yield back to the sealer loop (so it can see `stop` and queued
+    /// rotations), rather than in one unbounded call.
+    #[test]
+    fn discovery_yields_during_a_long_skipped_prefix() {
+        let tmp = tmp("discovery-yield");
+        let dir = tmp.as_path();
+        let names: Vec<String> = (0..(DISCOVERY_STEP_GROUPS * 3))
+            .map(|i| format!("s{i:04}"))
+            .collect();
+        let entries: Vec<(&str, Option<u64>)> =
+            names.iter().map(|n| (n.as_str(), Some(1))).collect();
+        let manifest = write_manifest(dir, &entries);
+        let mut d = SealDiscovery::new(dir, &manifest);
+        // Segments deleted after creation are skipped by both passes, so
+        // nothing is offered.
+        for n in &names {
+            std::fs::remove_file(dir.join(n)).unwrap();
+        }
+        let mut yields = 0;
+        loop {
+            match d.step() {
+                DiscoveryStep::Yield => yields += 1,
+                DiscoveryStep::Done => break,
+                DiscoveryStep::Seal(seg, _) => panic!("unexpected offer {seg:?}"),
+            }
+        }
+        // Two passes over 3 * budget groups, each bounded.
+        assert!(yields >= 5, "only {yields} yields");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #3526: a non-`u64` `instances` of any shape (including a large nested
+    /// array or object, drained as it streams) reads as an unknown count.
+    #[test]
+    fn lenient_count_streams_every_non_count_shape() {
+        let big = format!("[{}0]", "[1,{\"a\":[2]}],".repeat(4096));
+        for v in [
+            "null",
+            "-1",
+            "1.5",
+            "true",
+            "\"7\"",
+            "{\"x\":[1,2]}",
+            big.as_str(),
+        ] {
+            let line = format!("{{\"file\":\"a.gz\",\"instances\":{v}}}");
+            let got = manifest_entry(Path::new("/d"), &line);
+            assert_eq!(got, Some((PathBuf::from("/d/a.gz"), None)), "{v:.40}");
+        }
+        let got = manifest_entry(Path::new("/d"), r#"{"file":"a.gz","instances":9}"#);
+        assert_eq!(got, Some((PathBuf::from("/d/a.gz"), Some(9))));
+    }
+
+    /// Drains `d`, returning (yields, offers).
+    /// #3526: the typed manifest parse reads exactly what the old
+    /// `serde_json::Value` reading did, for every shape of `file`/`instances`.
+    #[test]
+    fn manifest_entry_typed_parse_matches_value_reading() {
+        fn by_value(dir: &Path, line: &str) -> Option<(PathBuf, Option<u64>)> {
+            let v = serde_json::from_str::<serde_json::Value>(line.trim_end()).ok()?;
+            let file = v.get("file").and_then(|f| f.as_str())?;
+            if file.contains(['/', '\\']) || file.is_empty() {
+                return None;
+            }
+            Some((
+                dir.join(file),
+                v.get("instances").and_then(serde_json::Value::as_u64),
+            ))
+        }
+        let dir = Path::new("/d");
+        let lines = [
+            r#"{"file":"a.gz","instances":3}"#,
+            r#"{"file":"a.gz","instances":3,"extra":{"deep":[1,2,{"x":null}]}}\n"#,
+            r#"{"file":"a.gz"}"#,
+            r#"{"file":"a.gz","instances":null}"#,
+            r#"{"file":"a.gz","instances":-1}"#,
+            r#"{"file":"a.gz","instances":1.5}"#,
+            r#"{"file":"a.gz","instances":"7"}"#,
+            r#"{"file":"a.gz","instances":[1]}"#,
+            r#"{"file":"a\u0067.gz","instances":18446744073709551615}"#,
+            r#"{"file":"","instances":1}"#,
+            r#"{"file":"x/y.gz","instances":1}"#,
+            r#"{"file":"x\\y.gz","instances":1}"#,
+            r#"{"file":3,"instances":1}"#,
+            r#"{"instances":1}"#,
+            r#"[1,2]"#,
+            r#"["a.gz",3]"#,
+            r#"["a.gz"]"#,
+            r#"["a.gz",[1]]"#,
+            r#"{"file":"a.gz","file":"b.gz"}"#,
+            r#"{"file":"a.gz","file":3}"#,
+            r#"{"file":3,"file":"b.gz"}"#,
+            r#"{"file":"a.gz","instances":3,"instances":"x"}"#,
+            r#"{"file":"a.gz","instances":"x","instances":4}"#,
+            r#"not json"#,
+            "",
+        ];
+        for line in lines {
+            assert_eq!(
+                manifest_entry(dir, line),
+                by_value(dir, line),
+                "line {line:?}"
+            );
+        }
+    }
+
+    fn drain_discovery(d: &mut SealDiscovery) -> (usize, Vec<(PathBuf, Option<u64>)>) {
+        let (mut yields, mut offers) = (0, Vec::new());
+        loop {
+            match d.step() {
+                DiscoveryStep::Yield => yields += 1,
+                DiscoveryStep::Done => return (yields, offers),
+                DiscoveryStep::Seal(seg, n) => offers.push((seg, n)),
+            }
+        }
+    }
+
+    /// Byte budget, not just group budget: a manifest with no group boundary
+    /// within a step (junk-only, one long single-segment run, an oversized
+    /// line) still yields, and resumes to the same result.
+    #[test]
+    fn discovery_yields_within_a_group_junk_or_oversized_line() {
+        let tmp = tmp("discovery-bytes");
+        let dir = tmp.as_path();
+        let manifest = dir.join("manifest.ndjson");
+        std::fs::write(dir.join("one"), b"x").unwrap();
+        let entry = b"{\"file\":\"one\",\"instances\":1}\n";
+        let mut body = Vec::new();
+        // Junk-only prefix.
+        while body.len() < DISCOVERY_STEP_BYTES * 2 {
+            body.extend_from_slice(b"not json at all\n");
+        }
+        // An oversized line spanning several steps.
+        body.extend(std::iter::repeat_n(b'a', DISCOVERY_STEP_BYTES * 2));
+        body.push(b'\n');
+        // One long single-segment run.
+        let mut n = 0u64;
+        while body.len() < DISCOVERY_STEP_BYTES * 7 {
+            body.extend_from_slice(entry);
+            n += 1;
+        }
+        std::fs::write(&manifest, &body).unwrap();
+        let mut d = SealDiscovery::new(dir, &manifest);
+        let (yields, offers) = drain_discovery(&mut d);
+        assert!(yields >= 6, "only {yields} yields");
+        assert_eq!(offers, [(dir.join("one"), Some(n))]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_line_step_resumes_across_budgets() {
+        let data = b"abc\ndefgh\nlast";
+        let mut r = std::io::BufReader::with_capacity(2, &data[..]);
+        let (mut buf, mut long) = (Vec::new(), false);
+        let mut lines = Vec::new();
+        loop {
+            let mut budget = 3;
+            match read_line_step(&mut r, &mut buf, &mut long, &mut budget).unwrap() {
+                LineRead::Line => lines.push(String::from_utf8(std::mem::take(&mut buf)).unwrap()),
+                LineRead::Pending => {}
+                LineRead::Eof => break,
+            }
+        }
+        assert_eq!(lines, ["abc\n", "defgh\n", "last"]);
+    }
+
+    #[test]
+    fn discovery_of_a_missing_manifest_offers_nothing() {
+        let tmp = tmp("discovery-missing");
+        let mut d = SealDiscovery::new(tmp.as_path(), &tmp.as_path().join("nope.ndjson"));
+        assert_eq!(d.next_segment(), None);
+        let _ = std::fs::remove_dir_all(tmp.as_path());
+    }
+
+    static DISCOVERED: std::sync::Mutex<Vec<(PathBuf, Option<u64>)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn record_discovered(seg: &Path, expected: Option<u64>) {
+        // Like a successful seal: the segment now has a sidecar.
+        std::fs::write(crate::history_seal::sidecar_path(seg), b"x").unwrap();
+        DISCOVERED
+            .lock()
+            .unwrap()
+            .push((seg.to_path_buf(), expected));
+    }
+
+    /// The sealer drains startup discovery on its own thread, without it
+    /// ever entering the capped queue, and `flush` waits for it: far more
+    /// segments than the queue's cap admits are all sealed (#3120).
+    #[test]
+    fn sealer_drains_discovery_beyond_the_queue_cap() {
+        let tmp = tmp("discovery-drain");
+        let dir = tmp.as_path();
+        let names: Vec<String> = (0..300).map(|i| format!("seg-{i:04}")).collect();
+        let entries: Vec<(&str, Option<u64>)> =
+            names.iter().map(|n| (n.as_str(), Some(1))).collect();
+        let manifest = write_manifest(dir, &entries);
+        let cap = seal_request_cost(&dir.join("seg-0000"));
+        let sealer = Sealer::spawn_with_discovery(
+            record_discovered,
+            cap,
+            Some(SealDiscovery::new(dir, &manifest)),
+        );
+        sealer.flush();
+        assert_eq!(sealer.backlog(), (0, 0));
+        let got = DISCOVERED.lock().unwrap().clone();
+        // Each segment is offered exactly once: the sidecars pass 0 created
+        // are not re-offered (and re-validated) by pass 1.
+        let want: Vec<_> = names.iter().map(|n| (dir.join(n), Some(1))).collect();
+        assert_eq!(got, want);
+        drop(sealer);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
