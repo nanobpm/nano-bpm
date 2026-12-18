@@ -483,8 +483,19 @@ fn wait_state_scope_bounds_only_by_key_equalities() {
     };
     // Element instance 10 + i lives in instance i.
     let of = |eik: u64| (10..20).contains(&eik).then(|| eik - 10);
-    let scope = |v: serde_json::Value| wait_state_scope(Some(&f(v)), of);
-    assert_eq!(wait_state_scope(None, of), None);
+    // Process instances 0..10; a process-level event sub-process wait uses
+    // the process-instance key itself as its `elementInstanceKey`.
+    let pi = |k: u64| k < 10;
+    let scope = |v: serde_json::Value| wait_state_scope(Some(&f(v)), of, pi);
+    assert_eq!(wait_state_scope(None, of, pi), None);
+    assert_eq!(
+        scope(serde_json::json!({"elementInstanceKey": "7"})),
+        Some(vec![7])
+    );
+    assert_eq!(
+        scope(serde_json::json!({"elementInstanceKey": "7", "processInstanceKey": "7"})),
+        Some(vec![7])
+    );
     assert_eq!(scope(serde_json::json!({})), None);
     assert_eq!(scope(serde_json::json!({"waitStateType": "JOB"})), None);
     assert_eq!(

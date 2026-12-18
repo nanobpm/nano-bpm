@@ -18146,9 +18146,11 @@ impl ServerImpl {
         // instances' rows through the `instance_key` indexes instead of every
         // open wait state. The post-collection filter below still applies the
         // full predicate, so this only narrows what is read, never the result.
-        let states = match wait_state_scope(filter, |eik| {
-            self.store.element_instance(eik).map(|ei| ei.instance_key)
-        }) {
+        let states = match wait_state_scope(
+            filter,
+            |eik| self.store.element_instance(eik).map(|ei| ei.instance_key),
+            |pik| self.store.process_instance(pik).is_some(),
+        ) {
             Some(instances) => instances
                 .into_iter()
                 .flat_map(|k| self.collect_wait_states(&wants, Some(k)))
@@ -38532,6 +38534,7 @@ fn reconcile_lease_token_counted(
 fn wait_state_scope(
     filter: Option<&models::ElementInstanceWaitStateFilter>,
     instance_of: impl Fn(u64) -> Option<u64>,
+    is_process_instance: impl Fn(u64) -> bool,
 ) -> Option<Vec<u64>> {
     let f = filter?;
     let by_instance = query::key_candidates(query::process_instance_key_candidates(
@@ -38542,7 +38545,11 @@ fn wait_state_scope(
     ))
     .map(|eiks| {
         eiks.into_iter()
-            .filter_map(&instance_of)
+            // A wait's `elementInstanceKey` is its host key: an element
+            // instance, or — for a process-level event sub-process wait
+            // (`wait_host_key`) — the process instance itself, which has no
+            // element-instance row and scopes to its own key.
+            .filter_map(|k| instance_of(k).or_else(|| is_process_instance(k).then_some(k)))
             .collect::<Vec<_>>()
     });
     let mut keys = match (by_instance, by_element) {
