@@ -6768,6 +6768,22 @@ pub(crate) fn invalid_cursor_problem(e: &query::InvalidCursor) -> models::Proble
     rejection(ProblemKind::InvalidArgument, e.detail())
 }
 
+/// Maps a failed exporting pause / resume (#3276) onto its REST problem:
+/// `Ok` for the `500` variant, `Err` for the `503` one. An authorization
+/// refusal (`403`, the engine's `EXPORTER:PAUSE` check, possibly relayed by
+/// the partition leader) keeps its `FORBIDDEN` problem under the `500`
+/// variant, which [`engine_forbidden`] answers as `403` — it must never
+/// become a retryable `503`.
+fn exporting_phase_error(
+    (status, detail): (u16, String),
+) -> Result<models::ProblemDetail, models::ProblemDetail> {
+    match status {
+        403 => Ok(rejection(ProblemKind::Forbidden, detail)),
+        500 => Ok(problem("Internal error", 500, detail)),
+        _ => Err(rejection(ProblemKind::Unavailable, detail)),
+    }
+}
+
 fn rejection(kind: ProblemKind, detail: String) -> models::ProblemDetail {
     problem(kind.title(), kind.status(), detail)
 }
@@ -35076,13 +35092,10 @@ impl ServerImpl {
         };
         Ok(match self.set_exporting_phase_everywhere(phase).await {
             Ok(()) => Resp::Status204_ExportingWasSuccessfullyPaused,
-            Err((500, detail)) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                problem("Internal error", 500, detail),
-            ),
-            Err((_, detail)) => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                ProblemKind::Unavailable,
-                detail,
-            )),
+            Err(e) => match exporting_phase_error(e) {
+                Ok(p) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p),
+                Err(p) => Resp::Status503_TheServiceIsCurrentlyUnavailable(p),
+            },
         })
     }
 
@@ -35095,17 +35108,10 @@ impl ServerImpl {
                 .await
             {
                 Ok(()) => Resp::Status204_ExportingWasSuccessfullyResumed,
-                Err((500, detail)) => {
-                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                        "Internal error",
-                        500,
-                        detail,
-                    ))
-                }
-                Err((_, detail)) => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    detail,
-                )),
+                Err(e) => match exporting_phase_error(e) {
+                    Ok(p) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p),
+                    Err(p) => Resp::Status503_TheServiceIsCurrentlyUnavailable(p),
+                },
             },
         )
     }
@@ -45999,6 +46005,26 @@ fn usage_coverage_start_time(coverage_starts_at: u64) -> Option<chrono::DateTime
     i64::try_from(coverage_starts_at)
         .ok()
         .and_then(chrono::DateTime::from_timestamp_millis)
+}
+
+#[cfg(test)]
+mod exporting_phase_error_tests {
+    use super::*;
+
+    /// #3276 review: an `EXPORTER:PAUSE` refusal stays `FORBIDDEN` (answered
+    /// `403` by `engine_forbidden`), never a retryable `503`.
+    #[test]
+    fn forbidden_stays_forbidden_and_only_unavailability_is_503() {
+        let forbidden = exporting_phase_error((403, "no EXPORTER:PAUSE".into()))
+            .expect("FORBIDDEN rides the 500 variant");
+        let body = serde_json::to_vec(&forbidden).expect("problem json");
+        assert!(engine_forbidden::is_forbidden_problem(&body));
+        let internal = exporting_phase_error((500, "boom".into())).expect("500 variant");
+        assert!(!engine_forbidden::is_forbidden_problem(
+            &serde_json::to_vec(&internal).expect("problem json")
+        ));
+        assert!(exporting_phase_error((503, "busy".into())).is_err());
+    }
 }
 
 // Per-family search handlers (ADR 0073). Declared last so every

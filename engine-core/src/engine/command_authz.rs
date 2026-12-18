@@ -360,6 +360,11 @@ impl Engine {
                 P::DeleteDecisionInstance,
             )),
             Command::Identity { command, .. } => identity_requirement(command),
+            // Exporting pause / soft pause / resume (#3276,
+            // `spec/exporting.yaml`): `EXPORTER:PAUSE` on any exporter.
+            Command::SetExportingPhase { .. } => {
+                Req::Single(RequiredAuthorization::any(R::Exporter, P::Pause))
+            }
             // Engine/cluster-generated commands, distributed copies, and
             // Nano-only surfaces with no Camunda permission (documented in
             // docs/camunda-compatibility.md).
