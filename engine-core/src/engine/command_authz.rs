@@ -171,18 +171,27 @@ impl Engine {
             },
             // Creation by key selects the definition by key (precedence over
             // `process_id`, `command.rs`), so the key's process is what is
-            // authorized; an unknown key is rejected by the command itself.
+            // authorized; an unknown key, id or pinned version is rejected
+            // by the command itself (404, Camunda resolves before checking).
             Command::CreateInstance {
                 process_id,
                 process_definition_key,
+                version,
                 ..
-            } => match process_definition_key.filter(|k| *k != 0) {
-                Some(key) => match self.state.process_by_key(key) {
+            } => {
+                let resolved = match (
+                    process_definition_key.filter(|k| *k != 0),
+                    version.filter(|v| *v > 0),
+                ) {
+                    (Some(key), _) => self.state.process_by_key(key),
+                    (None, Some(v)) => self.state.process_version(process_id, v),
+                    (None, None) => self.state.processes.get(process_id),
+                };
+                match resolved {
                     Some(p) => pd(P::CreateProcessInstance, &p.definition.id),
                     None => Req::None,
-                },
-                None => pd(P::CreateProcessInstance, process_id),
-            },
+                }
+            }
             // A conditional evaluation creates an instance on every
             // definition whose root conditional start holds, so each one
             // needs `CREATE_PROCESS_INSTANCE` (spec/conditionals.yaml: 403 on
@@ -248,7 +257,10 @@ impl Engine {
             },
             Command::EvaluateDecision { decision, .. } => {
                 let id = match decision {
-                    crate::command::DecisionReference::Id(id) => Some(id.as_str()),
+                    // An unknown id is rejected by the command itself (404).
+                    crate::command::DecisionReference::Id(id) => {
+                        self.state.decisions.get(id).map(|d| d.decision_id.as_str())
+                    }
                     crate::command::DecisionReference::Key(k) => self
                         .state
                         .decision_by_key(*k)
