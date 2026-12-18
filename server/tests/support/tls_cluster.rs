@@ -43,6 +43,7 @@ pub fn node_command(mut cmd: Command, log: &Path) -> Command {
         "NANOBPMN_CLUSTER_TLS_CA",
         "NANOBPMN_CLUSTER_TLS_SIG",
         "NANOBPMN_CLUSTER_TLS_TRUST_LEGACY",
+        "NANOBPMN_CLUSTER_TLS_ENFORCE",
     ] {
         cmd.env_remove(var);
     }
