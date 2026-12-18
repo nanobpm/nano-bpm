@@ -48,6 +48,17 @@ cannot happen:
   retryable `503`, and a policy-bearing entry or snapshot is never sent to
   that member. Once the policy is in force, such a member can no longer
   join. Roll the whole cluster forward before enabling enforcement.
+- **A cluster that already enforces the policy on v0.24.1 cannot roll.**
+  The first upgraded node recovers the policy from its log and requires
+  `authz-enforcement-policy-v3` from every peer, which the remaining
+  v0.24.1 members do not advertise, so a mixed cluster loses quorum.
+  Upgrade such a cluster with a **coordinated full-cluster restart**: stop
+  every node, upgrade all of them, then start them together. Clusters that
+  have not enabled enforcement roll as usual.
+- **Scope.** The fence covers Raft log entries and snapshots that still
+  hold the policy. A downgrade after compaction has removed every
+  policy-bearing entry, and a safe rolling transition for already-enforcing
+  clusters, are tracked in https://github.com/nanobpm/nano-bpm/issues/3597.
 
 ## Cluster version 13: reused definition on identical redeployment (#3080)
 

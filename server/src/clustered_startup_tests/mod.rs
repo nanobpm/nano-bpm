@@ -2990,6 +2990,75 @@ async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() 
     assert_eq!(server.required_cluster_features().await, Some(vec![ID, EP]));
 }
 
+/// #3455 review: a cluster that already enforces the policy under v0.24.1
+/// upgrades by a coordinated full-cluster restart (docs/upgrading.md). Each
+/// restarted node recovers the policy from its pre-upgrade log and requires
+/// `authz-enforcement-policy-v3` before Raft start, so a mixed roll cannot
+/// keep quorum; once every node runs this build, every peer advertises the
+/// requirement and the restarted members admit one another again, while a
+/// v0.24.1-shaped member stays refused.
+#[tokio::test]
+async fn coordinated_restart_readmits_peers_of_an_already_enforcing_cluster() {
+    use nano_falcon_protocol::cluster_join::{
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, JoinRejection, check_join, features_header_without,
+        local_features_header,
+    };
+    // A partition whose v0.24.1 log already applied the policy.
+    let journal = Journal::in_memory_from_events(
+        0,
+        vec![Event::IdentityChanged {
+            revision: 0,
+            record: nanobpmn_engine_core::identity::IdentityRecord::EnforcementPolicySet(
+                nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                    authorizations_enabled: true,
+                    multi_tenancy_checks_enabled: false,
+                },
+            ),
+        }],
+    );
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+    };
+    let server = build_server_in_memory(vec![journal], topology);
+    let _transport = server.raft_transport_for_start().await;
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("requirements known");
+    assert!(required.contains(&EP), "{required:?}");
+    let version = nano_falcon_protocol::cluster_join::local_version_header();
+    // Every member restarted on this build is admitted.
+    let upgraded = local_features_header();
+    check_join(
+        1,
+        Some("1"),
+        Some(&upgraded),
+        &required,
+        &version,
+        Some(&version),
+    )
+    .expect("an upgraded peer rejoins after the coordinated restart");
+    // A member still on v0.24.1 (no `-v3`) is not.
+    let previous = features_header_without(&[EP]);
+    assert_eq!(
+        check_join(
+            1,
+            Some("1"),
+            Some(&previous),
+            &required,
+            &version,
+            Some(&version),
+        ),
+        Err(JoinRejection::MissingFeature(EP))
+    );
+}
+
 /// #1661 review finding: the requirement probe runs on the partition-recovery
 /// path BEFORE a failed actor is replaced, so a DEAD engine actor must yield
 /// `None` (unknown — join admission fails closed) instead of panicking the

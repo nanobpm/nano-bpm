@@ -17541,6 +17541,56 @@ mod tests {
         );
     }
 
+    /// #3455: policy-bearing entries exactly as v0.24.1 stamped them still
+    /// reload. The legacy stamps are fixed literals (7, 11, 12), not derived
+    /// from the decoder's own precedence helper, so a precedence change that
+    /// would strand an existing log fails here.
+    #[test]
+    fn v0_24_1_policy_entry_stamps_still_reload() {
+        use nanobpmn_engine_core::identity::{
+            IdentityCommand, IdentityRecord, authz::AuthorizationPolicy,
+        };
+        let policy = AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: true,
+        };
+        let identity = |stamp_revisions| Command::Identity {
+            command: IdentityCommand::SetEnforcementPolicy(policy),
+            local_users_enabled: false,
+            stamp_revisions,
+        };
+        let install = |revision| Command::InstallDeployment {
+            events: vec![Event::IdentityChanged {
+                revision,
+                record: IdentityRecord::EnforcementPolicySet(policy),
+            }],
+            stage: Default::default(),
+            fragment: None,
+        };
+        let current = r#""cluster_version":13"#;
+        // (command, script-tools mark, the literal stamp v0.24.1 wrote)
+        let fixtures: [(Command, bool, &str); 6] = [
+            (identity(false), false, r#""cluster_version":7"#),
+            (install(0), false, r#""cluster_version":7"#),
+            (identity(true), false, r#""cluster_version":11"#),
+            (install(3), false, r#""cluster_version":11"#),
+            (identity(false), true, r#""cluster_version":12"#),
+            (install(0), true, r#""cluster_version":12"#),
+        ];
+        for (command, script_tools, legacy) in fixtures {
+            let mut entry = ReplicatedCommand::new(command.clone(), 1);
+            if script_tools {
+                entry.enable_adhoc_script_tools();
+            }
+            let json = serde_json::to_string(&entry).unwrap();
+            assert!(json.contains(current), "{json}");
+            let old = json.replace(current, legacy);
+            let back: ReplicatedCommand =
+                serde_json::from_str(&old).unwrap_or_else(|e| panic!("{old}: {e}"));
+            assert_eq!(back.command, command, "{old}");
+        }
+    }
+
     /// Boots a 3-voter p0 group over `transport` with a fan-out test ceiling
     /// of 3, broadcasts a signal to 8 waiting instances and returns the
     /// correlations the broadcast entry produced, each replica's pending
