@@ -456,6 +456,7 @@
           "instance_key": 41,
           "operation_reference": null,
           "scope_element_instance_key": 43,
+          "signal_key": 44,
           "subscription_key": 42
         }
       },
