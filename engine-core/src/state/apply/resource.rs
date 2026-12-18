@@ -252,6 +252,13 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
         Event::ClusterVariableDeleted { tenant_id, name } => {
             state.cluster_variables.remove(tenant_id.as_deref(), name)
         }
+        // Global task listeners (#3277): replicated configuration folded from
+        // the log, merged into every user task's listener chain.
+        Event::GlobalTaskListenerCreated { listener }
+        | Event::GlobalTaskListenerUpdated { listener } => {
+            state.global_task_listeners.upsert(listener.clone())
+        }
+        Event::GlobalTaskListenerDeleted { id } => state.global_task_listeners.remove(id),
         _ => unreachable!(),
     }
 }

@@ -75,12 +75,14 @@ mod cluster_vars;
 mod command;
 mod engine;
 mod event;
+mod global_listeners;
 pub mod identity;
 mod json;
 mod model;
 pub mod model_capability;
 mod problem;
 mod read_query;
+pub mod shared_map;
 mod state;
 mod temporal;
 
@@ -134,11 +136,16 @@ pub use engine::{
     PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
     PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
+pub use global_listeners::{
+    GlobalListenerSource, GlobalTaskListener, GlobalTaskListenerEventType, GlobalTaskListenerState,
+    DEFAULT_GLOBAL_LISTENER_RETRIES,
+};
 mod lease;
 pub use caller::CallerClaims;
 pub use engine::install_stage::{
     InstallFragment, InstallStage, MAX_ATOMIC_FRAME_BYTES, MAX_STAGED_INSTALL_BYTES,
 };
+pub use engine::InstallReceipt;
 pub use engine::{adhoc_inner_instance_id, ADHOC_INNER_INSTANCE_ID_POSTFIX};
 pub use engine::{
     check_business_id, message_already_exists_deadline, message_already_exists_key,

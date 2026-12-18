@@ -72,9 +72,11 @@ ALL_HARNESSES=(
   step_budget_bounds_activations
   fanout_chunk_is_bounded_and_progresses
   fanout_byte_cap_fits_the_budget
+  recipient_teardown_never_exceeds_the_budget
   fanout_capped_charge_matches_full_count
   tick_budget_is_shared_and_bounded
   message_start_instances_share_one_root
+  listener_chain_order_is_a_grouped_permutation
   event_gateway_trigger_first_wins
   mi_start_total_and_sound
   compensation_trigger_order_total_and_sound

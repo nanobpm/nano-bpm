@@ -2225,3 +2225,54 @@ test("a change to a path dependency of a bin target's crate is not intermittent 
     assert.match(c.reason, /path dependency/);
   }
 });
+
+// #2965: distinct full test names stay distinct (no prefix/substring collapse),
+// and one failure never suppresses an unrelated one in the same run.
+test("upsert: a run whose URL is a prefix of a listed run is still a new run (#2965)", () => {
+  const issues = [{ number: 7, state: "OPEN", body: issueBody(T, [run(1234)]) }];
+  const p = planUpsert(issues, T, run(123));
+  assert.equal(p.action, "update", "run 123 is not run 1234");
+  assert.ok(p.body.includes(`${run(123).url} — `));
+  // And the listed run itself is still a no-op.
+  assert.equal(planUpsert(issues, T, run(1234)).action, "noop");
+});
+
+test("upsert: a test name containing ` -->` keeps its full identity (#2965)", () => {
+  const long = { ...T, name: "parses a --> b arrows" };
+  const short = { ...T, name: "parses a" };
+  const body = issueBody(long, [run(1)]);
+  assert.equal(trackedName({ body }), long.name);
+  const issues = [{ number: 7, state: "OPEN", body }];
+  assert.equal(planUpsert(issues, short, run(2)).action, "create", "a prefix name never matches the longer test's issue");
+  assert.equal(planUpsert(issues, long, run(2)).number, 7);
+});
+
+test("upsert: a test whose name is a prefix of a tracked test's name gets its own issue (#2965)", () => {
+  const issues = [{ number: 7, state: "OPEN", body: issueBody({ ...T, name: "suite > abort race twice" }, [run(1)]) }];
+  assert.equal(planUpsert(issues, { ...T, name: "suite > abort race" }, run(2)).action, "create");
+  assert.equal(planUpsert(issues, { ...T, name: "abort race twice" }, run(2)).action, "create");
+});
+
+test("classifyFailures: same leaf in different files, and nextest tests in different binaries, stay distinct (#2965)", () => {
+  const a = { name: "suite > leaf", framework: "node", file: "a.test.mjs" };
+  const b = { name: "suite > leaf", framework: "node", file: "b.test.mjs" };
+  const r1 = { name: "crate-a::it tests::x", framework: "nextest", binary: "crate-a::it", test: "tests::x", file: null };
+  const r2 = { name: "crate-b::it tests::x", framework: "nextest", binary: "crate-b::it", test: "tests::x", file: null };
+  const r3 = { name: "crate-a::it tests::x_y", framework: "nextest", binary: "crate-a::it", test: "tests::x_y", file: null };
+  const out = classifyFailures([a, b, r1, r2, r3], () => ({ intermittent: true, reason: "suspect" }));
+  assert.equal(out.length, 5);
+  assert.ok(out.every((o) => o.c.intermittent));
+});
+
+test("classifyFailures: a real red in one test never suppresses an unrelated suspect in the same run (#2965)", () => {
+  const real = { name: "suite > leaf", framework: "node", file: "a.test.mjs" };
+  const other = { name: "suite > leaf", framework: "node", file: "b.test.mjs" };
+  const prefix = { name: "suite > leaf extra", framework: "node", file: "a.test.mjs" };
+  const out = classifyFailures([real, other, prefix], (t) =>
+    t === real || (t.file === "a.test.mjs" && t.name === "suite > leaf") ? { intermittent: false, reason: "tied" } : { intermittent: true, reason: "suspect" },
+  );
+  const by = (f, n) => out.find((o) => o.t.file === f && o.t.name === n).c.intermittent;
+  assert.equal(by("a.test.mjs", "suite > leaf"), false);
+  assert.equal(by("b.test.mjs", "suite > leaf"), true);
+  assert.equal(by("a.test.mjs", "suite > leaf extra"), true);
+});

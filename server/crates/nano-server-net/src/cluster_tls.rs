@@ -1483,25 +1483,28 @@ fn files_max_signatures() -> u64 {
 /// cap it keeps signing ([`kernel::LeafDecision::SignOverCap`]), counts each
 /// signature in `nanobpm_cluster_tls_leaf_over_cap_signatures_total` and
 /// warns once. The operator rotates the leaf externally (ADR 0068).
+///
+/// Signatures are counted where they are made, in the key's
+/// [`rustls::sign::Signer`], not when the certificate is resolved: rustls
+/// resolves the certificate for every ClientHello, but a resumed TLS 1.3
+/// handshake (PSK) makes no leaf signature, so it must not count (#2900).
 #[derive(Debug)]
 pub struct FilesIdentity {
     key: Arc<rustls::sign::CertifiedKey>,
+    counter: Arc<SignatureCounter>,
+}
+
+/// The files-mode signature counters, shared by every [`CountingSigner`].
+#[derive(Debug)]
+struct SignatureCounter {
     used: std::sync::atomic::AtomicU64,
     over_cap: std::sync::atomic::AtomicU64,
     max_signatures: u64,
 }
 
-impl FilesIdentity {
-    fn new(key: Arc<rustls::sign::CertifiedKey>, max_signatures: u64) -> Self {
-        Self {
-            key,
-            used: std::sync::atomic::AtomicU64::new(0),
-            over_cap: std::sync::atomic::AtomicU64::new(0),
-            max_signatures,
-        }
-    }
-
-    fn reserve(&self) -> Arc<rustls::sign::CertifiedKey> {
+impl SignatureCounter {
+    /// Records one leaf signature.
+    fn record(&self) {
         use std::sync::atomic::Ordering;
         let index = self.used.fetch_add(1, Ordering::SeqCst);
         if kernel::leaf_decision(index, self.max_signatures, false)
@@ -1520,17 +1523,89 @@ impl FilesIdentity {
                 );
             }
         }
+    }
+}
+
+/// A signing key that counts each signature it makes.
+#[derive(Debug)]
+struct CountingKey {
+    inner: Arc<dyn rustls::sign::SigningKey>,
+    counter: Arc<SignatureCounter>,
+}
+
+impl rustls::sign::SigningKey for CountingKey {
+    fn choose_scheme(
+        &self,
+        offered: &[rustls::SignatureScheme],
+    ) -> Option<Box<dyn rustls::sign::Signer>> {
+        let inner = self.inner.choose_scheme(offered)?;
+        Some(Box::new(CountingSigner {
+            inner,
+            counter: Arc::clone(&self.counter),
+        }))
+    }
+
+    fn public_key(&self) -> Option<rustls::pki_types::SubjectPublicKeyInfoDer<'_>> {
+        self.inner.public_key()
+    }
+
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        self.inner.algorithm()
+    }
+}
+
+/// The [`rustls::sign::Signer`] of a [`CountingKey`].
+#[derive(Debug)]
+struct CountingSigner {
+    inner: Box<dyn rustls::sign::Signer>,
+    counter: Arc<SignatureCounter>,
+}
+
+impl rustls::sign::Signer for CountingSigner {
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+        self.counter.record();
+        self.inner.sign(message)
+    }
+
+    fn scheme(&self) -> rustls::SignatureScheme {
+        self.inner.scheme()
+    }
+}
+
+impl FilesIdentity {
+    fn new(key: Arc<rustls::sign::CertifiedKey>, max_signatures: u64) -> Self {
+        let counter = Arc::new(SignatureCounter {
+            used: std::sync::atomic::AtomicU64::new(0),
+            over_cap: std::sync::atomic::AtomicU64::new(0),
+            max_signatures,
+        });
+        let counting: Arc<dyn rustls::sign::SigningKey> = Arc::new(CountingKey {
+            inner: Arc::clone(&key.key),
+            counter: Arc::clone(&counter),
+        });
+        let key = Arc::new(rustls::sign::CertifiedKey {
+            cert: key.cert.clone(),
+            key: counting,
+            ocsp: key.ocsp.clone(),
+        });
+        Self { key, counter }
+    }
+
+    /// The certificate and counting key served to every handshake.
+    fn reserve(&self) -> Arc<rustls::sign::CertifiedKey> {
         Arc::clone(&self.key)
     }
 
     /// Handshake signatures made with the certificate so far.
     pub fn signatures(&self) -> u64 {
-        self.used.load(std::sync::atomic::Ordering::SeqCst)
+        self.counter.used.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Handshake signatures made past the cap.
     pub fn signatures_over_cap(&self) -> u64 {
-        self.over_cap.load(std::sync::atomic::Ordering::SeqCst)
+        self.counter
+            .over_cap
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -3049,7 +3124,13 @@ mod pq_signing_tests {
             .leaf_over_cap_signatures
             .load(std::sync::atomic::Ordering::SeqCst);
         for _ in 0..5 {
-            assert!(Arc::ptr_eq(&files.reserve(), &key), "same certificate");
+            let served = files.reserve();
+            assert_eq!(served.cert, key.cert, "same certificate");
+            let signer = served
+                .key
+                .choose_scheme(&[rustls::SignatureScheme::ML_DSA_65])
+                .expect("an ML-DSA-65 signer");
+            signer.sign(b"transcript").unwrap();
         }
         assert_eq!(files.signatures(), 5);
         assert_eq!(files.signatures_over_cap(), 3);
@@ -3057,5 +3138,119 @@ mod pq_signing_tests {
             .leaf_over_cap_signatures
             .load(std::sync::atomic::Ordering::SeqCst);
         assert!(after >= before + 3);
+    }
+
+    /// #2900: resolving the certificate is not a signature. rustls resolves
+    /// it for every ClientHello, including resumed handshakes that sign
+    /// nothing, so only the signer counts.
+    #[test]
+    fn files_identity_counts_signatures_not_resolutions() {
+        let auto = capped(1000);
+        let files = FilesIdentity::new(auto.identity.reserve().unwrap(), 2);
+        for _ in 0..5 {
+            let _ = files.reserve();
+        }
+        assert_eq!(files.signatures(), 0);
+        assert_eq!(files.signatures_over_cap(), 0);
+    }
+
+    /// Drives one in-memory handshake (and the post-handshake tickets) to
+    /// completion and returns how the server saw it.
+    fn handshake_in_memory(
+        server: &Arc<rustls::ServerConfig>,
+        client: &Arc<rustls::ClientConfig>,
+        name: &str,
+    ) -> rustls::HandshakeKind {
+        let mut c = rustls::ClientConnection::new(
+            Arc::clone(client),
+            rustls::pki_types::ServerName::try_from(name.to_string()).unwrap(),
+        )
+        .unwrap();
+        let mut s = rustls::ServerConnection::new(Arc::clone(server)).unwrap();
+        for _ in 0..32 {
+            let mut buf = Vec::new();
+            while c.wants_write() {
+                c.write_tls(&mut buf).unwrap();
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                s.read_tls(&mut rd).unwrap();
+            }
+            s.process_new_packets().unwrap();
+            let mut buf = Vec::new();
+            while s.wants_write() {
+                s.write_tls(&mut buf).unwrap();
+            }
+            let mut rd = &buf[..];
+            while !rd.is_empty() {
+                c.read_tls(&mut rd).unwrap();
+            }
+            c.process_new_packets().unwrap();
+            if !c.is_handshaking() && !s.is_handshaking() && !c.wants_write() && !s.wants_write() {
+                return s.handshake_kind().expect("handshake finished");
+            }
+        }
+        panic!("handshake did not complete");
+    }
+
+    fn fixture_paths(name: &str) -> ClusterTlsPaths {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cluster-tls");
+        ClusterTlsPaths {
+            cert: Some(dir.join(format!("{name}.pem"))),
+            key: Some(dir.join(format!("{name}.key"))),
+            ca: Some(dir.join("ca.pem")),
+        }
+    }
+
+    /// #2900: a resumed files-mode handshake makes no leaf signature, so it
+    /// does not count against the cap; a full one does.
+    #[test]
+    fn files_mode_resumed_handshakes_are_not_counted() {
+        let mode = nano_tls::PqMode::Prefer;
+        let (certs, key) = fixture_paths("node").identity().unwrap().unwrap();
+        let key = rustls::sign::CertifiedKey::from_der(certs, key, &provider(mode)).unwrap();
+        let identity = Arc::new(FilesIdentity::new(Arc::new(key), 1000));
+        let server = Arc::new(
+            server_builder(mode, fixture_paths("node").ca_roots().unwrap(), true)
+                .unwrap()
+                .with_cert_resolver(
+                    Arc::clone(&identity) as Arc<dyn rustls::server::ResolvesServerCert>
+                ),
+        );
+        let client = client_config_with_mode(&fixture_paths("client"), mode).unwrap();
+        assert_eq!(
+            handshake_in_memory(&server, &client, "localhost"),
+            rustls::HandshakeKind::Full
+        );
+        assert_eq!(identity.signatures(), 1);
+        assert_eq!(
+            handshake_in_memory(&server, &client, "localhost"),
+            rustls::HandshakeKind::Resumed,
+            "files mode keeps TLS session resumption"
+        );
+        assert_eq!(
+            identity.signatures(),
+            1,
+            "a resumed handshake signs nothing"
+        );
+    }
+
+    /// #2900: auto mode disables resumption, so every handshake is a full one
+    /// and signs once per side with the current leaf.
+    #[test]
+    fn auto_mode_never_resumes_and_counts_every_handshake() {
+        let mode = nano_tls::PqMode::Prefer;
+        let auto = capped(1000);
+        let server = auto.server_config(mode).unwrap();
+        let client = auto.client_config(mode).unwrap();
+        for n in 1..=3 {
+            assert_eq!(
+                handshake_in_memory(&server, &client, cluster_ca::AUTO_SERVER_NAME),
+                rustls::HandshakeKind::Full
+            );
+            // One node plays both ends: server and client certificate signatures.
+            assert_eq!(auto.current_leaf_signatures(), 2 * n);
+        }
     }
 }

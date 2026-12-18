@@ -898,3 +898,204 @@ fn same_instance_broadcast_drain_sweep_is_not_quadratic() {
         "drain sweep visits must be linear in recipients: {visits}"
     );
 }
+
+/// #3049: a called process holding `WIDE` parallel user tasks, so tearing
+/// one instance of it down alone emits more than a small byte budget.
+fn wide_child() -> ProcessDefinition {
+    let mut b = ProcessBuilder::new("wide-child")
+        .start_event("cs")
+        .parallel_gateway("fork")
+        .parallel_gateway("join")
+        .end_event("ce")
+        .connect("cs", "fork")
+        .connect("join", "ce");
+    for i in 0..WIDE {
+        let t = format!("ct{i}");
+        b = b
+            .user_task(t.clone())
+            .connect("fork", t.clone())
+            .connect(t, "join");
+    }
+    b.build().unwrap()
+}
+
+/// #3049: an interrupting signal event sub-process on a process waiting in
+/// a call activity whose called instance is [`wide_child`].
+fn esp_interrupted_call() -> ProcessDefinition {
+    ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .call_activity("call", "wide-child")
+        .end_event("end")
+        .connect("start", "call")
+        .connect("call", "end")
+        .event_sub_process(
+            "esp",
+            "esp_start",
+            crate::model::EventSubProcessTrigger::Signal {
+                signal_name: "all-clear".into(),
+            },
+            true,
+        )
+        .start_event("esp_start")
+        .end_event("esp_end")
+        .connect("esp_start", "esp_end")
+        .contained_in("esp_start", "esp")
+        .contained_in("esp_end", "esp")
+        .build()
+        .unwrap()
+}
+
+/// #3049: an interrupting signal boundary on a call activity whose called
+/// instance is [`wide_child`] (`sub_process` wraps it in a sub-process, so
+/// the boundary interrupts a scope with the call activity inside).
+fn interrupted_call(sub_process: bool) -> ProcessDefinition {
+    let b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .call_activity("call", "wide-child")
+        .end_event("end")
+        .end_event("after");
+    let b = if sub_process {
+        b.sub_process("sub", "sub_start")
+            .start_event("sub_start")
+            .end_event("sub_end")
+            .connect("start", "sub")
+            .connect("sub", "end")
+            .connect("sub_start", "call")
+            .connect("call", "sub_end")
+            .contained_in("sub_start", "sub")
+            .contained_in("call", "sub")
+            .contained_in("sub_end", "sub")
+            .signal_boundary_event("sig", "sub", "all-clear")
+    } else {
+        b.connect("start", "call")
+            .connect("call", "end")
+            .signal_boundary_event("sig", "call", "all-clear")
+    };
+    b.connect("sig", "after").build().unwrap()
+}
+
+/// Runs `n` instances of `def` to their signal wait and drives one
+/// broadcast's chain (every pending continuation, oldest key first) under
+/// `budget` bytes and a fan-out cap of `cap`. Returns the engine, each
+/// chain command's output, and the whole journal.
+fn drive_teardown(
+    def: &ProcessDefinition,
+    n: usize,
+    budget: u64,
+    cap: usize,
+    split: bool,
+) -> (Engine, Vec<Vec<Event>>, Vec<Event>) {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(cap);
+    engine.set_fanout_byte_budget(budget);
+    engine.set_fanout_teardown_continuations(split);
+    let mut log = Vec::new();
+    log.extend(
+        engine
+            .apply_command(Command::DeployProcess(wide_child()))
+            .unwrap(),
+    );
+    log.extend(
+        engine
+            .apply_command(Command::DeployProcess(def.clone()))
+            .unwrap(),
+    );
+    for _ in 0..n {
+        log.extend(
+            engine
+                .apply_command(Command::create_instance_with(
+                    "await-signal",
+                    BTreeMap::new(),
+                ))
+                .unwrap(),
+        );
+    }
+    let commands = drive(&mut engine, &BTreeMap::new());
+    for out in &commands {
+        log.extend(out.iter().cloned());
+    }
+    (engine, commands, log)
+}
+
+/// Red/green for #3049: one interrupting recipient whose call-activity
+/// teardown alone exceeds the byte budget. Without the split the recipient
+/// goes alone in one command that still exceeds the budget; with it, the
+/// called instance is torn down through chunked-cancel continuations and
+/// every command stays within the budget, every recipient gets the signal
+/// exactly once, the parents leave through the boundary, and replaying the
+/// journal rebuilds the same state.
+#[test]
+fn an_oversized_recipient_teardown_is_split_across_commands() {
+    const N: usize = 2;
+    const CAP: usize = 4;
+    const BUDGET: u64 = 8 * 1024;
+    for (shape, def) in [
+        ("boundary on the call activity", interrupted_call(false)),
+        ("boundary on a sub-process", interrupted_call(true)),
+        ("interrupting event sub-process", esp_interrupted_call()),
+    ] {
+        let (_, legacy, _) = drive_teardown(&def, N, BUDGET, CAP, false);
+        assert!(
+            legacy
+                .iter()
+                .any(|out| bytes_without_continuation(out) > BUDGET),
+            "{shape}: one recipient's teardown alone must exceed the budget"
+        );
+
+        let (engine, commands, log) = drive_teardown(&def, N, BUDGET, CAP, true);
+        assert!(commands.len() > N, "{shape}: split");
+        for out in &commands {
+            let bytes = bytes_without_continuation(out);
+            assert!(
+                bytes <= BUDGET,
+                "{shape}: a command emitted {bytes} > budget {BUDGET}"
+            );
+        }
+        let total: usize = commands.iter().map(|c| correlated(c)).sum();
+        assert_eq!(total, N, "{shape}: exactly once each");
+        // Every parent left through the boundary; every called instance was
+        // terminated exactly once.
+        let completed = log
+            .iter()
+            .filter(|e| matches!(e, Event::ProcessInstanceCompleted { .. }))
+            .count();
+        assert_eq!(completed, N, "{shape}");
+        let mut terminated: Vec<Key> = log
+            .iter()
+            .filter_map(|e| match e {
+                Event::ProcessInstanceTerminated { instance_key } => Some(*instance_key),
+                _ => None,
+            })
+            .collect();
+        let all = terminated.len();
+        terminated.sort_unstable();
+        terminated.dedup();
+        assert_eq!(terminated.len(), all, "{shape}: once each");
+        assert_eq!(all, N, "{shape}");
+        assert!(engine.state().pending_fanouts.is_empty());
+        assert!(engine
+            .state()
+            .user_tasks
+            .values()
+            .all(|t| t.state != crate::state::UserTaskState::Created));
+        // Replay parity.
+        let replayed = Engine::replay(log.iter().cloned());
+        assert_eq!(replayed.state().instances, engine.state().instances);
+        assert_eq!(replayed.state().user_tasks, engine.state().user_tasks);
+        assert_eq!(
+            replayed.state().pending_fanouts,
+            engine.state().pending_fanouts
+        );
+    }
+}
+
+/// #3049: with the split enabled, a recipient whose teardown fits is
+/// delivered exactly as before (one command, same records).
+#[test]
+fn a_fitting_recipient_teardown_is_unchanged_by_the_split() {
+    let def = interrupted_call(false);
+    let budget = crate::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND;
+    let (_, off, _) = drive_teardown(&def, 3, budget, 10_000, false);
+    let (_, on, _) = drive_teardown(&def, 3, budget, 10_000, true);
+    assert_eq!(on, off);
+}
