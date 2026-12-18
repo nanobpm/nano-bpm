@@ -11,8 +11,12 @@
 //! 3. **retire** — each node in turn drops `old` (`current = new`).
 //!
 //! After every single-node file rewrite the harness waits until that node's
-//! live secret set reflects it (no restart: the file is hot-reloaded), then
-//! drives replicated creates through EVERY member. None may be dropped — a
+//! live secret set reflects it (no restart: the file is hot-reloaded), and
+//! until a fresh outbound dial from it — captured while its peers are down —
+//! presents its new `current` (the inbound set cannot tell `flip` from
+//! `stage`). At every checkpoint each DIRECTED peer link is checked on the
+//! acceptor's live `/cluster` handshake, then the harness drives replicated
+//! creates through EVERY member. None may be dropped — a
 //! refused peer would surface as a failed forward or a lost quorum (only the
 //! product's explicit Tier-1 write backpressure `503` is retried
 //! after a backoff, as it instructs). Established links never re-authenticate, so the rewritten node is
@@ -386,6 +390,93 @@ fn assert_visible_everywhere(c: &Cluster, step: &str, keys: &[String]) {
     }
 }
 
+/// The secret node `id` presents on its outbound peer dials once `phase` is
+/// written to its file.
+fn presented(phase: &str) -> &'static str {
+    match phase {
+        "stage" => OLD,
+        "flip" | "retire" => NEW,
+        other => panic!("unknown phase {other}"),
+    }
+}
+
+/// Every DIRECTED peer link `x -> y` admits what `x` presents: `y`'s live
+/// accepted set (probed on its real `/cluster` handshake) must take `x`'s
+/// current secret. A successful create only proves a majority is reachable,
+/// so it could hide one refused direction; this checks each one.
+fn assert_every_directed_link(c: &Cluster, presents: &[&str; NODES], step: &str) {
+    for (x, secret) in presents.iter().enumerate() {
+        for y in (0..NODES).filter(|&y| y != x) {
+            assert!(
+                admitted(c.port(y), secret),
+                "{step}: node {y} refuses the secret node {x} presents (link {x} -> {y})"
+            );
+        }
+    }
+}
+
+/// Proves the still-running node `id` hot-reloaded its OUTBOUND credential:
+/// both peers are stopped, a capture listener takes the place of one peer's
+/// internal port, and the fresh dials `id` makes to it (the only live node,
+/// so the only dialer) must present `expected`. The peers are then restarted
+/// on their data and the cluster re-converges; `id` is never restarted here.
+fn assert_outbound_presents(c: &mut Cluster, id: usize, expected: &str, step: &str) {
+    let others: Vec<usize> = (0..NODES).filter(|&o| o != id).collect();
+    for &o in &others {
+        c.stop(o);
+    }
+    let target = internal_port(c.port(others[0]));
+    let listener = std::net::TcpListener::bind(("127.0.0.1", target)).expect("bind capture port");
+    listener.set_nonblocking(true).unwrap();
+    let header = nano_server_net::secret::CLUSTER_SECRET_HEADER.to_ascii_lowercase();
+    // The file is polled (not watched), so the first dials after a rewrite
+    // may still carry the previous `current`; a broken outbound hot-reload
+    // never gets to `expected` and times out here instead.
+    let mut last: Option<String> = None;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while last.as_deref() != Some(expected) {
+        assert!(
+            Instant::now() < deadline,
+            "{step}: node {id} never presented the new outbound secret without a restart \
+             (last fresh dial presented {:?})",
+            last.as_deref().map(|l| if l == OLD {
+                "old"
+            } else if l == NEW {
+                "new"
+            } else {
+                "other"
+            })
+        );
+        let Ok((mut s, _)) = listener.accept() else {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        let _ = s.set_nonblocking(false);
+        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => raw.extend_from_slice(&buf[..n]),
+            }
+        }
+        let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+        if let Some(v) = String::from_utf8_lossy(&raw).lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            (k.trim().to_ascii_lowercase() == header).then(|| v.trim().to_string())
+        }) {
+            last = Some(v);
+        }
+    }
+    drop(listener);
+    for &o in &others {
+        c.start(o);
+    }
+    wait_converged(c, &format!("{step}: leaders after the capture"));
+    wait_links(c, &format!("{step} (peers back)"));
+}
+
 /// Waits until node `id`'s live secret set (hot-reloaded from its file) is
 /// exactly what `phase` lists.
 fn wait_reloaded(c: &Cluster, id: usize, phase: &str) {
@@ -413,6 +504,8 @@ fn rf3_cluster_rotates_its_secret_node_by_node_without_dropping_peer_traffic() {
     wait_links(&c, "boot");
 
     let mut keys = Vec::new();
+    let mut presents = [OLD; NODES];
+    assert_every_directed_link(&c, &presents, "before rotation");
     drive_strict(&c, "before rotation", &mut keys);
 
     for (phase, contents) in phases() {
@@ -422,6 +515,14 @@ fn rf3_cluster_rotates_its_secret_node_by_node_without_dropping_peer_traffic() {
             // Hot reload, no restart: links stay up and traffic flows.
             wait_reloaded(&c, id, phase);
             c.assert_running();
+            // The live node must present its new `current` on fresh dials
+            // before it is restarted: `flip` accepts the same set as `stage`,
+            // so `wait_reloaded` cannot see it, and the restart below would
+            // reload the file from disk anyway, masking a broken outbound
+            // hot-reload. This is the barrier for the reloaded checkpoint.
+            assert_outbound_presents(&mut c, id, presented(phase), &step);
+            presents[id] = presented(phase);
+            assert_every_directed_link(&c, &presents, &format!("{step} (reloaded)"));
             drive_strict(&c, &format!("{step} (reloaded)"), &mut keys);
 
             // Fresh handshakes in this mixed state: the node re-dials its
@@ -431,6 +532,7 @@ fn rf3_cluster_rotates_its_secret_node_by_node_without_dropping_peer_traffic() {
             wait_converged(&c, &format!("{step}: leaders after the restart"));
             wait_links(&c, &format!("{step} (restarted)"));
             c.assert_running();
+            assert_every_directed_link(&c, &presents, &format!("{step} (restarted)"));
             drive_strict(&c, &format!("{step} (restarted)"), &mut keys);
         }
     }
