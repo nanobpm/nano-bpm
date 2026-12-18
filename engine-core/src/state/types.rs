@@ -2599,7 +2599,10 @@ impl FanoutContinuation {
     /// shape a pre-#3049 reader misreads (#3558): it drops `forced` and runs
     /// the descendants' `canceling` listeners.
     pub fn is_forced_teardown(&self) -> bool {
-        matches!(self, FanoutContinuation::CancelInstance { forced: true, .. })
+        matches!(
+            self,
+            FanoutContinuation::CancelInstance { forced: true, .. }
+        )
     }
 }
 

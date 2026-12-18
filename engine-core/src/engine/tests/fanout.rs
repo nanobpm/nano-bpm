@@ -1705,10 +1705,13 @@ fn forced_teardown_continuation_latches_the_snapshot_fence() {
     let mut forced = State::default();
     apply(&mut forced, &record(true));
     assert!(forced.fanout_teardown_latched);
-    apply(&mut forced, &Event::FanoutContinuationCleared {
+    apply(
+        &mut forced,
+        &Event::FanoutContinuationCleared {
             partition: 0,
             key: 77,
-        });
+        },
+    );
     assert!(forced.pending_fanouts.is_empty());
     assert!(forced.fanout_teardown_latched, "the fence is one-way");
     assert_eq!(

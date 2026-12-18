@@ -7640,7 +7640,10 @@ fn script_tool_deploy_requires_the_script_tools_mark() {
     engine.set_adhoc_script_tools(false);
     engine.apply_command(plain_cmd).unwrap();
     assert!(!engine.adhoc_script_tools_required());
-    assert!(engine.state().snapshot_format_version() < crate::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION);
+    assert!(
+        engine.state().snapshot_format_version()
+            < crate::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
+    );
 }
 
 /// Review of #2911: a seeded chain `head -> JobB`. `head` captures its result

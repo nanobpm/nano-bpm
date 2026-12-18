@@ -1062,7 +1062,7 @@ async fn raft_start_requires_cluster_variables_from_recovered_state() {
 #[tokio::test]
 async fn recovered_forced_teardown_requires_the_capability_before_raft_starts() {
     use nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS as F;
-    use nanobpmn_engine_core::{state::FanoutContinuation, Event};
+    use nanobpmn_engine_core::{Event, FanoutContinuation};
     let topology = || cluster::Topology {
         node_id: 0,
         peers: vec![
