@@ -15491,6 +15491,21 @@ async fn two_node_p0_group(
     Arc<crate::raft::RaftPartition>,
     Arc<crate::raft::RaftPartition>,
 ) {
+    two_node_p0_group_with(mode, false).await
+}
+
+/// [`two_node_p0_group`], optionally with node 1 configured as an OBSERVER
+/// (ADR 0072): then node 0 is the sole voter (RF=1) and node 1 a non-voting
+/// learner of p0 in EITHER mode.
+async fn two_node_p0_group_with(
+    mode: ReplicationMode,
+    node1_observer: bool,
+) -> (
+    ServerImpl,
+    ServerImpl,
+    Arc<crate::raft::RaftPartition>,
+    Arc<crate::raft::RaftPartition>,
+) {
     use std::collections::BTreeMap;
 
     use openraft::BasicNode;
@@ -15515,8 +15530,8 @@ async fn two_node_p0_group(
             node_id,
             peers: peers.clone(),
             num_partitions: 4,
-            replication_factor: 2,
-            observers: Vec::new(),
+            replication_factor: if node1_observer { 1 } else { 2 },
+            observers: if node1_observer { vec![1] } else { Vec::new() },
         };
         let journals: Vec<Journal> = topology
             .local_partitions()
@@ -15571,7 +15586,7 @@ async fn two_node_p0_group(
     // node 1 a non-voting learner (ADR 0003), the shape that mode forms.
     let mut members = BTreeMap::new();
     members.insert(0u64, BasicNode::new(peers[0].clone()));
-    if mode == ReplicationMode::Quorum {
+    if mode == ReplicationMode::Quorum && !node1_observer {
         members.insert(1u64, BasicNode::new(peers[1].clone()));
     }
     part0.initialize(members).await.expect("form group");
@@ -15586,7 +15601,7 @@ async fn two_node_p0_group(
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(leader_ok, "node 0 should win the initial election");
-    if mode == ReplicationMode::LeaderDurable {
+    if mode == ReplicationMode::LeaderDurable || node1_observer {
         part0
             .add_learner_blocking(1, BasicNode::new(peers[1].clone()))
             .await
@@ -15704,11 +15719,88 @@ fn deploy_cmd(id: &str) -> Command {
 /// positive after the resync).
 #[tokio::test]
 async fn a_diverged_follower_fail_stops_and_resyncs_from_the_leader() {
+    diverged_follower_fail_stops_and_resyncs(ReplicationMode::LeaderDurable, false).await;
+}
+
+/// ADR 0072 (#3593 review): a diverged OBSERVER resyncs from the leader in
+/// `quorum` mode — recovery keys on the voting role, not the mode.
+#[tokio::test]
+async fn a_diverged_observer_resyncs_in_quorum_mode() {
+    diverged_follower_fail_stops_and_resyncs(ReplicationMode::Quorum, true).await;
+}
+
+/// ADR 0072 (#3593 review): a diverged OBSERVER resyncs in `leader-durable`.
+#[tokio::test]
+async fn a_diverged_observer_resyncs_in_leader_durable_mode() {
+    diverged_follower_fail_stops_and_resyncs(ReplicationMode::LeaderDurable, true).await;
+}
+
+/// ADR 0072 (#3593 review): an OBSERVER whose core shut down is rebuilt as a
+/// fresh receiver and catches up, in either mode — even in-memory and in
+/// `quorum`, where a VOTER in the same state is refused
+/// (`an_in_memory_quorum_voter_is_not_rebuilt_empty`).
+async fn shutdown_observer_recovers_and_catches_up(mode: ReplicationMode) {
+    let (_node0, node1, part0, part1) = two_node_p0_group_with(mode, true).await;
+    part0
+        .propose(deploy_cmd("d-1"), 1_000)
+        .await
+        .expect("deploy 1");
+    assert!(
+        wait_follower_applied(&node1, &part0).await,
+        "observer catches up"
+    );
+    part1
+        .raft
+        .shutdown()
+        .await
+        .expect("drive the observer to shutdown");
+    assert!(part1.is_shutdown());
+
+    let recovered = node1.recover_shutdown_partitions_once().await;
+    assert!(
+        recovered.contains(&0),
+        "the observer's partition is recovered in {mode:?}: {recovered:?}"
+    );
+    let rebuilt = node1.raft_registry().get(0).expect("observer hosts p0");
+    assert!(!rebuilt.is_shutdown());
+    part0
+        .propose(deploy_cmd("d-2"), 2_000)
+        .await
+        .expect("deploy 2");
+    assert!(
+        wait_follower_applied(&node1, &part0).await,
+        "the recovered observer catches up with the leader"
+    );
+    let voters: Vec<u64> = part0
+        .raft
+        .metrics()
+        .borrow()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .collect();
+    assert_eq!(voters, vec![0], "the observer never becomes a voter");
+
+    part0.raft.shutdown().await.ok();
+    rebuilt.raft.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn a_shutdown_observer_recovers_in_quorum_mode() {
+    shutdown_observer_recovers_and_catches_up(ReplicationMode::Quorum).await;
+}
+
+#[tokio::test]
+async fn a_shutdown_observer_recovers_in_leader_durable_mode() {
+    shutdown_observer_recovers_and_catches_up(ReplicationMode::LeaderDurable).await;
+}
+
+async fn diverged_follower_fail_stops_and_resyncs(mode: ReplicationMode, node1_observer: bool) {
     // The divergence metric is process-global per (partition, node):
     // serialize every test that trips it so the exact-delta assertion
     // never counts a concurrent test's increment.
     let _metric = DIVERGENCE_METRIC_TESTS.lock().await;
-    let (_node0, node1, part0, part1) = two_node_p0_group(ReplicationMode::LeaderDurable).await;
+    let (_node0, node1, part0, part1) = two_node_p0_group_with(mode, node1_observer).await;
     part0
         .propose(deploy_cmd("d-1"), 1_000)
         .await
@@ -24000,6 +24092,33 @@ async fn a_replica_engine_inherits_the_configured_cold_spill() {
 /// durable log backs the write quorum, so it must NEVER be hosted fresh (that
 /// would discard committed, quorum-counted entries). An owned partition is also
 /// never hosted fresh here. Regression for the leader-durable rejoin memory leak.
+/// ADR 0072 (#3593 review): disposability keys on the VOTING ROLE. An
+/// observer is a non-voting learner in both modes, so it is disposable even
+/// in `quorum`; only a quorum-mode voter must resume its durable log.
+#[test]
+fn an_observer_is_a_disposable_learner_in_every_mode() {
+    assert!(
+        follower_is_disposable_learner(true, false),
+        "leader-durable follower"
+    );
+    assert!(
+        follower_is_disposable_learner(true, true),
+        "leader-durable observer"
+    );
+    assert!(
+        follower_is_disposable_learner(false, true),
+        "quorum observer"
+    );
+    assert!(
+        !follower_is_disposable_learner(false, false),
+        "quorum voter"
+    );
+    assert!(
+        followed_partition_hosts_fresh(true, follower_is_disposable_learner(false, true)),
+        "a quorum observer's followed partition is hosted fresh on boot"
+    );
+}
+
 #[test]
 fn followed_partition_hosts_fresh_only_in_leader_durable() {
     // Followed (non-owned) replica: fresh ONLY under leader-durable.

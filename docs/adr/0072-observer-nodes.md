@@ -58,10 +58,17 @@ A node can be an **observer**: a non-voting replica of every partition.
   (`replica_partitions`, `replicas_of`), which never contains an observer. The settle barrier waits
   only on replica-set peers, so a down observer never delays group formation. An observer never
   self-promotes.
-- **Snapshots over a slow link.** An observer is a learner, so it follows the follower rule of the
-  active mode: in `leader-durable` it re-joins fresh and installs the leader's snapshot; in `quorum`
-  it resumes its durable log (purge-hole aware). A far-behind observer catches up by InstallSnapshot.
+- **Snapshots over a slow link.** An observer is a disposable learner in both modes: on restart it
+  re-joins fresh and installs the leader's snapshot (see *Recovery keys on the voting role*). A
+  far-behind observer catches up by InstallSnapshot.
   It never gates commits, so a slow link costs only its own lag.
+
+### Recovery keys on the voting role
+
+Whether a replica is disposable (rebuilt as a fresh receiver after a Raft core shutdown or a
+divergence fail-stop, and hosted fresh on boot) depends on the node's **voting role**, not on the
+replication mode: an observer is a non-voting learner in both modes, so it always resyncs from the
+leader, like a `leader-durable` follower. Only a `quorum` voter must resume its durable log.
 
 ### Not in this decision's first slice
 

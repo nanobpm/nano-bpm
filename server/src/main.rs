@@ -26417,7 +26417,13 @@ impl ServerImpl {
                 // mode the follower is a voter whose durable log backs the write
                 // quorum, so it must resume on disk (purge-hole aware).
                 let log_dir = if evict_terminal {
-                    if followed_partition_hosts_fresh(evict_terminal, leader_durable) {
+                    if followed_partition_hosts_fresh(
+                        evict_terminal,
+                        follower_is_disposable_learner(
+                            leader_durable,
+                            topology.is_local_observer(),
+                        ),
+                    ) {
                         None
                     } else {
                         purge_hole_aware_log_dir(p)
@@ -28981,7 +28987,12 @@ impl ServerImpl {
         // partition down for an operator restart (the only sound recovery for a
         // volatile sole voter). Replicated (RF>1) and durable deployments
         // proceed below.
-        if topology.effective_rf() == 1 && raft_log_dir_for(p).is_none() {
+        // An observer (ADR 0072) is never that sole replica: it is a learner of
+        // a group led elsewhere, so it always resyncs from the leader.
+        if topology.effective_rf() == 1
+            && !topology.is_local_observer()
+            && raft_log_dir_for(p).is_none()
+        {
             tracing::error!(
                 partition = p,
                 "raft partition core is SHUTDOWN on an RF=1 in-memory deployment (no replica to backfill from); \
@@ -29035,7 +29046,15 @@ impl ServerImpl {
         // on-disk log regardless of the fresh-receiver heuristic; only in
         // `leader-durable` mode is a follower a disposable non-voting learner
         // whose sole durability point is the leader, safe to rebuild fresh.
-        let voter_must_resume = self.replication_mode == ReplicationMode::Quorum;
+        //
+        // The decision keys on this node's VOTING ROLE, not only the mode: an
+        // observer (ADR 0072) is a non-voting learner of every group in BOTH
+        // modes, so — like a leader-durable follower — it is disposable and
+        // always resyncs fresh after a shutdown or divergence.
+        let voter_must_resume = !follower_is_disposable_learner(
+            self.replication_mode == ReplicationMode::LeaderDurable,
+            topology.is_local_observer(),
+        );
         // A DIVERGED quorum voter cannot be resynced in place: the fresh-receiver
         // path rebuilds its voting identity on an empty volatile log, discarding
         // its persisted vote/log (the amnesiac-voter hazard above), and resuming
@@ -44225,8 +44244,18 @@ fn bootstrap_learners(topology: &cluster::Topology, p: u64, leader_durable: bool
 /// so it must NEVER be hosted fresh — that would discard committed, quorum-counted
 /// entries. An **owned** partition (`evict_terminal == false`) is likewise never
 /// hosted fresh here (it has no other snapshot source in this loop).
-fn followed_partition_hosts_fresh(evict_terminal: bool, leader_durable: bool) -> bool {
-    evict_terminal && leader_durable
+fn followed_partition_hosts_fresh(evict_terminal: bool, disposable_learner: bool) -> bool {
+    evict_terminal && disposable_learner
+}
+
+/// Whether this node's followed replicas are DISPOSABLE non-voting learners
+/// (their copy is best-effort; the leader is the durability point), keyed on
+/// the node's voting role: every replica in `leader-durable` mode, and an
+/// observer (ADR 0072) in EITHER mode — it never votes, so it never backs the
+/// write quorum. Only a quorum-mode voter is not disposable. The single
+/// source for the boot hosting decision and Shutdown/divergence recovery.
+fn follower_is_disposable_learner(leader_durable: bool, local_observer: bool) -> bool {
+    leader_durable || local_observer
 }
 
 /// Number of engine partitions to run, from `NANOBPMN_PARTITIONS`.
