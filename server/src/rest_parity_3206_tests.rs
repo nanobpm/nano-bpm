@@ -190,12 +190,10 @@ async fn list_secrets_returns_camunda_references() {
 /// served since #3277 and exporting pause/resume since #3276.
 #[test]
 fn operations_without_real_semantics_stay_unimplemented() {
-    for op in ["getUsageMetrics"] {
-        assert!(
-            !response_contract::is_implemented(op),
-            "{op} must stay a 501 stub"
-        );
-    }
+    assert!(
+        !response_contract::is_implemented("getUsageMetrics"),
+        "getUsageMetrics must stay a 501 stub"
+    );
 }
 
 #[tokio::test]
