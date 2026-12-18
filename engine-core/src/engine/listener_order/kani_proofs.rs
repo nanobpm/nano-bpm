@@ -3,22 +3,27 @@
 
 use super::{fill_chain, Slot};
 
-/// For any 3 globals (symbolic group, priority in `-1..=1`) and up to 1
+/// For any 3 globals (symbolic group, priority in `0..=1`) and up to 1
 /// model listener, `fill_chain` (the allocation-free core of
 /// `order_chain`) is total and returns a permutation of every
 /// global and model slot in which: the `before` globals precede every model
 /// listener, model listeners keep declaration order, `after` globals follow
 /// them, and within each group priorities are non-increasing.
 #[kani::proof]
-#[kani::unwind(6)]
+// Unwind 5 is the exact bound: the longest loop is the 4-slot check loop
+// below (4 iterations); every kernel loop runs at most 3. Unwind 6 plus a
+// 3-value priority domain timed out the 420 s box (#3646).
+#[kani::unwind(5)]
 fn listener_chain_order_is_a_grouped_permutation() {
     let priorities: [i32; 3] = [kani::any(), kani::any(), kani::any()];
     let after: [bool; 3] = [kani::any(), kani::any(), kani::any()];
-    // Three priority values are enough to order any 3 globals in every way;
-    // full-width i32 priorities blew the runner's memory cap (CBMC OOM).
-    kani::assume(priorities[0] >= -1 && priorities[0] <= 1);
-    kani::assume(priorities[1] >= -1 && priorities[1] <= 1);
-    kani::assume(priorities[2] >= -1 && priorities[2] <= 1);
+    // Two priority values give both strict inversions and ties (stability)
+    // across a 3-slot, two-pass merge; full-width i32 priorities blew the
+    // runner's memory cap (CBMC OOM) and `-1..=1` at unwind 6 timed out (#3646).
+    // The exhaustive unit test (`tests.rs`) covers wider domains.
+    kani::assume(priorities[0] >= 0 && priorities[0] <= 1);
+    kani::assume(priorities[1] >= 0 && priorities[1] <= 1);
+    kani::assume(priorities[2] >= 0 && priorities[2] <= 1);
     let model_len: usize = kani::any();
     kani::assume(model_len <= 1);
     let mut buf = [Slot::Model(0); 4];
