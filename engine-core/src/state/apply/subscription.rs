@@ -370,17 +370,19 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                         // skipped this message while it was reserved: its next
                         // scan must not resume past it.
                         let entry = (message.seq, *message_key);
-                        for other in state.message_subscriptions.values_mut() {
-                            if other.key != *subscription_key
-                                && other.instance_key == instance_key
-                                && other.awaiting_ack.is_some()
-                                && other.message_name == index_key.0
-                                && other.correlation_key == index_key.1
-                            {
+                        state.message_subscriptions.update_where(
+                            |_, other| {
+                                other.key != *subscription_key
+                                    && other.instance_key == instance_key
+                                    && other.awaiting_ack.is_some()
+                                    && other.message_name == index_key.0
+                                    && other.correlation_key == index_key.1
+                            },
+                            |_, other| {
                                 other.rescan_from =
                                     Some(other.rescan_from.map_or(entry, |r| r.min(entry)));
-                            }
-                        }
+                            },
+                        );
                     }
                 }
             }

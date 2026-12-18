@@ -82,6 +82,7 @@ mod model;
 pub mod model_capability;
 mod problem;
 mod read_query;
+pub mod shared_map;
 mod state;
 mod temporal;
 
