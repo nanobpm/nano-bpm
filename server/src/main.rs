@@ -43908,9 +43908,17 @@ async fn main() {
                 clippy::expect_used,
                 reason = "startup-only: wrapping the freshly bound internal listener; failure is an unrecoverable boot error"
             )]
-            let tls_listener =
+            // Enabled but not enforced (#3045): plaintext peers are served
+            // too, after the same admission gate, during a rolling rollout.
+            let tls_listener = if cluster_transport.accepts_plaintext_peers() {
+                nano_server_net::cluster_tls::TlsListener::with_plaintext_peers(
+                    internal_listener,
+                    tls,
+                )
+            } else {
                 nano_server_net::cluster_tls::TlsListener::new(internal_listener, tls)
-                    .expect("internal cluster TLS listener");
+            }
+            .expect("internal cluster TLS listener");
             // Under cluster TLS, peers' console health and metrics probes dial
             // this listener too (never the public port), so the secret they
             // present travels inside the cluster's TLS. This listener need not
