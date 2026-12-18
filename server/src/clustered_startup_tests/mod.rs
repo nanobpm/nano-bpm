@@ -27166,6 +27166,65 @@ async fn an_incomplete_seed_merge_is_not_acknowledged_until_refreshed() {
             .await;
         assert!(has_bob, "the refreshed seed delivered the missed user");
     }
+
+/// #3276 review: the exporting-control rolling-upgrade gate checks EVERY
+/// cluster member, not just static partition owners: with one partition at
+/// RF 3 this node owns it alone, yet a replica lacking the feature still
+/// applies the record, so the write is refused (503).
+#[tokio::test]
+async fn exporting_control_gate_checks_every_replica_not_just_owners() {
+    use nano_falcon_protocol::cluster_join::FEATURE_EXPORTING_CONTROL as F;
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let topology = || cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+            "http://127.0.0.1:3".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 3,
+    };
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    server.peers.seed_link_with_features(1, &[F]).await;
+    server.peers.seed_link_with_features(2, &[]).await;
+    let err = server
+        .set_exporting_phase_everywhere(P::Paused)
+        .await
+        .expect_err("a non-owner replica lacking the feature must refuse");
+    assert_eq!(err.0, 503, "{err:?}");
+}
+
+/// #3276 review: `GET /v2/exporting` confirms leadership (a bounded Raft
+/// read barrier) before reading the phase, so a former leader reached
+/// through stale routing cannot serve a phase its successor changed. An
+/// unconfirmed barrier fails closed with a retryable 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_exporting_status_read_requires_leadership_barrier() {
+    use std::sync::atomic::Ordering;
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 0).await;
+    n0.exporting_phase_local(0, None)
+        .await
+        .expect("the confirmed leader serves the phase");
+    n0.fail_reconcile_barrier_for_test
+        .store(true, Ordering::SeqCst);
+    let err = n0
+        .exporting_phase_local(0, None)
+        .await
+        .expect_err("an unconfirmed leader must not serve the phase");
+    assert_eq!(err.0, 503, "retryable: {err:?}");
+    n0.fail_reconcile_barrier_for_test
+        .store(false, Ordering::SeqCst);
+    // A follower that is not the leader fails the barrier on its own.
+    let err = n1
+        .exporting_phase_local(0, None)
+        .await
+        .expect_err("a non-leader must not serve the phase locally");
+    assert_eq!(err.0, 503, "{err:?}");
+    parity_shutdown(nodes, serve).await;
 }
 
 /// #3634 differential: pushing `processInstanceKey` / `elementInstanceKey`
