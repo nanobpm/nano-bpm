@@ -27185,6 +27185,7 @@ async fn exporting_control_gate_checks_every_replica_not_just_owners() {
         ],
         num_partitions: 1,
         replication_factor: 3,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     server.peers.seed_link_with_features(1, &[F]).await;
