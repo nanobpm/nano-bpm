@@ -92,12 +92,31 @@ pub struct ElementResourceIndex {
 /// (after every command) proves it equals its derivation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveResourceIndex {
+    /// Live jobs a cancel cancels outright: every live job except the
+    /// [`Self::retained_jobs`] (disjoint from them).
     pub jobs: BTreeSet<(Key, Key)>,
+    /// Live `canceling` task-listener jobs of a user task running its
+    /// `canceling` chain ([`retains_job`]): a chunked cancel keeps them for
+    /// the chain's drain. Kept apart from [`Self::jobs`] so a cancel chunk's
+    /// job walk never re-visits them (#3583).
+    pub retained_jobs: BTreeSet<(Key, Key)>,
     pub timers: BTreeSet<(Key, Key)>,
     pub message_subscriptions: BTreeSet<(Key, Key)>,
     pub signal_subscriptions: BTreeSet<(Key, Key)>,
     pub conditional_subscriptions: BTreeSet<(Key, Key)>,
     pub user_tasks: BTreeSet<(Key, Key)>,
+    /// The live user tasks NOT running a `canceling` chain (the subset of
+    /// [`Self::user_tasks`] outside [`Self::canceling_user_tasks`]), split by
+    /// [`CancelSlot`] (#3583): a cancel walks only the slots it acts on, so
+    /// its phase-5 walk never visits the chains still to start, and its
+    /// chain-start walk never visits the tasks phase 5 cancels or the
+    /// chains already running. Indexed by `CancelSlot as usize`.
+    pub cancel_slots: [BTreeSet<(Key, Key)>; 3],
+    /// `(user task key, job key)` of every live `canceling` task-listener
+    /// job, so a task entering or leaving its `canceling` chain re-reads the
+    /// retention of its listener jobs in `O(log n)` without scanning the
+    /// element's completed job history (#3583 review).
+    pub canceling_listener_jobs: BTreeSet<(Key, Key)>,
     pub incidents: BTreeSet<(Key, Key)>,
     /// `(instance_key, element_instance_key, user task key)` of every live
     /// user task running a `canceling` listener chain
@@ -106,6 +125,11 @@ pub struct LiveResourceIndex {
     /// "is any chain still running?" in `O(log n)` instead of scanning the
     /// instance's live tasks once per incident (#2821 review).
     pub canceling_user_tasks: BTreeSet<(Key, Key, Key)>,
+    /// `(instance_key, user task key)` of the same tasks as
+    /// [`Self::canceling_user_tasks`], ordered by task key, so an at-once
+    /// cancel streams the running chains lazily in key order instead of
+    /// collecting and sorting them (#3583 review).
+    pub canceling_user_task_keys: BTreeSet<(Key, Key)>,
 }
 
 /// Whether `t` is a live user task running a `canceling` listener chain:
@@ -119,20 +143,77 @@ pub fn defers_canceling(t: &UserTask) -> bool {
         )
 }
 
+/// Whether a chunked cancel retains job `j`: a live `canceling` listener job
+/// of a user task running its `canceling` chain. The single definition
+/// shared by [`LiveResourceIndex::retained_jobs`] and its derivation.
+pub fn retains_job(j: &Job, tasks: &crate::shared_map::SharedMap<Key, UserTask>) -> bool {
+    j.is_live()
+        && canceling_listener_of(j)
+            .is_some_and(|task| tasks.get(&task).is_some_and(defers_canceling))
+}
+
+/// How a cancel treats a live user task not running a `canceling` chain
+/// (#3583). The model part is fixed per element (a deployed definition never
+/// changes); the global part is replicated configuration that a cancel reads
+/// when it walks, so global-listener changes never touch the index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancelSlot {
+    /// Cancelled outright (phase 5) whatever the global listeners: it
+    /// defers another transition, or its element runs no task listeners.
+    Free = 0,
+    /// Idle on a user-task element without a model `canceling` listener:
+    /// cancelled outright, or starts a chain when a global `canceling`
+    /// listener is configured.
+    Plain = 1,
+    /// Idle on an element with a model `canceling` listener: starts a chain.
+    Listening = 2,
+}
+
+/// The user task `j` runs a `canceling` listener for, if it is such a job
+/// (live or not: a job's kind never changes).
+fn canceling_listener_of(j: &Job) -> Option<Key> {
+    match &j.kind {
+        super::types::JobKind::TaskListener {
+            event_type: crate::model::TaskListenerEventType::Canceling,
+            user_task_key,
+            ..
+        } => Some(*user_task_key),
+        _ => None,
+    }
+}
+
 fn canceling_triple(t: &UserTask) -> (Key, Key, Key) {
     (t.instance_key, t.element_instance_key, t.key)
 }
 
-fn resync_canceling(
+fn forget_slots(live: &mut LiveResourceIndex, pair: &(Key, Key)) {
+    for set in &mut live.cancel_slots {
+        set.remove(pair);
+    }
+}
+
+/// Re-reads job `key`'s liveness and retention into the live index.
+fn resync_job(
+    jobs: &crate::shared_map::SharedMap<Key, Job>,
     tasks: &crate::shared_map::SharedMap<Key, UserTask>,
-    index: &mut BTreeSet<(Key, Key, Key)>,
+    live: &mut LiveResourceIndex,
     key: Key,
 ) {
-    if let Some(t) = tasks.get(&key) {
-        if defers_canceling(t) {
-            index.insert(canceling_triple(t));
-        } else {
-            index.remove(&canceling_triple(t));
+    if let Some(j) = jobs.get(&key) {
+        let pair = j.live_pair();
+        live.jobs.remove(&pair);
+        live.retained_jobs.remove(&pair);
+        if let Some(task) = canceling_listener_of(j) {
+            if j.is_live() {
+                live.canceling_listener_jobs.insert((task, key));
+            } else {
+                live.canceling_listener_jobs.remove(&(task, key));
+            }
+        }
+        if retains_job(j, tasks) {
+            live.retained_jobs.insert(pair);
+        } else if j.is_live() {
+            live.jobs.insert(pair);
         }
     }
 }
@@ -287,6 +368,21 @@ fn forget_live<V: LiveOwned>(index: &mut BTreeSet<(Key, Key)>, removed: &[V]) {
     }
 }
 
+/// Merges two key-ascending, disjoint iterators into one, ascending.
+fn merge_by_key<'a, V: 'a>(
+    a: impl Iterator<Item = &'a V> + 'a,
+    b: impl Iterator<Item = &'a V> + 'a,
+    key: fn(&V) -> Key,
+) -> impl Iterator<Item = &'a V> + 'a {
+    let mut a = a.peekable();
+    let mut b = b.peekable();
+    std::iter::from_fn(move || match (a.peek(), b.peek()) {
+        (Some(x), Some(y)) if key(x) > key(y) => b.next(),
+        (Some(_), _) => a.next(),
+        (None, _) => b.next(),
+    })
+}
+
 /// A resource record indexed by the element instance it rests on.
 pub trait ElementOwned {
     fn record_key(&self) -> Key;
@@ -388,12 +484,19 @@ pub struct RemovedResources<'a> {
 impl State {
     /// Inserts (or replaces) a job record, keeping the element index in lockstep.
     pub fn put_job(&mut self, job: Job) {
-        put(
-            &mut self.jobs,
-            &mut self.element_resources.jobs,
-            &mut self.element_resources.live.jobs,
-            job,
-        );
+        let new = pair(&job);
+        let key = job.key;
+        if let Some(old) = self.jobs.insert(key, job) {
+            let ix = &mut self.element_resources;
+            ix.jobs.remove(&pair(&old));
+            ix.live.jobs.remove(&old.live_pair());
+            ix.live.retained_jobs.remove(&old.live_pair());
+            if let Some(task) = canceling_listener_of(&old) {
+                ix.live.canceling_listener_jobs.remove(&(task, key));
+            }
+        }
+        self.element_resources.jobs.insert(new);
+        self.resync_live_job(key);
     }
     /// Inserts (or replaces) a timer record, keeping the element index in lockstep.
     pub fn put_timer(&mut self, timer: Timer) {
@@ -436,10 +539,10 @@ impl State {
     pub fn put_user_task(&mut self, task: UserTask) {
         let key = task.key;
         if let Some(old) = self.user_tasks.get(&key) {
-            self.element_resources
-                .live
-                .canceling_user_tasks
-                .remove(&canceling_triple(old));
+            let live = &mut self.element_resources.live;
+            live.canceling_user_tasks.remove(&canceling_triple(old));
+            live.canceling_user_task_keys.remove(&old.live_pair());
+            forget_slots(live, &old.live_pair());
             self.element_resources
                 .user_tasks
                 .remove(&(old.instance_key, old.key));
@@ -453,11 +556,151 @@ impl State {
             key,
             task,
         );
-        resync_canceling(
-            &self.user_tasks,
-            &mut self.element_resources.live.canceling_user_tasks,
-            key,
-        );
+        self.resync_cancel_slot(key);
+    }
+    /// The user-task element `element_id` of instance `ik`'s definition, if
+    /// it is one: the single model lookup behind the task-listener chains
+    /// and [`CancelSlot`].
+    pub fn user_task_model_listeners(
+        &self,
+        ik: Key,
+        element_id: &str,
+    ) -> Option<&[crate::model::TaskListener]> {
+        let instance = self.instances.get(&ik)?;
+        let process = &self.definition_for(instance)?.definition;
+        match process.element(element_id) {
+            Some(e) if matches!(e.kind, crate::model::ElementKind::UserTask(_)) => {
+                Some(&e.task_listeners)
+            }
+            Some(_) => None,
+            // A user-task ad-hoc TOOL is pruned from the executable graph and
+            // lives only in its container's catalog (#3383): it is still a
+            // user task (global listeners fire on it), but its own declared
+            // listeners are pruned with it, so its model chain is empty.
+            None if is_adhoc_user_task_tool(process, element_id) => Some(&[]),
+            None => None,
+        }
+    }
+    /// Where a cancel finds live user task `t`: `None` when it is not live
+    /// or already runs its `canceling` chain (#3583).
+    pub fn cancel_slot(&self, t: &UserTask) -> Option<CancelSlot> {
+        if !t.is_live() || defers_canceling(t) {
+            return None;
+        }
+        if t.pending.is_some() {
+            return Some(CancelSlot::Free);
+        }
+        Some(
+            match self.user_task_model_listeners(t.instance_key, &t.element_id) {
+                None => CancelSlot::Free,
+                Some(listeners)
+                    if listeners.iter().any(|l| {
+                        l.event_type == crate::model::TaskListenerEventType::Canceling
+                    }) =>
+                {
+                    CancelSlot::Listening
+                }
+                Some(_) => CancelSlot::Plain,
+            },
+        )
+    }
+    /// Re-reads user task `key`'s `canceling` chain, its [`CancelSlot`] and
+    /// the retention of its `canceling` listener jobs (#3583).
+    fn resync_cancel_slot(&mut self, key: Key) {
+        let Some(t) = self.user_tasks.get(&key) else {
+            return;
+        };
+        let pair = t.live_pair();
+        let triple = canceling_triple(t);
+        let defers = defers_canceling(t);
+        let slot = self.cancel_slot(t);
+        let live = &mut self.element_resources.live;
+        if defers {
+            live.canceling_user_tasks.insert(triple);
+            live.canceling_user_task_keys.insert(pair);
+        } else {
+            live.canceling_user_tasks.remove(&triple);
+            live.canceling_user_task_keys.remove(&pair);
+        }
+        forget_slots(live, &pair);
+        if let Some(slot) = slot {
+            live.cancel_slots[slot as usize].insert(pair);
+        }
+        self.resync_task_listener_jobs(key);
+    }
+    /// Re-reads the retention of user task `task`'s live `canceling`
+    /// listener jobs: a task entering or leaving its `canceling` chain moves
+    /// them between [`LiveResourceIndex::jobs`] and
+    /// [`LiveResourceIndex::retained_jobs`] (#3583).
+    fn resync_task_listener_jobs(&mut self, task: Key) {
+        let keys: Vec<Key> = self
+            .element_resources
+            .live
+            .canceling_listener_jobs
+            .range((task, Key::MIN)..=(task, Key::MAX))
+            .map(|&(_, key)| key)
+            .collect();
+        for key in keys {
+            self.resync_live_job(key);
+        }
+    }
+    /// Re-reads the [`CancelSlot`]s of every instance of process `process_id`
+    /// with a live user task: a deployment or deletion of that process id
+    /// re-points the latest-by-id definition that a legacy unpinned instance
+    /// (or one whose pinned version is gone) resolves through
+    /// [`State::definition_for`], so its cached slots must follow (#3583
+    /// review). Visits each such instance once, `O(log n)` per step, and
+    /// re-reads only the ones whose resolved definition can have changed:
+    /// those pinned to `changed_key` (the version just installed or
+    /// deleted) and those resolving by id (unpinned, or pinned to a version
+    /// no longer retained).
+    pub fn resync_cancel_slots_of_process(&mut self, process_id: &str, changed_key: Key) {
+        let mut affected: Vec<Key> = Vec::new();
+        let mut cursor: Option<Key> = None;
+        loop {
+            let next = {
+                let set = &self.element_resources.live.user_tasks;
+                match cursor {
+                    None => set.iter().next(),
+                    Some(ik) if ik == Key::MAX => None,
+                    Some(ik) => set.range((ik + 1, Key::MIN)..).next(),
+                }
+                .map(|&(ik, _)| ik)
+            };
+            let Some(ik) = next else { break };
+            if self.instances.get(&ik).is_some_and(|i| {
+                i.process_id == process_id
+                    && (i.process_definition_key == 0
+                        || i.process_definition_key == changed_key
+                        || !self
+                            .process_versions
+                            .contains_key(&i.process_definition_key))
+            }) {
+                affected.push(ik);
+            }
+            cursor = Some(ik);
+        }
+        for ik in affected {
+            self.resync_cancel_slots_of(ik);
+        }
+    }
+    /// Whether live user task `t` sits in cancel slot `slot` (#3583).
+    pub fn in_cancel_slot(&self, t: &UserTask, slot: CancelSlot) -> bool {
+        self.element_resources.live.cancel_slots[slot as usize].contains(&t.live_pair())
+    }
+    /// Re-reads the [`CancelSlot`] of every live user task of instance `ik`:
+    /// a migration re-points the instance to another definition (#3583).
+    pub fn resync_cancel_slots_of(&mut self, ik: Key) {
+        let keys: Vec<Key> = self
+            .element_resources
+            .live
+            .user_tasks
+            .range((ik, Key::MIN)..=(ik, Key::MAX))
+            .map(|&(_, key)| key)
+            .collect();
+        for key in keys {
+            self.resync_cancel_slot(key);
+        }
     }
     /// Inserts (or replaces) an incident, keeping the live index in lockstep.
     pub fn put_incident(&mut self, incident: Incident) {
@@ -471,7 +714,12 @@ impl State {
     }
     /// Re-reads job `key`'s liveness into the live index (#2821).
     pub fn resync_live_job(&mut self, key: Key) {
-        resync_live(&self.jobs, &mut self.element_resources.live.jobs, key);
+        resync_job(
+            &self.jobs,
+            &self.user_tasks,
+            &mut self.element_resources.live,
+            key,
+        );
     }
     /// Re-reads timer `key`'s liveness into the live index (#2821).
     pub fn resync_live_timer(&mut self, key: Key) {
@@ -510,11 +758,7 @@ impl State {
             &mut self.element_resources.live.user_tasks,
             key,
         );
-        resync_canceling(
-            &self.user_tasks,
-            &mut self.element_resources.live.canceling_user_tasks,
-            key,
-        );
+        self.resync_cancel_slot(key);
     }
     /// Whether a user task of instance `ik` on element instance `eik` runs a
     /// `canceling` listener chain, in `O(log n)` (#2821 review).
@@ -545,9 +789,68 @@ impl State {
         );
     }
 
-    /// Live jobs of instance `ik`, ascending by key (#2821).
+    /// Live jobs of instance `ik`, ascending by key (#2821): the merge of
+    /// its cancelable and its retained live jobs.
     pub fn live_jobs_of(&self, ik: Key) -> impl Iterator<Item = &Job> + '_ {
+        merge_by_key(
+            live_of(&self.jobs, &self.element_resources.live.jobs, ik),
+            live_of(&self.jobs, &self.element_resources.live.retained_jobs, ik),
+            |j| j.key,
+        )
+    }
+    /// Live jobs of instance `ik` a cancel cancels outright (not retained by
+    /// a running `canceling` chain), ascending by key (#3583).
+    pub fn cancelable_jobs_of(&self, ik: Key) -> impl Iterator<Item = &Job> + '_ {
         live_of(&self.jobs, &self.element_resources.live.jobs, ik)
+    }
+    /// Live user tasks of instance `ik` in cancel slot `slot`, ascending
+    /// by key (#3583).
+    pub fn cancel_slot_tasks_of(
+        &self,
+        ik: Key,
+        slot: CancelSlot,
+    ) -> impl Iterator<Item = &UserTask> + '_ {
+        live_of(
+            &self.user_tasks,
+            &self.element_resources.live.cancel_slots[slot as usize],
+            ik,
+        )
+    }
+    /// The live user tasks of instance `ik` in slots `a` or `b`, merged
+    /// ascending by key (#3583).
+    pub fn cancel_slots_tasks_of(
+        &self,
+        ik: Key,
+        a: CancelSlot,
+        b: CancelSlot,
+    ) -> impl Iterator<Item = &UserTask> + '_ {
+        merge_by_key(
+            self.cancel_slot_tasks_of(ik, a),
+            self.cancel_slot_tasks_of(ik, b),
+            |t| t.key,
+        )
+    }
+    /// The live user tasks of instance `ik` that an at-once cancel cancels
+    /// outright, ascending by key (#3583 review): the `Free` slot, the
+    /// `Plain` slot unless `globals` routes it into a `canceling` chain, and
+    /// every task already running its `canceling` chain. Walks only those
+    /// indexes, never the `Listening` tasks it skips.
+    pub fn at_once_cancel_tasks_of(
+        &self,
+        ik: Key,
+        globals: bool,
+    ) -> impl Iterator<Item = &UserTask> + '_ {
+        let running = live_of(
+            &self.user_tasks,
+            &self.element_resources.live.canceling_user_task_keys,
+            ik,
+        );
+        let slots: Box<dyn Iterator<Item = &UserTask> + '_> = if globals {
+            Box::new(self.cancel_slot_tasks_of(ik, CancelSlot::Free))
+        } else {
+            Box::new(self.cancel_slots_tasks_of(ik, CancelSlot::Free, CancelSlot::Plain))
+        };
+        merge_by_key(slots, running, |t| t.key)
     }
     /// Live (armed) timers of instance `ik`, ascending by key (#2821).
     pub fn live_timers_of(&self, ik: Key) -> impl Iterator<Item = &Timer> + '_ {
@@ -618,6 +921,12 @@ impl State {
             ix.conditional_subscriptions.remove(&pair(v));
         }
         forget_live(&mut ix.live.jobs, removed.jobs);
+        forget_live(&mut ix.live.retained_jobs, removed.jobs);
+        for j in removed.jobs {
+            if let Some(task) = canceling_listener_of(j) {
+                ix.live.canceling_listener_jobs.remove(&(task, j.key));
+            }
+        }
         forget_live(&mut ix.live.timers, removed.timers);
         forget_live(
             &mut ix.live.message_subscriptions,
@@ -633,11 +942,18 @@ impl State {
         );
         forget_live(&mut ix.live.user_tasks, removed.user_tasks);
         for t in removed.user_tasks {
+            forget_slots(&mut ix.live, &t.live_pair());
+        }
+        for t in removed.user_tasks {
             ix.live.canceling_user_tasks.remove(&canceling_triple(t));
+            ix.live.canceling_user_task_keys.remove(&t.live_pair());
         }
         forget_live(&mut ix.live.incidents, removed.incidents);
         for v in removed.user_tasks {
             ix.user_tasks.remove(&(v.instance_key, v.key));
+        }
+        for t in removed.user_tasks {
+            self.resync_task_listener_jobs(t.key);
         }
     }
 
@@ -651,18 +967,50 @@ impl State {
             signal_subscriptions: derive(&self.signal_subscriptions),
             conditional_subscriptions: derive(&self.conditional_subscriptions),
             live: LiveResourceIndex {
-                jobs: derive_live(&self.jobs),
+                jobs: self
+                    .jobs
+                    .values()
+                    .filter(|j| j.is_live() && !retains_job(j, &self.user_tasks))
+                    .map(LiveOwned::live_pair)
+                    .collect(),
+                retained_jobs: self
+                    .jobs
+                    .values()
+                    .filter(|j| retains_job(j, &self.user_tasks))
+                    .map(LiveOwned::live_pair)
+                    .collect(),
                 timers: derive_live(&self.timers),
                 message_subscriptions: derive_live(&self.message_subscriptions),
                 signal_subscriptions: derive_live(&self.signal_subscriptions),
                 conditional_subscriptions: derive_live(&self.conditional_subscriptions),
                 user_tasks: derive_live(&self.user_tasks),
+                cancel_slots: [CancelSlot::Free, CancelSlot::Plain, CancelSlot::Listening].map(
+                    |slot| {
+                        self.user_tasks
+                            .values()
+                            .filter(|t| self.cancel_slot(t) == Some(slot))
+                            .map(LiveOwned::live_pair)
+                            .collect()
+                    },
+                ),
+                canceling_listener_jobs: self
+                    .jobs
+                    .values()
+                    .filter(|j| j.is_live())
+                    .filter_map(|j| canceling_listener_of(j).map(|task| (task, j.key)))
+                    .collect(),
                 incidents: derive_live(&self.incidents),
                 canceling_user_tasks: self
                     .user_tasks
                     .values()
                     .filter(|t| defers_canceling(t))
                     .map(canceling_triple)
+                    .collect(),
+                canceling_user_task_keys: self
+                    .user_tasks
+                    .values()
+                    .filter(|t| defers_canceling(t))
+                    .map(LiveOwned::live_pair)
                     .collect(),
             },
             user_tasks: self
@@ -833,4 +1181,20 @@ impl State {
             .flatten()
             .filter_map(move |key| self.jobs.get(key))
     }
+}
+
+/// Whether `element_id` names a user-task ad-hoc tool of `process` (#3383):
+/// pruned from the executable graph, kept only in its container's catalog.
+pub fn is_adhoc_user_task_tool(
+    process: &crate::model::ProcessDefinition,
+    element_id: &str,
+) -> bool {
+    if process.adhoc.iter().any(|d| d.container_id == element_id) {
+        return false;
+    }
+    process.adhoc.iter().any(|d| {
+        d.tools.iter().any(|t| {
+            t.element_id == element_id && matches!(t.kind, crate::model::AdHocToolKind::UserTask(_))
+        })
+    })
 }

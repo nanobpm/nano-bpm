@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use super::{fanout_budget, Engine, EngineError, Step};
 use crate::event::Event;
 use crate::model::{ElementId, Value};
+use crate::state::element_index::CancelSlot;
 use crate::state::{self, Key, ProcessInstanceState};
 
 /// Output amplification bound (#2427/#2584): the journal bytes one applied
@@ -981,6 +982,9 @@ impl Engine {
             }
             phase += 1;
         }
+        // The chain starts walk only the tasks whose chain is still to start
+        // (#3583): a started chain leaves that slot, so the walk is bounded
+        // by the budget however many chains are running.
         let starts =
             self.cancel_listener_starts(instance_key, fanout_budget::probe_limit(budget.records));
         for (key, eik, element_id, first) in starts {
@@ -1138,27 +1142,9 @@ impl Engine {
         phase: usize,
         limit: usize,
     ) -> Vec<Event> {
-        let events = self.cancel_phase_iter(instance_key, phase);
-        let kept = |user_task_key: &Key| {
-            self.state
-                .user_tasks
-                .get(user_task_key)
-                .is_some_and(crate::state::element_index::defers_canceling)
-        };
+        let events = self.cancel_phase_iter(instance_key, phase, true);
         events
-            .into_iter()
             .filter(|e| match e {
-                Event::JobCanceled { job_key, .. } => {
-                    !self.state.jobs.get(job_key).is_some_and(|j| match &j.kind {
-                        state::JobKind::TaskListener {
-                            event_type: crate::model::TaskListenerEventType::Canceling,
-                            user_task_key,
-                            ..
-                        } => kept(user_task_key),
-                        _ => false,
-                    })
-                }
-                Event::UserTaskCanceled { user_task_key, .. } => !kept(user_task_key),
                 // An incident raised by a retained chain (a failing listener
                 // expression, or its job's retries running out) is that
                 // chain's recovery path: resolving it would leave the task
@@ -1317,7 +1303,7 @@ impl Engine {
         phase: usize,
         limit: usize,
     ) -> usize {
-        self.cancel_phase_iter(instance_key, phase)
+        self.cancel_phase_iter(instance_key, phase, false)
             .take(limit)
             .count()
     }
@@ -1329,7 +1315,7 @@ impl Engine {
         phase: usize,
         limit: usize,
     ) -> Vec<Event> {
-        self.cancel_phase_iter(instance_key, phase)
+        self.cancel_phase_iter(instance_key, phase, false)
             .take(limit)
             .collect()
     }
@@ -1400,13 +1386,31 @@ impl Engine {
     /// walk with `take` (#2663) and the walk itself visits only the
     /// instance's still-live records: never another instance's, and never
     /// the prefix an earlier chunk already cancelled.
+    ///
+    /// `retain_chains` is set by a chunk of a chunked cancel only: the
+    /// `canceling` chains an earlier chunk started keep their listener jobs
+    /// and tasks, which their drain cancels. The at-once cancel (and its
+    /// sizing count) cancels them outright, as a task deferring a
+    /// `canceling` transition started before this cancel (e.g. after a
+    /// multi-instance completion condition) must not survive termination.
     fn cancel_phase_iter(
         &self,
         instance_key: Key,
         phase: usize,
+        retain_chains: bool,
     ) -> Box<dyn Iterator<Item = Event> + '_> {
         let now = self.now;
         match phase {
+            0 if retain_chains => {
+                Box::new(self.state.cancelable_jobs_of(instance_key).map(move |j| {
+                    Event::JobCanceled {
+                        job_key: j.key,
+                        instance_key,
+                        canceled_at: now,
+                        deadline: None, // stamped centrally in `emit` (#1440)
+                    }
+                }))
+            }
             0 => Box::new(self.state.live_jobs_of(instance_key).map(move |j| {
                 Event::JobCanceled {
                     job_key: j.key,
@@ -1448,15 +1452,28 @@ impl Engine {
                         element_id: s.element_id.clone(),
                     }),
             ),
-            5 => Box::new(
-                self.cancel_user_task_iter(instance_key)
-                    .filter(|(_, _, _, listener)| listener.is_none())
-                    .map(move |(key, _, _, _)| Event::UserTaskCanceled {
-                        user_task_key: key,
+            5 if retain_chains => {
+                Box::new(self.cancel_user_tasks(instance_key, false).map(move |t| {
+                    Event::UserTaskCanceled {
+                        user_task_key: t.key,
                         instance_key,
                         canceled_at: now,
-                    }),
-            ),
+                    }
+                }))
+            }
+            5 => {
+                let globals = self
+                    .has_global_task_listeners_for(crate::model::TaskListenerEventType::Canceling);
+                Box::new(
+                    self.state
+                        .at_once_cancel_tasks_of(instance_key, globals)
+                        .map(move |t| Event::UserTaskCanceled {
+                            user_task_key: t.key,
+                            instance_key,
+                            canceled_at: now,
+                        }),
+                )
+            }
             // Terminating the instance terminates every element carrying an
             // open incident, and Zeebe resolves those incidents with their
             // element (`JobWorkerElementIncidentTest#
@@ -1475,34 +1492,35 @@ impl Engine {
         }
     }
 
-    /// The instance's live user tasks, by key, each with the first
-    /// `canceling` task listener it must run before cancellation (ADR 0037
-    /// §6), if any. A task already deferring another transition is
-    /// cancelled immediately (its in-flight listener job is cancelled with
-    /// the other jobs).
-    fn cancel_user_task_iter(
+    /// The instance's live user tasks not yet running a `canceling` chain,
+    /// by key, that a cancel cancels outright (`chains == false`, phase 5)
+    /// or starts the `canceling` chain of (`chains == true`, ADR 0037 §6).
+    /// A task already deferring another transition is cancelled outright
+    /// (its in-flight listener job is cancelled with the other jobs). Each
+    /// side walks only its own [`CancelSlot`]s (#3583), so neither visits
+    /// the other's tasks nor the chains already running.
+    fn cancel_user_tasks(
         &self,
         instance_key: Key,
-    ) -> impl Iterator<Item = (Key, Key, ElementId, Option<crate::model::TaskListener>)> + '_ {
-        self.state.live_user_tasks_of(instance_key).map(move |t| {
-            let listener = if t.pending.is_none() {
-                self.task_listeners_of(
-                    instance_key,
-                    &t.element_id,
-                    crate::model::TaskListenerEventType::Canceling,
-                )
-                .first()
-                .cloned()
-            } else {
-                None
-            };
-            (
-                t.key,
-                t.element_instance_key,
-                t.element_id.clone(),
-                listener,
-            )
-        })
+        chains: bool,
+    ) -> Box<dyn Iterator<Item = &state::UserTask> + '_> {
+        let globals =
+            self.has_global_task_listeners_for(crate::model::TaskListenerEventType::Canceling);
+        let st = &self.state;
+        match (chains, globals) {
+            (false, false) => Box::new(st.cancel_slots_tasks_of(
+                instance_key,
+                CancelSlot::Free,
+                CancelSlot::Plain,
+            )),
+            (false, true) => Box::new(st.cancel_slot_tasks_of(instance_key, CancelSlot::Free)),
+            (true, false) => Box::new(st.cancel_slot_tasks_of(instance_key, CancelSlot::Listening)),
+            (true, true) => Box::new(st.cancel_slots_tasks_of(
+                instance_key,
+                CancelSlot::Plain,
+                CancelSlot::Listening,
+            )),
+        }
     }
 
     /// The `canceling` listener chains to start, by user-task key, at most
@@ -1512,9 +1530,16 @@ impl Engine {
         instance_key: Key,
         limit: usize,
     ) -> Vec<(Key, Key, ElementId, crate::model::TaskListener)> {
-        self.cancel_user_task_iter(instance_key)
-            .filter_map(|(key, eik, element_id, listener)| {
-                listener.map(|first| (key, eik, element_id, first))
+        self.cancel_user_tasks(instance_key, true)
+            .filter_map(|t| {
+                self.task_listeners_of(
+                    instance_key,
+                    &t.element_id,
+                    crate::model::TaskListenerEventType::Canceling,
+                )
+                .first()
+                .cloned()
+                .map(|first| (t.key, t.element_instance_key, t.element_id.clone(), first))
             })
             .take(limit)
             .collect()
