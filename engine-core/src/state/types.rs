@@ -2624,6 +2624,12 @@ pub enum FanoutContinuation {
         scope_element_instance_key: Key,
         /// The recipient's signal subscription (also the continuation key).
         subscription_key: Key,
+        /// The broadcast whose delivery started this teardown (#3559
+        /// review): only that broadcast may deliver to the reserved
+        /// recipient while the teardown is pending. `0` (a record written
+        /// before the field existed) reserves it for no particular one.
+        #[cfg_attr(feature = "serde", serde(default))]
+        signal_key: Key,
         /// As [`FanoutContinuation::SignalBroadcast::operation_reference`].
         #[cfg_attr(feature = "serde", serde(default))]
         operation_reference: Option<i64>,

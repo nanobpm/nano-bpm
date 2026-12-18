@@ -154,20 +154,25 @@ impl Engine {
         })
     }
 
-    /// Whether signal subscription `s` is halted by a pending scope teardown
-    /// other than its own (#3559): a broadcast skips it, as it skips an
-    /// instance under a chunked cancel. The recipient whose teardown is
-    /// being chunked stays deliverable.
-    fn signal_recipient_halted(&self, s: &state::SignalSubscription) -> bool {
+    /// Whether signal subscription `s` is halted for broadcast `signal_key`
+    /// by a pending scope teardown (#3559): a broadcast skips it, as it
+    /// skips an instance under a chunked cancel. The recipient whose
+    /// teardown is being chunked stays deliverable, but only to the
+    /// broadcast that started the teardown (#3559 review): another
+    /// same-name broadcast must not take the trigger out from under it.
+    fn signal_recipient_halted(&self, s: &state::SignalSubscription, broadcast: Key) -> bool {
         self.state.pending_fanouts.values().any(|c| match c {
             state::FanoutContinuation::ScopeTeardown {
                 instance_key,
                 scope_element_instance_key: scope,
                 subscription_key,
+                signal_key,
                 ..
             } => {
+                if *subscription_key == s.key {
+                    return *signal_key != 0 && *signal_key != broadcast;
+                }
                 *instance_key == s.instance_key
-                    && *subscription_key != s.key
                     && (*scope == s.element_instance_key
                         || self.is_ancestor_element_instance(
                             s.instance_key,
@@ -444,7 +449,7 @@ impl Engine {
                 s.state == state::MessageSubscriptionState::Open
                     && s.signal_name == signal_name
                     && !self.cancel_is_pending(s.instance_key)
-                    && !self.signal_recipient_halted(s)
+                    && !self.signal_recipient_halted(s, signal_key)
             })
             .map(|(k, _)| *k)
             .take(limit)
@@ -683,16 +688,22 @@ impl Engine {
                             pending.spent,
                             pending.delivered,
                         );
+                        // The scope is halted while its called instances
+                        // are torn down too, even when every member parks
+                        // one (#3559 review): nothing may advance the
+                        // partially torn-down scope meanwhile.
                         if let Some((instance_key, scope_eik, members, _)) = scope {
-                            if !self
-                                .chunkable_scope_members(instance_key, &members)
-                                .is_empty()
+                            if !roots.is_empty()
+                                || !self
+                                    .chunkable_scope_members(instance_key, &members)
+                                    .is_empty()
                             {
                                 self.start_scope_teardown_continuation(
                                     log,
                                     instance_key,
                                     scope_eik,
                                     subscription_key,
+                                    pending.signal_key,
                                 );
                             }
                         }
@@ -742,7 +753,7 @@ impl Engine {
                 s.state == state::MessageSubscriptionState::Open
                     && s.signal_name == pending.signal_name
                     && !self.cancel_is_pending(s.instance_key)
-                    && !self.signal_recipient_halted(s)
+                    && !self.signal_recipient_halted(s, pending.signal_key)
             })
             .map(|(k, _)| *k)
     }
@@ -1060,8 +1071,28 @@ impl Engine {
         // The trigger tears down at least one member itself: emptying the
         // scope ahead of it would let the scope (the process root under an
         // event sub-process) complete instead of being interrupted.
+        // Members of the same join in the same flow scope as the reserved
+        // one are reserved with it (#3559 review): tearing one down emits a
+        // `ParallelJoinReset`, which drops every parked key of that join and
+        // scope (migration can merge several), the reserved one included.
         if leaves.len() == members.len() {
-            leaves.pop();
+            if let Some(reserved) = leaves.pop() {
+                if self.is_parked_join(instance_key, reserved) {
+                    let group = |m: Key| {
+                        let id = self.element_id_of_instance(instance_key, m);
+                        let scope = self.scope_of(instance_key, m);
+                        (id, scope)
+                    };
+                    let (id, scope) = group(reserved);
+                    leaves.retain(|m| {
+                        let resets = self.is_parked_join(instance_key, *m)
+                            || id.as_deref().is_some_and(|id| {
+                                self.join_eik(instance_key, scope, id) == Some(*m)
+                            });
+                        !(resets && group(*m) == (id.clone(), scope))
+                    });
+                }
+            }
         }
         leaves
     }
@@ -1085,6 +1116,7 @@ impl Engine {
         instance_key: Key,
         scope_eik: Key,
         subscription_key: Key,
+        signal_key: Key,
     ) {
         if self.state.pending_fanouts.contains_key(&subscription_key) {
             return;
@@ -1098,6 +1130,7 @@ impl Engine {
                     instance_key,
                     scope_element_instance_key: scope_eik,
                     subscription_key,
+                    signal_key,
                     operation_reference: self.operation_reference,
                 },
             },
