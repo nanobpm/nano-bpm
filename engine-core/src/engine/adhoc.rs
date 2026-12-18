@@ -830,7 +830,8 @@ impl Engine {
         element_id: String,
         props: &crate::model::UserTaskProps,
         resolved: ResolvedUserTask,
-    ) -> (Event, bool) {
+        staged_vars: Option<&BTreeMap<String, Value>>,
+    ) -> (Vec<Event>, bool) {
         let (form_key, external_form_reference) = match self
             .resolve_user_task_form_linkage(instance_key, props)
         {
@@ -840,7 +841,7 @@ impl Engine {
             crate::engine::resolve::FormLinkage::Resolved { form_key } => (Some(form_key), None),
             crate::engine::resolve::FormLinkage::Miss { reason } => {
                 return (
-                    Event::IncidentRaised {
+                    vec![Event::IncidentRaised {
                         incident_key: self.mint_key(),
                         instance_key,
                         element_instance_key: child_key,
@@ -850,7 +851,7 @@ impl Engine {
                         reason,
                         job_key: None,
                         created_at: self.now,
-                    },
+                    }],
                     false,
                 );
             }
@@ -863,24 +864,36 @@ impl Engine {
             follow_up_date,
             priority,
         } = resolved;
-        (
-            Event::UserTaskCreated {
-                user_task_key: self.mint_key(),
-                instance_key,
-                element_instance_key: child_key,
-                element_id,
-                created_at: self.now,
-                assignee,
-                candidate_groups,
-                candidate_users,
-                due_date,
-                follow_up_date,
-                priority,
-                form_key,
-                external_form_reference,
-            },
-            true,
-        )
+        // Global task listeners fire on user-task tools exactly as on an
+        // ordinary user task (#3383): the same assignee split and creating /
+        // initial-assigning chain as `activate_user_task`.
+        let (created_assignee, deferred_initial_assignee) =
+            self.split_initial_assignee(instance_key, &element_id, assignee);
+        let user_task_key = self.mint_key();
+        let mut events = vec![Event::UserTaskCreated {
+            user_task_key,
+            instance_key,
+            element_instance_key: child_key,
+            element_id: element_id.clone(),
+            created_at: self.now,
+            assignee: created_assignee,
+            candidate_groups,
+            candidate_users,
+            due_date,
+            follow_up_date,
+            priority,
+            form_key,
+            external_form_reference,
+        }];
+        events.extend(self.user_task_creation_listener_events(
+            user_task_key,
+            instance_key,
+            child_key,
+            &element_id,
+            deferred_initial_assignee,
+            staged_vars,
+        ));
+        (events, true)
     }
 
     /// The incident retry of a parked user-task ad-hoc TOOL child, or `None`
@@ -926,18 +939,20 @@ impl Engine {
                     element_id.to_string(),
                     &props,
                     resolved,
+                    // The retry runs against the applied tool scope.
+                    None,
                 )
                 .0
             }
-            Err(failure) => self.expression_incident(
+            Err(failure) => vec![self.expression_incident(
                 instance_key,
                 child_key,
                 element_id.to_string(),
                 failure,
                 Some(state::IoMappingRedrive::ActivationBody),
-            ),
+            )],
         };
-        Some(vec![event])
+        Some(event)
     }
 
     /// Overlays onto `view` (the committed variables visible from `element`)
@@ -1522,8 +1537,8 @@ impl Engine {
             // `CompleteUserTask`, whose completion then routes through
             // `complete_adhoc_tool` (the child is in the container's active set),
             // feeding the container's `outputElement`/loop like any other tool.
-            // Task listeners declared on the tool are pruned with it, so v1 emits
-            // the plain CREATED record without a listener chain.
+            // Task listeners declared on the tool are pruned with it, but global
+            // task listeners fire on it like on any user task (#3383).
             Some(crate::model::AdHocToolKind::UserTask(props)) => {
                 let Some(resolved) = resolved_user_task else {
                     unreachable!("user-task tool resolved its properties above");
@@ -1539,10 +1554,11 @@ impl Engine {
                     element_id,
                     &props,
                     resolved,
+                    Some(&child_vars),
                 ) {
-                    (created, true) => events.push(created),
+                    (created, true) => events.extend(created),
                     (incident, false) => {
-                        events.push(incident);
+                        events.extend(incident);
                         return (events, followups);
                     }
                 }

@@ -9162,3 +9162,133 @@ fn adhoc_unmarked_activation_marked_completion_keeps_legacy_routing() {
         }
     }
 }
+
+/// #3383: a user-task ad-hoc TOOL lives only in its container's catalog (it
+/// is pruned from the executable graph), so listener resolution through
+/// `ProcessDefinition.elements` never saw it and global task listeners
+/// silently skipped it — the tool's `UserTaskCreated` ran no creating chain.
+/// A global listener must fire on it exactly as on an ordinary user task:
+/// the creating chain gates the task, the initial assignee is routed through
+/// the assigning chain, and completing still drains the tool.
+#[test]
+fn global_task_listeners_fire_on_user_task_tools() {
+    use crate::global_listeners::{
+        GlobalListenerSource, GlobalTaskListener, GlobalTaskListenerEventType as G,
+    };
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::CreateGlobalTaskListener {
+            listener: GlobalTaskListener {
+                id: "audit".to_string(),
+                job_type: "global-audit".to_string(),
+                event_types: vec![G::Creating, G::Assigning, G::Completing],
+                retries: 3,
+                after_non_global: false,
+                priority: 0,
+                source: GlobalListenerSource::Api,
+            },
+            distributed: false,
+        })
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(adhoc_agent_with_user_task_tool()))
+        .unwrap();
+    let inst = create_instance_key(&mut engine, "p");
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job");
+    let activated = engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element("ask")],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let (user_task_key, created_assignee) = activated
+        .iter()
+        .find_map(|e| match e {
+            Event::UserTaskCreated {
+                user_task_key,
+                element_id,
+                assignee,
+                ..
+            } if element_id == "ask" => Some((*user_task_key, assignee.clone())),
+            _ => None,
+        })
+        .expect("user task created");
+    assert_eq!(
+        created_assignee, None,
+        "the initial assignee is deferred to the assigning chain"
+    );
+    let creating: Vec<_> = activated
+        .iter()
+        .filter_map(|e| match e {
+            Event::TaskListenerJobCreated {
+                job_type,
+                event_type,
+                user_task_key: k,
+                ..
+            } if *k == user_task_key => Some((job_type.clone(), *event_type)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        creating,
+        vec![(
+            "global-audit".to_string(),
+            crate::model::TaskListenerEventType::Creating
+        )],
+        "the global creating listener fires on the tool's user task"
+    );
+    // Creating drains → assigning chain for the initial assignee.
+    let after_creating = complete_one(&mut engine, "global-audit");
+    assert!(
+        after_creating.iter().any(|e| matches!(
+            e,
+            Event::TaskListenerJobCreated {
+                event_type: crate::model::TaskListenerEventType::Assigning,
+                ..
+            }
+        )),
+        "the initial assignee routes through the global assigning listener"
+    );
+    complete_one(&mut engine, "global-audit");
+    assert_eq!(
+        engine
+            .state
+            .user_tasks
+            .get(&user_task_key)
+            .and_then(|t| t.assignee.clone())
+            .as_deref(),
+        Some("alice")
+    );
+    // Completing fires the global completing listener, then drains the tool.
+    let completing = engine
+        .apply_command(Command::complete_user_task_with(
+            user_task_key,
+            BTreeMap::from([("result".to_string(), Value::Str("ok".to_string()))]),
+        ))
+        .unwrap();
+    assert!(completing.iter().any(|e| matches!(
+        e,
+        Event::TaskListenerJobCreated {
+            event_type: crate::model::TaskListenerEventType::Completing,
+            ..
+        }
+    )));
+    complete_one(&mut engine, "global-audit");
+    assert!(
+        engine
+            .instance(inst)
+            .unwrap()
+            .adhoc_instances
+            .values()
+            .all(|a| a.active.is_empty()),
+        "the tool drains after the completing chain"
+    );
+}
