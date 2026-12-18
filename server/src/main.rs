@@ -2462,6 +2462,11 @@ pub struct ServerImpl {
     /// production `deleteHistory` path's use of the fence is pinned.
     #[cfg(test)]
     owned_partitions_raft_fence_fault: Arc<std::sync::atomic::AtomicBool>,
+    /// Test seam (#3626 review): when set, [`Self::owned_partitions_raft_fence`]
+    /// never completes, modelling a stalled owner, so the statistics deadline
+    /// over the clustered fact-collection wait is pinned.
+    #[cfg(test)]
+    owned_partitions_raft_fence_stall: Arc<std::sync::atomic::AtomicBool>,
     /// Whether this node's `/cluster` handshake response advertises its
     /// release version (#1702). Always `true` in production; a test clears it
     /// to model a pre-#1702 binary. Separate from
@@ -3375,6 +3380,8 @@ impl ServerImpl {
             )),
             #[cfg(test)]
             owned_partitions_raft_fence_fault: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            owned_partitions_raft_fence_stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             advertise_cluster_version: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             drain_guard: Arc::new(crate::drain_guard::DrainGuard::new(
                 crate::drain_guard::DrainGuardCfg::from_env(),
@@ -22233,6 +22240,13 @@ impl ServerImpl {
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err((503, "injected: partition lags its leader".to_string()));
+        }
+        #[cfg(test)]
+        if self
+            .owned_partitions_raft_fence_stall
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            std::future::pending::<()>().await;
         }
         let replicated = self.raft_replicated();
         for p in 0..self.engine.partition_count() as u64 {
