@@ -17825,26 +17825,20 @@ impl ServerImpl {
         instance: Option<u64>,
     ) -> Vec<WaitState> {
         // `elementType` and `tenantId` are resolved from the element-instance
-        // read model (the jobs/subscriptions rows do not carry them).
-        let element_instances = match instance {
-            Some(k) => self.store.element_instances_of_instance(k),
-            None => self.store.element_instances(),
-        };
-        let ei_by_key: std::collections::HashMap<u64, &readstore::ElementInstanceRow> =
-            element_instances
-                .iter()
-                .map(|e| (e.element_instance_key, e))
-                .collect();
+        // read model (the jobs/subscriptions rows do not carry them) by a
+        // primary-key lookup per open wait state (#3634) — never by loading
+        // every element instance into a map, which on a long-lived engine is
+        // the whole retained history.
         let resolve = |eik: u64, fallback_element_id: &str| -> (String, String, String) {
-            match ei_by_key.get(&eik) {
+            match self.store.element_instance(eik) {
                 Some(ei) => (
-                    ei.element_type.clone(),
+                    ei.element_type,
                     if ei.tenant_id.is_empty() {
                         "<default>".to_string()
                     } else {
-                        ei.tenant_id.clone()
+                        ei.tenant_id
                     },
-                    ei.element_id.clone(),
+                    ei.element_id,
                 ),
                 None => (
                     "UNKNOWN".to_string(),
@@ -17858,11 +17852,9 @@ impl ServerImpl {
 
         // JOB wait states: an element instance parked on an activatable/locked
         // job (`Created`/`Activated`). Failed/terminal jobs are not wait states.
+        // Only open rows are read (the open-row partial index, #3634).
         let jobs = if wants(models::WaitStateTypeEnum::Job) {
-            match instance {
-                Some(k) => self.store.jobs_of_instance(k),
-                None => self.store.jobs(),
-            }
+            self.store.open_jobs(instance)
         } else {
             Vec::new()
         };
@@ -17945,10 +17937,7 @@ impl ServerImpl {
         // `elementId`/`elementType: USER_TASK`, plus `taskKey` (and `dueDate` when
         // the task declared one).
         let user_tasks = if wants(models::WaitStateTypeEnum::UserTask) {
-            match instance {
-                Some(k) => self.store.user_tasks_of_instance(k),
-                None => self.store.user_tasks(),
-            }
+            self.store.open_user_tasks(instance)
         } else {
             Vec::new()
         };
@@ -18152,7 +18141,20 @@ impl ServerImpl {
             filter.is_none_or(|f| query::match_wait_state_type(&f.wait_state_type, &t.to_string()))
         };
 
-        let states = self.collect_wait_states(&wants, None);
+        // Push the key scope into the read (#3634): a `processInstanceKey` /
+        // `elementInstanceKey` equality (or `$in`) filter reads only the named
+        // instances' rows through the `instance_key` indexes instead of every
+        // open wait state. The post-collection filter below still applies the
+        // full predicate, so this only narrows what is read, never the result.
+        let states = match wait_state_scope(filter, |eik| {
+            self.store.element_instance(eik).map(|ei| ei.instance_key)
+        }) {
+            Some(instances) => instances
+                .into_iter()
+                .flat_map(|k| self.collect_wait_states(&wants, Some(k)))
+                .collect(),
+            None => self.collect_wait_states(&wants, None),
+        };
 
         // One memoised root resolver for both the filter and projection passes,
         // so a wait state's root chain is walked once even though the two passes
@@ -38519,6 +38521,40 @@ fn reconcile_lease_token_counted(
 
 /// The `waitStateType` discriminator of a wait-state detail — the single
 /// source of a wait state's type (the detail models carry it as their tag).
+/// The process instances a wait-states search can match, derived from its
+/// key filters (#3634), or `None` when the filter does not bound them (an
+/// unscoped search). `processInstanceKey` equality/`$in` candidates name the
+/// instances directly; `elementInstanceKey` candidates name them through
+/// `instance_of` (a primary-key lookup); with both, only instances both allow.
+/// The result is a SUPERSET of the instances of every matching wait state
+/// (each candidate set is a superset of what its matcher accepts), sorted and
+/// deduplicated so each instance is read once.
+fn wait_state_scope(
+    filter: Option<&models::ElementInstanceWaitStateFilter>,
+    instance_of: impl Fn(u64) -> Option<u64>,
+) -> Option<Vec<u64>> {
+    let f = filter?;
+    let by_instance = query::key_candidates(query::process_instance_key_candidates(
+        &f.process_instance_key,
+    ));
+    let by_element = query::key_candidates(query::element_instance_key_candidates(
+        &f.element_instance_key,
+    ))
+    .map(|eiks| {
+        eiks.into_iter()
+            .filter_map(&instance_of)
+            .collect::<Vec<_>>()
+    });
+    let mut keys = match (by_instance, by_element) {
+        (None, None) => return None,
+        (Some(k), None) | (None, Some(k)) => k,
+        (Some(a), Some(b)) => a.into_iter().filter(|k| b.contains(k)).collect(),
+    };
+    keys.sort_unstable();
+    keys.dedup();
+    Some(keys)
+}
+
 fn wait_state_type_of(details: &models::WaitStateDetails) -> &str {
     use models::WaitStateDetails as D;
     match details {

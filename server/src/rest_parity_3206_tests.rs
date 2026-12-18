@@ -472,3 +472,47 @@ async fn call_hierarchy_owner_answer_keeps_the_parent_and_fails_closed() {
         assert!(call_hierarchy_node_from_owner(2, status, body).is_err());
     }
 }
+
+/// #3634: the wait-states search scope derived from its key filters is a
+/// superset of every matching row's instance, and `None` (full read) when the
+/// filter does not bound the instances.
+#[test]
+fn wait_state_scope_bounds_only_by_key_equalities() {
+    let f = |v: serde_json::Value| -> models::ElementInstanceWaitStateFilter {
+        serde_json::from_value(v).expect("valid filter")
+    };
+    // Element instance 10 + i lives in instance i.
+    let of = |eik: u64| (10..20).contains(&eik).then(|| eik - 10);
+    let scope = |v: serde_json::Value| wait_state_scope(Some(&f(v)), of);
+    assert_eq!(wait_state_scope(None, of), None);
+    assert_eq!(scope(serde_json::json!({})), None);
+    assert_eq!(scope(serde_json::json!({"waitStateType": "JOB"})), None);
+    assert_eq!(
+        scope(serde_json::json!({"processInstanceKey": {"$neq": "1"}})),
+        None
+    );
+    assert_eq!(
+        scope(serde_json::json!({"processInstanceKey": "3"})),
+        Some(vec![3])
+    );
+    assert_eq!(
+        scope(serde_json::json!({"processInstanceKey": {"$in": ["5", "3", "5", "x"]}})),
+        Some(vec![3, 5])
+    );
+    assert_eq!(
+        scope(serde_json::json!({"elementInstanceKey": "14"})),
+        Some(vec![4])
+    );
+    assert_eq!(
+        scope(serde_json::json!({"elementInstanceKey": "99"})),
+        Some(vec![])
+    );
+    assert_eq!(
+        scope(serde_json::json!({"elementInstanceKey": "14", "processInstanceKey": "4"})),
+        Some(vec![4])
+    );
+    assert_eq!(
+        scope(serde_json::json!({"elementInstanceKey": "14", "processInstanceKey": "3"})),
+        Some(vec![])
+    );
+}
