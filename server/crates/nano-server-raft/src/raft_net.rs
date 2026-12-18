@@ -1050,7 +1050,14 @@ impl PartitionConnection {
                 done,
             };
             let deadline = snapshot_chunk_deadline(per_chunk, end, chunk_size as u64, done);
-            let resp = self.install_snapshot_chunk(req, deadline).await?;
+            // Race the chunk RPC against cancellation: a cancel that lands
+            // while a (possibly size-scaled) RPC is pending must release the
+            // obsolete transfer at once, not after the deadline expires.
+            let resp = tokio::select! {
+                biased;
+                closed = cancel.as_mut() => return Err(closed.into()),
+                resp = self.install_snapshot_chunk(req, deadline) => resp?,
+            };
             // Only a strictly HIGHER vote ends the transfer early (openraft
             // turns it into HigherVote). A non-final chunk may legitimately
             // answer a lower vote: the chunked receiver adopts the sender's
@@ -3347,6 +3354,71 @@ mod codec_tests {
         let (res, chunks, _, _) = send_snapshot_through(&[1u8; 900], 300, higher).await;
         assert_eq!(res.expect("answered").vote, higher);
         assert_eq!(chunks.len(), 1, "a higher vote stops the transfer");
+    }
+
+    /// Never answers an RPC; signals once the first one is in flight.
+    struct HangingSink(tokio::sync::Notify);
+
+    impl RaftTransport for HangingSink {
+        fn send<'a>(
+            &'a self,
+            _target: NodeId,
+            _partition: u64,
+            _req: RaftRpcRequest,
+        ) -> BoxFuture<'a, Result<RaftRpcResponse, TransportError>> {
+            self.0.notify_one();
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// A cancel that lands while a chunk RPC is pending (including the final,
+    /// size-scaled one) ends the transfer at once instead of waiting out the
+    /// chunk deadline.
+    #[tokio::test]
+    async fn full_snapshot_cancel_interrupts_pending_chunk() {
+        for data_len in [100usize, 900] {
+            let path = std::env::temp_dir().join(format!(
+                "nb-raft-net-snap-cancel-{}-{data_len}.bin",
+                std::process::id()
+            ));
+            std::fs::write(&path, vec![1u8; data_len]).expect("write");
+            let snapshot = crate::oraft::Snapshot {
+                meta: Default::default(),
+                snapshot: crate::raft::SnapshotFile::open_for_test(path.clone())
+                    .await
+                    .expect("open"),
+            };
+            let sink = Arc::new(HangingSink(tokio::sync::Notify::new()));
+            let conn = PartitionConnection {
+                transport: sink.clone(),
+                partition: 0,
+                target: 2,
+                snapshot_progress: Arc::new(SnapshotSendProgress::default()),
+                outbound_open: Arc::new(AtomicBool::new(true)),
+            };
+            let started = sink.clone();
+            let cancel = async move {
+                started.0.notified().await;
+                ReplicationClosed::new("test cancel")
+            };
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                conn.send_snapshot_chunked(
+                    crate::oraft::Vote::new_committed(1, 0),
+                    snapshot,
+                    cancel,
+                    std::time::Duration::from_secs(3600),
+                    300,
+                ),
+            )
+            .await
+            .expect("cancel must interrupt the pending chunk RPC");
+            let _ = std::fs::remove_file(&path);
+            assert!(
+                matches!(res, Err(StreamingError::Closed(_))),
+                "cancelled transfer reports Closed"
+            );
+        }
     }
 
     thread_local! {
