@@ -1212,7 +1212,22 @@ fn process_instance_keys_use_the_signed_java_long_range() {
             "{ok}"
         );
     }
-    for bad in ["9223372036854775808", "-9223372036854775809", "abc"] {
+    // 25 characters (the LongKey maxLength) with leading zeros is a key.
+    assert!(
+        super::new_document(None, vec![], None, None, meta("0000000000000000000000001")).is_ok()
+    );
+    for bad in [
+        "9223372036854775808",
+        "-9223372036854775809",
+        "abc",
+        // Parse as i64, but break the `^-?[0-9]+$` pattern or the length limit.
+        "+5",
+        "00000000000000000000000001",
+        "-0000000000000000000000001",
+        "",
+        "-",
+        " 5",
+    ] {
         assert!(
             super::new_document(None, vec![], None, None, meta(bad)).is_err(),
             "{bad}"
@@ -1250,6 +1265,10 @@ async fn invalid_process_metadata_rejects_single_and_batch_uploads() {
     for m in [
         r#"{"processDefinitionId":"invalid id"}"#,
         r#"{"processInstanceKey":"9223372036854775808"}"#,
+        // Integer-parseable, but outside the LongKey format or length (#2930).
+        r#"{"processInstanceKey":"+5"}"#,
+        r#"{"processInstanceKey":"00000000000000000000000001"}"#,
+        r#"{"processInstanceKey":"-"}"#,
     ] {
         let single = multipart(&[
             ("file", Some("a"), None, &[], b"x"),
@@ -1275,4 +1294,64 @@ async fn invalid_process_metadata_rejects_single_and_batch_uploads() {
             "{m}: {status}"
         );
     }
+}
+
+/// An empty `contentHash` (`?contentHash=`) means "no hash given": get,
+/// metadata and link creation all accept it, on every backend (#2930).
+#[test]
+fn an_empty_content_hash_is_no_hash() {
+    each_backend(|s| {
+        let now = Utc::now();
+        let (_, meta) = s.create(doc(Some("e.txt"), b"hi"), now).unwrap();
+        assert_eq!(s.get("e.txt", Some(""), now).unwrap().1, b"hi");
+        assert_eq!(
+            s.metadata("e.txt", Some(""), now).unwrap().content_hash,
+            meta.content_hash
+        );
+        assert!(s.create_link("e.txt", Some(""), None, now).is_ok());
+        // Still a missing document, never a hash mismatch.
+        assert!(matches!(
+            s.get("nope", Some(""), now),
+            Err(super::DocumentError::NotFound(_))
+        ));
+    });
+}
+
+#[tokio::test]
+async fn an_empty_content_hash_query_downloads_over_rest() {
+    let app = app();
+    let single = multipart(&[("file", Some("a"), None, &[], b"empty-hash")]);
+    let (status, bytes, _) = send(&app, "POST", "/v2/documents", Some(&mp_type()), single).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = json(&bytes)["documentId"].as_str().unwrap().to_string();
+    let (status, bytes, _) = send(
+        &app,
+        "GET",
+        &format!("/v2/documents/{id}?contentHash="),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(bytes, b"empty-hash");
+}
+
+/// Staging files abandoned by an interrupted upload (a crash between staging
+/// and rename) are removed by a sweep of a freshly opened store, i.e. at
+/// startup, and live documents beside them survive (#2930).
+#[test]
+fn a_restarted_store_sweeps_staging_files_and_keeps_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    local_store(dir.path())
+        .create(doc(Some("keep.txt"), b"kept"), now)
+        .unwrap();
+    let tmp = dir
+        .path()
+        .join(format!("{}interrupted", super::STAGING_PREFIX));
+    std::fs::write(&tmp, b"partial").unwrap();
+    let restarted = local_store(dir.path());
+    restarted.sweep(now);
+    assert!(!tmp.exists());
+    assert_eq!(restarted.get("keep.txt", None, now).unwrap().1, b"kept");
 }
