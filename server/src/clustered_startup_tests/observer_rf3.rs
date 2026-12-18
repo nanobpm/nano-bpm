@@ -641,12 +641,18 @@ async fn leader_durable_reclaim_while_observer_disconnected_readds_it() {
     // hold the initial instance before it is isolated: receiver seeding of a
     // fresh lineage is not yet full-state (#3689), so an observer that missed
     // it could end up with only the post-reclaim instance.
+    // Drive node 0's learner reconcile each poll (as the production recovery
+    // loop would): bootstrap may have exhausted its `add_learner` retries for
+    // a voter learner even though the observer was added.
     let mut warm = false;
     for _ in 0..LEADER_SHIP_POLL_ITERS {
         if obs_jobs(&nodes[1], 0).await == 1 && obs_jobs(observer, 0).await == 1 {
             warm = true;
             break;
         }
+        nodes[0]
+            .reconcile_leader_durable_learners(0, &topology)
+            .await;
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(
