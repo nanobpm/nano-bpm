@@ -607,6 +607,7 @@ async fn rf3_partition_zero_only_restart_keeps_the_staging_latch() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let mut journal = Journal::in_memory_partition(0);
     journal
