@@ -2337,6 +2337,44 @@ mod tests {
         assert_eq!(manifest_times(dir.path()).len(), 3);
     }
 
+    /// #3468: a node retrying one eviction during a long downstream outage
+    /// sends the identical batch at a fresh generation (and node time) each
+    /// time. The directory already holds it durably, so only the watermark
+    /// advances: the archive does not grow one copy per retry. Any other
+    /// content, or a restart (which forgets what was committed), still writes.
+    #[test]
+    fn identical_retries_at_newer_generations_do_not_grow_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let line = vec![serde_json::json!({"instanceKey": 1}).to_string()];
+        let other = vec![serde_json::json!({"instanceKey": 2}).to_string()];
+        ad.append(3, &line, Some(NODE_MS), g(1, 1)).unwrap();
+        for seq in 2..50 {
+            ad.append(3, &line, Some(NODE_MS + seq), g(1, seq)).unwrap();
+        }
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS]);
+        // The watermark still advanced: an older generation is superseded,
+        // and an exact retry of the newest generation is acknowledged.
+        assert_eq!(durable_newest(dir.path(), 3).unwrap(), g(1, 49));
+        assert!(matches!(
+            ad.append(3, &line, Some(NODE_MS), g(1, 48)),
+            Err(AppendError::Superseded { .. })
+        ));
+        ad.append(3, &line, Some(NODE_MS), g(1, 49)).unwrap();
+        // Other content at a newer generation is written.
+        ad.append(3, &other, Some(NODE_MS + 60), g(1, 60)).unwrap();
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS, NODE_MS + 60]);
+        // After a restart nothing is known to be committed: written again.
+        drop(ad);
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        ad.append(3, &other, Some(NODE_MS + 70), g(1, 70)).unwrap();
+        ad.append(3, &other, Some(NODE_MS + 71), g(1, 71)).unwrap();
+        assert_eq!(
+            manifest_times(dir.path()),
+            vec![NODE_MS, NODE_MS + 60, NODE_MS + 70]
+        );
+    }
+
     /// #2678 durability (crash-ordering): a crash at each point of the
     /// acknowledgement protocol, then recovery. Whatever the crash point, no
     /// acknowledged record is lost, the node's retry (at a fresh, newer
