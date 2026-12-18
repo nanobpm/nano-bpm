@@ -1166,6 +1166,7 @@ impl PeerLink {
         suspended: bool,
         terminating: bool,
         ended: bool,
+        page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::ListDefinitionInstances {
             corr,
@@ -1173,6 +1174,7 @@ impl PeerLink {
             suspended,
             terminating,
             ended,
+            page,
         })
         .await
     }
@@ -1184,10 +1186,12 @@ impl PeerLink {
     pub async fn list_decision_requirements_evaluations(
         &self,
         decision_requirements_key: u64,
+        page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::ListDecisionRequirementsEvaluations {
             corr,
             decision_requirements_key,
+            page,
         })
         .await
     }
@@ -1199,8 +1203,9 @@ impl PeerLink {
     pub async fn list_decision_evaluations(
         &self,
         filter: serde_json::Value,
+        page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
     ) -> Result<PeerResult, PeerError> {
-        self.request(|corr| ClientFrame::ListDecisionEvaluations { corr, filter })
+        self.request(|corr| ClientFrame::ListDecisionEvaluations { corr, filter, page })
             .await
     }
 
