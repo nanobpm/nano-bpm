@@ -36,6 +36,7 @@ const ALLOWED: &[&str] = &[
     "ServerImpl::spawn_raft_bootstrap",
     "ServerImpl::spawn_leader_durable_recovery",
     "ServerImpl::spawn_observer_learner_reconcile",
+    "ServerImpl::spawn_promoted_observer_fence",
     "ServerImpl::spawn_pressure_gossip",
     "ServerImpl::spawn_background_reconcilers",
     "ServerImpl::spawn_background_reconcilers_with",

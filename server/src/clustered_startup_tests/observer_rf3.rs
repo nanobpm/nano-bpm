@@ -28,8 +28,8 @@ async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
     false
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
+/// Starts three voters (RF=3, `quorum`) plus one observer, in process.
+async fn start_observer_cluster() -> [ServerImpl; 4] {
     let mut listeners = Vec::new();
     let mut ports = Vec::new();
     for i in 0..4u32 {
@@ -59,11 +59,6 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
         build_server_in_memory(journals, topology)
     };
     let nodes = [build_node(0), build_node(1), build_node(2), build_node(3)];
-    let observer = &nodes[OBSERVER as usize];
-    assert!(
-        observer.engine.topology().local_partitions().is_empty(),
-        "the observer owns nothing"
-    );
     for server in &nodes {
         let listener = listeners.remove(0);
         let registry = falcon::Registry::new();
@@ -78,6 +73,18 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
         nodes[1].raft_bootstrap(),
         nodes[2].raft_bootstrap(),
         nodes[3].raft_bootstrap()
+    );
+
+    nodes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    assert!(
+        observer.engine.topology().local_partitions().is_empty(),
+        "the observer owns nothing"
     );
 
     // Every partition elects a voter as leader, and the observer hosts a
@@ -299,4 +306,207 @@ fn reconcile_dispatch_routes_reclaimed_owner_through_stepdown() {
     assert_eq!(crate::leader_durable_reconcile_path(false, true, 3), None);
     // Not owned and never promoted -> nothing to heal.
     assert_eq!(crate::leader_durable_reconcile_path(false, false, 0), None);
+}
+
+/// Proposes a create of `obs` on partition `p` through `part`, retrying until
+/// the deployment has reached `p`'s log.
+async fn create_obs_instance(part: &crate::raft::RaftPartition, p: u64) {
+    for _ in 0..500 {
+        let item = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            part.propose_result(
+                Command::create_instance_full(
+                    "obs",
+                    std::collections::BTreeMap::new(),
+                    Vec::new(),
+                    None,
+                ),
+                now_millis(),
+            ),
+        )
+        .await
+        .expect("the create does not hang")
+        .expect("the create commits");
+        if item.error.is_none() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("create on p{p} never resolved the deployment");
+}
+
+async fn obs_jobs(node: &ServerImpl, p: u64) -> usize {
+    node.engine_handle_for(p)
+        .expect("engine for p")
+        .with(|j| {
+            j.state()
+                .jobs
+                .values()
+                .filter(|job| job.job_type == "obs-job")
+                .count()
+        })
+        .await
+}
+
+/// #3590 / ADR 0072: 3 voters + 1 observer; every voter dies; the operator
+/// promotes the observer, and every partition recovers up to the observer's
+/// last applied entry and takes writes again. Promotion is refused while a
+/// voter is reachable, and on a voter.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_observer_promotion_recovers_every_partition_after_losing_all_voters() {
+    use nano_server_runtime::observer_promotion::PromotionRefusal;
+    let nodes = start_observer_cluster().await;
+    let observer = &nodes[OBSERVER as usize];
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    let proc = ProcessBuilder::new("obs")
+        .start_event("s")
+        .service_task("t", "obs-job")
+        .end_event("e")
+        .connect("s", "t")
+        .connect("t", "e")
+        .build()
+        .expect("valid process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("obs".to_string(), "obs.bpmn".to_string());
+    nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize]
+        .deploy_resources_locally(
+            vec![proc],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy through partition 0's leader");
+    let mut applied_before = Vec::new();
+    for p in 0..3u64 {
+        let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
+        let part = leader.raft_registry().get(p).expect("leader hosts p");
+        create_obs_instance(&part, p).await;
+        let idx = part.raft.metrics().borrow().last_log_index;
+        observer
+            .raft_registry()
+            .get(p)
+            .expect("observer hosts p")
+            .raft
+            .wait(Some(std::time::Duration::from_secs(30)))
+            .applied_index_at_least(idx, "the observer applies the leader's log")
+            .await
+            .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
+        applied_before.push(idx.unwrap_or(0));
+    }
+
+    // Refused on a voter, and while the voters are reachable.
+    assert_eq!(
+        nodes[0].promote_observer().await.err(),
+        Some(PromotionRefusal::NotAnObserver)
+    );
+    assert!(matches!(
+        observer.promote_observer().await.err(),
+        Some(PromotionRefusal::VoterReachable(_))
+    ));
+    // Never automatic: the observer still leads nothing.
+    for p in 0..3u64 {
+        assert_ne!(leader_view(&nodes[0], p), Some(u64::from(OBSERVER)));
+    }
+
+    // Kill every voter.
+    for i in 0..3u32 {
+        observer.peers.fail_node(i).await;
+        for j in 0..3u32 {
+            if i != j {
+                nodes[j as usize].peers.fail_node(i).await;
+            }
+        }
+        nodes[i as usize].peers.fail_node(OBSERVER).await;
+        for p in 0..3u64 {
+            if let Some(part) = nodes[i as usize].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+
+    let report = observer
+        .promote_observer()
+        .await
+        .expect("promotion allowed once every voter is lost");
+    assert_eq!(report.len(), 3);
+    for (p, r) in report.iter().enumerate() {
+        assert_eq!(r.partition, p as u64);
+        assert!(r.promoted, "the observer leads p{p}: {r:?}");
+        assert!(r.epoch >= 1);
+        assert_eq!(leader_view(observer, p as u64), Some(u64::from(OBSERVER)));
+        let m = observer
+            .raft_registry()
+            .get(p as u64)
+            .expect("promoted group")
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .clone();
+        assert_eq!(
+            m.membership().voter_ids().collect::<Vec<_>>(),
+            vec![u64::from(OBSERVER)],
+            "the observer is the sole voter of p{p}"
+        );
+        // Recovered up to the observer's last applied entry.
+        assert_eq!(obs_jobs(observer, p as u64).await, 1, "p{p} state kept");
+        assert!(
+            r.applied_index.unwrap_or(0) >= applied_before[p],
+            "p{p} recovered up to the observer's applied entry: {r:?}"
+        );
+    }
+
+    // The promoted lineage takes writes.
+    for p in 0..3u64 {
+        let part = observer.raft_registry().get(p).expect("promoted group");
+        create_obs_instance(&part, p).await;
+        assert_eq!(obs_jobs(observer, p).await, 2, "p{p} takes writes");
+    }
+
+    for node in &nodes {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+#[test]
+fn cluster_admin_cli_parses_promote_observer() {
+    let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        crate::parse_cluster_admin_args(&args(&[]), "8080"),
+        Ok(None)
+    );
+    assert_eq!(
+        crate::parse_cluster_admin_args(&args(&["cluster", "promote-observer"]), "9"),
+        Ok(Some(
+            "http://127.0.0.1:9/debug/cluster/promote-observer".into()
+        ))
+    );
+    assert_eq!(
+        crate::parse_cluster_admin_args(
+            &args(&[
+                "cluster",
+                "promote-observer",
+                "--url",
+                "https://dr.example.com/"
+            ]),
+            "9"
+        ),
+        Ok(Some(
+            "https://dr.example.com/debug/cluster/promote-observer".into()
+        ))
+    );
+    assert!(crate::parse_cluster_admin_args(&args(&["cluster", "nope"]), "9").is_err());
+    assert!(
+        crate::parse_cluster_admin_args(&args(&["cluster", "promote-observer", "--url"]), "9")
+            .is_err()
+    );
 }
