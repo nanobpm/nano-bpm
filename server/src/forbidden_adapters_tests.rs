@@ -285,6 +285,39 @@ async fn a_denied_deployment_over_rest_is_http_403() {
     assert_eq!(problem["title"], "FORBIDDEN", "{problem}");
 }
 
+/// End to end: a denied `PATCH /v2/jobs/{jobKey}` (nonempty changeset)
+/// through the generated router, the response-contract guard and
+/// `engine_forbidden::layer` is HTTP 403 with the `FORBIDDEN` problem.
+#[tokio::test]
+async fn a_denied_job_update_over_rest_is_http_403() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+    let (server, job, _) = server_with_instance().await;
+    let app = engine_forbidden::layer(
+        nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), crate::RestCaller>(server)
+            .layer(axum::middleware::from_fn(crate::response_contract::guard)),
+    );
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(format!("/v2/jobs/{job}"))
+        .header("host", "localhost:8080")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"changeset":{"retries":1}}"#))
+        .expect("request");
+    let resp = caller_scope::scope(alice(), app.oneshot(req))
+        .await
+        .expect("response");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let problem: serde_json::Value = serde_json::from_slice(&bytes).expect("problem json");
+    assert_eq!(status.as_u16(), 403, "HTTP status: {problem}");
+    assert_eq!(problem["status"], 403, "{problem}");
+    assert_eq!(problem["title"], "FORBIDDEN", "{problem}");
+}
+
 #[tokio::test]
 async fn a_denied_message_publication_and_correlation_are_forbidden() {
     let server = enforcing_server().await;
