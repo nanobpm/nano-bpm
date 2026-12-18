@@ -150,6 +150,20 @@ async fn a_denied_job_failure_and_error_are_forbidden() {
     .await
     .expect("fail");
     assert_forbidden("fail job", &resp);
+    let error: models::JobErrorRequest =
+        serde_json::from_value(serde_json::json!({"errorCode": "denied"})).expect("error body");
+    let resp = caller_scope::scope(
+        alice(),
+        server.throw_job_error_impl(
+            &models::ThrowJobErrorPathParams {
+                job_key: job.to_string(),
+            },
+            &error,
+        ),
+    )
+    .await
+    .expect("throw error");
+    assert_forbidden("throw job error", &resp);
 }
 
 #[tokio::test]
@@ -227,6 +241,48 @@ async fn a_denied_deployment_is_forbidden() {
         "deploy response",
         &forward_deploy_response(Err((status, detail))),
     );
+}
+
+/// End to end: a denied `POST /v2/deployments` through the generated router,
+/// the response-contract guard and `engine_forbidden::layer` is HTTP 403 with
+/// the `FORBIDDEN` problem — not the 400 variant that carries it.
+#[tokio::test]
+async fn a_denied_deployment_over_rest_is_http_403() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+    const BOUNDARY: &str = "XyZdeniedDeploy";
+    let app = engine_forbidden::layer(
+        nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), crate::RestCaller>(
+            enforcing_server().await,
+        )
+        .layer(axum::middleware::from_fn(crate::response_contract::guard)),
+    );
+    let body = format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"resources\"; \
+         filename=\"denied.bpmn\"\r\nContent-Type: application/xml\r\n\r\n{BPMN}\r\n--{BOUNDARY}--\r\n"
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v2/deployments")
+        .header("host", "localhost:8080")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .body(Body::from(body))
+        .expect("request");
+    let resp = caller_scope::scope(alice(), app.oneshot(req))
+        .await
+        .expect("response");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    let problem: serde_json::Value = serde_json::from_slice(&bytes).expect("problem json");
+    assert_eq!(status.as_u16(), 403, "HTTP status: {problem}");
+    assert_eq!(problem["status"], 403, "{problem}");
+    assert_eq!(problem["title"], "FORBIDDEN", "{problem}");
 }
 
 #[tokio::test]
