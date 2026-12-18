@@ -1954,8 +1954,34 @@ test("rustPathDepDirs honours the root's [patch] precedence over the registry (#
 });
 
 test("rustPathDepDirs fails safe (throws) when cargo cannot resolve the graph (#3056)", () => {
-  const manifests = { "a/Cargo.toml": '[package]\nname = "a"\n[dependencies]\nmissing = { path = "../missing" }\n' };
+  const manifests = { "a/Cargo.toml": '[package]\nname = "a"\n[dependencies]\nb = { path = "../b" }\n', "b/Cargo.toml": '[package]\nname = "not-b"\n' };
   assert.throws(() => rustPathDepDirsOffline("a", Object.keys(manifests), (p) => manifests[p] ?? null));
+});
+
+test("rustPathDepDirs stubs untracked generated path dependencies (server layout, #3056)", () => {
+  const manifests = {
+    "server/Cargo.toml":
+      '[package]\nname = "gw"\n[dependencies]\nnanobpm-gateway-rest = { path = "../generated" }\napi = { path = "../generated-console", package = "nanobpm-console-api", optional = true }\n[dependencies.dotted]\npath = "../gen-dotted"\n[workspace]\nmembers = [".", "crates/st"]\n',
+    "server/crates/st/Cargo.toml": '[package]\nname = "st"\n',
+  };
+  const read = (p) => manifests[p] ?? null;
+  assert.deepEqual([...rustPathDepDirsOffline("st", Object.keys(manifests), read)], ["server/crates/st"]);
+  assert.deepEqual([...rustPathDepDirsOffline("gw", Object.keys(manifests), read)].sort(), ["gen-dotted", "generated", "generated-console", "server"]);
+});
+
+test("rustPathDepDirs materialises declared targets without a path (#3056)", () => {
+  const manifests = {
+    "e/Cargo.toml": '[package]\nname = "e"\n[[example]]\nname = "feel_diff"\ntest = true\n[[bin]]\nname = "tool"\n[[test]]\nname = "it"\n[[bench]]\nname = "b"\nharness = false\n',
+  };
+  assert.deepEqual([...rustPathDepDirsOffline("e", Object.keys(manifests), (p) => manifests[p] ?? null)], ["e"]);
+});
+
+test("rustPathDepDirs includes optional (feature-gated) path dependencies (#3056)", () => {
+  const manifests = {
+    "a/Cargo.toml": '[package]\nname = "a"\n[features]\nconsole = ["dep:c"]\n[dependencies]\nc = { path = "../c", optional = true }\n',
+    "c/Cargo.toml": '[package]\nname = "c"\n',
+  };
+  assert.deepEqual([...rustPathDepDirsOffline("a", Object.keys(manifests), (p) => manifests[p] ?? null)].sort(), ["a", "c"]);
 });
 
 test("cargoClosure walks resolve.nodes, dev-dependencies for the root only (#3056)", () => {

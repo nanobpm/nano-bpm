@@ -1525,11 +1525,33 @@ export function runCargoMetadata(tree, locks, rootDir, { offline = false } = {})
         writeFileSync(join(base, f), "");
       }
     }
+    // Declared targets without a `path` (`[[example]] name = "x"`) live at
+    // Cargo's conventional location, which must exist too.
+    for (const [d, text] of tree) {
+      for (const f of conventionalTargetFiles(text)) {
+        const rel = resolveRel(d, f);
+        if (rel === null) continue;
+        mkdirSync(join(base, dirOf(rel)), { recursive: true });
+        writeFileSync(join(base, rel), "");
+      }
+    }
+    // Path dependencies on untracked (gitignored, generated) packages such as
+    // `server`'s `../generated`: a named stub package keeps the graph
+    // resolvable; it is a leaf of the closure, which is exactly what a
+    // generated crate with only registry dependencies is.
+    for (const [dir, name] of missingPathDeps(tree)) {
+      mkdirSync(join(base, dir, "src"), { recursive: true });
+      writeFileSync(join(base, dir, "Cargo.toml"), `[package]\nname = "${name}"\nversion = "0.0.0"\nedition = "2021"\n`);
+      writeFileSync(join(base, dir, "src", "lib.rs"), "");
+    }
     for (const [l, text] of locks) {
       mkdirSync(join(base, dirOf(l)), { recursive: true });
       writeFileSync(join(base, l), text);
     }
-    const args = ["metadata", "--format-version", "1", "--manifest-path", join(base, rootDir, "Cargo.toml")];
+    // `--all-features`: optional path dependencies (CI builds `server` with
+    // `nanobpm-gateway-rest-server/console`) belong to the closure; a superset
+    // only ties more changes to a failure, never fewer.
+    const args = ["metadata", "--format-version", "1", "--all-features", "--manifest-path", join(base, rootDir, "Cargo.toml")];
     if (offline) args.push("--offline");
     const meta = JSON.parse(execFileSync("cargo", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] }));
     const real = realpathSync(base);
@@ -1542,6 +1564,53 @@ export function runCargoMetadata(tree, locks, rootDir, { offline = false } = {})
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
+}
+
+const TARGET_DIRS = { bin: "src/bin", example: "examples", test: "tests", bench: "benches" };
+
+/** Conventional source files of `[[bin|example|test|bench]]` targets declared without a `path`. */
+export function conventionalTargetFiles(manifest) {
+  const out = [];
+  for (const block of manifest.split(/^(?=\s*\[)/m)) {
+    const h = block.match(/^\s*\[\[\s*(bin|example|test|bench)\s*\]\]/);
+    if (!h) continue;
+    if (/^\s*path\s*=/m.test(block)) continue;
+    const n = block.match(/^\s*name\s*=\s*(?:"([^"]+)"|'([^']+)')/m);
+    if (n) out.push(`${TARGET_DIRS[h[1]]}/${n[1] ?? n[2]}.rs`);
+  }
+  return out;
+}
+
+/**
+ * Path dependencies whose target directory has no manifest in `tree`
+ * (gitignored generated crates): `[dir, packageName]` pairs. The package name
+ * is the dependency's `package = "…"` rename, else its key.
+ */
+export function missingPathDeps(tree) {
+  const out = new Map();
+  const q = (re) => new RegExp(re.source.replace(/STR/g, `(?:"([^"]+)"|'([^']+)')`), re.flags);
+  for (const [d, text] of tree) {
+    let header = null;
+    for (const line of text.split("\n")) {
+      const h = line.match(/^\s*\[\s*([^\]]*?)\s*\]\s*(?:#.*)?$/);
+      if (h) {
+        header = h[1];
+        continue;
+      }
+      const pm = line.match(q(/\bpath\s*=\s*STR/));
+      if (!pm) continue;
+      const rel = pm[1] ?? pm[2];
+      if (rel.endsWith(".rs")) continue;
+      const dir = resolveRel(d, rel);
+      if (dir === null || tree.has(dir) || out.has(dir)) continue;
+      const pkg = line.match(q(/\bpackage\s*=\s*STR/));
+      const key = line.match(/^\s*["']?([\w-]+)["']?\s*(?:=\s*\{|\.path\s*=)/);
+      const hk = header?.match(/dependencies\.["']?([\w-]+)["']?$/);
+      const name = pkg ? (pkg[1] ?? pkg[2]) : key ? key[1] : hk ? hk[1] : basename(dir);
+      out.set(dir, name);
+    }
+  }
+  return out;
 }
 
 function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source, subjectDirs, crateDirs }) {
