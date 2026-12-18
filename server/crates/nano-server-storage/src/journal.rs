@@ -2097,6 +2097,8 @@ impl Journal {
         // pre-cutover legacy host flag is config to re-apply.
         let legacy = self.legacy_lenient_completion;
         self.engine = Engine::from_snapshot(snapshot);
+        // A new engine: no cached off-heap validation describes it (#3579).
+        self.offheap_validated.stale = true;
         self.engine.set_legacy_lenient_completion(legacy);
         self.reset_spill_window();
         // A fresh engine starts with its default envelopes; on a replicated
@@ -2350,6 +2352,8 @@ impl Journal {
         // The REPLICATED lenient flag (#1661) is rebuilt with the durable
         // replay; only the pre-cutover legacy host flag is re-applied.
         self.engine = engine;
+        // A new engine: no cached off-heap validation describes it (#3579).
+        self.offheap_validated.stale = true;
         self.engine
             .set_legacy_lenient_completion(self.legacy_lenient_completion);
         self.reset_spill_window();
@@ -5775,13 +5779,16 @@ impl Journal {
         for key in self.engine.spill_candidates_from(from, over) {
             next_from = key.saturating_add(1);
             if let Some(vars) = self.engine.spill_variables(key) {
+                // Every (re)written off-heap row drops its cached proof, on
+                // BOTH tiers (#3579 review): a lean re-spill after a restore
+                // or engine replacement writes a new row too.
+                self.offheap_validated.forget(key);
                 let ok = if let Some(vstore) = varstore.as_ref() {
                     vstore.put_current(self.partition_id, key, &vars).is_ok()
                 } else if let Some(spill) = spill_store.as_ref() {
                     // Total: the early return above guarantees at least one of
                     // varstore / spill_store is `Some`; with varstore `None`
                     // here, the spill store is present by construction.
-                    self.offheap_validated.forget(key);
                     spill.put(key, &vars).is_ok()
                 } else {
                     false
@@ -14631,6 +14638,95 @@ mod tests {
             "the non-durable spill row was discarded on recovery"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3579 review: after a snapshot restore, a lean (`VarStore::put_current`)
+    /// re-spill of a key an earlier capture validated writes a NEW row; capture
+    /// validation must re-peek it, so a missing replacement is caught at capture.
+    #[test]
+    fn lean_respill_after_restore_is_revalidated_at_capture() {
+        use nanobpmn_engine_core::Value;
+
+        let mut journal = Journal::in_memory();
+        let varstore = Arc::new(crate::varstore::VarStore::open(None).unwrap());
+        let spill = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
+        journal.set_varstore(Arc::clone(&varstore));
+        journal.set_spill(spill, 0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("p".to_string()));
+        let events = journal
+            .apply_synced(Command::create_instance_with("demo", vars))
+            .unwrap();
+        let key = events.iter().find_map(|e| e.instance_key()).unwrap();
+        let resident = journal.engine.snapshot();
+
+        journal.force_spill_scan();
+        assert!(journal.instance(key).unwrap().variables_spilled);
+        assert!(journal.validate_offheap_for_streaming().is_some());
+        assert!(journal.offheap_validated.spilled.contains(&key));
+
+        // Restore (key resident again), re-spill through the lean path, then
+        // lose the replacement row.
+        journal
+            .restore_engine_from_snapshot(resident)
+            .expect("restore");
+        journal.force_spill_scan();
+        assert!(journal.instance(key).unwrap().variables_spilled);
+        varstore.discard_pending(&[0]).unwrap();
+
+        let before = journal.offheap_validation_reads();
+        let _ = journal.validate_offheap_for_streaming();
+        assert!(
+            journal.offheap_validation_reads() > before,
+            "re-spilled row re-peeked"
+        );
+        assert!(
+            !journal.offheap_validated.spilled.contains(&key),
+            "missing replacement row not cached as validated"
+        );
+        assert!(
+            !journal.instance(key).unwrap().variables_spilled,
+            "missing replacement row detected (quarantined) at capture"
+        );
+    }
+
+    /// #3579 review: the same lean re-spill, without any restore, must also drop
+    /// the cached proof (the write path, not the restore, owns invalidation).
+    #[test]
+    fn lean_respill_drops_cached_validation() {
+        use nanobpmn_engine_core::Value;
+
+        let mut journal = Journal::in_memory();
+        let varstore = Arc::new(crate::varstore::VarStore::open(None).unwrap());
+        let spill = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
+        journal.set_varstore(Arc::clone(&varstore));
+        journal.set_spill(spill, 0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("p".to_string()));
+        let events = journal
+            .apply_synced(Command::create_instance_with("demo", vars))
+            .unwrap();
+        let key = events.iter().find_map(|e| e.instance_key()).unwrap();
+        journal.force_spill_scan();
+        assert!(journal.validate_offheap_for_streaming().is_some());
+        assert!(journal.offheap_validated.spilled.contains(&key));
+        // Simulate a re-spill of the same key through the shed path.
+        // Rehydrate directly on the engine (bypassing the journal's own
+        // invalidation) so only the shed path can drop the proof.
+        let payload = varstore.try_get(key).unwrap().expect("spilled row");
+        journal.engine.rehydrate_variables(key, Arc::new(payload));
+        journal.offheap_validated.spilled.insert(key);
+        journal.force_spill_scan();
+        assert!(
+            !journal.offheap_validated.spilled.contains(&key),
+            "lean re-spill drops the cached proof"
+        );
     }
 
     // #1331 (lean path): a cold-spilled (wholly off-heap) instance must survive a
