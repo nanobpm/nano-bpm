@@ -17,6 +17,11 @@
 //! link negotiated the ML-DSA-65 signature scheme
 //! (`nanobpm_cluster_tls_links_total{peer_signature="ML_DSA_65"}`) and never
 //! a classical one.
+//!
+//! The `[cluster.mtls]` tests (#3043) configure files mode through the TOML
+//! config file ONLY (no `NANOBPMN_CLUSTER_TLS*` variable is set): two nodes
+//! holding leaves from the same CA link and replicate, and a node holding a
+//! leaf from another CA is refused by its peer.
 
 #![allow(
     clippy::unwrap_used,
@@ -31,8 +36,9 @@ mod ports;
 #[path = "support/tls_cluster.rs"]
 mod tls_cluster;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use tls_cluster::{Node, SECRET, assert_link_and_replicate, node_command};
 
@@ -111,29 +117,43 @@ fn cluster_tls(args: &[&str]) {
     );
 }
 
+/// Mints a CA into `dir/<name>` with the binary's own `cluster-tls init`.
+fn init_ca(dir: &Path, name: &str) -> PathBuf {
+    let ca = dir.join(name);
+    cluster_tls(&["init", "--out", ca.to_str().unwrap(), "--alg", "mldsa65"]);
+    ca
+}
+
+/// Issues node `id`'s leaf from `ca` into `dir/<out>`; returns (cert, key).
+fn issue_leaf(dir: &Path, ca: &Path, id: u32, out: &str) -> (PathBuf, PathBuf) {
+    let out = dir.join(out);
+    cluster_tls(&[
+        "issue",
+        "--ca",
+        ca.to_str().unwrap(),
+        "--node",
+        &format!("node-{id}"),
+        "--san",
+        "localhost,127.0.0.1",
+        "--days",
+        "30",
+        "--out",
+        out.to_str().unwrap(),
+        "--alg",
+        "mldsa65",
+    ]);
+    (
+        out.join(format!("node-{id}.pem")),
+        out.join(format!("node-{id}-key.pem")),
+    )
+}
+
 #[test]
 fn files_mode_mldsa65_keys_from_disk_handshake_with_ml_dsa() {
     let dir = tempfile::tempdir().unwrap();
-    let ca = dir.path().join("cluster-ca");
-    let ca_s = ca.to_str().unwrap();
-    cluster_tls(&["init", "--out", ca_s, "--alg", "mldsa65"]);
+    let ca = init_ca(dir.path(), "cluster-ca");
     for id in 0..2 {
-        let out = dir.path().join(format!("node-{id}"));
-        cluster_tls(&[
-            "issue",
-            "--ca",
-            ca_s,
-            "--node",
-            &format!("node-{id}"),
-            "--san",
-            "localhost,127.0.0.1",
-            "--days",
-            "30",
-            "--out",
-            out.to_str().unwrap(),
-            "--alg",
-            "mldsa65",
-        ]);
+        issue_leaf(dir.path(), &ca, id, &format!("node-{id}"));
     }
     // Files mode needs `https://` peer URLs (the uplink refuses plaintext).
     let [p0, p1] = ports::reserve_node_ports::<2>();
@@ -163,4 +183,95 @@ fn files_mode_mldsa65_keys_from_disk_handshake_with_ml_dsa() {
     let node1 = start(1, p1);
     assert_link_and_replicate(&node0, &node1);
     assert_only_ml_dsa_links([&node0, &node1]);
+}
+
+/// Starts node `id` with `[cluster.mtls]` files mode set ONLY in its TOML
+/// config file (`cert`/`key`/`ca` paths); `node_command` clears every
+/// `NANOBPMN_CLUSTER_TLS*` variable, so the binary resolves the cluster
+/// transport from the config file alone.
+fn start_toml_mtls_node(
+    dir: &Path,
+    id: u32,
+    nodes: &str,
+    port: u16,
+    leaf: &(PathBuf, PathBuf),
+    ca_pem: &Path,
+) -> Node {
+    let config = dir.join(format!("node{id}.toml"));
+    std::fs::write(
+        &config,
+        format!(
+            "[cluster.mtls]\nmode = \"files\"\ncert = {:?}\nkey = {:?}\nca = {:?}\n",
+            leaf.0.display().to_string(),
+            leaf.1.display().to_string(),
+            ca_pem.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let log = dir.join(format!("node{id}.log"));
+    let mut cmd = node_command(common::server_command(), &log);
+    cmd.env("NANOBPM_CONFIG", &config);
+    Node::start(cmd, dir, id, nodes, port, log)
+}
+
+/// #3043: two nodes configured only through TOML `[cluster.mtls]` link over
+/// mutual TLS (both directions recorded as TLS links) and replicate.
+#[test]
+fn toml_only_cluster_mtls_nodes_link_over_mtls() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = init_ca(dir.path(), "cluster-ca");
+    let ca_pem = ca.join("ca.pem");
+    let [p0, p1] = ports::reserve_node_ports::<2>();
+    let nodes = format!("https://127.0.0.1:{p0},https://127.0.0.1:{p1}");
+    let leaf0 = issue_leaf(dir.path(), &ca, 0, "node-0");
+    let leaf1 = issue_leaf(dir.path(), &ca, 1, "node-1");
+    let node0 = start_toml_mtls_node(dir.path(), 0, &nodes, p0, &leaf0, &ca_pem);
+    let node1 = start_toml_mtls_node(dir.path(), 1, &nodes, p1, &leaf1, &ca_pem);
+    assert_link_and_replicate(&node0, &node1);
+    assert_only_ml_dsa_links([&node0, &node1]);
+}
+
+/// #3043: a peer whose leaf comes from another CA is refused. Node 1 holds a
+/// leaf from a rogue CA (and trusts only that CA), so neither direction of
+/// the link can authenticate: node 0 never records a TLS link, and a command
+/// for a partition node 1 owns is never forwarded (a forwarded command for a
+/// missing instance would answer 404).
+#[test]
+fn toml_only_cluster_mtls_refuses_a_peer_from_another_ca() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = init_ca(dir.path(), "cluster-ca");
+    let rogue = init_ca(dir.path(), "rogue-ca");
+    let [p0, p1] = ports::reserve_node_ports::<2>();
+    let nodes = format!("https://127.0.0.1:{p0},https://127.0.0.1:{p1}");
+    let leaf0 = issue_leaf(dir.path(), &ca, 0, "node-0");
+    let leaf1 = issue_leaf(dir.path(), &rogue, 1, "node-1");
+    let node0 = start_toml_mtls_node(dir.path(), 0, &nodes, p0, &leaf0, &ca.join("ca.pem"));
+    let node1 = start_toml_mtls_node(dir.path(), 1, &nodes, p1, &leaf1, &rogue.join("ca.pem"));
+    // Same probe `assert_link_and_replicate` uses to see forwarding come up
+    // (it takes well under this window when the CAs match).
+    let missing = (1u64 << 51) | 1;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let got = tls_cluster::request(
+            node0.port,
+            "POST",
+            &format!("/v2/process-instances/{missing}/cancellation"),
+            Some("{}"),
+        );
+        assert_ne!(
+            got.as_ref().map(|g| g.0),
+            Some(404),
+            "a command was forwarded to a peer from another CA: {got:?}\nnode0 log:\n{}",
+            node0.log_text()
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    for node in [&node0, &node1] {
+        let links = node.tls_links();
+        assert!(
+            links.is_empty(),
+            "node {} recorded a TLS link with a peer from another CA: {links:?}",
+            node.port
+        );
+    }
 }
